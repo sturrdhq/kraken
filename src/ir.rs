@@ -11,7 +11,7 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE, RESULT_BY_ADDRESS,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE, SAME_PLACE, RESULT_BY_ADDRESS,
     SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, has_unknown_ty, is_bytes, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
@@ -435,6 +435,12 @@ pub enum IrInst {
         left: LocalId,
         right: LocalId,
         ty: Type,
+    },
+    /// Whether two pointers lead to the same place. For a part of a list and a text, also whether both have the same length.
+    SamePlace {
+        dst: LocalId,
+        left: LocalId,
+        right: LocalId,
     },
     Cast {
         dst: LocalId,
@@ -1412,7 +1418,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*text, "text", &mut errors);
                         separator.iter().chain(index).for_each(|id| check_local(*id, "argument", &mut errors));
                     }
-                    IrInst::EqBehind { dst, left, right, .. } => {
+                    IrInst::EqBehind { dst, left, right, .. } | IrInst::SamePlace { dst, left, right } => {
                         check_local(*dst, "dst", &mut errors);
                         check_local(*left, "left", &mut errors);
                         check_local(*right, "right", &mut errors);
@@ -1721,6 +1727,7 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::CopyLocal { dst, src } => format!("%{dst} = copy %{src}"),
         IrInst::SetFlag { flag, active } => format!("flag %{flag} = {active}"),
         IrInst::Unary { dst, op, val, .. } => format!("%{dst} = {}%{val}", op.as_str()),
+        IrInst::SamePlace { dst, left, right } => format!("%{dst} = same_place(%{left}, %{right})"),
         IrInst::EqBehind {
             dst,
             negated,
@@ -6046,8 +6053,8 @@ impl<'a> FnLowerer<'a> {
             return Some((self.lower_expr(expr, expected)?, false));
         }
         let (place, ty, _) = self.lower_place_with_ty(expr)?;
-        // Copying a `&[T]` doesn't copy the items, so `equals` still gets the items themselves.
-        let by_equals = !is_view(&ty) && self.registry.compares_by_equals(&ty);
+        // Copying a pointer doesn't copy the value, so `equals` still gets the value itself.
+        let by_equals = !matches!(ty, Type::Ref { .. }) && self.registry.compares_by_equals(&ty);
         if let (IrPlace::Local(id), false) = (&place, by_equals) {
             return Some((*id, false));
         }
@@ -6946,7 +6953,25 @@ impl<'a> FnLowerer<'a> {
         if fname == "assert" {
             return self.lower_assert_call(args);
         }
-        (fname == REPLACE || fname == "replace").then(|| self.lower_replace(args)).flatten()
+        match fname.as_str() {
+            REPLACE | "replace" => self.lower_replace(args),
+            SAME_PLACE | "same_place" => self.lower_same_place(args),
+            _ => None,
+        }
+    }
+
+    fn lower_same_place(&mut self, args: &[CallArg]) -> Option<LocalId> {
+        let left = self.lower_expr(&args[0].value, None)?;
+        let ty = match self.locals[left].ty.clone() {
+            Type::Ref { inner, .. } => Type::make_ref(false, *inner),
+            ty => ty,
+        };
+        let left = self.coerce_if_needed(left, &ty);
+        let right = self.lower_expr(&args[1].value, Some(&ty))?;
+        let right = self.coerce_if_needed(right, &ty);
+        let dst = self.new_local("_same", Type::Bool);
+        self.emit(IrInst::SamePlace { dst, left, right });
+        Some(dst)
     }
 
     /// Lowers built-in `assert(cond)` / `assert(cond, msg)` with short-circuiting so `msg`

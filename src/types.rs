@@ -920,6 +920,8 @@ impl ListOp {
 // The checker relies on what these built-in functions do. No declared function can have such a name, also not a method of
 // a type that is called `map`.
 pub const REPLACE: &str = "::replace";
+/// The same for the built-in `same_place`.
+pub const SAME_PLACE: &str = "::same_place";
 const EXTEND: &str = "::list.extend";
 pub const GET_OR_INSERT: &str = "::map.get_or_insert";
 
@@ -1052,6 +1054,12 @@ impl FnSig {
         sig.param_from[0] = whole(1);
         sig.return_from = Some(whole(0));
         sig
+    }
+
+    /// `fn same_place(a: &T, b: &T) -> bool`
+    pub fn same_place(ty: Type) -> Self {
+        let pointer = Type::make_ref(false, ty);
+        Self::built_in(SAME_PLACE, [("a", pointer.clone()), ("b", pointer)], Type::Bool)
     }
 
     /// Every parameter a result can borrow from: the ones in its `from`, `self` for a method that has
@@ -3480,8 +3488,8 @@ impl TypeRegistry {
         sig.gives().all(|what| self.gives_no_more(&as_type, sig, what))
     }
 
-    /// What `==` looks at in a value of type `ty`. It doesn't look inside a type with its own `equals`, and
-    /// the only pointer that it follows is a `&[T]`.
+    /// What `==` looks at in a value of type `ty`. It follows every pointer, and doesn't look inside a type with its own
+    /// `equals`.
     pub fn compared(&self, ty: &Type) -> Compared {
         let mut found = Compared::default();
         self.add_compared(ty, &mut HashSet::new(), &mut found);
@@ -3498,7 +3506,7 @@ impl TypeRegistry {
             Type::Struct(name) | Type::Enum(name) if self.has_equals(name) => {
                 found.by_equals.insert(name.clone());
             }
-            Type::Ref { inner, .. } if is_view(ty) => self.add_compared(inner, visited, found),
+            Type::Ref { inner, .. } => self.add_compared(inner, visited, found),
             // One map looks for the keys of the other.
             Type::Map(key, value) => {
                 found.by_key.extend(self.by_key(key));
@@ -3619,7 +3627,14 @@ impl TypeRegistry {
         !self.own_equals.is_empty() && !self.compared(ty).by_equals.is_empty()
     }
 
-    /// The same with the `key` of the keys of a map too.
+    /// Whether the function that compares two values of type `ty` gets their addresses. An `equals` needs them. For a large value, a
+    /// copy would take longer than most comparisons, because the first field that is different ends them.
+    pub fn is_compared_by_address(&self, ty: &Type) -> bool {
+        const LARGE: usize = 64;
+        self.compares_by_equals(ty) || self.estimated_type_size(ty).is_some_and(|size| size > LARGE)
+    }
+
+    /// True if comparing two values of type `ty` can call an `equals`, or the `key` of the keys of a map.
     pub fn compares_by_function(&self, ty: &Type) -> bool {
         if self.own_equals.is_empty() && self.own_keys.is_empty() {
             return false;

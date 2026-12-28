@@ -257,6 +257,16 @@ pub(super) enum Wanted {
     Return(Span),
 }
 
+/// The help for somebody who compares two pointers, but only needs to know if they are the same.
+pub(super) fn same_place_instead(left: &Expr, right: &Expr) -> Option<String> {
+    let side = |expr: &Expr| match &expr.kind {
+        ExprKind::Unary { op: UnaryOp::Ref, expr } => Some(format!("&{}", simple_place(expr)?)),
+        _ => simple_place(expr),
+    };
+    let (left, right) = (side(left)?, side(right)?);
+    Some(format!("to ask whether both are the same value in memory, write `same_place({left}, {right})`"))
+}
+
 /// `c` or `self.jobs`, as it is written in the program.
 fn simple_place(expr: &Expr) -> Option<String> {
     match &expr.kind {
@@ -563,7 +573,7 @@ impl<'a> FnChecker<'a> {
         let types = self.registry.type_places.iter().map(|(key, span)| (key.as_str(), *span));
         let structs = types.filter(|(key, _)| is_struct(key));
         let own = in_module_of(name, ordinary.chain(generic).filter(is_plain).chain(structs));
-        let built_in = ["print", "str", "read_file", "assert", "replace"].map(|name| (name, Span::default()));
+        let built_in = ["print", "str", "read_file", "assert", "replace", "same_place"].map(|name| (name, Span::default()));
         or_in_docs(or_similar(found, name, built_in.into_iter().chain(own), "defined here"), name)
     }
 

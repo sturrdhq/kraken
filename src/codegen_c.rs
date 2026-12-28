@@ -3406,7 +3406,7 @@ impl<'a> CGenerator<'a> {
         let equal = match elem {
             Type::Str => "kr_strview_eq(kr_str_as_view(&xs->data[i]), val)".to_string(),
             Type::StrView => "kr_strview_eq(xs->data[i], val)".to_string(),
-            _ if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) => {
+            _ if needs_eq_helper(elem) && self.registry.is_compared_by_address(elem) => {
                 format!("kr_eq_{}(&xs->data[i], val)", self.mangle(elem))
             }
             _ => self.emit_eq_expr(elem, "xs->data[i]", "(*val)"),
@@ -3653,10 +3653,11 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => {
                 self.emit_eq_expr(behind_refs(view), &self.behind(view, a), &self.behind(view, b))
             }
-            t if needs_eq_helper(t) && self.registry.compares_by_equals(t) => {
+            t if needs_eq_helper(t) && self.registry.is_compared_by_address(t) => {
                 format!("kr_eq_{}(&{a}, &{b})", self.mangle(t))
             }
             t if needs_eq_helper(t) => format!("kr_eq_{}({a}, {b})", self.mangle(t)),
+            Type::Ref { inner, .. } => self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})")),
             _ => format!("{a} == {b}"),
         }
     }
@@ -6285,7 +6286,7 @@ impl<'a> CGenerator<'a> {
             if !needs_eq_helper(ty) {
                 continue;
             }
-            let by_pointer = self.registry.compares_by_equals(ty);
+            let by_pointer = self.registry.is_compared_by_address(ty);
             writeln!(
                 self.out,
                 "{} {{\n\
@@ -6876,7 +6877,7 @@ impl<'a> CGenerator<'a> {
     fn eq_helper_sig(&self, ty: &Type) -> String {
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
         let link = self.linkage();
-        if self.registry.compares_by_equals(ty) {
+        if self.registry.is_compared_by_address(ty) {
             return format!("{link}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
         }
         format!("{link}bool kr_eq_{m}({ct} a, {ct} b)")
@@ -6885,7 +6886,7 @@ impl<'a> CGenerator<'a> {
     fn eq_helper_decl_sig(&self, ty: &Type) -> String {
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
         let decl = self.decl_linkage();
-        if self.registry.compares_by_equals(ty) {
+        if self.registry.is_compared_by_address(ty) {
             return format!("{decl}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
         }
         format!("{decl}bool kr_eq_{m}({ct} a, {ct} b)")
@@ -6903,8 +6904,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_eq_helper(&mut self, ty: &Type) {
         writeln!(self.out, "{} {{", self.eq_helper_sig(ty)).unwrap();
-        // With an `equals` somewhere inside, the helper gets pointers.
-        let (a, b) = if self.registry.compares_by_equals(ty) { ("(*a)", "(*b)") } else { ("a", "b") };
+        let (a, b) = if self.registry.is_compared_by_address(ty) { ("(*a)", "(*b)") } else { ("a", "b") };
         match ty {
             Type::Struct(name) | Type::Enum(name) if self.registry.has_equals(name) => {
                 writeln!(self.out, "    return {};", self.equals_call(name, "a", "b")).unwrap();
@@ -6986,6 +6986,10 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
+            // For a few bytes, clang turns this into one or two loads. In a loop that ends early, it would compare one by one.
+            Type::Array(elem, len) if *len > 0 && is_plain(elem) => {
+                writeln!(self.out, "    return memcmp({a}.data, {b}.data, sizeof({a}.data)) == 0;").unwrap();
+            }
             Type::Array(elem, len) => {
                 if *len == 0 {
                     writeln!(self.out, "    (void)a; (void)b; return true;").unwrap();
@@ -7031,10 +7035,12 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
             Type::Optional(inner) => {
-                if is_nullable_pointer(ty) {
-                    writeln!(self.out, "    return a == b;").unwrap();
-                } else if self.is_opt_boxed(ty) {
-                    let eq = self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})"));
+                if is_nullable_pointer(ty) || self.is_opt_boxed(ty) {
+                    // A pointer that can be `none` is the pointer itself, and a box is a pointer to the value.
+                    let eq = match is_nullable_pointer(ty) {
+                        true => self.emit_eq_expr(inner, a, b),
+                        false => self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})")),
+                    };
                     writeln!(
                         self.out,
                         "    if ({a} == NULL && {b} == NULL) return true;\n\
@@ -9319,6 +9325,15 @@ impl<'a> CGenerator<'a> {
                     let ct = self.c_type(ty);
                     writeln!(self.out, "    v{dst} = ({ct})({op_str}({v}));").unwrap();
                 }
+            }
+            IrInst::SamePlace { dst, left, right } => {
+                let ty = &f.locals[*left].ty;
+                let same = match (is_view(ty), ty) {
+                    (true, _) => format!("v{left}.data == v{right}.data && v{left}.len == v{right}.len"),
+                    (_, Type::StrView) => format!("v{left}.ptr == v{right}.ptr && v{left}.len == v{right}.len"),
+                    _ => format!("(void const*)v{left} == (void const*)v{right}"),
+                };
+                writeln!(self.out, "    v{dst} = {same};").unwrap();
             }
             IrInst::EqBehind {
                 dst,
@@ -14920,7 +14935,7 @@ fn needs_eq_helper(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Array(_, _) | Type::Map(_, _)
-    ) || matches!(ty, Type::Optional(_) if !is_nullable_pointer(ty))
+    ) || matches!(ty, Type::Optional(inner) if !matches!(**inner, Type::CPtr { .. }))
 }
 
 fn display_type_name(name: &str) -> String {
@@ -15696,6 +15711,7 @@ fn classify_inst_for_hoist(
         | IrInst::EqBehind {
             dst, left, right, ..
         }
+        | IrInst::SamePlace { dst, left, right }
         | IrInst::FloatMathBinary {
             dst, left, right, ..
         }
@@ -15980,6 +15996,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::Unary { dst, .. }
         | IrInst::Binary { dst, .. }
         | IrInst::EqBehind { dst, .. }
+        | IrInst::SamePlace { dst, .. }
         | IrInst::Cast { dst, .. }
         | IrInst::AddrOf { dst, .. }
         | IrInst::LoadPlace { dst, .. }
@@ -17206,6 +17223,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         IrInst::Clamp { val, low, high, .. } => [val, low, high].into_iter().for_each(|id| on_read(*id)),
         IrInst::Binary { left, right, .. }
         | IrInst::EqBehind { left, right, .. }
+        | IrInst::SamePlace { left, right, .. }
         | IrInst::FloatMathBinary { left, right, .. }
         | IrInst::IntMath { left, right, .. } => {
             on_read(*left);

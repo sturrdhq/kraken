@@ -8,6 +8,24 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Changes that break programs
+
+**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form. In a project whose `kraken.toml` names a Kraken before 0.7, `kraken lint` shows each place that means something else now, also where the pointers are inside other values: `a.next == b.next`, two lists of the type `[&User]`, or `all.contains(&user)`.
+Before:
+```kraken
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
+}
+```
+Now:
+```kraken
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return same_place(self, other) || self.id == other.id }
+}
+```
+
 ### New
 
 - **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
@@ -15,6 +33,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Faster
 
+- Comparing two arrays of numbers with `==` is one step and no longer a loop, and two structs of more than 64 bytes are compared where they are, without a copy.
 - `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
 - **`kraken check` needs a quarter to a half less time for most larger programs**, and so do the first part of `kraken build` and the errors in the editor. On Linux, the server of the playground takes 160 ms instead of 221, and a program with 15,000 lines 133 ms instead of 214. One with 1,000 `if` in a row takes 34 ms instead of 485. The messages are the same, and the memory differs by less than 1 MB.

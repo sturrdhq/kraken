@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{Source, blocks_left, must_be_refused, must_run, programs, wrong_ones};
+use std::fs;
+
+use common::{Source, blocks_left, must_be_refused, must_run, programs, text, wrong_ones};
 
 const RUN: &str = concat!(include_str!("programs/struct_keys_run.txt"), "\n", include_str!("programs/struct_keys_library_run.txt"));
 /// Types with their own `impl Hashable`.
@@ -30,12 +32,14 @@ fn the_error_says_what_is_wrong_with_a_key_function() {
 
 #[test]
 fn a_type_says_when_two_values_are_equal() {
-    must_run(include_str!("programs/equatable_run.txt"), 3);
+    must_run(include_str!("programs/equatable_run.txt"), 4);
+    must_run(include_str!("programs/pointer_equality_run.txt"), 5);
 }
 
 #[test]
 fn the_error_says_what_is_wrong_with_an_equals() {
-    must_be_refused(include_str!("programs/equatable_refused.txt"), 9);
+    must_be_refused(include_str!("programs/equatable_refused.txt"), 10);
+    must_be_refused(include_str!("programs/pointer_equality_refused.txt"), 4);
 }
 
 /// A map owns its keys, and the ones that it doesn't keep are closed as well.
@@ -80,4 +84,83 @@ fn enums_inside_enums_need_little_code() {
     must_run(&format!("=== nested\n{code}//> 200 101 false\n"), 0);
     let made = Source::new("nested", &code).kraken(&["emit-c"]);
     assert!(made.status.success() && made.stdout.len() < 1_500_000, "{} bytes", made.stdout.len());
+}
+
+/// Pointers can also be inside the values that are compared. Then there is no short form for the old meaning, so it is only said.
+#[test]
+fn older_projects_hear_about_pointers_inside_other_values() {
+    let code = "struct User { id: int }
+
+struct Node { id: int, next: &User? }
+
+struct Own {
+    next: &User
+
+    fn equals(&self, other: &Own) -> bool { return self.next.id == other.next.id }
+}
+
+fn count(a: &Node, b: &Node, all: &[&User], one: &User, ids: &[int]) -> int {
+    let mut found = 0
+    if *a == *b { found += 1 }
+    if a.next == b.next { found += 1 }
+    if all.contains(&one) { found += 1 }
+    if all.index_of(&one) != none { found += 1 }
+    if all == all[..1] { found += 1 }
+    if a.next == none || ids == ids[..1] || ids.contains(&5) { found += 100 }
+    return found
+}
+
+fn main() {
+    let ada = User(id: 1)
+    let ben = User(id: 1)
+    let a = Node(id: 1, next: &ada)
+    let b = Node(id: 1, next: &ben)
+    print(count(&a, &b, &[&ada], &ben, &[1, 2]), Own(next: &ada) == Own(next: &ben))
+}
+";
+    let source = Source::new("inside", code);
+    fs::write(source.0.join("kraken.toml"), "[package]\nname = \"inside\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\nkraken = \"0.6\"\n")
+        .expect("the kraken.toml");
+    let said = text(&source.kraken(&["lint"]).stdout);
+    assert_eq!(said.matches("= rule: pointer-equality").count(), 5, "{said}");
+    for what in ["`==` compares the values behind the pointers in a `Node`", "`contains` compares the values behind the pointers in a `[&User]`"] {
+        assert!(said.contains(what), "{said}");
+    }
+    source.kraken(&["lint", "--fix"]);
+    assert_eq!(fs::read_to_string(source.0.join("main.kr")).expect("the program"), code);
+    assert_eq!(text(&source.kraken(&["run"]).stdout), "5 true\n");
+}
+
+/// `==` between two pointers asked for the same place before Kraken 0.7. In a project from then, `kraken lint --fix` writes
+/// what keeps this meaning. In one that names 0.7, or none, the values are what somebody wants.
+#[test]
+fn older_projects_get_the_new_form_for_the_same_place() {
+    let code = "struct User { id: int }
+
+fn is_it(a: &User, b: &User, name: &str, items: &[int]) -> bool {
+    return a == b || !(a != b) || name == \"ada\" || items == items[..0]
+}
+
+fn main() {
+    let ada = User(id: 1)
+    let ben = User(id: 1)
+    print(is_it(&ada, &ben, \"ben\", &[1]), &ada == &ada)
+}
+";
+    let now = code.replace("a == b || !(a != b)", "same_place(a, b) || !(!same_place(a, b))");
+    let now = now.replace("&ada == &ada", "same_place(&ada, &ada)");
+    for (needed, want, prints) in [("0.6", &*now, "false true\n"), ("0.7", code, "true true\n"), ("", code, "true true\n")] {
+        let source = Source::new("older", code);
+        let needed = if needed.is_empty() { String::new() } else { format!("kraken = \"{needed}\"\n") };
+        let toml = format!("[package]\nname = \"older\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\n{needed}");
+        fs::write(source.0.join("kraken.toml"), toml).expect("the kraken.toml");
+        let said = text(&source.kraken(&["lint"]).stdout);
+        assert_eq!(said.matches("pointer-equality").count(), if want == code { 0 } else { 3 }, "{needed}{said}");
+        source.kraken(&["lint", "--fix"]);
+        assert_eq!(fs::read_to_string(source.0.join("main.kr")).expect("the program"), want, "{needed}");
+        // This compiler can be older than the version that the project names.
+        if needed != "kraken = \"0.7\"\n" {
+            assert_eq!(text(&source.kraken(&["run"]).stdout), prints);
+        }
+    }
 }
