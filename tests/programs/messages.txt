@@ -2773,3 +2773,49 @@ fn main() {
 //> 3 |     xs.remove_range(0..2)
 //>   |     ^^^^^^^^^^^^^^^^^^^^^
 //>   = help: write a comma in place of the `..`
+
+=== a function that makes a value with private fields
+--- main.kr
+import { Answer, Page } from "answer"
+fn main() {
+    let a = Answer(status: 200, length: 0)
+    let p = Page(text: "a")
+}
+--- answer.kr
+pub struct Answer {
+    pub status: int
+    length: int
+
+    pub fn error(status: int) -> Answer { return Answer(status: status, length: 5) }
+    pub fn new(status: int) -> Answer { return Answer(status: status, length: 0) }
+}
+pub struct Page {
+    text: &str
+
+    pub fn of(text: &str) -> Page { return Page(text: text) }
+    pub fn empty() -> Page { return Page(text: "") }
+    fn new() -> Page { return Page(text: "") }
+}
+//> error: cannot construct `answer.Answer` here because field `length` is private
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     let a = Answer(status: 200, length: 0)
+//>   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>   |
+//>  ::: answer.kr:3:5
+//>   |
+//> 3 |     length: int
+//>   |     ------ private field defined here
+//>   = help: use `answer.Answer.new(...)` instead
+//>
+//> error: cannot construct `answer.Page` here because field `text` is private
+//>  --> main.kr:4:13
+//>   |
+//> 4 |     let p = Page(text: "a")
+//>   |             ^^^^^^^^^^^^^^^
+//>   |
+//>  ::: answer.kr:9:5
+//>   |
+//> 9 |     text: &str
+//>   |     ---- private field defined here
+//>   = help: use `answer.Page.empty(...)` instead
