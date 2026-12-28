@@ -1337,6 +1337,64 @@ static void park_closes(void) {
     }
 }
 
+/* Here the task looks itself, so a late report starts it too. */
+static void park_to_try(void) {
+    int a;
+    int b;
+    atomic_int s;
+    pair(&a, &b);
+    const int64_t limits[] = {-1, 60000};
+    for (int i = 0; i < 2; i++) {
+        Parked p = {77, a, &s, kr_str_from_view(lit("arguments"))};
+        atomic_store(&s, 0);
+        CHECK(kr_net_park_to_try(a, limits[i], parked_starts, &p, sizeof(p)) == 0, "park");
+        waits(&s);
+        kr_poll_event(a, KR_POLL_IN, 5, NULL);
+        starts_with(&s, 0);
+    }
+    Parked p = {77, a, &s, kr_str_from_view(lit("arguments"))};
+    atomic_store(&s, 0);
+    CHECK(kr_net_park_to_try(a, 50, parked_starts, &p, sizeof(p)) == 0, "park");
+    starts_with(&s, ETIMEDOUT);
+    CHECK(kr_net_write(b, lit("x"), 1000) == 0 && kr_net_wait(a, 10000) == 0, "it has arrived");
+    p = (Parked){77, a, &s, kr_str_from_view(lit("arguments"))};
+    atomic_store(&s, 0);
+    CHECK(kr_net_park_to_try(a, 60000, parked_starts, &p, sizeof(p)) == 0, "park");
+    starts_with(&s, 0);
+    expect(a, "x");
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+/* It says apart that nothing is there, that nothing comes any more, and that the connection has broken down. */
+static void read_now(void) {
+    int a;
+    int b;
+    int64_t n = 0;
+    KrStr got = {NULL, 0, 0};
+    pair(&a, &b);
+    CHECK(kr_net_read_now(a, &got, 100, &n) == 0 && n == -1 && got.len == 0, "nothing is there");
+    CHECK(kr_net_write(b, lit("hello"), 1000) == 0 && kr_net_wait(a, 10000) == 0, "it has arrived");
+    CHECK(kr_net_read_now(a, &got, 2, &n) == 0 && n == 2, "a part");
+    CHECK(kr_net_read_now(a, &got, 100, &n) == 0 && n == 3, "the rest");
+    CHECK(kr_strview_eq(view(&got), lit("hello")), "all of it");
+    CHECK(kr_net_read_now(a, &got, 100, &n) == 0 && n == -1, "nothing is left");
+    /* What it has learned must not hide what comes next. */
+    CHECK(kr_net_write(b, lit("more"), 1000) == 0 && kr_net_wait(a, 10000) == 0, "it has arrived");
+    CHECK(kr_net_read_now(a, &got, SIZE_MAX, &n) == 0 && n == 4, "more");
+    CHECK(kr_net_end_writing(b) == 0 && kr_net_wait(a, 10000) == 0, "the end");
+    for (int i = 0; i < 2; i++) CHECK(kr_net_read_now(a, &got, 100, &n) == 0 && n == 0, "nothing comes any more");
+    kr_net_close(&a);
+    kr_net_close(&b);
+    pair(&a, &b);
+    cut(&b);
+    CHECK(kr_net_wait(a, 10000) == 0, "it is broken");
+    CHECK(kr_net_read_now(a, &got, 100, &n) == ECONNRESET, "it says so");
+    kr_net_close(&a);
+    CHECK(kr_net_read_now(-1, &got, 100, &n) == EBADF, "no connection");
+    kr_str_drop(&got);
+}
+
 /* After an error, everything still belongs to the caller, and nobody waits for it. */
 static void park_errors(void) {
     atomic_int s;
@@ -1344,9 +1402,11 @@ static void park_errors(void) {
     int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0 && close(fd) == 0, "a number without a file");
     const int bad[] = {-1, fd, INT_MAX};
+    /* The last one could be open. There is only no place for it. */
+    const int why[] = {EBADF, EBADF, EMFILE};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         Parked p = {77, bad[i], &s, kr_str_from_view(lit("arguments"))};
-        CHECK(kr_net_park(bad[i], 1000, parked_starts, &p, sizeof(p)) == EBADF, "no connection");
+        CHECK(kr_net_park(bad[i], 1000, parked_starts, &p, sizeof(p)) == why[i], "no connection");
         CHECK(p.why == 77 && kr_strview_eq(view(&p.own), lit("arguments")), "the arguments are still here");
         kr_str_drop(&p.own);
     }
@@ -1714,6 +1774,8 @@ static void park_stopped(void) {
 static void park(void) {
     park_reasons();
     park_late_reports();
+    park_to_try();
+    read_now();
     park_closes();
     CHECK(kr_tasks_wait(180000), "all of them end");
     park_errors();

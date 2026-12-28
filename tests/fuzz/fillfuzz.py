@@ -439,9 +439,9 @@ def use_park(f):
     t = f.ty(owned=True); n = f.name('woken'); s = f.r.choice(['TcpStream', 'TcpStream', 'UnixStream', 'TlsStream'])
     f.top(f'fn {n}(_s: {s}, _a: {t.text}, _why: WakeReason) {{ {"print(_a)" if f.r.random() < .3 and not t.text.startswith("fn") else ""} }}')
     if s != 'TcpStream':   # Nothing calls this function, so it only goes through clang. The library for TLS takes long to build.
-        f.solo = s == 'TlsStream'; v = []; f.inside(f'fn {f.name("wait")}(s: {s}) fails str', lambda: v.append(f.val(t, 1)), lambda: f'try s.park_with(1, {v[0]}, {n})'); return
+        f.solo = s == 'TlsStream'; v = []; f.inside(f'fn {f.name("wait")}(s: {s}) fails str', lambda: v.append(f.val(t, 1)), lambda: f's.park_with(1, {v[0]}, {n})'); return
     l = f.var(); f.add(f'let {l} = net.TcpListener.bind("127.0.0.1", 0u16) else {{ return }}'); c = f.var(); f.add(f'let {c} = net.TcpStream.connect("127.0.0.1", {l}.port(), 5000) else {{ return }}')
-    f.step(); e = f.val(t, 1); f.add(f'{c}.park_with(1, {e}, {n}) else {{ return }}'); f.add(f'if !sync.wait_all(20000) {{ wrong({f.i}) }}')
+    f.step(); e = f.val(t, 1); f.add(f'{c}.park_with(1, {e}, {n})'); f.add(f'if !sync.wait_all(20000) {{ wrong({f.i}) }}')
 
 def use_router(f):
     t = f.ty(); r = f.r; q = f.let(f'Router[{t.text}]', 'Router.new()', True); m = {}

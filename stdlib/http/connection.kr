@@ -162,7 +162,8 @@ pub struct Connection {
     /// reason)` runs exactly once in a new task, and `reason` is what `wait` would return. `sync.wait_all` waits for it.
     /// Pass a negative `timeout_ms` for no limit.
     ///
-    /// If `read` hasn't given all bytes that arrived early, the handler starts at once.
+    /// If `read` hasn't given all bytes that arrived early, the handler starts at once. With `Closed`, the handler runs
+    /// too, for what it has to clean up.
     ///
     /// Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
     /// arrived in the meantime needs no new task.
