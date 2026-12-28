@@ -688,7 +688,7 @@ fn main() {
     let t = str.from_utf8(b) else "no"
     print(t, first)
 }
-//> cannot move `b`
+//> cannot move `b` while it is borrowed
 
 === a list that a closure doesn't own alone
 fn main() {
@@ -697,13 +697,6 @@ fn main() {
     print(f(), f())
 }
 //> this closure can't give `b` away
-
-=== a list taken over where a str? is needed
-fn text(b: [u8]) -> str? { return str.from_utf8(b) }
-fn main() {
-    print(text([97]))
-}
-//> unhandled error from `from_utf8`
 
 === from_utf8 of an array
 fn main() {

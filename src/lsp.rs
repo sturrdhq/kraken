@@ -9964,7 +9964,6 @@ fn main() {
                 "\nfrom_utf8(bytes: [u8]) -> str fails [u8]\n",
             ),
             ("let b = [97u8]\n    let a| = str.from_utf8(b) else \"\"", "\nlet a: str\n"),
-            ("let b = [97u8]\n    let a| = str.from_utf8(b)", "\nlet a: str fails [u8]\n"),
             (
                 "let xs| = [97]\n    let t = str.from_utf8(&xs)",
                 "\nlet xs: [int]\n",

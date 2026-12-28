@@ -90,7 +90,7 @@ fn main() {
         )
     }
     let mut room = read(3, [])
-    room.truncate(7)
+    room.truncate(6)
     print(str.from_utf8(room) else "bad")
     let mut nothing = read(100, [])
     nothing.clear()
@@ -122,7 +122,7 @@ fn main() {
 //> 84001 bytes, the last one is 200
 //> 1190008 true
 //> 1190001 bytes, the last one is 200
-//> héllo 
+//> héllo
 //> x hi
 //> héllo héllo €
 
