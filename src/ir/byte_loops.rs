@@ -401,8 +401,8 @@ mod tests {
     fn unchecked_and_checked(body: &str) -> (usize, usize) {
         let src = format!(
             "fn f(data: &mut [u8], other: &[u8], from: int, end: int) -> u64 {{\n    let mut sum = 0u64\n    let mut at = from\n    \
-             {body}\n    return sum ^ at as u64\n}}\n\nfn g(n: u64) -> u64 {{ return n }}\n\n\
-             fn main() {{\n    let mut data = [1u8, 2, 3]\n    print(f(&mut data, &[1u8, 2], 0, 0), g(1))\n}}\n"
+             {body}\n    return sum ^ at as u64\n}}\n\nfn g(n: u64) -> u64 {{ return n }}\n\nfn move_on(n: &mut int) {{ *n += 1 }}\n\n\
+             fn main() {{\n    let mut data = [1u8, 2, 3]\n    print(f(&mut data, &[1u8, 2], 0, 0), g(1))\n    let mut n = 0\n    move_on(&mut n)\n}}\n"
         );
         let ir = lower_src(&src).format_ir();
         let f = &ir[ir.find("fn f(").expect("f")..ir.find("fn g(").expect("g")];
@@ -446,6 +446,9 @@ mod tests {
             ("while end - at >= 8 { if sum == 3 { continue }; sum ^= data.read_u64_le(at); at += 8 }", 1),
             ("let mut step = 8; while end - at >= 8 { sum ^= data.read_u64_le(at); at += step; step += 0 }", 1),
             ("while end - at >= 8 { sum ^= data.read_u64_le(at); at -= 8 }", 1),
+            ("while end - at >= 8 { move_on(&mut at); sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("let mut to = end; while to - at >= 8 { move_on(&mut to); sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("for k in 0..end { move_on(&mut at); sum ^= data.read_u64_le(at + k * 8) }", 1),
             // The list gets another length, or the name is another list.
             ("while end - at >= 8 { data.push(1); sum ^= data.read_u64_le(at); at += 8 }", 1),
             ("while end - at >= 8 { let data = [1u8, 2]; sum ^= data.read_u64_le(at); at += 8 }", 1),
