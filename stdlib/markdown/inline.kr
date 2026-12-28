@@ -25,10 +25,11 @@ enum Piece {
     Run(i: usize)
 }
 
-// 1 for a byte that can have a meaning in the text of a line. 2 for any other byte that HTML shows in another way.
+// 1 for a byte that can have a meaning in the text of a line, and 3 if that depends on what comes after it. 2 for any other
+// byte that HTML shows in another way.
 const SPECIAL: [u8; 256] = [
     2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 1, 2, 0, 0, 0, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0,
+    0, 3, 2, 0, 0, 0, 3, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1,
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -552,8 +553,14 @@ fn next_special(text: &str, start: usize, is_safe: &mut bool) -> usize {
         let stop = i + 16
         while i < bytes.len() && i < stop {
             let kind = SPECIAL[bytes[i]]
-            // A `!` only starts an image.
-            if kind == 1 && (at(text, i) != '!' || at(text, i + 1) == '[') { return i }
+            if kind == 1 { return i }
+            if kind == 3 {
+                // A `!` only starts an image, and a `&` a name such as `&copy;`.
+                if at(text, i) == '!' ? at(text, i + 1) == '[' : entity_length(text, i) > 0 {
+                    return i
+                }
+                if at(text, i) == '&' { *is_safe = false }
+            }
             if kind == 2 { *is_safe = false }
             i += 1
         }
