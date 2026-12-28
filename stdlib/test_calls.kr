@@ -438,7 +438,7 @@ fn resets(file: &str) fails str {
 
 /// Runs `resets` in a program of its own, and sends what it says about problems.
 fn run_resets(file: str, said: Sender[str]) {
-    let done = exec.run(&os.args()[0], &["resets", &file], 20000) else err {
+    let done = exec.run(&os.args()[0], &["resets", file], 20000) else err {
         said.send(err)
         return
     }
