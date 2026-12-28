@@ -147,6 +147,7 @@ mod tests {
             closure: None,
             starts: None,
             with_next: false,
+            declared_at: None,
         }
     }
 

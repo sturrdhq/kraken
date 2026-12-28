@@ -97,6 +97,8 @@ pub struct IrFunction {
     /// True if it belongs to the function after it: a closure, or a version of a function for a closure. The C compiler
     /// can only merge them if they are in the same file.
     pub with_next: bool,
+    /// Where it is declared, like `at` of a check. None for a closure, and for a function that the compiler made.
+    pub declared_at: Option<usize>,
     /// Set if this runs another function in a way that only C code can.
     pub starts: Option<IrStart>,
 }
@@ -2206,6 +2208,7 @@ struct FnLowerer<'a> {
     /// The functions of the closures in this function, and how many there are directly in it.
     closures: Vec<IrFunction>,
     closure_count: usize,
+    declared_at: Option<usize>,
     task_count: usize,
     catch_count: usize,
 }
@@ -2285,6 +2288,7 @@ impl<'a> FnLowerer<'a> {
             closure: None,
             closures: Vec::new(),
             closure_count: 0,
+            declared_at: None,
             task_count: 0,
             catch_count: 0,
         };
@@ -2423,6 +2427,7 @@ impl<'a> FnLowerer<'a> {
             blocks: self.blocks,
             loop_regions: self.loop_regions,
             with_next: self.closure.is_some(),
+            declared_at: self.declared_at,
             closure: self.closure,
             starts: None,
         };
@@ -2736,6 +2741,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_fn(&mut self, decl: &FnDecl) {
+        self.declared_at = Some(decl.name.span.start);
         self.lower_body(&decl.body);
     }
 
