@@ -121,7 +121,7 @@ fn main() {
 --- main.kr
 const N: int = 5000
 fn main() { let a = [[0; N]; N] }
-//> main.kr:2:21 fixed array `[[i64; 5000]; 5000]` is too large for the stack (200000000 bytes, limit is 2097152)
+//> main.kr:2:21 fixed array `[[int; 5000]; 5000]` is too large for the stack (200000000 bytes, limit is 2097152)
 
 === private_in_another_module
 --- main.kr

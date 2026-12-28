@@ -23,7 +23,7 @@ enum Deep { One(Plan) }";
         (does("written as"), does("read from"))
     };
     let another = " | help: give the field another name";
-    let run = because("Task", "Run", "JSON has nothing for a `fn(i64) -> i64`");
+    let run = because("Task", "Run", "JSON has nothing for a `fn(int) -> int`");
     for (ty, (writing, reading)) in [
         ("Typed", because("Typed", "X", &format!("in JSON, `type` already says which variant it is{another}"))),
         ("Named", because("Named", "X", &format!("in JSON, the values without a name are called `value` already{another}"))),

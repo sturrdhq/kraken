@@ -1461,7 +1461,7 @@ fn main() {
     let a = Hold(p: 1)
     let b = Hold(p: str("a"))
 }
-//> cannot apply `+` to `str` and `i64`
+//> cannot apply `+` to `str` and `int`
 
 === generic_recursive_through
 struct F[T] {
@@ -2354,7 +2354,7 @@ fn main() {
     let q = (&p).copy()
     *q = 5
 }
-//> cannot copy exclusive borrow `&&mut i64`
+//> cannot copy exclusive borrow `&&mut int`
 
 === copy_of_optional_mut_pointer
 fn main() {
@@ -2362,7 +2362,7 @@ fn main() {
     let p: (&mut int)? = &mut a
     let q = (&p).copy()
 }
-//> cannot copy exclusive borrow `&(&mut i64?)`
+//> cannot copy exclusive borrow `&(&mut int?)`
 
 === stores_own_text_in_own_list
 struct Keeper {

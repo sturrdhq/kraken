@@ -40,7 +40,7 @@ fn main() {
 fn f(o: &int) -> int { return o else 80 }
 
 fn main() {}
-//> `else` requires an optional (`T?`) or `fails` expression, found `&i64`
+//> `else` requires an optional (`T?`) or `fails` expression, found `&int`
 === an_error_name
 fn f(o: &(int?)) -> int {
     let v = o else err { return 0 }
@@ -58,7 +58,7 @@ fn f(o: &int) {
 }
 
 fn main() {}
-//> `none` pattern cannot match non-optional type `&i64`
+//> `none` pattern cannot match non-optional type `&int`
 === matched_while_it_can_change
 fn f(o: &mut (str?)) {
     let p = &mut *o

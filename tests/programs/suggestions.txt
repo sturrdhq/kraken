@@ -125,7 +125,7 @@ fn main() {
     let mut names: [float: str] = [:]
     print(names.len())
 }
-//> error: `f64` cannot be used as a map key
+//> error: `float` cannot be used as a map key
 //>  --> main.kr:2:21
 //>   |
 //> 2 |     let mut names: [float: str] = [:]
@@ -145,7 +145,7 @@ fn main() {
     let mut names: [[int]: str] = [:]
     print(names.len())
 }
-//> error: `[i64]` cannot be used as a map key
+//> error: `[int]` cannot be used as a map key
 //>  --> main.kr:2:21
 //>   |
 //> 2 |     let mut names: [[int]: str] = [:]
@@ -165,7 +165,7 @@ fn main() {
     let mut names: [[int: int]: str] = [:]
     print(names.len())
 }
-//> error: `[i64: i64]` cannot be used as a map key
+//> error: `[int: int]` cannot be used as a map key
 //>  --> main.kr:2:21
 //>   |
 //> 2 |     let mut names: [[int: int]: str] = [:]
@@ -302,7 +302,7 @@ fn main() {
 //>   |
 //> 4 |         sum += *x
 //>   |                ^^
-//>   = help: `x` is the `i64` itself, so leave out the `*`:
+//>   = help: `x` is the `int` itself, so leave out the `*`:
 //>               sum += x
 
 === a star on other values
@@ -319,7 +319,7 @@ fn main() {
 //>   |
 //> 6 |     print(*user.age, *names)
 //>   |           ^^^^^^^^^
-//>   = help: `user.age` is the `i64` itself, so leave out the `*`:
+//>   = help: `user.age` is the `int` itself, so leave out the `*`:
 //>               print(user.age, *names)
 //>
 //> error: cannot use `*` on `names`, because it isn't a pointer
@@ -335,7 +335,7 @@ fn main() {
 //>   |
 //> 7 |     if *user.age > 2 { print(*user) }
 //>   |        ^^^^^^^^^
-//>   = help: `user.age` is the `i64` itself, so leave out the `*`:
+//>   = help: `user.age` is the `int` itself, so leave out the `*`:
 //>               if user.age > 2 { print(*user) }
 //>
 //> error: cannot use `*` on `user`, because it isn't a pointer
@@ -358,47 +358,47 @@ fn main() {
     let mut m = 4
     show(&mut m)
 }
-//> error: type mismatch: expected `i64`, found `&i64`
+//> error: type mismatch: expected `int`, found `&int`
 //>  --> main.kr:5:10
 //>   |
 //> 1 | fn show(n: int) { print(n) }
-//>   |         ------ parameter takes `i64`
+//>   |         ------ parameter takes `int`
 //> ...
 //> 5 |     show(&n)
-//>   |          ^^ expected `i64`, found `&i64`
+//>   |          ^^ expected `int`, found `&int`
 //>   = help: leave out the `&`:
 //>               show(n)
 //>
-//> error: type mismatch: expected `i64`, found `&i64`
+//> error: type mismatch: expected `int`, found `&int`
 //>  --> main.kr:6:10
 //>   |
 //> 1 | fn show(n: int) { print(n) }
-//>   |         ------ parameter takes `i64`
+//>   |         ------ parameter takes `int`
 //> ...
 //> 6 |     show(&(n + 1))
-//>   |          ^^^^^^^^ expected `i64`, found `&i64`
+//>   |          ^^^^^^^^ expected `int`, found `&int`
 //>   = help: leave out the `&`:
 //>               show((n + 1))
 //>
-//> error: type mismatch: expected `i64`, found `&i64`
+//> error: type mismatch: expected `int`, found `&int`
 //>  --> main.kr:8:10
 //>   |
 //> 1 | fn show(n: int) { print(n) }
-//>   |         ------ parameter takes `i64`
+//>   |         ------ parameter takes `int`
 //> ...
 //> 8 |     show(p)
-//>   |          ^ expected `i64`, found `&i64`
+//>   |          ^ expected `int`, found `&int`
 //>   = help: `p` is a pointer, and a `*` gives the value behind it:
 //>               show(*p)
 //>
-//> error: type mismatch: expected `i64`, found `&mut i64`
+//> error: type mismatch: expected `int`, found `&mut int`
 //>   --> main.kr:10:10
 //>    |
 //>  1 | fn show(n: int) { print(n) }
-//>    |         ------ parameter takes `i64`
+//>    |         ------ parameter takes `int`
 //> ...
 //> 10 |     show(&mut m)
-//>    |          ^^^^^^ expected `i64`, found `&mut i64`
+//>    |          ^^^^^^ expected `int`, found `&mut int`
 //>    = help: leave out the `&mut`:
 //>                show(m)
 
@@ -460,7 +460,7 @@ fn main() {
     let all = [k, &n]
     print(point, all)
 }
-//> error: type mismatch: expected `i64`, found `&i64`
+//> error: type mismatch: expected `int`, found `&int`
 //>  --> main.kr:5:18
 //>   |
 //> 5 |     let m: int = &n
@@ -468,7 +468,7 @@ fn main() {
 //>   = help: leave out the `&`:
 //>               let m: int = n
 //>
-//> error: type mismatch: expected `i64`, found `&i64`
+//> error: type mismatch: expected `int`, found `&int`
 //>  --> main.kr:6:26
 //>   |
 //> 6 |     let point = Point(x: &n, y: 2)
@@ -476,7 +476,7 @@ fn main() {
 //>   = help: leave out the `&`:
 //>               let point = Point(x: n, y: 2)
 //>
-//> error: type mismatch: expected `i64`, found `&i64`
+//> error: type mismatch: expected `int`, found `&int`
 //>  --> main.kr:9:19
 //>   |
 //> 9 |     let all = [k, &n]

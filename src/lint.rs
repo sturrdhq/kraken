@@ -2625,7 +2625,7 @@ fn all() -> int fails str {
         let messages = |list: &[&str]| list.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         let nope = "error: \"text\" has nothing called `nope`";
         let mistakes = [
-            "error: type mismatch: expected `i64`, found `&str`",
+            "error: type mismatch: expected `int`, found `&str`",
             "error: `User` has no field `name`",
             " ::: text.kr:1:40",
             "  = note: in `show[User]` (`T` is `User`), in the generic code at text.kr:1:40",

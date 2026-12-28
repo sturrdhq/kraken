@@ -149,6 +149,10 @@ impl Project {
         let files: Vec<_> = self.files.iter().map(|file| (&file.source, file.start)).collect();
         for error in &mut errors {
             names::show(self, error);
+            names::show_types_as_written(error, |position| {
+                let file = self.file_at(position);
+                (file.source.src.as_str(), file.start)
+            });
             diagnostics::show_change(error, &files);
             self.show_own_code_first(error);
         }

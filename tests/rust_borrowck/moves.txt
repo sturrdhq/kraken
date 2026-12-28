@@ -309,7 +309,7 @@ struct Parser {
     tokens: [int]
 
     fn parse(&self) -> [int] {
-        return self.tokens          //! E0507 cannot move `[i64]` through a pointer
+        return self.tokens          //! E0507 cannot move `[int]` through a pointer
         return self.tokens.copy()   //+
     }
 }
@@ -533,7 +533,7 @@ fn first(key: [int]) -> int {
 fn fmt(e: &MyError) -> int {
     when e {
         NotFound(key) {
-            return first(*key)          //! E0507 cannot move `[i64]` through a pointer
+            return first(*key)          //! E0507 cannot move `[int]` through a pointer
             return first(key.copy())    //+
         }
         Err41 { return 41 }

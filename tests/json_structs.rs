@@ -25,8 +25,8 @@ struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
     let types = [
         (
             "Calls",
-            "`Call` can't be read from JSON because of its field `f` | JSON has nothing for a `fn(i64) -> i64`",
-            "`Call` can't be written as JSON because of its field `f` | JSON has nothing for a `fn(i64) -> i64`",
+            "`Call` can't be read from JSON because of its field `f` | JSON has nothing for a `fn(int) -> int`",
+            "`Call` can't be written as JSON because of its field `f` | JSON has nothing for a `fn(int) -> int`",
         ),
         (
             "View",
@@ -311,7 +311,7 @@ pub struct Shut { pub id: int, code: int }
         ("let k: users.Key = json.parse(\"\") else { return }", "`users.Key` can't be read from JSON here | `code` is private".to_string()),
         (
             "let d: users.Door = json.parse(\"\") else { return }",
-            "`users.Door` can't be read from JSON because of its field `open` | JSON has nothing for a `fn() -> i64`".to_string(),
+            "`users.Door` can't be read from JSON because of its field `open` | JSON has nothing for a `fn() -> int`".to_string(),
         ),
     ] {
         assert_eq!(program(&format!("fn main() {{\n    {code}\n}}\n")).errors(), [want], "{code}");

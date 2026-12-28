@@ -338,13 +338,13 @@ fn const_errors_cycles_mutation_types_and_non_const_initializers() {
         "list_explicit",
         &[("main.kr", "const XS: [int] = [1, 2]\nfn main() {}\n")],
     );
-    assert!(err.contains("type `[i64]` cannot be a constant"), "{err}");
+    assert!(err.contains("type `[int]` cannot be a constant"), "{err}");
 
     let err = check_err(
         "list_inferred",
         &[("main.kr", "const XS = [1, 2, 3]\nfn main() {}\n")],
     );
-    assert!(err.contains("type `[i64]` cannot be a constant"), "{err}");
+    assert!(err.contains("type `[int]` cannot be a constant"), "{err}");
 
     // Map rejected.
     let err = check_err(

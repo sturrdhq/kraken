@@ -112,8 +112,8 @@ fn main() {}
 //> main.kr:15:51 `.done()` takes `self` by value, not a borrow
 //> main.kr:19:26 `.done()` takes `self` by value, not a borrow
 //> main.kr:24:13 `grow` does not return a value
-//> main.kr:28:55 cannot apply `+` to `i64?` and `i64`
-//> main.kr:30:53 type mismatch: expected `i64`, found `i64?`
+//> main.kr:28:55 cannot apply `+` to `int?` and `int`
+//> main.kr:30:53 type mismatch: expected `int`, found `int?`
 //> main.kr:32:71 `&T` has no method `done2`
 //> main.kr:37:13 cannot move `T` through a pointer
 //> main.kr:41:34 cannot call `.grow()` on `x` because it is not mutable
@@ -121,16 +121,16 @@ fn main() {}
 //> main.kr:45:56 `T.name` takes 0 arguments, found 1
 //> main.kr:47:55 type mismatch: expected `U`, found `T`
 //> main.kr:49:84 type mismatch: expected `U`, found `T`
-//> main.kr:51:39 type mismatch: expected `T`, found `i64`
-//> main.kr:53:45 type mismatch: expected `i64`, found `T`
+//> main.kr:51:39 type mismatch: expected `T`, found `int`
+//> main.kr:53:45 type mismatch: expected `int`, found `T`
 //> main.kr:56:8 `if` condition must be `bool`, found `&T`
 //> main.kr:60:47 cannot index value of type `T`
 //> main.kr:63:14 cannot iterate over `&T`
 //> main.kr:66:46 `x` has type `&T` and cannot be called
-//> main.kr:68:45 cannot cast `T` to `i64`
+//> main.kr:68:45 cannot cast `T` to `int`
 //> main.kr:70:53 `T` has no method `max`
 //> main.kr:72:45 cannot apply unary `-` to `T`
-//> main.kr:76:9 pattern type `i64` does not match `when` scrutinee `T`
+//> main.kr:76:9 pattern type `int` does not match `when` scrutinee `T`
 //> main.kr:81:41 `T` has no field `n`
 //> main.kr:83:61 `T` has no method `make`
 //> main.kr:85:57 `&T` has no method `len`
@@ -222,9 +222,9 @@ fn main() {
     print(Pair(a: 1, b: 2).name())
     print(Named.name(&Pair(a: 1, b: 2)))
 }
-//> main.kr:35:11 `Pair[i64]` doesn't have the trait `Named`
-//> main.kr:36:28 `Pair[i64]` doesn't have the trait `Named`
-//> main.kr:37:22 `Pair[i64]` doesn't have the trait `Named`
+//> main.kr:35:11 `Pair[int]` doesn't have the trait `Named`
+//> main.kr:36:28 `Pair[int]` doesn't have the trait `Named`
+//> main.kr:37:22 `Pair[int]` doesn't have the trait `Named`
 
 === types_that_need_a_trait
 --- main.kr
@@ -321,7 +321,7 @@ fn open[T](x: &T) -> str { return name_of(x) }
 fn main() { print(open(&1)) }
 //> main.kr:34:43 `T` doesn't have the trait `Named`
 //> main.kr:36:50 `Pair[T]` doesn't have the trait `Named`
-//> main.kr:38:35 `i64` doesn't have the trait `Named`
+//> main.kr:38:35 `int` doesn't have the trait `Named`
 
 === two_traits_with_one_function
 --- main.kr
@@ -495,7 +495,7 @@ fn main() {
 //> main.kr:15:34 `str` doesn't have the trait `Abs`
 //> main.kr:16:34 the trait `Abs` has no function `nothing`
 //> main.kr:17:33 `make` does not take `self`
-//> main.kr:18:30 type mismatch: expected `fn(&i64) -> str`, found `fn(&i64) -> i64`
+//> main.kr:18:30 type mismatch: expected `fn(&int) -> str`, found `fn(&int) -> int`
 
 === what_only_some_types_can_do
 --- main.kr
@@ -986,12 +986,12 @@ fn g[T: Shape](x: T) -> int { return text(5) }
 
 fn main() {}
 //> main.kr:11:44 type mismatch: expected `&[&T]`, found `[&T]`
-//> main.kr:13:43 type mismatch: expected `&i64`, found `[&T]`
+//> main.kr:13:43 type mismatch: expected `&int`, found `[&T]`
 //> main.kr:15:43 type mismatch: expected `&T`, found `T`
 //> main.kr:17:38 cannot infer type parameter `U` for `list`
 //> main.kr:19:43 type mismatch: expected `&[T]`, found `[T]`
 //> main.kr:22:19 type mismatch: expected `&[T]`, found `[T]`
-//> main.kr:26:43 type mismatch: expected `&i64`, found `i64`
+//> main.kr:26:43 type mismatch: expected `&int`, found `int`
 
 === around_a_limit_by_close
 --- main.kr
@@ -1199,7 +1199,7 @@ fn main() {
     print(sized(&Box1(v: 1)))
 }
 //> main.kr:48:5 `show_any` uses the own `name` of `Dog`, not the one of `Loud`
-//> main.kr:49:11 `size` uses the own `size` of `Box1[i64]`, not the one of `Sized`
+//> main.kr:49:11 `size` uses the own `size` of `Box1[int]`, not the one of `Sized`
 
 === functions_without_an_end
 --- main.kr
@@ -1502,4 +1502,4 @@ impl Pack for Bag {
 
 fn main() { print(Bag(n: 1).with(&Bag(n: 2)), Bag(n: 1).with(&3)) }
 //> main.kr:16:48 `Y` has no field `n`
-//> main.kr:19:57 `i64` doesn't have the trait `Sized`
+//> main.kr:19:57 `int` doesn't have the trait `Sized`

@@ -163,7 +163,7 @@ fn main() {
     sync.catch_panic(|| { let own = p; add(own) })
     print(list)
 }
-//> this closure can't change the `[i64]` behind this `&mut`
+//> this closure can't change the `[int]` behind this `&mut`
 //> give the new value back as the result of the closure
 
 === mut_in_struct
@@ -176,7 +176,7 @@ fn main() {
     sync.catch_panic(|| add(h))
     print(list)
 }
-//> this closure can't change the `[i64]` behind this `&mut`
+//> this closure can't change the `[int]` behind this `&mut`
 //> give the new value back as the result of the closure
 
 === mut_reborrow
