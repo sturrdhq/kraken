@@ -8471,6 +8471,7 @@ pub(crate) mod tests {
         const MORE: &str = "struct Id { n: int }\nenum Kind { A, B }\nstruct Each[T] {\n    all: &[T]\n    i: usize\n    fn next(&mut self) -> &T? from self.all { return none }\n}\nstruct Own[T] {\n    all: [T]\n    fn next(&mut self) -> T? { return self.all.pop() }\n}\nstruct Pairs[K, V] {\n    all: [K: V]\n    fn next(&mut self) -> Own[V]? { return none }\n}\nfn all[T](xs: &[T], own: Own[T], each: &mut Each[T]) {\n    for x in xs {}\n    for x in own {}\n    for x in each {}\n}\nfn main() {\n    let mut ids: [int: Id] = [:]\n    let mut kinds: [&str: [str]] = [:]\n    let mut nested: [str: [int: bool]] = [:]\n    for k, v in &ids {}\n    for k, v in &mut ids {}\n    for k in &ids {}\n    for k, v in &kinds {}\n    for k, v in &mut kinds { for x in v {} }\n    for k, v in &mut nested { for a, b in v {} for c in k {} }\n    for k, v in &nested { for a, b in v {} }\n    for c in \"abc\" {}\n    let s = str(\"abc\")\n    for c in &s {}\n    for c in s.trim() {}\n    for x in Own(all: [1]) {}\n    for x in Own[str](all: []) { for c in &x {} }\n    let p = Pairs[str, int](all: [:])\n    for own in p { for x in own {} }\n    let xs = [Id(n: 1)]\n    let mut each = Each(all: &xs, i: 0)\n    for x in &mut each {}\n    for x in each {}\n    for k, v in ids {}\n    all(&[1], Own(all: [1]), &mut Each(all: &[1], i: 0))\n}\n";
         let files = [
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -8775,6 +8776,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9524,6 +9526,7 @@ fn main() {
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9922,6 +9925,7 @@ fn main() {
         let files = [
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

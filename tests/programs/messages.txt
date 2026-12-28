@@ -1764,7 +1764,7 @@ fn main() {
 //>    |
 //> 12 |     let m = [s: 1]
 //>    |              ^
-//>    = help: map keys must be an integer, `bool`, `char`, `str`, or `&str`
+//>    = help: map keys must be an integer, `bool`, `char`, `str`, `&str`, or a struct or enum made of these
 
 === C pointers stay in their task
 import "std/sync"

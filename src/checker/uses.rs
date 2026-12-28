@@ -494,6 +494,7 @@ mod tests {
             include_str!("../../tests/programs/generics_run.txt"),
             include_str!("../../tests/programs/lengths_run.txt"),
             include_str!("../../tests/programs/loops_run.txt"),
+            include_str!("../../tests/programs/struct_keys_run.txt"),
             include_str!("../../tests/programs/methods_run.txt"),
         ];
         let (mut read, mut gone) = (0, 0);
