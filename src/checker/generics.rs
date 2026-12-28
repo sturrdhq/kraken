@@ -2927,6 +2927,12 @@ impl<'a> FnChecker<'a> {
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
+        for (param, arg) in t.decl.params.iter().skip(usize::from(has_receiver)).zip(args) {
+            let is_read = matches!(param.ty.kind, TypeKind::Ref { mutable: false, .. });
+            if is_read && matches!(arg.value.kind, ExprKind::Unary { op: UnaryOp::Deref, .. }) {
+                self.stars_for_reads.insert(arg.value.span);
+            }
+        }
         let mut in_brackets = Vec::new();
         if let Some(written) = written {
             if !nothing::can_end_after(t.decl, written.len())

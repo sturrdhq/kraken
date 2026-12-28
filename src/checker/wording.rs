@@ -1041,7 +1041,9 @@ impl<'a> FnChecker<'a> {
         }
         let name = name.unwrap_or_else(|| "this".to_string());
         let is_pointer_to_it = |wanted: &Type| pointed_at(wanted).is_some_and(|(mutable, inner)| !mutable && is_assignable(self.registry, inner, ty));
-        if let Some(expected) = expected.filter(|expected| is_pointer_to_it(expected)) {
+        let read = expected.is_none() && self.stars_for_reads.contains(&span);
+        let read = read.then(|| Type::make_ref(false, ty.clone()));
+        if let Some(expected) = expected.filter(|expected| is_pointer_to_it(expected)).or(read.as_ref()) {
             let help = format!("{name} is the `{ty}` itself, and a `{expected}` points at it, so write a `&` and not a `*`");
             // A value that is made here stays only for the time of a call.
             let is_in_call = !matches!(here, Some(StmtKind::Let { value, .. }) if value.span == span);

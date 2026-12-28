@@ -2257,6 +2257,77 @@ fn main() {
     first(&mut m)
 }
 
+=== a pointer to a pointer
+fn follow(place: &mut &int from n, n: &int) { place = n }
+
+fn first(place: &mut &int from xs, xs: &[int]) { place = &xs[0] }
+
+fn main() {
+    let xs = [1, 2]
+    let mut place = &xs[1]
+    first(&mut place, &xs)
+    follow(&mut place, &xs[1])
+    print(place)
+}
+//> error: type mismatch: expected `&mut &int`, found `&int`
+//>  --> main.kr:1:55
+//>   |
+//> 1 | fn follow(place: &mut &int from n, n: &int) { place = n }
+//>   |                                                       ^
+//>   = help: to change what `place` points at, write a `*` in front:
+//>               fn follow(place: &mut &int from n, n: &int) { *place = n }
+//>
+//> error: type mismatch: expected `&mut &int`, found `&int`
+//>  --> main.kr:3:58
+//>   |
+//> 3 | fn first(place: &mut &int from xs, xs: &[int]) { place = &xs[0] }
+//>   |                                                          ^^^^^^
+//>   = help: to change what `place` points at, write a `*` in front:
+//>               fn first(place: &mut &int from xs, xs: &[int]) { *place = &xs[0] }
+
+=== a star in a call of a generic function
+fn count[T](xs: &[T]) -> int { return xs.len() as int }
+
+fn show[T](x: &T) { print(x) }
+
+fn main() {
+    let xs = [1, 2]
+    let n = 5
+    print(count(*xs), count(*[1, 2]), count[int](*xs))
+    show(*n)
+}
+//> error: cannot use `*` on `xs`, because it isn't a pointer
+//>  --> main.kr:8:17
+//>   |
+//> 8 |     print(count(*xs), count(*[1, 2]), count[int](*xs))
+//>   |                 ^^^
+//>   = help: `xs` is the `[int]` itself, and a `&[int]` points at it, so write a `&` and not a `*`:
+//>               print(count(&xs), count(*[1, 2]), count[int](*xs))
+//>
+//> error: cannot use `*` on `[1, 2]`, because it isn't a pointer
+//>  --> main.kr:8:29
+//>   |
+//> 8 |     print(count(*xs), count(*[1, 2]), count[int](*xs))
+//>   |                             ^^^^^^^
+//>   = help: `[1, 2]` is the `[int]` itself, and a `&[int]` points at it, so write a `&` and not a `*`:
+//>               print(count(*xs), count(&[1, 2]), count[int](*xs))
+//>
+//> error: cannot use `*` on `xs`, because it isn't a pointer
+//>  --> main.kr:8:50
+//>   |
+//> 8 |     print(count(*xs), count(*[1, 2]), count[int](*xs))
+//>   |                                                  ^^^
+//>   = help: `xs` is the `[int]` itself, and a `&[int]` points at it, so write a `&` and not a `*`:
+//>               print(count(*xs), count(*[1, 2]), count[int](&xs))
+//>
+//> error: cannot use `*` on `n`, because it isn't a pointer
+//>  --> main.kr:9:10
+//>   |
+//> 9 |     show(*n)
+//>   |          ^^
+//>   = help: `n` is the `int` itself, and a `&int` points at it, so write a `&` and not a `*`:
+//>               show(&n)
+
 === changing variables without mut
 struct User { name: str, age: int }
 

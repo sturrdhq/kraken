@@ -886,6 +886,8 @@ struct FnChecker<'a> {
     last_type: Type,
     /// Each block that gets to its end in a function with a result, and the type of its last line.
     open_ends: HashMap<Span, Type>,
+    /// Each `*x` that is given to a generic function with a `&T` there. Nothing says which type `T` is while it is checked.
+    stars_for_reads: HashSet<Span>,
     /// What the variables of loops, `if let` and `when` come from, by the place of the name.
     taken_from: HashMap<Span, TakenFrom<'a>>,
     /// What a result could borrow from if its function had a `from`, by the place of the call.
@@ -1037,6 +1039,7 @@ impl<'a> FnChecker<'a> {
             sum: None,
             last_type: Type::Void,
             open_ends: HashMap::new(),
+            stars_for_reads: HashSet::new(),
             taken_from: HashMap::new(),
             choices: HashMap::new(),
             scopes: vec![HashMap::new()],
