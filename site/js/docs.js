@@ -131,7 +131,7 @@ docsIndex.catch(() => {})   // the pages work without it
   }
 
   const paint = pieces => pieces.map(p => p.to
-    ? `<a class="ref ${p.kind}" href="${p.to}" tabindex="-1">${kraken.safe(p.text)}</a>`
+    ? `<a class="ref ${p.kind}" href="${p.to}" tabindex="-1" draggable="false">${kraken.safe(p.text)}</a>`
     : kraken.paint([p])).join('')
 
   // ---- Programs ----
@@ -158,7 +158,7 @@ docsIndex.catch(() => {})   // the pages work without it
 
   // Long lines may break after a comma, before "else" and before a comment, but not inside a string.
   // A part that is longer than a row on a phone takes the rest with it, which would stand next to it otherwise.
-  const row = (pieces, n, arm, bad) => {
+  const still = (pieces, n, arm, bad) => {
     pieces = [...pieces]
     const indent = pieces[0] && blank(pieces[0]) ? pieces.shift().text : ''
     const note = isNote(pieces.at(-1)) ? pieces.pop() : null
@@ -177,22 +177,56 @@ docsIndex.catch(() => {})   // the pages work without it
     return `<span class="ln${bad ? ' bad' : ''}" data-n="${n}"><i class="${arm || ''}"></i><span class="tx" style="--in:${indent.length}ch">${indent}${code}${gap}${last}</span></span>`
   }
 
-  // The address of the playground with this program in it, as js/playground.js reads it.
-  const playground = async text => {
-    const zipped = new Blob([text]).stream().pipeThrough(new CompressionStream('deflate-raw'))
-    const bytes = new Uint8Array(await new Response(zipped).arrayBuffer())
-    const code = btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''))
-    return `../playground.html#code=${code.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`
+  // ---- Running an example ----
+
+  // Whether an example can run on the server. Those with several files can't, and these only work on somebody's
+  // own computer: C functions, files, other programs and the network.
+  const canRun = text => !/^\s*\/\/ file:/m.test(text)
+    && !/\bextern\b|^import .*"std\/(exec|fs|net|tls)"|\.listen\(|\bhttp\.get\(|\bCall\.\w+\(/m.test(text)
+    && whole(text).inside.some(line => line.trim())
+
+  // Many examples are only the inside of `main`. This puts it around them, after the functions, types and imports.
+  // Returns the program, and `from` with the line in the example for each of its lines.
+  const whole = text => {
+    const lines = text.split('\n')
+    if (/^(pub )?fn main\b/m.test(text)) return { code: text, from: lines.map((_, i) => i + 1), inside: lines }
+    const outside = [], inside = []
+    let open = 0, isText = false    // the brackets and the """ that a function, type or import still has open
+    kraken.read(text).forEach((pieces, i) => {
+      const line = lines[i]
+      const starts = pieces[0]?.kind !== 'm' && /^(pub |fn |struct |enum |trait |impl |import |const |test |extern )/.test(line)
+      const here = open > 0 || isText || starts
+      ;(here ? outside : inside).push([line, i + 1])
+      if (!here) return
+      for (const { kind, text } of pieces) {
+        if (kind === 's') { if ((text.replace(/\\./g, '').match(/"""/g) ?? []).length % 2) isText = !isText }
+        else if (kind !== 'm') for (const c of text) open += '{(['.includes(c) - '})]'.includes(c)
+      }
+    })
+    const all = [...outside, ['fn main() {'], ...inside, ['}']]
+    return { code: all.map(l => l[0]).join('\n'), from: all.map(l => l[1]), inside: inside.map(l => l[0]) }
   }
 
-  // Some examples are only the inside of `main`. Others, such as those with several files, can't run alone.
-  const whole = text => {
-    if (/^\s*\/\/ file:/m.test(text)) return null
-    // These only work on somebody's own computer: C functions, files, other programs and the network.
-    if (/\bextern\b|^import .*"std\/(exec|fs|net|tls)"|\.listen\(|\bhttp\.get\(|\bCall\.\w+\(/m.test(text)) return null
-    if (/^fn main\b/m.test(text)) return text
-    if (/^(pub |fn |struct |enum |import |const |test |extern )/m.test(text)) return null
-    return `fn main() {\n${text.replace(/^(?=.)/gm, '    ')}\n}\n`
+  // An error with the line numbers of the example. The lines around it that `whole` added have no number. The column
+  // with the numbers is as wide as the longest one, so that the marks stay under their places.
+  const renumber = (error, from) => error.split(/\n\n(?=error|warning)/).map(part => {
+    const old = part.match(/^ *\d+(?= \|)/gm) ?? []
+    const wide = Math.max(1, ...old.map(n => String(from[n - 1] ?? '').length))
+    const more = old.length ? wide - old[0].length : 0
+    return part
+      .replace(/\bmain\.kr:(\d+):(\d+)/g, (_, line, column) => from[line - 1] ? `main.kr:${from[line - 1]}:${column}` : 'main.kr')
+      .replace(/^( *)(\d*)(?=\s\||-->|:::|\s= )/gm, (_, space, n) => n ? String(from[n - 1] ?? '').padStart(wide) : ' '.repeat(Math.max(0, space.length + more)))
+  }).join('\n\n')
+
+  let turn = Promise.resolve()   // one program at a time, however many buttons are pressed
+  const runs = text => {
+    const { code, from } = whole(text)
+    turn = turn.catch(() => {}).then(() => editor.run('../api/run', 'main.kr', code))
+    return turn.then(r => {
+      const error = renumber(r.error, from)
+      // A mistake in the lines around it is hard to understand for somebody who doesn't see them.
+      return { ...r, error, note: / main\.kr$/m.test(error) ? 'This example runs inside `fn main() { ... }`.' : r.note }
+    })
   }
 
   const program = pre => {
@@ -206,7 +240,6 @@ docsIndex.catch(() => {})   // the pages work without it
     const next = pre.nextElementSibling
     const said = next?.querySelector(':scope > .language-text')?.textContent.trimEnd()
     const isError = said?.startsWith('error')
-    const bad = isError && kraken.place(said)?.line
     const at = arms(pre.dataset.arms)
 
     const box = make('div', 'example')
@@ -215,25 +248,26 @@ docsIndex.catch(() => {})   // the pages work without it
     pre.tabIndex = 0
     const read = kraken.read(text)
     if (read.some((pieces, i) => code[i].length > 47 && hasNote(pieces))) pre.classList.add('under')
-    const draw = () => { pre.innerHTML = `<code>${read.map((pieces, i) => row(pieces, i + 1, at[i + 1], bad === i + 1)).join('')}</code>` }
+
+    let now = text      // the program, which the visitor may have changed
+    let area = null     // the text area over the code, while it is being changed
+    const wrong = isError && kraken.place(said)?.line
+    let bad = wrong     // the line with the mistake
+    const draw = () => {
+      pre.classList.toggle('long', now.indexOf('\n') > 52 || now.length > 52 && !now.includes('\n'))
+      const row = (pieces, i) => `<span class="ln${bad === i + 1 ? ' bad' : ''}" data-n="${i + 1}"><i class="${now === text && at[i + 1] || ''}"></i><span class="tx">${kraken.paint(pieces)}</span></span>`
+      if (area) area.previousElementSibling.innerHTML = kraken.read(now).map(row).join('')
+      else pre.innerHTML = `<code>${read.map((pieces, i) => still(pieces, i + 1, at[i + 1], bad === i + 1)).join('')}</code>`
+    }
     draw()
 
     const bar = make('div', 'bar')
-    const copy = make('button', '', 'Copy')
-    copy.type = 'button'
-    copy.addEventListener('click', async () => {
-      const done = await navigator.clipboard.writeText(`${text}\n`).then(() => true, () => false)
-      copy.textContent = done ? 'Copied' : 'Not copied'
-      setTimeout(() => { copy.textContent = 'Copy' }, 1500)
-    })
-    bar.append(copy)
-    const runs = whole(text)
-    if (runs && 'CompressionStream' in window) {
-      const run = make('a', '', 'Run')
-      run.title = 'Open in the playground'
-      run.href = '../playground.html'
-      playground(runs).then(address => { run.href = address }, () => {})
-      bar.append(run)
+    const button = (name, work) => {
+      const b = make('button', '', name)
+      b.type = 'button'
+      b.addEventListener('click', work)
+      bar.append(b)
+      return b
     }
     box.append(bar, pre)
 
@@ -242,13 +276,108 @@ docsIndex.catch(() => {})   // the pages work without it
       out.dataset.name = name
       out.innerHTML = `<code>${html}</code>`
       box.append(out)
+      return out
     }
-    if (isError) { next.remove(); panel('Compiler', kraken.error(said)) }
-    if (prints.length) panel('Output', prints.map(kraken.safe).join('\n'))
+    const first = []    // what the page says about the program as it is written there
+    if (isError) { next.remove(); first.push(panel('Compiler', kraken.error(said))) }
+    if (prints.length) first.push(panel('Output', prints.map(kraken.safe).join('\n')))
+
+    let run = null, edit, reset
+    if (canRun(text)) {
+      const live = make('pre', 'said ink live')   // what the server says
+      live.setAttribute('role', 'status')
+      let sent = null, count = 0    // the text that is running, and how many answers were waited for
+      let shown = text              // the text that the output belongs to
+      const fade = () => { for (const out of [...first, live]) out.classList.toggle('old', now !== shown || sent !== null) }
+      run = async () => {
+        if (sent === now) return
+        const mine = ++count, tried = sent = now
+        if (!live.isConnected) {
+          live.innerHTML = first.map(out => out.innerHTML).join('\n')
+          first[0]?.before(live)
+          if (!first.length) pre.after(live)
+          first.forEach(out => out.remove())
+        }
+        live.dataset.name = 'Running...'
+        fade()
+        const r = await runs(tried)
+        if (mine !== count) return    // it was changed and run again, or put back
+        sent = null
+        shown = tried
+        live.dataset.name = { idle: 'Not run', error: 'Compiler' }[r.state] ?? 'Output'
+        live.innerHTML = `<code>${[kraken.safe(r.output), kraken.error(r.error), r.note && `<span class="m">${kraken.safe(r.note)}</span>`].filter(Boolean).join('\n')}</code>`
+        live.scrollTo(0, 0)
+        fade()
+        if (now === tried) { bad = r.state === 'error' && kraken.place(r.error)?.line; draw() }
+      }
+
+      // Puts a text area over the code, with the cursor at a place in the text.
+      const change = place => {
+        area = make('textarea')
+        for (const name of ['autocapitalize', 'autocorrect', 'autocomplete', 'wrap']) area.setAttribute(name, 'off')
+        area.spellcheck = false
+        area.setAttribute('aria-label', 'Code')
+        area.value = now
+        editor.keys(area)
+        area.addEventListener('input', () => {
+          now = area.value
+          bad = false
+          fade()
+          reset.hidden = now === text
+          draw()
+        })
+        const sheet = make('div', 'sheet')
+        sheet.append(make('code'), area)
+        pre.classList.add('open')
+        pre.removeAttribute('tabindex')
+        pre.replaceChildren(sheet)
+        draw()
+        edit.hidden = true
+        area.focus({ preventScroll: mouse.matches })
+        area.setSelectionRange(place, place)
+      }
+
+      edit = button('Edit', () => change(0))
+      reset = button('Reset', () => {
+        now = shown = text
+        sent = null
+        count++
+        fade()
+        area = null
+        bad = wrong
+        pre.classList.remove('open')
+        pre.tabIndex = 0
+        draw()
+        first.forEach(out => live.before(out))
+        live.remove()
+        reset.hidden = true
+        edit.hidden = false
+        edit.focus()
+      })
+      reset.hidden = true
+
+      // With a mouse, a click in the code starts to change it there. With Command or Ctrl it opens the reference.
+      box.classList.add('runs')
+      pre.addEventListener('click', e => {
+        if (area || e.metaKey || e.ctrlKey || !mouse.matches) return
+        e.preventDefault()
+        if (getSelection().isCollapsed) change(placeOf(e, code))
+      })
+      box.addEventListener('keydown', e => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); run() }
+      })
+    }
+
+    const copy = button('Copy', async () => {
+      const done = await navigator.clipboard.writeText(`${now}\n`).then(() => true, () => false)
+      copy.textContent = done ? 'Copied' : 'Not copied'
+      setTimeout(() => { copy.textContent = 'Copy' }, 1500)
+    })
+    if (run) button('Run', run)
 
     docsIndex.then(index => {
       link(text, read, index)
-      draw()
+      if (!area) draw()
       const all = uses(read)
       if (!all.length) return
       const list = make('p', 'uses', 'Reference:')
@@ -259,6 +388,28 @@ docsIndex.catch(() => {})   // the pages work without it
       }
       box.append(list)
     }, () => {})
+  }
+
+  const mouse = matchMedia('(pointer: fine)')
+  // The links in a program that can run are only marked while Command or Ctrl is held.
+  for (const kind of ['keydown', 'keyup']) addEventListener(kind, e => document.documentElement.classList.toggle('follow', e.metaKey || e.ctrlKey))
+  addEventListener('blur', () => document.documentElement.classList.remove('follow'))
+
+  // The place in the text where the mouse is.
+  const placeOf = (e, code) => {
+    const line = e.target.closest('.ln')
+    if (!line) return code.join('\n').length
+    const n = line.dataset.n - 1
+    const at = document.caretPositionFromPoint?.(e.clientX, e.clientY) ?? document.caretRangeFromPoint?.(e.clientX, e.clientY)
+    const node = at?.offsetNode ?? at?.startContainer
+    let column = e.target.closest('.tx') ? code[n].length : 0
+    if (node && line.lastElementChild.contains(node)) {
+      const before = document.createRange()
+      before.setStart(line.lastElementChild, 0)
+      before.setEnd(node, at.offset ?? at.startOffset)
+      column = before.toString().length
+    }
+    return code.slice(0, n).reduce((size, l) => size + l.length + 1, 0) + column
   }
 
   // The signature of a function in the reference.
