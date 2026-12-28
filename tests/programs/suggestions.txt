@@ -1500,9 +1500,9 @@ fn main() {
 }
 
 === a struct for many types as a key
-struct Pair[T] { id: T, name: str }
+struct Pair[T] { id: T, rating: float }
 
-struct HTTPUser { id: int, name: str }
+struct HTTPUser { id: int, rating: float }
 
 fn main() {
     let a: [Pair[int]: str] = [:]
@@ -1512,29 +1512,38 @@ fn main() {
 //> error: `Pair[int]` cannot be used as a map key
 //>  --> main.kr:6:13
 //>   |
+//> 1 | struct Pair[T] { id: T, rating: float }
+//>   |                         ------ `rating` is a `float`
+//> ...
 //> 6 |     let a: [Pair[int]: str] = [:]
 //>   |             ^^^^^^^^^
-//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>   = help: use the `id` of each `Pair[int]` instead: `[int: str]`, with `pair.id` as the key
 //>
 //> error: `HTTPUser` cannot be used as a map key
 //>  --> main.kr:7:13
 //>   |
+//> 3 | struct HTTPUser { id: int, rating: float }
+//>   |                            ------ `rating` is a `float`
+//> ...
 //> 7 |     let b: [HTTPUser: str] = [:]
 //>   |             ^^^^^^^^
-//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>   = help: use the `id` of each `HTTPUser` instead: `[int: str]`, with `http_user.id` as the key
 //=
-struct Pair[T] { id: T, name: str }
+struct Pair[T] { id: T, rating: float }
 
-struct HTTPUser { id: int, name: str }
+struct HTTPUser { id: int, rating: float }
+
+fn show(all: &[Pair[int]]) { print(all.len()) }
 
 fn main() {
     let mut a: [int: str] = [:]
     let mut b: [int: str] = [:]
-    let pair = Pair(id: 1, name: "a")
-    let http_user = HTTPUser(id: 1, name: "a")
+    let pair = Pair(id: 1, rating: 4.5)
+    let http_user = HTTPUser(id: 1, rating: 4.5)
     a[pair.id] = "a"
     b[http_user.id] = "a"
+    show(&[pair])
     print(a.len(), b.len())
 }
