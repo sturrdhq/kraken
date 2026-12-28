@@ -668,6 +668,13 @@ KR_UNUSED static const KrInstead kr_text_in_html[16] = {
 /* Adds a text so that HTML shows it as it is. The same as `add_escaped` in stdlib/markdown/text.kr. */
 KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) { kr_text_add_replaced(b, s, kr_text_not_in_html, kr_text_in_html); }
 
+/* Adds a text with each `"` twice, for a value in quotes. The same as `add_doubled` in stdlib/csv/write.kr. */
+KR_UNUSED static void kr_text_add_doubled(KrStr* b, KrStrView s) {
+    static const uint8_t quote[16] = {[0] = 255, [2] = '"'}; /* without the zero byte */
+    static const KrInstead two[16] = {[2] = {"\"\"", 2}};
+    kr_text_add_replaced(b, s, quote, two);
+}
+
 /* ---- Values at the end of a text ----
  *
  * If there is room for the longest one, the value is written into its place at once. Otherwise the text would

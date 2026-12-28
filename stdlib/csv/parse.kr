@@ -56,12 +56,17 @@ const LINE_END: u8 = 10u8
 const RETURN: u8 = 13u8
 const QUOTE: u8 = 34u8
 
+// A value with more bytes than this is long enough for `next_of`.
+const SHORT: usize = 12
+
+const QUOTE_PLACE: [u8; 16] = [255, 0, QUOTE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
 struct Parser {
     text: &str
     delimiter: Delimiter
     // The same as a byte.
     between: u8
-    special: [bool; 256]
+    special: Special
     // How many bytes have been read.
     at: usize
     // How many values the last two rows had. If that is the same number, nearly always the next one has it too.
@@ -76,7 +81,7 @@ struct Parser {
             text: text[start..text.len()],
             delimiter: delimiter,
             between: between,
-            special: special_bytes(between),
+            special: Special.new(between),
             at: 0,
             width: 0,
             before: 0,
@@ -118,8 +123,13 @@ struct Parser {
         let mut end = start
         while true {
             let byte = text.byte(end) else { break }
-            if self.special[byte as usize] { break }
+            if self.special.is_one[byte as usize] { break }
             end += 1
+            // Most values are short, and this loop is the fastest for them.
+            if end - start == 24 {
+                end = next_of(text, end, &self.special.places)
+                break
+            }
         }
         self.at = end
         if self.next() == QUOTE { fail self.error("a value with a `\"` in it has to be in quotes") }
@@ -133,14 +143,8 @@ struct Parser {
         let mut start = open + 1
         let mut out = str("")
         while true {
-            let mut end = start
-            while true {
-                let byte = text.byte(end) else {
-                    fail self.error_at(open, "this `\"` is never closed")
-                }
-                if byte == QUOTE { break }
-                end += 1
-            }
+            let end = next_quote(text, start)
+            if end == text.len() { fail self.error_at(open, "this `\"` is never closed") }
             self.at = end + 1
             if self.next() != QUOTE {
                 if start == open + 1 { return str(text[start..end]) }
@@ -180,10 +184,43 @@ struct Parser {
     }
 }
 
-/// Says of each byte whether it means something in a file. A look into this list is faster than comparing each byte
-/// with four others.
-fn special_bytes(between: u8) -> [bool; 256] {
-    let mut special = [false; 256]
-    for byte in [between, QUOTE, LINE_END, RETURN] { special[byte as usize] = true }
-    return special
+/// Returns where the next `"` is, or the end of the text.
+fn next_quote(text: &str, start: usize) -> usize {
+    // With many of them near each other, a call for each one would take twice as long.
+    let mut at = start
+    while (text.byte(at) else { return at }) != QUOTE {
+        at += 1
+        if at - start == SHORT { return next_of(text, at, &QUOTE_PLACE) }
+    }
+    return at
+}
+
+/// The bytes that mean something in a file.
+struct Special {
+    // Says it of each byte. A look into this list is faster than comparing each byte with four others.
+    is_one: [bool; 256]
+    // The same bytes for `next_of`. No delimiter has the same lower half as one of the others.
+    places: [u8; 16]
+
+    fn new(between: u8) -> Special {
+        let mut is_one = [false; 256]
+        let mut places = [0u8; 16]
+        places[0] = 255
+        for byte in [between, QUOTE, LINE_END, RETURN] {
+            is_one[byte as usize] = true
+            places[(byte & 15) as usize] = byte
+        }
+        return Special(is_one: is_one, places: places)
+    }
+}
+
+/// Returns the first place from `start` on that has one of the bytes in `table`, or the end of the text. Each byte stands
+/// at the place of its lower half there, so no two can have the same one. Place 0 has 0 or, without the zero byte, 255.
+/// The C code of the compiler takes the place of this body. It looks at 16 bytes at once.
+fn next_of(text: &str, start: usize, table: &[u8; 16]) -> usize {
+    for i in start..text.len() {
+        let byte = text.byte(i) else { break }
+        if table[byte & 15] == byte { return i }
+    }
+    return text.len()
 }

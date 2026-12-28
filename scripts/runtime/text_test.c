@@ -585,9 +585,23 @@ static void html_by(const uint8_t* p, size_t len, size_t before, size_t room, bo
     kr_str_drop(&b);
 }
 
+static void doubled(const uint8_t* p, size_t len) {
+    uint8_t want[2 * 700];
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        want[n++] = p[i];
+        if (p[i] == '"') want[n++] = '"';
+    }
+    KrStr b = {NULL, 0, 0};
+    kr_text_add_doubled(&b, (KrStrView){p, len});
+    CHECK(b.len == n && (n == 0 || memcmp(b.ptr, want, n) == 0), "each quote twice, and nothing else");
+    kr_str_drop(&b);
+}
+
 static void html_of(const uint8_t* p, size_t len, size_t before, size_t room) {
     html_by(p, len, before, room, false);
     html_by(p, len, before, room, true); /* the way for old processors */
+    doubled(p, len);
 }
 
 static void html(void) {
