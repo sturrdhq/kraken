@@ -32,6 +32,8 @@
 #define KR_ERR_NO_ADDRESS (-5) /* no address was found for the name of a computer */
 #define KR_ERR_SAME_FILE (-6)  /* a file cannot be copied onto itself */
 #define KR_ERR_WRITING (-7)    /* another handle for this connection is writing */
+#define KR_ERR_ONLY_READS (-8)  /* the file was opened only for reading */
+#define KR_ERR_ONLY_WRITES (-9) /* the file was opened only for writing */
 
 /* The kinds of error a program may want to tell apart. */
 typedef enum KrErrKind {
@@ -103,6 +105,10 @@ KR_UNUSED static KrStr kr_err_text(int err) {
         text = "Both names are the same file";
     } else if (err == KR_ERR_WRITING) {
         text = "Another handle is writing";
+    } else if (err == KR_ERR_ONLY_READS) {
+        text = "The file is only open for reading";
+    } else if (err == KR_ERR_ONLY_WRITES) {
+        text = "The file is only open for writing";
     } else {
 #if defined(__GLIBC__) && defined(__USE_GNU)
         text = strerror_r(err, buf, sizeof(buf));

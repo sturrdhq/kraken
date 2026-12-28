@@ -339,18 +339,39 @@ pub fn read_bytes(path: &str) -> [u8] fails str {
     return []
 }
 
-/// A file that is open for reading. Closed automatically when it goes out of scope.
+/// An open file, from `open` (for reading), `create` (for writing) or `open_append` (for both).
+/// Closed automatically when it goes out of scope.
 pub struct File {
     fd: int
 
     /// Adds the next bytes of the file to the end of `buf`, at most `max`, and returns how many.
     /// That can be fewer than `max`, also before the end of the file. It returns `0` only at the end.
     /// A piece of a text can end in the middle of a character. Fails if `max` is `0`.
+    ///
+    /// Reading starts at the beginning of the file. After a write, it goes on at the end, because both share one place.
     pub fn read(&mut self, buf: &mut [u8], max: usize) -> usize fails str {
         return 0
     }
 
+    /// Writes all bytes of `data` to the end of the file. This is always the end that the file has at this moment, also
+    /// after `truncate`, or if another program writes to it too.
+    /// Each call goes to the system, so for many small pieces it is faster to join some of them first.
+    /// After an error, such as a full disk, part of `data` may be in the file. `truncate` can cut that off.
+    pub fn write_all(&mut self, data: &[u8]) fails str {}
+
+    /// Writes all bytes of `text` to the end of the file. The same as `write_all` otherwise.
+    pub fn write_str(&mut self, text: &str) fails str {}
+
+    /// Cuts off the end, so that the file has `size` bytes. If it has fewer, zeros are added.
+    pub fn truncate(&mut self, size: usize) fails str {}
+
+    /// Waits until everything that was written to the file is on the disk. Without this, the system does it a little later:
+    /// the data survives if the program ends or crashes, but not if the computer loses its power.
+    /// It takes milliseconds, so call it when something is complete and not after each line.
+    pub fn sync(&mut self) fails str {}
+
     /// Closes the file (also runs automatically at end of scope).
+    /// An error that the system only reports now is lost. `sync` reports it.
     pub auto fn close(self) {}
 }
 
@@ -373,6 +394,46 @@ pub struct File {
 /// }
 /// ```
 pub fn open(path: &str) -> File fails str {
+    return File(fd: -1)
+}
+
+/// Creates the file at `path` for writing, and keeps it open. If it exists, everything in it is removed.
+/// To write everything at once, use `write_file`.
+pub fn create(path: &str) -> File fails str {
+    return File(fd: -1)
+}
+
+/// Opens the file at `path` for reading and for adding to its end, and creates it if it does not exist.
+/// Nothing in it is removed. If the program may write to the file but not read it, only `read` fails.
+///
+/// ```kraken
+/// import "std/fs"
+///
+/// /// A log in which a line only counts with its line break. If the computer stopped while the last one was written, its
+/// /// first part is cut off here.
+/// fn open_log(path: &str) -> fs.File fails str {
+///     let mut file = try fs.open_append(path)
+///     let mut part: [u8] = []
+///     let mut size = 0usize
+///     let mut whole = 0usize
+///     while (try file.read(&mut part, 65536)) > 0 {
+///         for byte in part {
+///             size += 1
+///             if byte == 10 { whole = size }
+///         }
+///         part.clear()
+///     }
+///     if whole < size { try file.truncate(whole) }
+///     return file
+/// }
+///
+/// fn main() fails str {
+///     let mut log = try open_log("news.log")
+///     try log.write_str("started\n")
+///     try log.sync()
+/// }
+/// ```
+pub fn open_append(path: &str) -> File fails str {
     return File(fd: -1)
 }
 

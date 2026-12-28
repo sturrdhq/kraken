@@ -64,7 +64,7 @@ KR_UNUSED static int kr_fs_read_text(KrStrView path, size_t max, KrStr* out) {
     return err;
 }
 
-/* ---- A file in pieces ---- */
+/* ---- A file that stays open ---- */
 
 /* Opens a file for `kr_fs_read_next`. Close it with `kr_sys_close`. */
 KR_UNUSED static int kr_fs_open_read(KrStrView path, int* fd) {
@@ -76,6 +76,68 @@ KR_UNUSED static int kr_fs_open_read(KrStrView path, int* fd) {
     else if (S_ISDIR(st.st_mode)) err = EISDIR;
     if (err != 0) kr_sys_close(fd);
     return err;
+}
+
+/* Makes a file, or empties the one that is there, for `kr_fs_write_more`. Every write goes to
+ * the end of the file, wherever that is by then, so it never leaves a hole after `kr_fs_resize`,
+ * and two programs that write to the same file do not overwrite each other. */
+KR_UNUSED static int kr_fs_create(KrStrView path, int* fd) {
+    *fd = -1;
+    return kr_fs_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, fd);
+}
+
+/* Opens a file to read it from its start and to add to its end, and makes it first if needed.
+ * It is only open for writing if this user may not read it, and for a pipe: with a reader of
+ * its own, the program would never notice that the other one has gone. */
+KR_UNUSED static int kr_fs_open_append(KrStrView path, int* fd) {
+    const int flags = O_CREAT | O_APPEND;
+    *fd = -1;
+    int err = kr_fs_open(path, O_RDWR | flags, fd);
+    struct stat st;
+    if (err == 0 && fstat(*fd, &st) == 0 && S_ISFIFO(st.st_mode)) {
+        kr_sys_close(fd);
+        err = EACCES;
+    }
+    return err == EACCES ? kr_fs_open(path, O_WRONLY | flags, fd) : err;
+}
+
+/* What went wrong in the last call, or `text` if the file is only open for `other`. For that,
+ * the system only says that the number is no good. */
+KR_UNUSED static int kr_fs_error(int fd, int other, int text) {
+    int err = errno;
+    if (err != EBADF && err != EINVAL) return err;
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && (flags & O_ACCMODE) == other ? text : err;
+}
+
+/* Adds to the end of the file. After an error, part of the data can be there. */
+KR_UNUSED static int kr_fs_write_more(int fd, KrStrView data) {
+    if (kr_sys_write_all(fd, data) == 0) return 0;
+    return kr_fs_error(fd, O_RDONLY, KR_ERR_ONLY_READS);
+}
+
+/* Afterwards, the file has `size` bytes. What was more is gone, and what was missing is zero. */
+KR_UNUSED static int kr_fs_resize(int fd, size_t size) {
+    if (size > (size_t)INT64_MAX) return EFBIG;
+    while (ftruncate(fd, (off_t)size) != 0) {
+        if (errno != EINTR) return kr_fs_error(fd, O_RDONLY, KR_ERR_ONLY_READS);
+    }
+    return 0;
+}
+
+/* Waits until everything that was written is on the disk. */
+KR_UNUSED static int kr_fs_sync(int fd) {
+    for (;;) {
+#if defined(__APPLE__)
+        /* There, `fsync` only gives the data to the disk, which may keep it in a memory of its
+         * own for a while. Some disks of the network only know that one. */
+        if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+        if (errno == EINTR) continue;
+        if (errno != ENOTSUP && errno != ENOTTY && errno != EINVAL) return errno;
+#endif
+        if (fsync(fd) == 0) return 0;
+        if (errno != EINTR) return errno;
+    }
 }
 
 /* How much room a piece gets if nobody knows how much is left. */
@@ -99,7 +161,7 @@ KR_UNUSED static int kr_fs_read_next(int fd, KrStr* to, size_t most, size_t* got
     if (most > KR_SYS_MOST) most = KR_SYS_MOST;
     kr_text_reserve(to, most);
     ssize_t n = kr_sys_read(fd, to->ptr + to->len, most);
-    if (n < 0) return errno;
+    if (n < 0) return kr_fs_error(fd, O_WRONLY, KR_ERR_ONLY_WRITES);
     to->len += (size_t)n;
     *got = (size_t)n;
     return 0;

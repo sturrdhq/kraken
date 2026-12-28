@@ -32,6 +32,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - Changed: `park`, `park_with` and `park_writing_with` of `TcpStream`, `UnixStream` and `TlsStream` can't fail any more. The function always runs exactly once, and if the connection was closed before or the system has no room to wait, it gets `WakeReason.Closed`. Before, what it should get was lost then. `stream.park_with(5000, state, go_on) else _ { return }` and `try stream.park(5000, go_on)` become `stream.park_with(5000, state, go_on)` and `stream.park(5000, go_on)`. `kraken lint --fix` does it. It leaves an `else` alone that does more than leaving, because the function has to do that now, when it gets `Closed`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 8% less, and verifying about 12%.
+- **A file can stay open for writing**: `fs.create(path)` makes one, and `fs.open_append(path)` opens one to read it and to add to its end. A `fs.File` has `write_all`, `write_str`, `truncate` to cut off its end, and `sync`, which waits until everything is on the disk. Every write goes to the end of the file. For many small pieces, this is several times faster than `fs.append_file`, which opens the file each time.
 
 ## 0.4.1
 

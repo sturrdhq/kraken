@@ -281,6 +281,90 @@ static void fs_pieces(void) {
     kr_str_drop(&all);
 }
 
+static void fs_holds(const char* path, const char* wanted) {
+    KrStr got;
+    CHECK(kr_fs_read(lit(path), SIZE_MAX, &got) == 0 && is(got, wanted), wanted);
+    kr_str_drop(&got);
+}
+
+static void fs_open_files(void) {
+    int fd;
+    int other;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    CHECK(kr_fs_create(lit("o"), &fd) == 0 && fd >= 0, "create");
+    CHECK(kr_fs_write_more(fd, lit("one")) == 0 && kr_fs_write_more(fd, lit("")) == 0, "write");
+    CHECK(kr_fs_write_more(fd, lit(" two three")) == 0 && kr_fs_sync(fd) == 0, "write and sync");
+    fs_holds("o", "one two three");
+    CHECK(kr_fs_resize(fd, 3) == 0 && kr_fs_write_more(fd, lit("!")) == 0, "cut");
+    fs_holds("o", "one!"); /* no hole where the rest was */
+    CHECK(kr_fs_write(lit("o"), lit("new")) == 0 && kr_fs_write_more(fd, lit("er")) == 0, "somebody replaces it");
+    fs_holds("o", "newer");
+    CHECK(kr_fs_read_next(fd, &got, 9, &n) == KR_ERR_ONLY_WRITES && n == 0 && got.len == 0, "it only writes");
+    CHECK(kr_fs_resize(fd, SIZE_MAX) == EFBIG, "too large");
+    fs_holds("o", "newer");
+    CHECK(kr_fs_create(lit("o"), &other) == 0, "create it again");
+    fs_holds("o", "");
+    CHECK(kr_fs_write_more(fd, lit("a")) == 0 && kr_fs_write_more(other, lit("b")) == 0, "both write");
+    CHECK(kr_fs_write_more(fd, lit("c")) == 0, "and the first again");
+    fs_holds("o", "abc");
+    kr_sys_close(&other);
+    kr_sys_close(&fd);
+
+    /* For both. */
+    CHECK(kr_fs_open_append(lit("o"), &fd) == 0, "open");
+    CHECK(kr_fs_read_next(fd, &got, 2, &n) == 0 && n == 2 && is(got, "ab"), "it reads from the start");
+    CHECK(kr_fs_write_more(fd, lit("de")) == 0, "it writes at the end");
+    CHECK(kr_fs_read_next(fd, &got, 9, &n) == 0 && n == 0, "and goes on reading there");
+    fs_holds("o", "abcde");
+    CHECK(kr_fs_resize(fd, 7) == 0 && kr_fs_read_next(fd, &got, 9, &n) == 0 && n == 2, "it can also grow");
+    CHECK(memcmp(got.ptr, "ab\0\0", 4) == 0, "with zeros");
+    kr_sys_close(&fd);
+    CHECK(kr_fs_open_append(lit("o2"), &fd) == 0 && kr_fs_write_more(fd, lit("x")) == 0, "a new one");
+    kr_sys_close(&fd);
+    fs_holds("o2", "x");
+
+    CHECK(kr_fs_open_read(lit("o2"), &fd) == 0, "open");
+    CHECK(kr_fs_write_more(fd, lit("y")) == KR_ERR_ONLY_READS, "it only reads");
+    CHECK(kr_fs_resize(fd, 0) == KR_ERR_ONLY_READS, "it only reads");
+    CHECK(kr_fs_write_more(fd, lit("")) == 0 && kr_fs_sync(fd) == 0, "nothing to do");
+    kr_sys_close(&fd);
+    fs_holds("o2", "x");
+    CHECK(kr_fs_write_more(fd, lit("y")) == EBADF && kr_fs_resize(fd, 0) == EBADF, "it is closed");
+    CHECK(kr_fs_sync(fd) == EBADF, "it is closed");
+
+    if (geteuid() != 0) { /* that one may do everything */
+        CHECK(kr_fs_chmod(lit("o2"), 0200) == 0, "chmod");
+        CHECK(kr_fs_open_append(lit("o2"), &fd) == 0 && kr_fs_write_more(fd, lit("z")) == 0, "it may only write");
+        CHECK(kr_fs_read_next(fd, &got, 9, &n) == KR_ERR_ONLY_WRITES, "and not read");
+        kr_sys_close(&fd);
+        CHECK(kr_fs_chmod(lit("o2"), 0400) == 0, "chmod");
+        fs_holds("o2", "xz");
+        CHECK(kr_fs_open_append(lit("o2"), &fd) == EACCES && fd == -1, "it may not write");
+        CHECK(kr_fs_create(lit("o2"), &fd) == EACCES && fd == -1, "it may not write");
+    }
+    CHECK(kr_fs_open_append(lit("."), &fd) == EISDIR && fd == -1, "a folder");
+    CHECK(kr_fs_create(lit("."), &fd) == EISDIR && fd == -1, "a folder");
+    CHECK(kr_fs_create(lit("missing/o"), &fd) == ENOENT && fd == -1, "no folder");
+
+    /* If it could read too, it would wait forever here for a reader that has gone. */
+    int reader;
+    CHECK(mkfifo("pipe", 0600) == 0 && (reader = open("pipe", O_RDONLY | O_NONBLOCK)) >= 0, "a pipe");
+    CHECK(kr_fs_open_append(lit("pipe"), &fd) == 0 && kr_fs_write_more(fd, lit("hi")) == 0, "into a pipe");
+    CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY, "it only writes");
+    got.len = 0;
+    CHECK(kr_fs_read_next(reader, &got, 9, &n) == 0 && is(got, "hi"), "out of the pipe");
+    close(reader);
+    kr_sys_close(&fd);
+#if defined(__linux__)
+    CHECK(kr_fs_create(lit("/dev/full"), &fd) == 0, "a full disk");
+    CHECK(kr_fs_write_more(fd, lit("x")) == ENOSPC, "a full disk");
+    kr_sys_close(&fd);
+#endif
+    kr_str_drop(&got);
+    CHECK(kr_fs_remove(lit("o")) == 0 && kr_fs_remove(lit("o2")) == 0 && kr_fs_remove(lit("pipe")) == 0, "remove");
+}
+
 static void fs_whole(void) {
     KrStr got;
     CHECK(kr_fs_write(lit("w"), lit("caf\xc3\xa9")) == 0, "write");
@@ -334,7 +418,8 @@ static void fs_names(void) {
         kr_fs_copy_file(bad, lit("x")),   kr_fs_remove_all(bad),
         kr_fs_chmod(bad, 0700),           kr_fs_read_link(bad, &got),
         kr_fs_symlink(bad, lit("x")),     kr_fs_symlink(lit("x"), bad),
-        kr_fs_open_read(bad, &number),
+        kr_fs_open_read(bad, &number),    kr_fs_create(bad, &number),
+        kr_fs_open_append(bad, &number),
     };
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
         CHECK(results[i] == KR_ERR_ZERO_BYTE, "a zero byte in a name");
@@ -652,7 +737,7 @@ static void temp_folders(void) {
 static void errors(void) {
     static const int numbers[] = {ENOENT, EACCES, 99999, KR_ERR_ZERO_BYTE, KR_ERR_NOT_TEXT,
                                   KR_ERR_TOO_LARGE, KR_ERR_STOPPED, KR_ERR_NO_ADDRESS,
-                                  KR_ERR_SAME_FILE};
+                                  KR_ERR_SAME_FILE, KR_ERR_ONLY_READS, KR_ERR_ONLY_WRITES};
     KrStr text = kr_err_text(ENOENT);
     CHECK(is(text, "No such file or directory"), "text of an error");
     kr_str_drop(&text);
@@ -667,6 +752,7 @@ static void fs(void) {
     int before = open_files();
     fs_files();
     fs_pieces();
+    fs_open_files();
     fs_whole();
     fs_folders();
     fs_names();

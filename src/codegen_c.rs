@@ -11338,6 +11338,19 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 let call = format!("kr_fs_read_next((int)v{}->f_fd, &_tmp, v{}, &_got)", p(0), p(2));
                 read_piece(&ret_ct, p(0), p(1), "size_t", &call)
             }
+            "std/fs::create" => fallible_fd(&ret_ct, &format!("kr_fs_create(v{}, &_fd)", p(0))),
+            "std/fs::open_append" => fallible_fd(&ret_ct, &format!("kr_fs_open_append(v{}, &_fd)", p(0))),
+            "std/fs::File.write_all" => {
+                let data = format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1));
+                fallible_unit(&ret_ct, &format!("kr_fs_write_more((int)v{}->f_fd, {data})", p(0)))
+            }
+            "std/fs::File.write_str" => {
+                fallible_unit(&ret_ct, &format!("kr_fs_write_more((int)v{}->f_fd, v{})", p(0), p(1)))
+            }
+            "std/fs::File.truncate" => {
+                fallible_unit(&ret_ct, &format!("kr_fs_resize((int)v{}->f_fd, v{})", p(0), p(1)))
+            }
+            "std/fs::File.sync" => fallible_unit(&ret_ct, &format!("kr_fs_sync((int)v{}->f_fd)", p(0))),
             "std/fs::File.close" => format!("    int _fd = (int)v{}.f_fd;\n    kr_sys_close(&_fd);", p(0)),
             "std/fs::write_file" => format!(
                 "\
