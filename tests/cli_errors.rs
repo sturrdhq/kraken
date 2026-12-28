@@ -426,6 +426,20 @@ fn when_clang_is_stopped() {
             assert_eq!(build("", &["build", file], "-o", how), refused(&format!("error: {want}")), "{how} {file}");
         }
     }
+
+    // With a limit, as in the playground of the website, other programs have nothing to do with it.
+    let limit = "most likely because it reached the limit for memory or processor time";
+    let smaller = "help: make the program smaller, or build it where there is no such limit, such as on your own computer";
+    for (how, want) in [
+        (kill, format!("`clang` was stopped by signal 9 (SIGKILL), {limit}\n{smaller}")),
+        (full, format!("`clang` was stopped by signal 6 (SIGABRT), {limit}:\nLLVM ERROR: out of memory\n{smaller}")),
+        ("exit 1", "`clang` failed without a message (exit status: 1)".to_string()),
+    ] {
+        let mut limited = Command::new("sh");
+        limited.args(["-c", "ulimit -t 600; exec \"$0\" build app.kr", env!("CARGO_BIN_EXE_kraken")]).current_dir(&folder.0);
+        limited.env("NO_COLOR", "1").env("PATH", &path).env("XDG_CACHE_HOME", folder.0.join("limited")).env("ONLY", "-o").env("HOW", how);
+        assert_eq!(said(limited), refused(&format!("error: {want}")), "{how}");
+    }
 }
 
 /// Without this, `kraken run` ended without a word, and a shell can't say it either.

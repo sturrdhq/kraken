@@ -567,6 +567,9 @@ pub fn why(err: &io::Error) -> String {
 /// Nobody but the system stops clang with signal 9.
 pub const NO_MEMORY: &str = "most likely because there was not enough memory";
 
+/// The same where programs have a limit, as with `ulimit` and in the playground of the website.
+pub const AT_LIMIT: &str = "most likely because it reached the limit for memory or processor time";
+
 /// Who stops a program of the user with signal 9.
 pub const WHO_KILLS: &str = "the system does that if there is not enough memory, and so does `kill -9`";
 

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 use std::sync::OnceLock;
 
-use crate::diagnostics::{NO_MEMORY, how_stopped, why};
+use crate::diagnostics::{AT_LIMIT, NO_MEMORY, how_stopped, why};
 
 /// A command that runs `clang`.
 pub fn clang() -> Command {
@@ -58,9 +58,26 @@ pub fn stopped(name: &str, out: &Output) -> Option<String> {
         None => return None,
     };
     if is_full {
-        how += &format!(", {NO_MEMORY}");
+        how += &format!(", {}", if has_limit() { AT_LIMIT } else { NO_MEMORY });
     }
     Some(if said.is_empty() { format!("`{name}` {how}") } else { format!("`{name}` {how}:\n{said}") })
+}
+
+/// Says if this process, and so also clang, only gets so much memory or processor time.
+fn has_limit() -> bool {
+    unsafe extern "C" {
+        /// Writes the limit that counts, and the highest one that is allowed.
+        fn getrlimit(what: std::ffi::c_int, to: *mut [u64; 2]) -> std::ffi::c_int;
+    }
+    const CPU: std::ffi::c_int = 0;
+    const MEMORY: std::ffi::c_int = if cfg!(target_os = "macos") { 5 } else { 9 };
+    [CPU, MEMORY].into_iter().any(|what| {
+        let mut limit = [u64::MAX; 2];
+        // SAFETY: `struct rlimit` is two numbers of 64 bits on all systems that Kraken runs on.
+        let known = unsafe { getrlimit(what, &mut limit) } == 0;
+        // "No limit" is the largest `u64` on Linux, and the largest `i64` on a Mac.
+        known && limit[0] < i64::MAX as u64
+    })
 }
 
 /// The clang that belongs to the developer tools of the Mac, and its headers.
