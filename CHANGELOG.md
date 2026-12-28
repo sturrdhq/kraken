@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Structs and enums can be keys of maps**: `let mut names: [Point: str] = [:]`, `names[Point(x: 1, y: 2)] = "home"`, and `Set[Point]`. There is nothing to write for it: two keys are the same if all of their fields are the same, as with `==`. The fields can be integers, `bool`, `char`, text, and other structs, enums, optionals and arrays of these. `int?` and `[u8; 4]` can be keys by themselves too, and a `Uuid`. Looking for a key only reads it. If a field can't be part of a key, such as a `float` or a list, the error names it.
+
 ## 0.5.1
 
 The compiler no longer crashes on some programs with a mistake, and large programs build faster. No change breaks programs.

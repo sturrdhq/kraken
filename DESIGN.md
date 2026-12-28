@@ -255,6 +255,9 @@ struct Tree {
     ```
     With `str` keys, it takes a `&str` or a `str` that you keep, and the text is only copied if the key is new. `value` is always worked out, and it is dropped if the map has the key already. As with every `&mut`, the map can't change while the result is in use.
   - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply.
+  - **Structs, enums, optionals and fixed arrays** are keys by themselves if all of their parts can be one, and compare like `==`. There is nothing to write for it. A `float` can't be a part (NaN isn't equal to itself, and `0.0` and `-0.0` are equal but have different bits), nor can a list, a map, a pointer, a closure, a type that contains itself, or a type with its own `equals`: the map can't know which fields that one looks at, and two equal keys with different hashes would both be in the map. The error names the field.
+    - Looking for such a key (`m[key]`, `get`, `contains`, `remove`) gives the map a pointer to it, so nothing is copied or moved, and a `&Point` is enough. The key stays borrowed for the whole statement. `m[key] = value` and `get_or_insert` take the key. If the map already has an equal one, `m[key] = value` keeps the new one and `get_or_insert` the old one, which can only be seen in how much memory a text has reserved.
+    - The hash is made of 64-bit words: small fields share a word, and the gaps between fields are never read. One word is hashed like an integer. With 2 to 16 words, each one is multiplied by its own random number of 128 bits, and the upper half of the sum goes on as for an integer (`src/codegen_c/made_keys.rs`). With more, SipHash takes the words. A text is one word, its SipHash. The random numbers are only in programs that have such a key.
   - A loop goes over a map with `for key, value in &map` (Section 6). It reads the hash table from start to end, so **the order is random and changes from run to run**. For entries in order of their keys, use `BTreeMap` from `std/collections`.
   - `map.next_key(&mut at) -> &K?` gives the keys one by one, for an iterator over a map of your own. `at` is a `usize` that starts at 0 and says how far it got. The map is only locked by the keys that are still in use, but if it changes in between, keys can come twice or not at all.
   - For `[str: V]` maps with owned string keys, `contains`, `get`, `remove`, and read/compound-update `m[key]` accept `&str` directly with zero allocation (inserting with `m[key] = val` still takes an owned `str`). When indexing with an owned key variable `m[k]`, `k` is borrowed for the whole statement, so moving `k` on the same line (such as `m[k].push(k)` or `m[k][0] = k`) is rejected — pass `k.copy()` instead.
@@ -2060,7 +2063,7 @@ These features are agreed on and scheduled in implementation order:
 ### 9.4 Step 4 (Done): User-Defined Generics (`[T]`)
 - Generic structs, enums, functions and methods, with types worked out from the arguments and the expected result, or written in brackets (Section 4).
 - Each version that is used is compiled separately, with full borrow, move and copy checks (Section 5.6).
-- Left for later: constraints on `T`, and `<` or map keys for user structs.
+- Left for later: constraints on `T`, and `<` for user structs.
 
 ### 9.5 Step 5 (Done): Folder Modules and Imports
 - Modules made of files and folders, seven forms of `import` with quoted paths, and `pub` for what other modules may use (Section 4).

@@ -1,0 +1,430 @@
+// Structs, enums, optionals and arrays as keys of maps, each program with what it prints after `//>`.
+=== point_as_key
+struct Point {
+    x: int
+    y: int
+}
+
+fn main() {
+    let mut names: [Point: str] = [Point(x: 1, y: 2): "home", Point(x: 3, y: 4): "work"]
+    print(names.len(), names[Point(x: 1, y: 2)], names[Point(x: 3, y: 4)])
+    let home = Point(x: 1, y: 2)
+    names[home] = "moved"
+    print(names.len(), names[home], names.contains(home), names.contains(Point(x: 2, y: 1)))
+    print(names.get(home) else "none", names.get(Point(x: 0, y: 0)) else "none")
+    print(names.remove(home) else str("none"), names.remove(home) else str("none"), names.len())
+    names[Point(x: 5, y: 5)] = "new"
+    print(names[Point(x: 5, y: 5)], names.len())
+}
+//> 2 home work
+//> 2 moved true false
+//> moved none
+//> moved none 1
+//> new 2
+
+=== many_points
+struct Point {
+    x: int
+    y: int
+}
+
+fn main() {
+    let mut sums: [Point: int] = [:]
+    for x in 0..200 {
+        for y in -20..20 { sums[Point(x: x, y: y)] = x * 1000 + y }
+    }
+    let mut wrong = 0
+    for x in 0..200 {
+        for y in -20..20 {
+            if sums[Point(x: x, y: y)] != x * 1000 + y { wrong += 1 }
+            if sums.contains(Point(x: x, y: y + 40)) { wrong += 1 }
+        }
+    }
+    for x in 0..200 {
+        for y in -20..20 {
+            if (x + y) % 2 == 0 && sums.remove(Point(x: x, y: y)).is_none() { wrong += 1 }
+        }
+    }
+    let mut total = 0
+    for point, sum in sums {
+        if (point.x + point.y) % 2 == 0 || sum != point.x * 1000 + point.y { wrong += 1 }
+        total += point.x * 1000 + point.y - sum
+    }
+    print(sums.len(), wrong, total)
+}
+//> 4000 0 0
+
+=== key_with_text
+struct User {
+    name: str
+    id: int
+}
+
+fn user(name: &str, id: int) -> User { return User(name: name, id: id) }
+
+fn main() {
+    let mut points: [User: int] = [:]
+    points[user("Ada", 1)] = 10
+    points[user("Ada", 2)] = 20
+    points[user("a name that is longer than a few letters", 1)] = 30
+    points[user("Ada", 1)] += 5
+    let ada = user("Ada", 1)
+    print(points[ada], points[&ada], points.get(ada) else 0, points.contains(ada), ada.name)
+    print(points[user("a name that is longer than a few letters", 1)], points.contains(user("Ad", 1)))
+    points[ada] = 1
+    print(points.len(), points.remove(user("Ada", 1)) else 0, points.len())
+    let copy = points.copy()
+    print(copy == points, copy.len(), copy[user("Ada", 2)])
+}
+//> 15 15 15 true Ada
+//> 30 false
+//> 3 1 2
+//> true 2 20
+
+=== two_texts_are_not_one
+struct Two {
+    a: str
+    b: str
+}
+
+fn main() {
+    let mut m: [Two: int] = [:]
+    m[Two(a: "ab", b: "c")] = 1
+    m[Two(a: "a", b: "bc")] = 2
+    m[Two(a: "", b: "abc")] = 3
+    m[Two(a: "abc", b: "")] = 4
+    print(m.len(), m[Two(a: "ab", b: "c")], m[Two(a: "a", b: "bc")], m[Two(a: "", b: "abc")], m[Two(a: "abc", b: "")])
+}
+//> 4 1 2 3 4
+
+=== key_that_borrows_its_text
+struct Word {
+    text: &str
+    line: u32
+}
+
+fn main() {
+    let text = str("one two one three two one")
+    let mut count: [Word: int] = [:]
+    let mut i = 0u32
+    for word in text.split(" ") {
+        *count.get_or_insert(Word(text: word, line: i / 3), 0) += 1
+        i += 1
+    }
+    print(count.len(), count[Word(text: "one", line: 0)], count[Word(text: "one", line: 1)], count[Word(text: "two", line: 1)])
+}
+//> 5 2 1 1
+
+=== enums_as_keys
+enum Color { Red, Green, Blue }
+
+enum Shape {
+    Circle(r: int)
+    Box(w: i32, h: i32)
+    Named(str)
+    Empty
+}
+
+fn main() {
+    let mut count: [Color: int] = [:]
+    for color in [Color.Red, Color.Blue, Color.Red] { *count.get_or_insert(color, 0) += 1 }
+    print(count[Color.Red], count[Color.Blue], count.contains(Color.Green), count.len())
+
+    let mut names: [Shape: str] = [Shape.Circle(r: 1): "c1", Shape.Empty: "nothing"]
+    names[Shape.Box(w: 1, h: 0)] = "b10"
+    names[Shape.Box(w: 0, h: 1)] = "b01"
+    names[Shape.Circle(r: 0)] = "c0"
+    names[Shape.Named("x")] = "x"
+    names[Shape.Named("")] = "no name"
+    print(names[Shape.Circle(r: 1)], names[Shape.Box(w: 1, h: 0)], names[Shape.Box(w: 0, h: 1)], names[Shape.Circle(r: 0)])
+    print(names[Shape.Named("x")], names[Shape.Named("")], names[Shape.Empty], names.len(), names.contains(Shape.Named("y")))
+    print(names.remove(Shape.Named("x")) else str("?"), names.len())
+}
+//> 2 1 false 2
+//> c1 b10 b01 c0
+//> x no name nothing 7 false
+//> x 6
+
+=== nested_and_generic
+struct Pair[A, B] {
+    a: A
+    b: B
+}
+
+struct Range {
+    from: u8
+    to: Pair[u8, bool]
+    place: Pair[str, char]
+}
+
+fn range(from: u8, to: u8, last: bool, name: &str, c: char) -> Range {
+    return Range(from: from, to: Pair(a: to, b: last), place: Pair(a: name, b: c))
+}
+
+struct Counter[K] {
+    count: [K: int]
+
+    fn add(&mut self from key, key: K) { *self.count.get_or_insert(key, 0) += 1 }
+
+    fn of(&self, key: &K) -> int { return self.count.get(*key) else 0 }
+}
+
+fn main() {
+    let mut m: [Range: int] = [:]
+    m[range(1u8, 2u8, true, "a", 'b')] = 1
+    m[range(1u8, 2u8, false, "a", 'b')] = 2
+    m[range(2u8, 1u8, true, "a", 'b')] = 3
+    m[range(1u8, 2u8, true, "a", 'é')] = 4
+    print(m[range(1u8, 2u8, true, "a", 'b')], m[range(1u8, 2u8, false, "a", 'b')], m[range(2u8, 1u8, true, "a", 'b')], m[range(1u8, 2u8, true, "a", 'é')], m.len())
+
+    let mut points: Counter[Pair[int, int]] = Counter(count: [:])
+    let mut names: Counter[Pair[str, int]] = Counter(count: [:])
+    for i in 0..10 {
+        points.add(Pair(a: i % 2, b: i % 3))
+        names.add(Pair(a: i % 2 == 0 ? "even" : "odd", b: 0))
+    }
+    print(points.count.len(), points.of(&Pair(a: 0, b: 0)), points.of(&Pair(a: 1, b: 9)), names.of(&Pair(a: "odd", b: 0)))
+}
+//> 1 2 3 4 4
+//> 6 2 0 5
+
+=== optionals_and_arrays
+fn main() {
+    let mut m: [int?: str] = [:]
+    m[none] = "nothing"
+    m[0] = "zero"
+    m[7] = "seven"
+    let seven: int? = 7
+    let nothing: int? = none
+    print(m[none], m[0], m[seven], m[nothing], m.len(), m.contains(8))
+
+    let mut texts: [str?: int] = [:]
+    texts[none] = 1
+    texts[str("")] = 2
+    texts[str("a")] = 3
+    let a: str? = "a"
+    let empty: str? = ""
+    print(texts[none], texts[empty], texts[a], texts.len())
+
+    let mut addresses: [[u8; 4]: int] = [:]
+    addresses[[127, 0, 0, 1]] = 1
+    addresses[[10, 0, 0, 1]] = 2
+    let local: [u8; 4] = [127, 0, 0, 1]
+    print(addresses[local], addresses[[10, 0, 0, 1]], addresses.contains([0, 0, 0, 0]))
+
+    let mut long: [[int; 40]: int] = [:]
+    for i in 0..50 {
+        let mut key = [i; 40]
+        key[39] = 5
+        long[key] = i
+    }
+    let mut key = [9; 40]
+    print(long.contains(key), long.len())
+    key[39] = 5
+    print(long[key])
+
+    let mut names: [[str; 2]: int] = [:]
+    names[[str("a"), str("b")]] = 1
+    names[[str("b"), str("a")]] = 2
+    print(names[[str("a"), str("b")]], names[[str("b"), str("a")]], names.len())
+}
+//> nothing zero seven nothing 3 false
+//> 1 2 3 3
+//> 1 2 false
+//> false 50
+//> 9
+//> 1 2 2
+
+=== sets_of_structs
+import Set from "collections"
+
+struct Point {
+    x: int
+    y: int
+}
+
+struct User {
+    name: str
+    id: u8
+}
+
+fn main() {
+    let mut seen: Set[Point] = Set.new()
+    print(seen.insert(Point(x: 1, y: 1)), seen.insert(Point(x: 1, y: 1)), seen.insert(Point(x: 1, y: 2)), seen.len())
+    print(seen.contains(&Point(x: 1, y: 2)), seen.remove(&Point(x: 1, y: 2)), seen.contains(&Point(x: 1, y: 2)))
+
+    let mut users: Set[User] = Set.new()
+    for i in 0u8..100u8 { users.insert(User(name: i % 2 == 0 ? "Ada" : "Bob", id: i / 4u8)) }
+    let mut ids = 0
+    for user in users.iter() { ids += user.id as int }
+    print(users.len(), ids, users.contains(&User(name: "Ada", id: 24)), users.contains(&User(name: "Eve", id: 24)))
+}
+//> true false true 2
+//> true true false
+//> 50 600 true false
+
+=== print_copy_and_compare
+struct Point {
+    x: int
+    y: int
+}
+
+enum Way { Left, To(Point) }
+
+fn main() {
+    let one: [Point: str] = [Point(x: 1, y: 2): "a"]
+    print(one)
+    let mut a: [Way: int] = [Way.Left: 1, Way.To(Point(x: 1, y: 2)): 2]
+    let b: [Way: int] = [Way.To(Point(x: 1, y: 2)): 2, Way.Left: 1]
+    print(a == b, a.copy() == b)
+    a[Way.Left] = 3
+    print(a == b)
+    let left: [Way: int] = [Way.Left: 1]
+    print(left)
+}
+//> {Point(x: 1, y: 2): "a"}
+//> true true
+//> false
+//> {Way.Left: 1}
+
+=== newest_key_stays
+struct Name {
+    text: str
+}
+
+fn main() {
+    let mut m: [Name: int] = [:]
+    for i in 0..5 {
+        m[Name(text: f"same text that is not short {i / 5}")] = i
+        *m.get_or_insert(Name(text: f"same text that is not short {i / 5}"), 9) += 10
+    }
+    print(m.len(), m)
+}
+//> 1 {Name(text: "same text that is not short 0"): 14}
+
+=== loop_over_keys_in_steps
+struct Point {
+    x: int
+    y: int
+}
+
+fn main() {
+    let mut m: [Point: int] = [:]
+    for i in 0..100 { m[Point(x: i, y: -i)] = i }
+    let mut at = 0usize
+    let mut sum = 0
+    while true {
+        let point = m.next_key(&mut at) else { break }
+        sum += point.x
+        if point.x + point.y != 0 { print("wrong") }
+    }
+    print(sum)
+    m.reserve(1000)
+    print(m.len(), m[Point(x: 99, y: -99)])
+}
+//> 4950
+//> 100 99
+
+=== empty_struct_as_key
+struct Nothing {}
+
+fn main() {
+    let mut m: [Nothing: int] = [:]
+    m[Nothing()] = 1
+    m[Nothing()] = 2
+    print(m.len(), m[Nothing()])
+}
+//> 1 2
+
+=== all_kinds_of_numbers
+struct All {
+    a: i8
+    b: u16
+    c: i32
+    d: u64
+    e: i128
+    f: bool
+    g: char
+    h: usize
+}
+
+fn all(n: int) -> All {
+    return All(a: (n % 100) as i8, b: n as u16, c: -n as i32, d: n as u64, e: (n as i128) << 70, f: n % 2 == 0, g: 'x', h: 3)
+}
+
+fn main() {
+    let mut m: [All: int] = [:]
+    for i in 0..1000 { m[all(i)] = i }
+    let mut wrong = 0
+    for i in 0..1000 { if m[all(i)] != i || m.contains(all(i + 1000)) { wrong += 1 } }
+    let mut other = all(5)
+    other.e += 1
+    print(m.len(), wrong, m.contains(other), m.contains(all(5)))
+}
+//> 1000 0 false true
+
+=== small_numbers_do_not_mix
+struct Small {
+    a: i8
+    b: i8
+}
+
+fn main() {
+    let mut m: [Small: int] = [:]
+    m[Small(a: -1, b: 0)] = 1
+    m[Small(a: -1, b: -1)] = 2
+    m[Small(a: 0, b: -1)] = 3
+    print(m[Small(a: -1, b: 0)], m[Small(a: -1, b: -1)], m[Small(a: 0, b: -1)], m.len())
+}
+//> 1 2 3 3
+
+=== key_in_a_struct_and_behind_pointers
+struct Point {
+    x: int
+    y: int
+}
+
+struct Person {
+    name: str
+    at: Point
+}
+
+fn find(people: &[Point: str], at: &Point) -> &str from people { return people.get(at) else "nobody" }
+
+fn main() {
+    let ada = Person(name: "Ada", at: Point(x: 1, y: 1))
+    let mut people: [Point: str] = [:]
+    people[ada.at] = "Ada"
+    let points = [Point(x: 0, y: 0), Point(x: 1, y: 1)]
+    print(people[ada.at], people.contains(points[0]), people.contains(points[1]), find(&people, &ada.at), find(&people, &points[0]))
+    for point in &points { print(people.contains(point), people.contains(*point)) }
+}
+//> Ada false true Ada nobody
+//> false false
+//> true true
+
+=== gaps_between_fields_do_not_count
+struct Gap {
+    a: u8
+    b: u64
+    c: u8
+}
+
+fn fill(n: u8) -> int {
+    let mut junk = [n; 64]
+    junk[(n % 64u8) as usize] = 1
+    let mut sum = 0
+    for j in junk { sum += j as int }
+    return sum
+}
+
+fn main() {
+    let mut m: [Gap: int] = [:]
+    let mut sum = 0
+    for i in 0u8..200u8 {
+        sum += fill(i)
+        *m.get_or_insert(Gap(a: 1, b: 2, c: 3), 0) += 1
+    }
+    print(m.len(), m[Gap(a: 1, b: 2, c: 3)], sum > 0)
+}
+//> 1 200 true
