@@ -58,10 +58,12 @@ const editor = (() => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ file, code: short(code) + '\n' }),
+        signal: AbortSignal.timeout?.(45000),   // the server's own limits are 35 seconds, with waiting for others
       })
       if (answer.status === 429 || answer.status === 503) return { trouble: say.busy }
       if (answer.status === 413) return { trouble: say.big }
-      return answer.ok ? await answer.json() : { trouble: say.down }
+      const said = answer.ok ? await answer.json() : null
+      return said && typeof said === 'object' ? said : { trouble: say.down }
     } catch {
       return { trouble: say.down }
     }
@@ -76,7 +78,7 @@ const editor = (() => {
     if (r.result === 'compile_error') return { state: 'error', output: '', error, note: '' }
     if (r.result === 'runtime_error') return { state: 'crash', output, error, note: r.cut ? say.cut : '' }
     if (r.result === 'timeout') return { state: 'crash', output, error: '', note: say.slow }
-    return { state: 'ok', output, error: '', note: r.cut ? say.cut : output ? '' : say.nothing }
+    return { state: 'ok', output, error: '', note: r.cut ? say.cut : r.output ? '' : say.nothing }
   }
 
   return { short, type, keys, ask, run }

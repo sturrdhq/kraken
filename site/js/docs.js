@@ -189,28 +189,39 @@ docsIndex.catch(() => {})   // the pages work without it
   // Returns the program, and `from` with the line in the example for each of its lines.
   const whole = text => {
     const lines = text.split('\n')
-    if (/^fn main\b/m.test(text)) return { code: text, from: lines.map((_, i) => i + 1), inside: lines }
+    if (/^(pub )?fn main\b/m.test(text)) return { code: text, from: lines.map((_, i) => i + 1), inside: lines }
     const outside = [], inside = []
-    let item = false
-    lines.forEach((line, i) => {
-      const starts = !item && /^(pub |fn |struct |enum |trait |impl |import |const |test |extern )/.test(line)
-      const here = item || starts
+    let open = 0, isText = false    // the brackets and the """ that a function, type or import still has open
+    kraken.read(text).forEach((pieces, i) => {
+      const line = lines[i]
+      const starts = pieces[0]?.kind !== 'm' && /^(pub |fn |struct |enum |trait |impl |import |const |test |extern )/.test(line)
+      const here = open > 0 || isText || starts
       ;(here ? outside : inside).push([line, i + 1])
-      if (here) item = /[{([]\s*$/.test(line) || (item && !/^[})\]]/.test(line))
+      if (!here) return
+      for (const { kind, text } of pieces) {
+        if (kind === 's') { if ((text.replace(/\\./g, '').match(/"""/g) ?? []).length % 2) isText = !isText }
+        else if (kind !== 'm') for (const c of text) open += '{(['.includes(c) - '})]'.includes(c)
+      }
     })
     const all = [...outside, ['fn main() {'], ...inside, ['}']]
     return { code: all.map(l => l[0]).join('\n'), from: all.map(l => l[1]), inside: inside.map(l => l[0]) }
   }
 
-  // An error with the line numbers of the example. The lines around it that `whole` added have no number.
-  const renumber = (error, from) => error
-    .replace(/\bmain\.kr:(\d+):(\d+)/g, (_, line, column) => from[line - 1] ? `main.kr:${from[line - 1]}:${column}` : 'main.kr')
-    .replace(/^( *\d+)(?= \|)/gm, n => String(from[n - 1] ?? '').padStart(n.length))
+  // An error with the line numbers of the example. The lines around it that `whole` added have no number. The column
+  // with the numbers is as wide as the longest one, so that the marks stay under their places.
+  const renumber = (error, from) => error.split(/\n\n(?=error|warning)/).map(part => {
+    const old = part.match(/^ *\d+(?= \|)/gm) ?? []
+    const wide = Math.max(1, ...old.map(n => String(from[n - 1] ?? '').length))
+    const more = old.length ? wide - old[0].length : 0
+    return part
+      .replace(/\bmain\.kr:(\d+):(\d+)/g, (_, line, column) => from[line - 1] ? `main.kr:${from[line - 1]}:${column}` : 'main.kr')
+      .replace(/^( *)(\d*)(?=\s\||-->|:::|\s= )/gm, (_, space, n) => n ? String(from[n - 1] ?? '').padStart(wide) : ' '.repeat(Math.max(0, space.length + more)))
+  }).join('\n\n')
 
   let turn = Promise.resolve()   // one program at a time, however many buttons are pressed
   const runs = text => {
     const { code, from } = whole(text)
-    turn = turn.then(() => editor.run('../api/run', 'main.kr', code))
+    turn = turn.catch(() => {}).then(() => editor.run('../api/run', 'main.kr', code))
     return turn.then(r => {
       const error = renumber(r.error, from)
       // A mistake in the lines around it is hard to understand for somebody who doesn't see them.
