@@ -300,6 +300,32 @@ fn limits() fails str {
     print("endless:", answer.body.len())
 }
 
+/// Answers before it has read the body, and doesn't read the rest of it.
+fn hasty(listener: net.TcpListener, over: sync.Receiver[int]) {
+    let mut stream = listener.accept(20000) else _ { return }
+    let mut bytes: [u8] = []
+    stream.read(&mut bytes, 100, 20000) else _ { return }
+    let answer = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\n\r\nwrong key"
+    stream.write_str(answer, 1000) else _ { return }
+    over.recv() else { return }
+}
+
+/// Sending uses up all the time, and the answer is there already.
+fn early() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let address = f"http://127.0.0.1:{listener.port()}/"
+    let over = sync.channel[int](1)
+    sync.spawn2(hasty, listener, over.receiver)
+    let mut body = str("")
+    for _ in 0..500000 {
+        body.push_str("a body that is a bit larger, and longer than what a buffer holds")
+    }
+    let call = Call.post(&address).body("text/plain", to_bytes(&body)).timeout_ms(500)
+    let answer = call.any_status().send() else err { fail f"no early answer: {err}" }
+    over.sender.send(1)
+    print("answer before the body:", answer.status, answer.text())
+}
+
 /// The largest number means no limit.
 fn largest() fails str {
     let server = try Script.with("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
@@ -393,6 +419,7 @@ fn main() {
         redirects,
         packed,
         limits,
+        early,
         time_and_json,
         encrypted,
     ] {
@@ -513,6 +540,7 @@ fn main() {
 //> damaged: error: the answer of 127.0.0.1:PORT can't be used: it can't be unpacked: The packed data is damaged
 //> endless: true true
 //> largest limit: 200 from http://127.0.0.1:PORT/, 2 bytes `hi`
+//> answer before the body: 401 wrong key
 //> slow: error: 127.0.0.1:PORT took longer than 200 ms. `timeout_ms` changes the limit
 //> 0: Item(name: "ada", size: 7)
 //> 1: the answer isn't the expected JSON: size: expected a number, found "" (line 1, column 20) false
