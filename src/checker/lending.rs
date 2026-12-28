@@ -146,9 +146,12 @@ impl FnChecker<'_> {
     }
 
     /// Shows the assignment of `value` to `target` with a `*` in front, and with a copy if the value is needed again.
-    pub(super) fn with_star(&self, found: Diagnostic, target: &Expr, given: &Type, value: &Expr) -> Diagnostic {
+    pub(super) fn with_star(&self, found: Diagnostic, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Diagnostic {
         let copy = (", and give it a copy", copied(value));
+        let is_there = matches!(ty, Type::Ref { inner, .. } if matches!(**inner, Type::Ref { .. }) && **inner == *given);
         let (and, more) = match given {
+            // With `q: &mut &int`, the `&b` in `q = &b` is what is needed.
+            _ if is_there => ("", Vec::new()),
             Type::Ref { mutable: false, .. } if self.registry.is_auto_copy(given.behind_pointers()) => (" of both", in_front(value, "*")),
             Type::Ref { mutable: false, .. } => copy,
             // A text that is only read becomes a `str` of its own.
@@ -156,8 +159,11 @@ impl FnChecker<'_> {
             _ if is_place(value) && !self.registry.is_auto_copy(given) && !self.is_last_use(value) => copy,
             _ => ("", Vec::new()),
         };
+        let own = given.behind_pointers();
+        let is_gone = and.contains("copy") && !self.registry.can_explicit_copy(own);
+        let and = if is_gone { format!(". A `{own}` can't be copied, so it has to be given away there") } else { and.to_string() };
         let help = format!("to change what {} points at, write a `*` in front{and}", name_of(target));
-        let is_shown = self.env.is_empty() && !target.span.is_hidden();
+        let is_shown = self.env.is_empty() && !target.span.is_hidden() && !is_gone;
         let change = if is_shown { [in_front(target, "*"), more].concat() } else { Vec::new() };
         Diagnostic { help: Some(help), change, ..found }
     }
@@ -165,7 +171,33 @@ impl FnChecker<'_> {
     /// The error for `r = value` that was meant as `*r = value`.
     pub(super) fn changes_behind(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Diagnostic {
         let found = Diagnostic::error(format!("type mismatch: expected `{ty}`, found `{given}`"), value.span).with_code("type-mismatch");
-        self.with_star(found, target, given, value)
+        self.with_star(found, target, ty, given, value)
+    }
+
+    /// What `a = b` can mean if both are a `&mut`, and what `r = 5` needs if `r` is a `&mut int?`.
+    pub(super) fn two_pointers(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Option<String> {
+        let ExprKind::Ident(name) = &target.kind else { return None };
+        let own = format!("To let `{name}` point at something else, write `let mut {name} = {name}` first");
+        match ty {
+            Type::Ref { mutable: true, inner } if ty == given => {
+                let there = value.text_before_dot()?;
+                let there = if self.registry.is_auto_copy(inner) { format!("*{there}") } else { format!("(*{there}).copy()") };
+                Some(format!("to change what `{name}` points at, write `*{name} = {there}`. {own}"))
+            }
+            Type::Optional(pointer) => {
+                let Type::Ref { mutable: true, inner } = &**pointer else { return None };
+                let whole = Type::Optional(inner.clone());
+                let is_none = matches!(value.kind, ExprKind::Literal(Literal::None));
+                if !is_none && !self.is_meant_behind(pointer, given, value) {
+                    return None;
+                }
+                let better = Type::make_ref(true, whole.clone());
+                let first = format!("a `{ty}` is a pointer that can be `none`. If the `{whole}` behind a pointer has to change, use the type `{better}`");
+                let new = if is_none { "none".to_string() } else { value.text_before_dot().unwrap_or("...".to_string()) };
+                Some(format!("{first}, and write `*{name} = {new}`{}", if is_none { format!(". {own}") } else { String::new() }))
+            }
+            _ => None,
+        }
     }
 
     /// The error for `m[key] = value` with a value where `m` has pointers. The key can be a new one.
@@ -267,6 +299,17 @@ impl FnChecker<'_> {
             Origin::IfLet => format!(". To change only `{name}`, write `if let mut {name} = {text}`"),
             _ => format!(". To change only a copy, write `let mut {name} = {name}` first"),
         };
+        // The items can be pointers themselves, as in `[&ada, &ben]`.
+        let holds_reads = match self.type_of_place(from).as_ref().map(Type::behind_pointers) {
+            Some(Type::List(item) | Type::Array(item, _) | Type::Map(_, item) | Type::Optional(item)) => {
+                matches!(**item, Type::Ref { mutable: false, .. } | Type::StrView)
+            }
+            _ => false,
+        };
+        if holds_reads && !is_target {
+            let help = format!("`{name}` comes from `{text}`, and there is a `&` in it, which can only be read{own}");
+            return Some((help, Vec::new()));
+        }
         if self.has_read_inside(from) || self.is_from_read(root) {
             let help = format!("`{name}` comes from `{text}`, and a `&` can only be read, so nothing in it can be changed{own}");
             return Some((help, Vec::new()));

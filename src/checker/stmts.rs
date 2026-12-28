@@ -677,6 +677,16 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut val_info, value);
 
         if op == AssignOp::Assign {
+            if let Some(help) = self.two_pointers(target, &target_info.ty, &val_info.ty, value).filter(|_| !place.mutable) {
+                let first = self.diagnostics.iter_mut().rfind(|d| d.span == target.span && d.code == Some("not-mutable"));
+                if let Some(first) = first {
+                    (first.help, first.change) = (Some(help), Vec::new());
+                }
+                // A number for a `&mut int?` is the same mistake once more.
+                if self.kind != BodyKind::Alone && val_info.ty != target_info.ty {
+                    val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
+                }
+            }
             if self.is_meant_behind(&target_info.ty, &val_info.ty, value) {
                 // That the pointer itself can't change is the same mistake. If nothing behind it can, that is the only one.
                 self.take_back(target.span, &["not-mutable"]);
@@ -1319,7 +1329,7 @@ impl<'a> FnChecker<'a> {
             let found = Diagnostic::error(message, span).with_code("cannot-apply");
             if matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric()) && self.is_meant_behind(target_ty, &val_info.ty, value) {
                 self.take_back(target.span, &["not-mutable"]);
-                self.report(self.with_star(found, target, &val_info.ty, value));
+                self.report(self.with_star(found, target, target_ty, &val_info.ty, value));
                 return val_info;
             }
             // The variable keeps its type, so the value has to change.

@@ -2155,6 +2155,108 @@ fn main() {
 //>    = help: to change what is in `best`, write `if let user = &mut best`:
 //>                if let user = &mut best { user.age = 7 }
 
+=== one pointer for another
+struct User { name: str, age: int }
+
+fn follow(a: &mut int, b: &mut int) { a = b }
+
+fn replace(a: &mut User, b: &mut User) { a = b }
+
+fn main() {
+    let mut n = 1
+    let mut m = 2
+    follow(&mut n, &mut m)
+    let mut ada = User(name: "ada", age: 1)
+    let mut ben = User(name: "ben", age: 2)
+    replace(&mut ada, &mut ben)
+}
+//> error: cannot change `a`, because it is a parameter
+//>  --> main.kr:3:39
+//>   |
+//> 3 | fn follow(a: &mut int, b: &mut int) { a = b }
+//>   |           -                           ^
+//>   |           |
+//>   |           made here
+//>   = help: to change what `a` points at, write `*a = *b`. To let `a` point at something else, write `let mut a = a` first
+//>
+//> error: cannot change `a`, because it is a parameter
+//>  --> main.kr:5:42
+//>   |
+//> 5 | fn replace(a: &mut User, b: &mut User) { a = b }
+//>   |            -                             ^
+//>   |            |
+//>   |            made here
+//>   = help: to change what `a` points at, write `*a = (*b).copy()`. To let `a` point at something else, write `let mut a = a` first
+//=
+struct User { name: str, age: int }
+
+fn follow(a: &mut int, b: &mut int) { *a = *b }
+
+fn replace(a: &mut User, b: &mut User) { *a = (*b).copy() }
+
+fn older(a: &mut User, b: &mut User) {
+    let mut a = a
+    if a.age < b.age { a = b }
+    a.age += 1
+}
+
+fn main() {
+    let mut n = 1
+    let mut m = 2
+    follow(&mut n, &mut m)
+    let mut ada = User(name: "ada", age: 1)
+    let mut ben = User(name: "ben", age: 2)
+    replace(&mut ada, &mut ben)
+    older(&mut ada, &mut ben)
+    print(n, ada.name, ben.age)
+}
+
+=== a pointer that can be none
+fn set(n: &mut int?) { n = 5 }
+
+fn clear(n: &mut int?) { n = none }
+
+fn main() {
+    let mut n = 1
+    set(&mut n)
+    clear(&mut n)
+}
+//> error: cannot change `n`, because it is a parameter
+//>  --> main.kr:1:24
+//>   |
+//> 1 | fn set(n: &mut int?) { n = 5 }
+//>   |        -               ^
+//>   |        |
+//>   |        made here
+//>   = help: a `&mut int?` is a pointer that can be `none`. If the `int?` behind a pointer has to change, use the type `&mut (int?)`, and write `*n = 5`
+//>
+//> error: cannot change `n`, because it is a parameter
+//>  --> main.kr:3:26
+//>   |
+//> 3 | fn clear(n: &mut int?) { n = none }
+//>   |          -               ^
+//>   |          |
+//>   |          made here
+//>   = help: a `&mut int?` is a pointer that can be `none`. If the `int?` behind a pointer has to change, use the type `&mut (int?)`, and write `*n = none`. To let `n` point at something else, write `let mut n = n` first
+//=
+fn set(n: &mut (int?)) { *n = 5 }
+
+fn clear(n: &mut (int?)) { *n = none }
+
+fn first(n: &mut int?) {
+    let mut n = n
+    n = none
+    print(n == none)
+}
+
+fn main() {
+    let mut n: int? = 1
+    set(&mut n)
+    clear(&mut n)
+    let mut m = 1
+    first(&mut m)
+}
+
 === changing variables without mut
 struct User { name: str, age: int }
 
