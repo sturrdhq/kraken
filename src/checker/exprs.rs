@@ -846,11 +846,11 @@ impl<'a> FnChecker<'a> {
                 self.lends_closure = Some((mutable, inner.span));
                 let mut info = match pointee_expected(inner, expected) {
                     Some(ty) => {
-                        let mut info = self.check_read_place(inner, ty);
+                        let mut info = self.check_read_place(inner, &ty);
                         if matches!(&info.ty, Type::Optional(t) if **t == Type::Unknown)
-                            && matches!(ty, Type::Optional(_))
+                            && matches!(*ty, Type::Optional(_))
                         {
-                            info.ty = ty.clone();
+                            info.ty = ty.into_owned();
                         }
                         info
                     }
@@ -867,7 +867,7 @@ impl<'a> FnChecker<'a> {
 
                 // `&mut "abc"` for a `&mut str`. The help makes a `str` of it, so its type is no second mistake.
                 let is_new_view = info.ty == Type::StrView && info.place.is_none();
-                let as_str = mutable && is_new_view && pointee_expected(inner, expected) == Some(&Type::Str);
+                let as_str = mutable && is_new_view && pointee_expected(inner, expected).as_deref() == Some(&Type::Str);
                 if as_str {
                     info.ty = Type::Str;
                 }

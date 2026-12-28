@@ -82,7 +82,15 @@ impl<'a> FnChecker<'a> {
             Some(Type::Fn(f)) => (**f).clone(),
             Some(ty) if *ty != Type::Unknown => {
                 if !ty.is_error() {
-                    let found = Diagnostic::error(format!("expected `{ty}`, found a closure"), head_of(closure, at));
+                    let mut found =
+                        Diagnostic::error(format!("expected `{ty}`, found a closure"), head_of(closure, at));
+                    if let Type::Ref { inner, .. } = ty
+                        && inner.as_fn().is_some()
+                    {
+                        found = found.with_help(
+                            "give the closure a name first, such as `let f = |x: int| x > 0`, and write `&f` here",
+                        );
+                    }
                     self.report(found.with_code("closure-place"));
                 }
                 return ExprInfo::error();
@@ -358,7 +366,17 @@ impl<'a> FnChecker<'a> {
         wanted: FnType,
         head: Span,
     ) -> Option<(FnType, Around)> {
-        let wanted = self.with_results(closure, at, runs, wanted, head);
+        let (gives, fails) = (wanted.return_type == Type::Unknown, wanted.error_type == Some(Type::Unknown));
+        let mut wanted = self.with_results(closure, at, runs, wanted, head);
+        // Working that out reports nothing. So what was wrong there has to be found again now.
+        if gives && wanted.return_type.is_error() {
+            wanted.return_type = Type::Unknown;
+            if fails {
+                wanted.error_type = Some(Type::Unknown);
+            }
+            self.check_closure_body(closure, wanted, runs == Runs::Once, Some(runs), head);
+            return None;
+        }
         if wanted.return_type != Type::Void && !wanted.return_type.is_error() && !is_known(&wanted.return_type) {
             let ty = &wanted.return_type;
             let found = Diagnostic::error("nothing says what type this closure gives", head)

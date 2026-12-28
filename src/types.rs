@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -1254,8 +1255,9 @@ pub fn item_expected(value: &Expr, item: &Type) -> Type {
 }
 
 /// The type that `made` should have in `&made`, where the pointer should have the type `expected`:
-/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type.
-pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
+/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type. Behind the `&` of a `&fn(..)`,
+/// there is a function that is a value like any other.
+pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<Cow<'t, Type>> {
     let is_place = match &made.kind {
         ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
         ExprKind::Unary { op, .. } => *op == UnaryOp::Deref,
@@ -1266,7 +1268,12 @@ pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&
         ty = inner;
     }
     match ty {
-        Type::Ref { inner, .. } => Some(inner),
+        Type::Ref { inner, .. } => Some(match &**inner {
+            Type::Fn(f) if f.is_closure => {
+                Cow::Owned(Type::Fn(Box::new(FnType { is_closure: false, ..(**f).clone() })))
+            }
+            inner => Cow::Borrowed(inner),
+        }),
         _ => None,
     }
 }

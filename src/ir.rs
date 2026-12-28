@@ -5439,7 +5439,7 @@ impl<'a> FnLowerer<'a> {
                 let mutable = op == UnaryOp::RefMut;
                 let (place, place_ty) = match pointee_expected(inner, expected) {
                     Some(ty) => {
-                        let made = self.lower_expr(inner, Some(ty))?;
+                        let made = self.lower_expr(inner, Some(&ty))?;
                         (IrPlace::Local(made), self.locals[made].ty.clone())
                     }
                     None => {
@@ -6329,8 +6329,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(f) = known.and_then(Type::as_fn) {
             let sig = f.to_sig("");
             let mut value = match &callee.kind {
-                // The checker calls the closures of `filter` and the others right where they stand.
-                ExprKind::Closure(closure) => {
+                // The checker calls the closures of `filter` and the others right where they stand. One that is written like
+                // that, as in `(|| 5)()`, is a value like any other.
+                ExprKind::Closure(closure) if known.is_some_and(|ty| ty.as_closure().is_some()) => {
                     let ty = known.cloned()?;
                     self.lower_closure(closure, &ty)?
                 }

@@ -626,3 +626,10 @@ fn main() {
     }
 }
 //> cannot push into `xs` while it is borrowed
+
+=== a_closure_for_a_pointer_to_a_function
+fn call(f: &(fn(int) -> int)) -> int { return f(1) }
+
+fn main() { print(call(|x| x + 1)) }
+//> expected `&(fn(i64) -> i64)`, found a closure
+//> give the closure a name first, such as `let f = |x: int| x > 0`, and write `&f` here
