@@ -2547,42 +2547,39 @@ static void crowd_taken_have_a_turn(void) {
     atomic_store(&kr_tasks.look_helps, helps);
 }
 
-enum { WOKEN_PAIRS = 32, WOKEN_SMALL = 1000, WOKEN_LARGE = 940, WOKEN_WORKERS = 4 };
-static atomic_int woken_state; /* 1: the large one runs, 2: it has ended */
-static atomic_bool woken_waited; /* some new ones did not begin while it ran */
-static atomic_int woken_rounds; /* so often, some were behind it */
+enum { WOKEN_PAIRS = 32, WOKEN_WORKERS = 4, WOKEN_ROUNDS = 10 };
+static atomic_int woken_state;   /* 1: the large one runs, 2: all pairs are awake, 3: the large one has looked */
+static atomic_bool woken_waited; /* the one behind it did not begin while it ran */
+static atomic_int woken_rounds;  /* so often, one was behind it when all pairs were awake */
 
-static void is_near_woken(void* args) {
-    int n;
-    memcpy(&n, args, sizeof(n));
-    if (n != WOKEN_LARGE) {
-        spin_us(5);
-        atomic_fetch_add(&taken_all, 1);
-        return;
-    }
-    if (!kr_queue_is_empty(&kr_worker_here()->ready[KR_TAKEN])) atomic_fetch_add(&woken_rounds, 1);
+static void is_large_beside_woken(void* args) {
+    (void)args;
     atomic_store(&woken_state, 1);
+    while (atomic_load(&woken_state) == 1) {}
+    if (!kr_queue_is_empty(&kr_worker_here()->ready[KR_TAKEN])) atomic_fetch_add(&woken_rounds, 1);
+    atomic_store(&woken_state, 3);
     int64_t from = kr_time_timer_ns();
-    while (atomic_load(&taken_all) < WOKEN_SMALL - 1 && !atomic_load(&woken_waited)) {
+    while (atomic_load(&taken_all) < 2 && !atomic_load(&woken_waited)) {
         if (kr_time_timer_ns() - from > 2000000000) atomic_store(&woken_waited, true);
     }
     atomic_store(&hogs_stop, true);
-    atomic_store(&woken_state, 2);
 }
 
-/* One worker has a large task, and has taken some that come after it. All the others always have woken tasks, so none
- * of them searches. Those that were taken begin all the same, and long before the large one ends. */
+/* One worker has a large task, and has taken a small one that comes after it. All the others always have woken tasks,
+ * so none of them searches, and there are no other new ones. The small one begins all the same, and long before the
+ * large one ends. The others only come when all pairs are awake, or they would search first. */
 static void crowd_taken_beside_woken(void) {
     static KrChannel* c[WOKEN_PAIRS][2];
     bool helps = crowd_no_help();
     int first = 1;
     atomic_store(&woken_waited, false);
     atomic_store(&woken_rounds, 0);
-    for (int round = 0; round < 10; round++) {
+    for (int round = 0; round < WOKEN_ROUNDS; round++) {
         atomic_store(&hogs_stop, false);
         atomic_store(&taken_all, 0);
         atomic_store(&woken_state, 0);
         crowd_workers(WOKEN_WORKERS);
+        int before = atomic_load(&begun_now);
         for (int i = 0; i < WOKEN_PAIRS; i++) {
             for (int k = 0; k < 2; k++) c[i][k] = kr_channel_new(2, sizeof(int));
             for (int k = 0; k < 2; k++) {
@@ -2590,16 +2587,32 @@ static void crowd_taken_beside_woken(void) {
                 kr_spawn(is_half, &h, sizeof(h));
             }
         }
-        for (int n = 0; n < WOKEN_SMALL; n++) kr_spawn(is_near_woken, &n, sizeof(n));
+        while (atomic_load(&begun_now) < before + 2 * WOKEN_PAIRS) kr_time_sleep_ms(0);
+        /* Only one worker may be awake now. The others sleep when they find nothing. */
+        atomic_store(&kr_tasks.allowed, 1);
+        atomic_store(&taken_go, false);
+        atomic_store(&taken_ready, 0);
+        kr_spawn(holds_a_worker, NULL, 0);
+        while (atomic_load(&taken_ready) < 1 || atomic_load(&kr_tasks.awake) > 1) kr_time_sleep_ms(0);
+        kr_spawn(counts_as_taken, NULL, 0);
+        kr_spawn(is_large_beside_woken, NULL, 0); /* after a small one, the worker takes the last two */
+        kr_spawn(counts_as_taken, NULL, 0);
+        spin_us(100); /* the one that holds the worker has to be a large one, or it takes two at once after that */
+        atomic_store(&taken_go, true);
         while (atomic_load(&woken_state) == 0) {}
         for (int i = 0; i < WOKEN_PAIRS; i++) (void)kr_channel_send(c[i][0], &first, -1);
+        atomic_store(&woken_state, 2);
+        while (atomic_load(&woken_state) == 2) {}
+        atomic_store(&kr_tasks.allowed, WOKEN_WORKERS);
+        kr_tasks_look(); /* whoever finds a task wakes the next one */
         CHECK(kr_tasks_wait(60000), "all of them end");
         for (int i = 0; i < WOKEN_PAIRS; i++) {
             for (int k = 0; k < 2; k++) channel_free(c[i][k]);
         }
     }
     atomic_store(&kr_tasks.look_helps, helps);
-    if (getenv("SHOW") != NULL) printf("%d of 10 rounds with some behind the large one\n", atomic_load(&woken_rounds));
+    if (getenv("SHOW") != NULL) printf("%d rounds with one behind the large one\n", atomic_load(&woken_rounds));
+    CHECK(atomic_load(&woken_rounds) > 0, "a small one is behind the large one");
     CHECK(!atomic_load(&woken_waited), "woken tasks do not hold up new ones that another worker has taken");
 }
 
