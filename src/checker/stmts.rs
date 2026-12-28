@@ -348,7 +348,7 @@ impl<'a> FnChecker<'a> {
                 iter,
                 body,
             } => {
-                let names: Vec<&Ident> = std::iter::once(binding).chain(value).collect();
+                let names: Vec<&'a Ident> = std::iter::once(binding).chain(value).collect();
                 self.check_for_stmt(&names, iter, body)
             }
 
@@ -504,6 +504,11 @@ impl<'a> FnChecker<'a> {
 
                 let mut v_info = self.check_expr(value, Some(&v_ty));
                 self.needs_value(&mut v_info, value);
+                if self.is_meant_behind(&v_ty, &v_info.ty, value) {
+                    let found = self.points_or_changes(target, &v_ty, &v_info.ty, value);
+                    self.report(found);
+                    v_info = ExprInfo { diverges: v_info.diverges, ..ExprInfo::error() };
+                }
                 self.check_value_type(&v_ty, &mut v_info, value);
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
                 self.consume_value(&v_info, value.span);
@@ -586,10 +591,17 @@ impl<'a> FnChecker<'a> {
         };
 
         // Check mutability of target.
+        let mut has_help = false;
         if place.is_temporary() {
             self.cannot_assign_to_new(target, Some(&place));
         } else if !place.mutable {
-            let found = self.cannot_change(Change::Assign, Some(&place), target.span);
+            let mut found = self.cannot_change(Change::Assign, Some(&place), target.span);
+            if matches!(target.kind, ExprKind::Ident(_))
+                && !matches!(target_info.ty, Type::Ref { mutable: true, .. })
+                && let Some((help, change)) = place.root.and_then(|id| self.needs_source(id, target, true))
+            {
+                (found.help, found.change, has_help) = (Some(help), change, true);
+            }
             self.report(found);
         }
 
@@ -646,11 +658,22 @@ impl<'a> FnChecker<'a> {
         let mut val_info = if op == AssignOp::Assign {
             self.check_expr(value, Some(&target_info.ty))
         } else {
-            self.check_compound_assign(op, &target_info.ty, value, span)
+            self.check_compound_assign(op, target, &target_info.ty, value, span)
         };
         self.needs_value(&mut val_info, value);
 
         if op == AssignOp::Assign {
+            if self.is_meant_behind(&target_info.ty, &val_info.ty, value) {
+                // That the pointer itself can't change is the same mistake. If nothing behind it can, that is the only one.
+                self.take_back(target.span, &["not-mutable"]);
+                if place.mutable || !place.through_immutable_ref {
+                    let found = self.changes_behind(target, &target_info.ty, &val_info.ty, value);
+                    self.report(found);
+                }
+                val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
+            } else if has_help && matches!(&target_info.ty, Type::Ref { inner, .. } if **inner == val_info.ty) {
+                val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
+            }
             self.check_value_type(&target_info.ty, &mut val_info, value);
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
@@ -854,7 +877,7 @@ impl<'a> FnChecker<'a> {
         cond.is_true() && all_break_states.is_empty()
     }
 
-    pub(super) fn check_for_stmt(&mut self, names: &[&Ident], iter: &'a Expr, body: &'a Block) -> bool {
+    pub(super) fn check_for_stmt(&mut self, names: &[&'a Ident], iter: &'a Expr, body: &'a Block) -> bool {
         let mut iter_info = match &iter.kind {
             ExprKind::Range { start: Some(start), end: Some(end), with_last } => {
                 self.check_counted(start, end, *with_last, iter.span)
@@ -880,6 +903,13 @@ impl<'a> FnChecker<'a> {
             self.report(found);
         }
         let (items, loop_locks) = self.resolve_for_iter(names, &iter_info, loop_depth, iter.span);
+        if let Some(item) = names.last()
+            && matches!(iter_info.ty.behind_pointers(), Type::List(_) | Type::Array(..) | Type::Map(..))
+        {
+            let first = names.first().copied().filter(|_| names.len() == 2);
+            let reads = self.has_read_inside(iter, Some(&iter_info.ty), iter_info.place.as_ref());
+            self.taken_from.insert(item.span, TakenFrom { value: iter, reads, body, origin: Origin::Loop(first) });
+        }
 
         self.push_scope();
         for lock in &loop_locks {
@@ -1250,6 +1280,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_compound_assign(
         &mut self,
         op: AssignOp,
+        target: &Expr,
         target_ty: &Type,
         value: &'a Expr,
         span: Span,
@@ -1278,6 +1309,14 @@ impl<'a> FnChecker<'a> {
             let found = Diagnostic::error(message, span)
                 .with_code("cannot-apply")
                 .with_some_help(how_to_fit(target_ty, &val_info.ty));
+            let is_number = matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric());
+            let found = match is_number && self.is_meant_behind(target_ty, &val_info.ty, value) {
+                true => {
+                    self.take_back(target.span, &["not-mutable"]);
+                    self.with_star(found, target, &[])
+                }
+                false => found,
+            };
             self.report(found);
         }
         val_info
@@ -1398,8 +1437,7 @@ impl<'a> FnChecker<'a> {
         if matches!(&actual.ty, Type::Ref { inner, mutable: true } if **inner == *expected)
             && value.is_some_and(|value| matches!(value.kind, ExprKind::Unary { op: UnaryOp::RefMut, .. }))
         {
-            let about_mut = [Some(CHANGED_TEMPORARY), Some("not-mutable"), Some("read-only-borrow")];
-            self.diagnostics.pop_if(|last| last.span == span && about_mut.contains(&last.code));
+            self.take_back(span, &[CHANGED_TEMPORARY, "not-mutable", "read-only-borrow"]);
         }
         let found = self.wrong_type(expected, &actual, value, span, wanted);
         self.report(found);

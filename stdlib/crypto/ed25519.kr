@@ -170,7 +170,7 @@ fn sha512_update_fixed32(h: &mut Sha512, data: &[u8; 32]) {
         return
     }
     for i in 0..space { h.block[h.buf_len + i] = data[i] }
-    sha512_compress_block(&mut h.state, &h.block)
+    sha512_blocks(&mut h.state, &h.block, 0, 1)
     let rem = 32 - space
     for i in 0..rem { h.block[i] = data[space + i] }
     h.buf_len = rem

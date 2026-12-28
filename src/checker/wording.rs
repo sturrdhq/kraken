@@ -2,6 +2,8 @@
 //! name that doesn't exist.
 
 use super::json::{self, Way, is_json};
+use super::lending::pointed_at;
+use super::stmts::is_assignable;
 use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
 use super::*;
 use crate::analysis::{METHODS, On};
@@ -776,10 +778,12 @@ impl<'a> FnChecker<'a> {
             return found.with_note(format!("the type here is `{ty}`"));
         }
         let name = name.unwrap_or_else(|| "this".to_string());
-        let is_pointer_to_it = |wanted: &Type| *wanted == Type::make_ref(false, ty.clone()) || (wanted, ty) == (&Type::StrView, &Type::Str);
+        let is_pointer_to_it = |wanted: &Type| pointed_at(wanted).is_some_and(|(mutable, inner)| !mutable && is_assignable(self.registry, inner, ty));
         if let Some(expected) = expected.filter(|expected| is_pointer_to_it(expected)) {
             let help = format!("{name} is the `{ty}` itself, and a `{expected}` points at it, so write a `&` and not a `*`");
-            let is_kept = is_place(inner) && !matches!(here, Some(StmtKind::Return(_)));
+            // A value that is made here stays only for the time of a call.
+            let is_in_call = !matches!(here, Some(StmtKind::Let { value, .. }) if value.span == span);
+            let is_kept = (is_place(inner) || is_in_call) && !matches!(here, Some(StmtKind::Return(_)));
             return Diagnostic { change: if is_kept { with_sign(span, inner, "&") } else { Vec::new() }, ..found.with_help(help) };
         }
         let is_let = matches!(here, Some(StmtKind::Let { value, .. }) if value.span == span);
@@ -800,7 +804,7 @@ impl<'a> FnChecker<'a> {
 
     /// True for a variable of this function that nothing else uses, neither after this nor through a pointer, so that its value
     /// can be given away here.
-    fn is_last_use(&self, value: &Expr) -> bool {
+    pub(super) fn is_last_use(&self, value: &Expr) -> bool {
         let ExprKind::Ident(name) = &value.kind else { return false };
         let Some(id) = self.lookup_var(name).filter(|_| !self.in_closure()) else { return false };
         let is_pointer = matches!(self.vars[id].ty, Type::Ref { .. } | Type::StrView);
@@ -808,12 +812,19 @@ impl<'a> FnChecker<'a> {
     }
 
     /// What to do with a `&x` or `&mut x` where an `x` of the type `expected` itself is needed.
-    fn without_reference(&self, expected: &Type, value: &Expr, inner: &Expr) -> (String, Edits) {
+    fn without_reference(&self, expected: &Type, value: &Expr, inner: &Expr, wanted: Wanted) -> (String, Edits) {
         let sign = if value.behind_ref().is_some() { "&" } else { "&mut" };
         let leave_out = format!("the `{expected}` itself is needed here, and not a pointer to it, so leave out the `{sign}`");
         // In generic code, other versions have other types.
         let is_same = self.env.is_empty();
-        if is_new(inner) || (is_same && (self.registry.is_auto_copy(expected) || self.is_last_use(inner))) {
+        let is_pointer = matches!(expected, Type::Ref { mutable: false, .. } | Type::StrView);
+        if is_new(inner) || is_pointer || (is_same && self.is_last_use(inner)) {
+            return (leave_out, with_sign(value.span, inner, ""));
+        }
+        if sign == "&mut" && is_place(inner) && self.can_be_meant(inner, wanted) {
+            return (self.copy_or_original(expected, inner, wanted), Vec::new());
+        }
+        if is_same && self.registry.is_auto_copy(expected) {
             return (leave_out, with_sign(value.span, inner, ""));
         }
         if !self.registry.can_explicit_copy(expected) {
@@ -871,7 +882,7 @@ impl<'a> FnChecker<'a> {
             && **behind == *expected
         {
             if let ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr: inner } = &value.kind {
-                return with(found, self.without_reference(expected, value, inner));
+                return with(found, self.without_reference(expected, value, inner, wanted));
             }
             let name = value.text_before_dot().map_or("this".to_string(), |text| format!("`{text}`"));
             if self.registry.is_auto_copy(expected) && self.env.is_empty() {
