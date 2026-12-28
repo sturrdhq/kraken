@@ -3396,6 +3396,8 @@ static void leaver_goodbye(const Leaver* l) {
 
 static void* leaves(void* arg) {
     Leaver* l = arg;
+    struct timeval limit = {30, 0}; /* otherwise the test would wait for ever if we didn't close */
+    CHECK(setsockopt(l->fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0, "a limit");
     BIO* in = SSL_get_rbio(l->ssl);
     BIO* out = SSL_get_wbio(l->ssl);
     static _Thread_local uint8_t part[5 + 65535];
@@ -3414,7 +3416,9 @@ static void* leaves(void* arg) {
         CHECK(BIO_write(in, part, (int)n) == n, "receive");
     }
     /* It stays until we have closed. */
-    while (read(l->fd, part, sizeof(part)) > 0) {}
+    ssize_t last;
+    while ((last = read(l->fd, part, sizeof(part))) > 0) {}
+    CHECK(last == 0, "it hears that we have closed");
     return NULL;
 }
 
@@ -3631,7 +3635,9 @@ static void other_handle_goes_on(void) {
         KrTls* t;
         const char asks[] = "GET / HTTP/1.1\r\n\r\n";
         const char answer[] = "HTTP/1.1 400 Use https\r\n\r\n";
+        struct timeval limit = {30, 0}; /* otherwise the test would wait for ever if we didn't close */
         pair(&fd, &visitor);
+        CHECK(setsockopt(visitor, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0, "a limit");
         int keeps = kr_net_share(fd);
         CHECK(keeps >= 0, "another handle");
         CHECK(write(visitor, asks, strlen(asks)) == (ssize_t)strlen(asks), "ask");
