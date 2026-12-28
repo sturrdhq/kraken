@@ -82,6 +82,52 @@ fn main() fails str {
 - **Only one should read,** because whoever reads first gets the next bytes.
 - **The connection closes** with its last handle. [`shutdown`](#tcpstreamshutdown) ends it at once for all of them.
 
+## Many silent connections
+
+A task that waits for a connection needs about 16 KB on a Mac. With [`park_with`](#tcpstreampark_with), the connection waits without a task, and that needs about 0.5 KB. When something arrives, a function goes on in a new task:
+
+```kraken
+import "std/net"
+import WakeReason from "std/net"
+import "std/sync"
+
+fn answer(stream: net.TcpStream, count: int, reason: WakeReason) {
+    if reason != WakeReason.Ready { return }
+    let mut stream = stream
+    let mut bytes: [u8] = []
+    let size = stream.read(&mut bytes, 1024, 5000) else _ { return }
+    if size == 0 { return }
+    stream.write_str(f"message {count}\n", 5000) else _ { return }
+    stream.park_with(60000, count + 1, answer)
+}
+
+fn main() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let port = listener.port()
+    sync.spawn(|| {
+        let stream = listener.accept(5000) else _ { return }
+        stream.park_with(60000, 1, answer)
+    })
+
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    for _ in 0..3 {
+        try stream.write_str("hello", 5000)
+        let mut bytes: [u8] = []
+        let _ = try stream.read(&mut bytes, 1024, 5000)
+        print((str.from_utf8(bytes) else _ { return }).trim())
+    }
+}
+//> message 1
+//> message 2
+//> message 3
+```
+
+- **The function gets** the connection, your value, here `count`, and a [`WakeReason`](#wakereason). [`park`](#tcpstreampark) is the same without a value.
+- **It always runs exactly once,** so `park_with` can't fail. Whatever has to be cleaned up belongs there.
+- **`Ready` can also mean the end.** If the other side has left, `read` gives 0 or fails. `TimedOut` comes after the time, and `Closed` if this connection was closed already, or if the system has no room to wait.
+- **Read everything first.** Only what arrives later starts the function.
+- **To wait for room to write,** there is [`park_writing_with`](#tcpstreampark_writing_with).
+
 ## Stop cleanly
 
 [`stop_on_signals`](#stop_on_signals) lets a server finish after Ctrl+C: every waiting `accept` ends with an error, and [`stopping`](#stopping) is `true`.
