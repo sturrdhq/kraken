@@ -1179,6 +1179,7 @@ impl<'a> FnChecker<'a> {
                             in_new: 0,
                             new_value: None,
                             held_in: None,
+                            only_mut: false,
                             mutable: true,
                             span,
                         },
@@ -1333,9 +1334,9 @@ impl<'a> FnChecker<'a> {
     ) -> Type {
         if is_assignable(self.registry, expected, &actual.ty) {
             self.becomes_closure(expected, actual, span);
-            // A `&mut` that goes where a `&` is wanted.
-            if *expected != actual.ty && self.registry.mut_ref_inner_types(expected).is_empty() {
-                add_reading_locks(&mut actual.borrowed_vars);
+            // A `&mut` can become a `&` here.
+            if *expected != actual.ty {
+                self.add_new_views(expected, &mut actual.borrowed_vars);
             }
             return expected.clone();
         }
@@ -1409,8 +1410,8 @@ impl<'a> FnChecker<'a> {
             self.becomes_closure(&ty, branch, span);
         }
         for branch in [&mut a, &mut b] {
-            if branch.ty != ty && self.registry.mut_ref_inner_types(&ty).is_empty() {
-                add_reading_locks(&mut branch.borrowed_vars);
+            if branch.ty != ty {
+                self.add_new_views(&ty, &mut branch.borrowed_vars);
             }
         }
         let mut borrows = a.borrowed_vars;

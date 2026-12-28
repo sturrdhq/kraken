@@ -19,6 +19,7 @@ pub(super) struct TypeAnswers {
     numbers: RefCell<HashMap<Type, TypeNumber>>,
     points_into: Pairs,
     leads_into: Pairs,
+    leads_beyond: Pairs,
     can_split: Pairs,
     leaves: RefCell<HashMap<TypeNumber, Leaves>>,
     leaves_reached: RefCell<HashMap<(TypeNumber, TypeNumber), Option<Leaves>>>,
@@ -171,5 +172,14 @@ impl FnChecker<'_> {
     /// `could_go_through` for one pointer.
     pub(super) fn goes_through(&self, leaf: Leaf, types: &BorrowTypes) -> bool {
         types.owners.iter().any(|ty| self.numbered_leads_into(leaf.ty, *ty))
+    }
+
+    /// True if this pointer could point at something behind a `&mut` in that data, and not only at the data itself.
+    pub(super) fn goes_beyond(&self, leaf: Leaf, types: &BorrowTypes) -> bool {
+        let leads_beyond = |ty: TypeNumber| {
+            let work_out = || self.registry.leads_beyond(&self.type_numbered(leaf.ty), &self.type_numbered(ty));
+            self.answers.leads_beyond.get(leaf.ty, ty, work_out)
+        };
+        types.owners.iter().any(|ty| leads_beyond(*ty))
     }
 }
