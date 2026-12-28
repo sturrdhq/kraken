@@ -18,6 +18,7 @@
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test order       tasks that have begun go on before new ones start, but nobody waits forever
  *   tasks_test put_back    the tasks of a worker that has to sleep go before the shared ones
+ *   tasks_test stolen      whatever a worker takes from another one does not wait beside a free processor
  *   tasks_test news        whoever has got news goes before those that yield, and nobody waits forever
  *   tasks_test reuse       a new task gets the stack of one that has just been woken up
  *   tasks_test visitors    a server that stops waits only for what belongs to its visitors
@@ -1444,7 +1445,10 @@ static void order(void) {
 static atomic_bool busy_over;
 static atomic_int busy_us; /* so long is one turn */
 static atomic_int yield_turns;
-static atomic_int yield_all; /* so many tasks have had three turns */
+static atomic_bool yield_counts; /* from now on */
+static atomic_int yield_all;     /* so many tasks have had three turns since then */
+static atomic_int yield_tasks;   /* of so many */
+static atomic_int yield_needed;  /* so many turns there were until all had three */
 static atomic_int hand_turns;
 static atomic_int news_before; /* so many turns there were when the news came */
 static int news_waits[NEWS_ROUNDS];
@@ -1457,11 +1461,23 @@ static void busy_turn(atomic_int* turns) {
 
 static void busy_yields(void* args) {
     (void)args;
-    for (int n = 0; !atomic_load(&busy_over); n++) {
+    for (int n = 0; !atomic_load(&busy_over);) {
         busy_turn(&yield_turns);
-        if (n == 2) atomic_fetch_add(&yield_all, 1);
+        if (atomic_load(&yield_counts) && ++n == 3) {
+            int all = atomic_fetch_add(&yield_all, 1) + 1;
+            if (all == atomic_load(&yield_tasks)) atomic_store(&yield_needed, atomic_load(&yield_turns));
+        }
         kr_task_yield();
     }
+    atomic_fetch_add(&ended, 1);
+}
+
+/* There is only one worker, so nobody has a turn during this. If the main thread did it, the system could stop it in
+ * the middle, and the others would go on. */
+static void yields_count_now(void* args) {
+    (void)args;
+    atomic_store(&yield_turns, 0);
+    atomic_store(&yield_counts, true);
     atomic_fetch_add(&ended, 1);
 }
 
@@ -1535,7 +1551,10 @@ static void busy(int yields, int pairs, int us, int* middle) {
     CHECK(pairs <= 8, "room for all pairs");
     atomic_store(&busy_over, false);
     atomic_store(&busy_us, us);
+    atomic_store(&yield_counts, false);
     atomic_store(&yield_all, 0);
+    atomic_store(&yield_tasks, yields);
+    atomic_store(&yield_needed, 0);
     atomic_store(&yield_turns, 0);
     atomic_store(&hand_turns, 0);
     if (middle != NULL) kr_spawn(waits_for_news, NULL, 0);
@@ -1547,7 +1566,9 @@ static void busy(int yields, int pairs, int us, int* middle) {
         }
     }
     bool from_start = yields > (int)KR_QUEUE_SIZE;
-    if (!from_start) {
+    if (from_start) {
+        kr_spawn(yields_count_now, NULL, 0);
+    } else {
         kr_time_sleep_ms(20);
         atomic_store(&yield_turns, 0);
         atomic_store(&hand_turns, 0);
@@ -1564,11 +1585,11 @@ static void busy(int yields, int pairs, int us, int* middle) {
         qsort(news_waits, NEWS_ROUNDS, sizeof(int), by_size);
         *middle = news_waits[NEWS_ROUNDS / 2];
     } else if (from_start) {
-        while (atomic_load(&yield_all) < yields) kr_time_sleep_ms(1);
+        while (atomic_load(&yield_needed) == 0) kr_time_sleep_ms(1);
     } else {
         while (atomic_load(&yield_turns) + atomic_load(&hand_turns) < 20000) kr_time_sleep_ms(1);
     }
-    int y = atomic_load(&yield_turns);
+    int y = atomic_load(from_start ? &yield_needed : &yield_turns);
     int h = atomic_load(&hand_turns);
     if (getenv("SHOW") != NULL) {
         printf("%d that yield, %d pairs: %d and %d turns", yields, pairs, y, h);
@@ -1576,7 +1597,7 @@ static void busy(int yields, int pairs, int us, int* middle) {
         printf("\n");
     }
     atomic_store(&busy_over, true);
-    all_end(yields + 2 * pairs + (middle != NULL ? 1 : 0));
+    all_end(yields + 2 * pairs + (middle != NULL ? 1 : 0) + (from_start ? 1 : 0));
     atomic_store(&yield_turns, y);
     atomic_store(&hand_turns, h);
 }
@@ -1704,6 +1725,48 @@ static void put_back(void) {
     atomic_store(&back_step, 3);
     pthread_join(changes, NULL);
     CHECK(middle <= 64, "nobody waits forever at the end of the list");
+}
+
+/* ---- What a worker takes from another one ---- */
+
+static KrWorker lends; /* nobody else knows it, so for the others its tasks are in no queue */
+
+/* Three tasks are ready there when all other workers have gone to sleep. This one takes two of them. Its own task
+ * does not end before one of the two has run. */
+static void takes_two(void* args) {
+    KrKind kind;
+    memcpy(&kind, args, sizeof(kind));
+    KrWorker* w = kr_worker_here();
+    for (int i = 0; i < 3; i++) {
+        KrWait* wait = atomic_load(&back_waits[i]);
+        while (atomic_load(&wait->task->state) != KR_TASK_WAITS) sched_yield();
+        CHECK(kr_wait_win(wait, 7), "nobody else wakes it");
+        atomic_store(&wait->task->state, KR_TASK_RUNS);
+        CHECK(kr_queue_push(&lends.ready[kind], wait->task), "there is room");
+    }
+    while (atomic_load(&kr_tasks.awake) > 1) sched_yield();
+    KrTask* t = kr_worker_steal(w, &lends, kind);
+    CHECK(t != NULL && kr_queue_len(&lends.ready[kind]) == 1, "it takes half of them");
+    /* Not longer: after KR_TASKS_IDLE_MS a worker that sleeps ends, and then somebody looks anyway. */
+    int64_t end = kr_time_timer_ns() + (int64_t)KR_TASKS_IDLE_MS / 2 * 1000000;
+    while (atomic_load(&ended) == 0 && kr_time_timer_ns() < end) sched_yield();
+    CHECK(atomic_load(&ended) == 1, "another worker wakes up for the second one");
+    kr_task_ready_on(w, t, kind);
+    kr_task_ready_on(w, kr_queue_pop(&lends.ready[kind]), kind);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void stolen(void) {
+    workers_for(2);
+    const KrKind kinds[] = {KR_FIRST, KR_IN_TURN, KR_YIELDED};
+    for (int round = 0; round < 60; round++) {
+        atomic_store(&back_next, 0);
+        for (int i = 0; i < 3; i++) kr_spawn(waits_its_turn, &i, sizeof(i));
+        wait_for(&arrived, 3);
+        atomic_store(&arrived, 0);
+        kr_spawn(takes_two, &kinds[round % 3], sizeof(kinds[0]));
+        all_end(4);
+    }
 }
 
 /* ---- Mistakes ---- */
@@ -1899,6 +1962,8 @@ int main(int argc, char** argv) {
         order();
     } else if (strcmp(mode, "put_back") == 0) {
         put_back();
+    } else if (strcmp(mode, "stolen") == 0) {
+        stolen();
     } else if (strcmp(mode, "news") == 0) {
         news();
     } else if (strcmp(mode, "reuse") == 0) {

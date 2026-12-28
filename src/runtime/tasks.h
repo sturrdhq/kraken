@@ -1742,6 +1742,16 @@ KR_UNUSED static bool kr_worker_is_early(KrWorker* w) {
     return w->early;
 }
 
+/* Takes half of the tasks of another worker, and returns one of them. The own queue of that kind is empty. For a moment
+ * they are in no queue. Whoever looks just then sees none, and can go to sleep. So once they are here, somebody has
+ * to look again, or they could wait behind the first one although a processor is free. A worker that searches does so
+ * in `kr_worker_stop_searching`. */
+KR_UNUSED static KrTask* kr_worker_steal(KrWorker* w, KrWorker* from, KrKind kind) {
+    KrTask* t = kr_queue_steal(&w->ready[kind], &from->ready[kind]);
+    if (!w->searching && !kr_queue_is_empty(&w->ready[kind])) kr_tasks_look();
+    return t;
+}
+
 /* A task from another worker. Most of the time there is none, so this looks at each worker only once. */
 KR_UNUSED static KrTask* kr_worker_search(KrWorker* w, bool* early) {
     KrWorker* has[KR_QUEUES] = {NULL};
@@ -1758,7 +1768,7 @@ KR_UNUSED static KrTask* kr_worker_search(KrWorker* w, bool* early) {
     for (int kind = 0; kind < KR_QUEUES; kind++) {
         if (has[kind] == NULL) continue;
         if (kind == KR_NEW && (*early || (*early = kr_worker_is_early(w)))) return NULL;
-        KrTask* t = kr_queue_steal(&w->ready[kind], &has[kind]->ready[kind]);
+        KrTask* t = kr_worker_steal(w, has[kind], (KrKind)kind);
         if (t == NULL) continue;
         kr_worker_takes(w, (KrKind)kind);
         return t;
@@ -1778,7 +1788,7 @@ KR_UNUSED KR_NOINLINE static KrTask* kr_worker_help_in_turn(KrWorker* w) {
         if (from == w) continue;
         KrKind kind = kr_queue_is_empty(&from->ready[KR_IN_TURN]) ? KR_YIELDED : KR_IN_TURN;
         if (kr_queue_is_empty(&from->ready[kind])) continue;
-        KrTask* t = kr_queue_steal(&w->ready[kind], &from->ready[kind]);
+        KrTask* t = kr_worker_steal(w, from, kind);
         if (t == NULL) continue;
         kr_worker_takes(w, kind);
         return t;
@@ -1826,7 +1836,7 @@ KR_UNUSED KR_NOINLINE static KrTask* kr_worker_look_around(KrWorker* w) {
     if (t == NULL && kr_queue_is_empty(&w->ready[KR_FIRST])) {
         /* Another worker can be busy while such a task waits there. */
         KrWorker* from = &kr_workers[kr_worker_random(w) % atomic_load(&kr_tasks.slots)];
-        if (from != w) t = kr_queue_steal(&w->ready[KR_FIRST], &from->ready[KR_FIRST]);
+        if (from != w) t = kr_worker_steal(w, from, KR_FIRST);
     }
     return t;
 }
