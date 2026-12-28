@@ -18645,6 +18645,73 @@ fn main() {
         });
     }
 
+    /// A branch would keep clang from working on many items of a list at once.
+    #[test]
+    fn a_short_comparison_of_variables_needs_no_branch() {
+        // The functions of the program from tests/programs whose right side can crash, or do something that can be seen.
+        let waits = "optional field deep pointer item letter divides rest sum less times minus shifted smaller moved";
+        let all = checker::tests::programs(include_str!("../tests/programs/values_run.txt"));
+        let name = "the_right_side_of_and_and_or_waits_if_something_can_happen";
+        let (_, src, _) = all.iter().find(|(this, ..)| *this == name).unwrap();
+        let src = format!(
+            "{src}
+fn life(now: u8, near: u8) -> bool {{ return near == 3 || (near == 2 && now == 1) }}
+fn within(x: f64) -> bool {{ return !(x < 1.0) && x < 2.0 }}
+fn is_letter(c: u8) -> bool {{ return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 }}
+fn seldom(x: i32, y: i32, z: i32) -> bool {{ return x == 77 && (y == 5 || z == 7) }}
+fn wide(x: int, y: int) -> bool {{ return x >= 500 && y < 500 }}
+const NAME = \"one\"
+const OTHER = \"two\"
+const MOST = 50u8
+fn texts(x: u8) -> bool {{ return x == 77 && NAME == OTHER }}
+fn below(x: u8, y: u8) -> bool {{ return x == 77 && y < MOST }}
+fn counts(x: u8, y: u8) -> int {{ let mut n = 1; if x >= 1 && y < 50 {{ n += 1 }}; return n }}
+fn counts_u16(x: u16, y: u16) -> int {{ let mut n = 1; if x >= 1 && y < 50 {{ n += 1 }}; return n }}
+fn counts_few(x: u8, y: u8) -> i32 {{ let mut n = 1i32; if x >= 1 && y < 50 {{ n += 1 }}; return n }}
+fn calculates(x: u8, y: u8) -> int {{ let mut n = 1; if x >= 1 && y < 50 {{ n = n * 31 + 7 }}; return n }}
+fn chooses(x: u8, y: u8) -> int {{ let mut n = 1; n += (x >= 1 && y < 50) ? 1 : 0; return n }}
+fn converts(x: u8, y: u8) -> int {{ let mut n = 1; n += (x >= 1 && y < 50) as int; return n }}
+fn named(x: u8, y: u8) -> int {{ let mut n = 1; let hit = x >= 1 && y < 50; if hit {{ n += 1 }}; return n }}
+fn named_twice(x: u8, y: u8) -> int {{ let mut n = 1; let hit = x >= 1 && y < 50; if hit && n > 0 {{ n += 1 }}; return n }}
+"
+        );
+        let prog = parser::parse(&lexer::lex(&src).unwrap()).unwrap();
+        let reg = checker::check(&prog).unwrap();
+        let code = emit_c(&ir::lower(&prog, &reg), &reg);
+        // A function that reads a list can have its code in a second one.
+        let branches = |name: &str| {
+            let [this, second] = [format!("kr_fn_{name}("), format!("kr_fn_{name}__noalias(")];
+            let (mut found, mut is_inside, mut count) = (false, false, 0);
+            for line in code.lines() {
+                if line.ends_with('{') && !line.starts_with(' ') {
+                    is_inside = line.contains(&this) || line.contains(&second);
+                    found |= is_inside;
+                }
+                count += usize::from(is_inside && line.contains("if ("));
+            }
+            assert!(found, "no function {name}");
+            count
+        };
+        for name in ["life", "within", "is_letter"] {
+            assert_eq!(branches(name), 0, "{name}");
+        }
+        for name in waits.split(' ') {
+            assert!(branches(name) > 0, "{name}");
+        }
+        // This would read two more variables each time. Then its inner part gets a branch as well.
+        assert_eq!(branches("seldom"), 2);
+        // Two numbers of 64 bits.
+        assert_eq!(branches("wide"), usize::from(cfg!(target_arch = "x86_64")));
+        assert_eq!([branches("texts"), branches("below")], [1, 0]);
+        // The `if` or `?` itself is a branch. Counting bytes in a number of 64 bits keeps the one of the condition too.
+        let kept = usize::from(cfg!(target_arch = "x86_64"));
+        assert_eq!(["counts", "chooses", "named"].map(branches), [1 + kept; 3]);
+        assert_eq!(branches("converts"), kept);
+        assert_eq!(["counts_u16", "counts_few", "calculates"].map(branches), [1; 3]);
+        // `n > 0` compares 64 bits.
+        assert_eq!(branches("named_twice"), 1 + kept);
+    }
+
     #[test]
     fn native_primitives_ternary_if_when_and_128bit() {
         let out = run_stdout(
