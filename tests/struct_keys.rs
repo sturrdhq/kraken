@@ -39,7 +39,7 @@ fn a_type_says_when_two_values_are_equal() {
 #[test]
 fn the_error_says_what_is_wrong_with_an_equals() {
     must_be_refused(include_str!("programs/equatable_refused.txt"), 9);
-    must_be_refused(include_str!("programs/pointer_equality_refused.txt"), 3);
+    must_be_refused(include_str!("programs/pointer_equality_refused.txt"), 5);
 }
 
 /// A map owns its keys, and the ones that it doesn't keep are closed as well.

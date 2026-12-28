@@ -9,7 +9,7 @@ fn main() {
     print(User(id: 1) == User(id: 2))
 }
 //> `equals` calls itself directly, which would loop forever
-//> `same_place(self, other)`
+//> compare the fields instead. To ask whether both are the same value in memory, write `same_place(self, other)`
 
 === the_trait_must_not_either
 struct User { id: int }
@@ -22,7 +22,7 @@ fn main() {
     print(User(id: 1) == User(id: 2))
 }
 //> `equals` calls itself directly, which would loop forever
-//> `same_place(self, other)`
+//> compare the fields instead. To ask whether both are the same value in memory, write `same_place(self, other)`
 
 === pointers_to_functions_are_not_compared
 struct Button { press: fn() }
@@ -34,7 +34,7 @@ fn main() {
     let b = Button(press: go)
     print(&a == &b)
 }
-//> functions cannot be compared
+//> cannot compare `&Button` with `==`: functions cannot be compared
 
 === the_same_place_needs_pointers
 struct Point { x: int }
@@ -43,12 +43,22 @@ fn main() {
     let a = Point(x: 1)
     let b = Point(x: 1)
     print(same_place(a, b))
-    print(same_place(&a))
-    print(same_place(&a, &1))
-    let f = same_place
 }
 //> `same_place` takes two pointers, found `Point`
 //> write `&` in front of both
+
+=== the_same_place_needs_two
+struct Point { x: int }
+
+fn main() {
+    let a = Point(x: 1)
+    print(same_place(&a))
+}
 //> `same_place(a, b)` takes two pointers
-//> `&Point`
+
+=== the_same_place_is_only_called
+fn main() {
+    let f = same_place
+    print(1)
+}
 //> `same_place` is built in, so it can only be called
