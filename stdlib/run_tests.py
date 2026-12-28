@@ -4286,7 +4286,10 @@ def libraries(kraken, path, c_source):
     with LIBRARIES, tempfile.TemporaryDirectory() as folder:
         run([kraken, "build", path, "-o", os.path.join(folder, "program")], timeout=1800)
         places = [os.path.join(top, "kraken", name) for name in ("libawslc-*", "libdeflate-*")]
-        return [max(glob.glob(place), key=os.path.getmtime) for place in places]
+        found = [max(glob.glob(place), key=os.path.getmtime) for place in places]
+    # A Mac decides itself whom it trusts.
+    asks_mac = MAC and "#define KR_TLS_SYSTEM" in c_source
+    return [*found, *(["-framework", "Security", "-framework", "CoreFoundation"] if asks_mac else [])]
 
 
 def build(kraken, path, out, flags):

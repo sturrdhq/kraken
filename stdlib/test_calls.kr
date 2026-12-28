@@ -351,6 +351,9 @@ fn main() {
             return
         }
     }
+    // The servers that still wait for a visitor end now.
+    net.stop() else _ { return }
+    print("all have ended:", sync.wait_all(5000))
 }
 
 //> get: 200 from http://127.0.0.1:PORT/a%20b?c=d, 2 bytes `hi`
@@ -462,3 +465,4 @@ fn main() {
 //> with our own list: /a%20b
 //> with the list of the system: not trusted
 //> several at once: 50
+//> all have ended: true
