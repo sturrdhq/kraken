@@ -104,6 +104,13 @@ int repeats(void *user, int times, int (*f)(int, const void *)) {
     return n;
 }
 
+int each_row(int count, int (*row)(void *, int), void *user) {
+    if (!row) return user ? -2 : -1;
+    int end = 0;
+    for (int n = 0; n < count && end == 0; n++) end = row(user, n);
+    return end;
+}
+
 void both(void (*a)(void *), void *for_a, void (*b)(void *, double), void *for_b) {
     a(for_a);
     b(for_b, 1.5);

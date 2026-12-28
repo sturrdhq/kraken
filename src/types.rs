@@ -695,6 +695,44 @@ impl ItemsOp {
     }
 }
 
+/// `data.read_u32_le(at)` and `data.write_u32_be(at, n)`: several bytes of a `[u8]` or `[u8; N]` as one number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NumberOp {
+    pub writes: bool,
+    pub number: IntType,
+    /// Whether the byte with the largest part comes first.
+    pub big_first: bool,
+}
+
+impl NumberOp {
+    pub fn method(name: &str) -> Option<Self> {
+        let (writes, rest) = match name.strip_prefix("read_") {
+            Some(rest) => (false, rest),
+            None => (true, name.strip_prefix("write_")?),
+        };
+        let (number, big_first) = match rest {
+            "u16_le" => (IntType::U16, false),
+            "u16_be" => (IntType::U16, true),
+            "u32_le" => (IntType::U32, false),
+            "u32_be" => (IntType::U32, true),
+            "u64_le" => (IntType::U64, false),
+            "u64_be" => (IntType::U64, true),
+            _ => return None,
+        };
+        Some(NumberOp { writes, number, big_first })
+    }
+
+    pub fn name(self) -> String {
+        let does = if self.writes { "write" } else { "read" };
+        let order = if self.big_first { "be" } else { "le" };
+        format!("{does}_{}_{order}", self.number.as_str())
+    }
+
+    pub fn bytes(self) -> usize {
+        self.number.bits() as usize / 8
+    }
+}
+
 /// The methods that change a whole list, and the one that takes an item out of the middle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ListOp {

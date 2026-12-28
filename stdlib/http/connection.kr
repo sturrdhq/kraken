@@ -1,6 +1,8 @@
 import "std/clock"
 import "std/net"
 import { WakeReason } from "std/net"
+import "std/sync"
+import { Mutex, Shared } from "std/sync"
 
 /// A connection that has left HTTP, such as for WebSockets. It works like `net.TcpStream`, with two differences:
 ///
@@ -21,18 +23,24 @@ import { WakeReason } from "std/net"
 /// ```
 ///
 /// A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
-/// needs less than 1 KB for each. The connection closes when it goes out of scope.
+/// needs less than 1 KB for each. The connection closes when its last handle goes out of scope.
 pub struct Connection {
     stream: net.TcpStream
-    // What has arrived early. It is empty as soon as `read` has given all of it.
-    early: [u8]
-    // How much of it `read` has given already.
-    given: usize
+    common: Common
     is_closed: bool
 
     /// `input` is what somebody has already read from `stream`, but not used.
     pub fn new(stream: net.TcpStream, input: [u8]) -> Connection {
-        return Connection(stream: stream, early: input, given: 0, is_closed: false)
+        return Connection.with_place(stream, input, none)
+    }
+
+    fn with_place(stream: net.TcpStream, input: [u8], place: Shared[TakenPlace]?) -> Connection {
+        let early = input.is_empty() ? none : Mutex.new(Early(data: input, given: 0))
+        return Connection(
+            stream: stream,
+            common: Common(early: early, place: place),
+            is_closed: false,
+        )
     }
 
     /// The address of the other side, such as `127.0.0.1`. Behind a proxy, this is the address of the proxy.
@@ -46,7 +54,7 @@ pub struct Connection {
     /// - `Ready`: something is there, or the other side has ended the connection. Then `read` returns `0`.
     /// - `TimedOut`: nothing has arrived in that time.
     /// - `Stopped`: the program should stop, and nothing is there to read. This is the moment to say goodbye.
-    /// - `Closed`: `close_now` has closed this connection, or the system can't wait for it.
+    /// - `Closed`: this handle has been given back with `close_now`, or the system can't wait for it.
     pub fn wait(&self, timeout_ms: int) -> WakeReason {
         if self.is_closed { return WakeReason.Closed }
         if self.has_early() { return WakeReason.Ready }
@@ -65,27 +73,31 @@ pub struct Connection {
     /// Adds the next bytes to the end of `buf`, at most `max`, and returns how many. It waits up to `timeout_ms` for
     /// them (negative for no limit). `0` is the end of the connection.
     pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
-        if !self.has_early() || max == 0 { return try self.stream.read(buf, max, timeout_ms) }
-        let left = self.early.len() - self.given
-        let size = left < max ? left : max
-        buf.extend(self.early[self.given..self.given + size])
-        self.given += size
-        // This gives the memory back too.
-        if size == left { self.early = [] }
-        return size
+        if let early = &self.common.early {
+            let size: usize = early.with_lock(|bytes| bytes.give(buf, max))
+            if !self.has_early() { self.common.early = none }
+            if size > 0 { return size }
+        }
+        return try self.stream.read(buf, max, timeout_ms)
     }
 
-    /// Writes all of `data` within `timeout_ms` (negative for no limit).
+    /// Writes all of `data` within `timeout_ms` (negative for no limit). If another handle is writing, this first waits
+    /// for its end, and the time only starts then. So it can take much longer than `timeout_ms`, and `shutdown` ends
+    /// both.
+    ///
+    /// After an error, also when the time is over, part of `data` may have been sent. So if there are several handles,
+    /// none of them can write any more.
     pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {
         try self.stream.write_all(data, timeout_ms)
     }
 
-    /// Writes all of `text` within `timeout_ms` (negative for no limit).
+    /// Writes all of `text` within `timeout_ms`. See `write_all`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {
         try self.stream.write_str(text, timeout_ms)
     }
 
-    /// See `net.TcpStream.write_parts`.
+    /// Writes `first` and then `rest`. The time starts again after every `part` bytes. See `write_all` and
+    /// `net.TcpStream.write_parts`.
     pub fn write_parts(
         &mut self,
         first: &[u8],
@@ -96,21 +108,46 @@ pub struct Connection {
         try self.stream.write_parts(first, rest, part, timeout_ms)
     }
 
-    /// See `net.TcpStream.write_some`.
+    /// Writes as much of both as there is room for, and never waits. While another handle writes, it fails with
+    /// `Another handle is writing`, and the connection is still good. See `net.TcpStream.write_some`.
     pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
         return try self.stream.write_some(first, rest)
     }
 
     /// Says that no more will be written. Reading still works. `timeout_ms` is for an encrypted connection, which
-    /// has to send something for that.
+    /// has to send something for that. If another handle is writing, this first waits for its end, which can take
+    /// longer than `timeout_ms`.
     pub fn shutdown_write(&mut self, _timeout_ms: int) fails str {
         try self.stream.shutdown_write()
     }
 
-    /// Closes the connection now, and waits up to `timeout_ms` until the other side has got everything.
+    /// Returns another handle for the same connection, so that one task can read while others write. Two that write at
+    /// once wait for each other. The connection stays open until the last handle is gone.
+    ///
+    /// Only one of them should read, because whoever reads first gets the next bytes, also those that arrived early.
+    pub fn clone_handle(&self) -> Connection {
+        let early = if let early = &self.common.early { early.clone_handle() } else { none }
+        let place = if let place = &self.common.place { place.clone_handle() } else { none }
+        return Connection(
+            stream: self.stream.clone_handle(),
+            common: Common(early: early, place: place),
+            is_closed: self.is_closed,
+        )
+    }
+
+    /// Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. Whoever
+    /// waits on it wakes up with `Ready`, as if the other side had left: `read` returns `0` or fails, on Linux after the
+    /// bytes that were already there. Writing fails.
+    ///
+    /// What was written before can get lost: if the other side sends anything after this, Linux resets the connection.
+    /// For a clean end, use `shutdown_write`.
+    pub fn shutdown(&self) { self.stream.shutdown() }
+
+    /// Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
+    /// the other side has got everything.
     pub fn close_now(&mut self, timeout_ms: int) {
         self.stream.close_now(timeout_ms)
-        self.early = []
+        self.common = Common(early: none, place: none)
         self.is_closed = true
     }
 
@@ -135,9 +172,10 @@ pub struct Connection {
     ) fails str {
         // A limit of 0 also starts a new task. Calling the handler here instead could go deeper and deeper, if it
         // reads only a little each time.
-        let limit_ms = self.has_early() ? 0 : timeout_ms
-        let parked = Parked(early: self.early, given: self.given, state: state, handler: handler)
-        try self.stream.park_with(limit_ms, parked, wake_to_read[A])
+        let is_ready = self.has_early()
+        let common = is_ready ? self.common : self.common.without_early()
+        let parked = Parked(common: common, is_ready: is_ready, state: state, handler: handler)
+        try self.stream.park_with(is_ready ? 0 : timeout_ms, parked, wake[A])
     }
 
     /// Lets the connection wait without a task until there is room to write. See `net.TcpStream.park_writing_with`.
@@ -147,21 +185,73 @@ pub struct Connection {
         state: A,
         handler: fn(Connection, A, WakeReason),
     ) fails str {
-        let parked = Parked(early: self.early, given: self.given, state: state, handler: handler)
+        let common = self.has_early() ? self.common : self.common.without_early()
+        let parked = Parked(common: common, is_ready: false, state: state, handler: handler)
         try self.stream.park_writing_with(timeout_ms, parked, wake[A])
     }
 
-    fn has_early(&self) -> bool { return !self.early.is_empty() }
+    fn has_early(&self) -> bool {
+        let early = &self.common.early else { return false }
+        return early.with_lock(|bytes| !bytes.data.is_empty())
+    }
 }
 
 impl Debug for Connection {
     fn string(&self) -> str { return f"Connection({self.peer_ip()}, port {self.peer_port()})" }
 }
 
+/// What belongs to the connection, so that all handles have the same.
+struct Common {
+    // What has arrived early, until `read` has given all of it.
+    early: Mutex[Early]?
+    // Only the server gives one.
+    place: Shared[TakenPlace]?
+
+    /// The same for a connection that has nothing early any more, which needs less memory while it waits.
+    fn without_early(self) -> Common { return Common(early: none, place: self.place) }
+}
+
+/// A place among the connections that can be taken over. It goes back when the last handle is gone.
+struct TakenPlace {
+    waiting: Mutex[Waiting]
+
+    auto fn close(self) { self.waiting.update(|waiting| waiting.taken -= 1) }
+}
+
+/// Returns `none` if there are `most` already.
+fn take_place(waiting: Mutex[Waiting], most: int) -> Shared[TakenPlace]? {
+    let has_room: bool = waiting.with_lock(|waiting| {
+        if waiting.taken >= most { return false }
+        waiting.taken += 1
+        return true
+    })
+    return has_room ? sync.shared(TakenPlace(waiting: waiting)) : none
+}
+
+struct Early {
+    data: [u8]
+    // How much of it `read` has given already.
+    given: usize
+
+    /// Adds at most `max` bytes to `buf`, and returns how many.
+    fn give(&mut self, buf: &mut [u8], max: usize) -> usize {
+        let left = self.data.len() - self.given
+        let size = left < max ? left : max
+        buf.extend(self.data[self.given..self.given + size])
+        self.given += size
+        if size == left {
+            self.data = [] // this gives the memory back too
+            self.given = 0
+        }
+        return size
+    }
+}
+
 /// What a connection keeps while it waits without a task.
 struct Parked[A] {
-    early: [u8]
-    given: usize
+    common: Common
+    // There were early bytes, so the limit was 0 and says nothing.
+    is_ready: bool
     state: A
     handler: fn(Connection, A, WakeReason)
 }
@@ -170,17 +260,80 @@ fn call(conn: Connection, handler: fn(Connection, WakeReason), reason: WakeReaso
     handler(conn, reason)
 }
 
-fn wake_to_read[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
-    let is_ready = !parked.early.is_empty() && reason != WakeReason.Closed
-    wake(stream, parked, is_ready ? WakeReason.Ready : reason)
+fn wake[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
+    let is_closed = reason == WakeReason.Closed
+    let conn = Connection(stream: stream, common: parked.common, is_closed: is_closed)
+    (parked.handler)(conn, parked.state, parked.is_ready && !is_closed ? WakeReason.Ready : reason)
 }
 
-fn wake[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
-    let conn = Connection(
-        stream: stream,
-        early: parked.early,
-        given: parked.given,
-        is_closed: reason == WakeReason.Closed,
+/// What a page wants to do with the connection instead of the next request. The server only calls these two functions. So
+/// a program that doesn't use `Response.take_over` has no code for it.
+struct Leaving {
+    // Gets the response, this, the request and whether that came with HTTP/1.0. Returns the response with this in it
+    // again, or what the visitor gets instead.
+    check: fn(Response, Leaving, &Request, bool) -> Response
+    leave: fn(Leaver)
+
+    fn after_upgrade(run: fn(Connection)) -> Leaving {
+        return Leaving(check: check_upgrade, leave: |visitor| visitor.start(&run))
+    }
+}
+
+/// A visitor who leaves HTTP.
+struct Leaver {
+    stream: net.TcpStream
+    // The start of the response, which nobody has sent yet.
+    start: [u8]
+    // It has what arrived after the request.
+    reader: RequestReader
+    waiting: Mutex[Waiting]
+    config: ServerConfig
+
+    /// Sends the start of the response and calls `run`, or says that there is no room.
+    fn start(self, run: &fn(Connection)) {
+        let mut stream = self.stream
+        let place = take_place(self.waiting, self.config.max_taken_connections) else {
+            refuse(stream, &self.config)
+            return
+        }
+        stream.write_all(&self.start, self.config.write_timeout_ms) else _ { return }
+        run(connection_of(stream, self.reader, place))
+    }
+}
+
+/// The reader is freed here, because the function that gets the connection can run for days.
+fn connection_of(
+    stream: net.TcpStream,
+    reader: RequestReader,
+    place: Shared[TakenPlace],
+) -> Connection {
+    return Connection.with_place(stream, reader.rest(), place)
+}
+
+/// Returns `response` with `leaving` in it, or what the visitor gets if the connection can't change to what it wants.
+/// `is_old` says if the request came with HTTP/1.0.
+fn check_upgrade(
+    response: Response,
+    leaving: Leaving,
+    request: &Request,
+    is_old: bool,
+) -> Response {
+    assert(
+        response.status == Status.SwitchingProtocols,
+        "`Response.take_over` needs the status `SwitchingProtocols`",
     )
-    (parked.handler)(conn, parked.state, reason)
+    let mut response = response
+    let protocol = str(response.headers.get("upgrade") else "")
+    // HTTP/1.0 doesn't know this, and a proxy may have sent on such a header by mistake.
+    if !is_old &&
+        request.method != Method.Head &&
+        request.headers.has_word("connection", "upgrade") &&
+        request.headers.has_word("upgrade", &protocol.to_lower())
+    {
+        response.then = leaving
+        return response
+    }
+    response = Response.error(Status.UpgradeRequired)
+    response.headers.items.push(Header(name: str("upgrade"), value: protocol))
+    return response
 }

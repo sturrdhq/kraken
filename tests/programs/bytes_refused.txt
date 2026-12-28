@@ -962,3 +962,93 @@ fn main() {
     print(es)
 }
 //> `list.extend` may store a shorter-lived borrow into `es`
+
+=== a number in a list of something else
+fn main() {
+    let data = [1, 2, 3, 4]
+    print(data.read_u32_le(0))
+}
+//> `[i64]` has no method `read_u32_le`
+
+=== a number without its order
+fn main() {
+    let data: [u8] = [1, 2, 3, 4]
+    print(data.read_u32(0))
+}
+//> `[u8]` has no method `read_u32`
+
+=== a number into a list that is not mut
+fn main() {
+    let data: [u8] = [1, 2, 3, 4]
+    data.write_u32_le(0, 1)
+}
+//> cannot call `.write_u32_le()` on `data` because it is not mutable
+
+=== a number through a read-only pointer
+fn main() {
+    let mut data: [u8] = [1, 2, 3, 4]
+    let view = &data
+    view.write_u32_le(0, 1)
+}
+//> cannot call `.write_u32_le()` through a read-only `&` borrow
+
+=== a number into borrowed bytes
+fn main() {
+    let mut data: [u8] = [1, 2, 3, 4]
+    let first = &data[0]
+    data.write_u32_le(0, 1)
+    print(first)
+}
+//> cannot mutate `data` while it is borrowed
+
+=== a number that is too large for the bytes
+fn main() {
+    let mut data: [u8] = [1, 2, 3, 4]
+    data.write_u16_be(0, 70000)
+}
+//> integer literal `70000` does not fit in `u16`
+
+=== a number of another type
+fn main() {
+    let mut data: [u8] = [1, 2, 3, 4]
+    data.write_u16_be(0, 7u32)
+}
+//> type mismatch: expected `u16`, found `u32`
+
+=== a number at a place that an array never has
+fn main() {
+    let data: [u8; 4] = [1, 2, 3, 4]
+    print(data.read_u16_be(4))
+}
+//> array index 4 is out of bounds for fixed array of length 4
+
+=== a number without a place
+fn main() {
+    let data: [u8; 4] = [1, 2, 3, 4]
+    print(data.read_u16_be())
+}
+//> `.read_u16_be(at)` expects 1 positional argument
+
+=== a number that goes past the end of an array
+fn main() {
+    let mut data: [u8; 4] = [1, 2, 3, 4]
+    data.write_u16_le(2, 7)
+    print(data.read_u16_be(3))
+}
+//> the 2 bytes at 3 go past the end of an array of length 4
+
+=== a number before an array
+const AT: int = -1
+
+fn main() {
+    let data: [u8; 4] = [1, 2, 3, 4]
+    print(data.read_u32_le(AT))
+}
+//> negative array index -1 is out of bounds for fixed array of length 4
+
+=== a number without the order of the bytes
+fn main() {
+    let data: [u8] = [1, 2, 3, 4]
+    print(data.read_u32(0))
+}
+//> `[u8]` has no method `read_u32`

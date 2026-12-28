@@ -177,6 +177,7 @@ fn work(dir: &str) fails str {
     try visit(&place, "localhost", &trust)
 
     try two_owners(&place, port, &trust)
+    try waits(&place, port, &trust)
     try parked(&place, port, &trust)
 }
 
@@ -232,6 +233,41 @@ fn two_owners(place: &Place, port: u16, trust: &Trust) fails str {
     }
 }
 
+fn reason(tls: &TlsStream, timeout_ms: int) -> str {
+    tls.wait(timeout_ms) else err { return str(err.contains("timed out") ? "timed out" : err) }
+    return str("ready")
+}
+
+fn waits(place: &Place, port: u16, trust: &Trust) fails str {
+    let mut tls = try enter(place, port, trust)
+    let mut buf: [u8] = []
+    print("before:", reason(&tls, -1), try tls.read(&mut buf, 1, 5000))
+    // The others are already decrypted, so the system knows nothing about them.
+    print("inside:", reason(&tls, 0), try tls.read(&mut buf, 100, 5000))
+    print("silent:", reason(&tls, 20))
+    // The server sends it back while this thread waits, which is no task.
+    let mut sender = tls.clone_handle()
+    sync.spawn(|| {
+        sync.sleep_ms(100)
+        sender.write_str("later", 5000) else err {
+            print("write:", err)
+            return
+        }
+    })
+    print("later:", reason(&tls, 5000), try tls.read(&mut buf, 100, 0))
+    let ending = tls.clone_handle()
+    let waiting = sync.spawn(|| {
+        let mut rest: [u8] = []
+        let why = reason(&tls, 60000)
+        let _ = tls.read(&mut rest, 100, 5000) else _ { return f"{why}, reading fails" }
+        return f"{why}, read {rest.len()}"
+    })
+    sync.sleep_ms(20)
+    ending.shutdown()
+    print("ended:", waiting.wait())
+    print("server:", place.heard())
+}
+
 fn parked(place: &Place, port: u16, trust: &Trust) fails str {
     let out = sync.channel[str](1)
     let mut tls = try enter(place, port, trust)
@@ -280,6 +316,12 @@ fn main() {
         "localhost server: http/1.1: 6 bytes, then the end",
         "two owners: 200006 http/1.1: 200000 bytes, then the end",
         "after closing: Bad file descriptor",
+        "before: ready 1",
+        "inside: ready 5",
+        "silent: timed out",
+        "later: ready 5",
+        "ended: ready, reading fails",
+        "server: http/1.1: 5 bytes, then The connection was cut off before its end",
         "read: 1",
         "parked: ready, 5 bytes",
         "server: http/1.1: 0 bytes, then the end",
@@ -652,6 +694,28 @@ fn main() fails str {
         }
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// `std/http` gets an error of the runtime as a text, and finds out from that what has happened.
+#[test]
+fn http_calls_know_the_texts_of_the_runtime() {
+    let client = include_str!("../stdlib/http/client.kr");
+    let runtime = [include_str!("../src/runtime/sys.h"), include_str!("../src/runtime/tls.h")].concat();
+    for text in ["No address found for this name", "Larger than allowed"] {
+        assert!(client.contains(&format!("err == \"{text}\"")), "client.kr doesn't look for: {text}");
+        assert!(runtime.contains(&format!("text = \"{text}\";")), "the runtime doesn't say: {text}");
+    }
+    // Each problem with a certificate has this word in it, and nothing else that can happen to a client.
+    let about = |kind: &str| {
+        let line = runtime.lines().find(|line| line.contains(&format!("case KR_ERR_TLS_{kind}: text = "))).expect(kind);
+        line.contains("certificate")
+    };
+    for kind in ["ISSUER", "EXPIRED", "HOST", "CERT", "NO_LIST"] {
+        assert!(about(kind), "{kind}");
+    }
+    for kind in ["CUT", "NOT_TLS", "VERSION", "BROKEN", "PROTOCOL"] {
+        assert!(!about(kind), "{kind}");
+    }
 }
 
 /// Only functions that can run count for the library and for the frameworks of macOS. All others are left out by clang, so

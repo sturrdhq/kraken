@@ -65,6 +65,8 @@ typedef struct KrPollFile {
     unsigned version;    /* another one after each opening and closing of this number */
     atomic_ullong state; /* see below */
     atomic_bool local;   /* a Unix socket */
+    /* What several handles for one connection share, see `kr_net_share`. NULL if it was never cloned. */
+    _Atomic(void*) shared;
 } KrPollFile;
 
 /* The upper half of `state` is how many changes the system has reported. The lower half is
@@ -177,6 +179,7 @@ KR_UNUSED static KrPollFile* kr_poll_file(int fd) {
             kr_mutex_start(&part[i].lock);
             atomic_init(&part[i].state, KR_POLL_NEW);
             atomic_init(&part[i].local, false);
+            atomic_init(&part[i].shared, NULL);
         }
         atomic_store(&kr_poll_all.parts[fd / KR_POLL_PART], part);
     }
@@ -568,11 +571,16 @@ KR_UNUSED static int kr_poll_peek(int fd, unsigned what) {
 #if !defined(__linux__)
     /* On macOS, `poll` can take a quarter of a millisecond to find nothing. This is fast, and
      * the next read still gets the same bytes, or the same error. On Linux the error would be
-     * gone, but there `poll` is fast. */
+     * gone, but there `poll` is fast.
+     *
+     * MSG_DONTWAIT must not be added here. Only one thread at a time can read from a connection or look into it. With
+     * that flag, macOS doesn't wait for the other one, and says EAGAIN although there is something. Then a task would
+     * sleep, and nobody would wake it up, because the report came before. Without it, this waits a microsecond for the
+     * other one, and never for bytes, because every connection has O_NONBLOCK, see `kr_net_prepare`. */
     if (what == KR_POLL_IN) {
         char c;
         ssize_t got;
-        do got = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        do got = recv(fd, &c, 1, MSG_PEEK);
         while (got < 0 && errno == EINTR);
         if (got >= 0) return KR_POLL_LOOK;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
@@ -626,6 +634,16 @@ KR_UNUSED static int kr_note_wait(KrNote* n) {
     return 0;
 }
 
+/* The same for a limit that has passed already. This never waits, so nobody else can find the note. Through the lists,
+ * it would only start when the watcher looks at the time again. Returns the reason to start. */
+KR_UNUSED static int kr_note_late(KrNote* n) {
+    atomic_store(&n->task.state, KR_TASK_WAITS);
+    if (n->stop != NULL && atomic_load(n->stop)) return KR_POLL_STOPPED;
+    if (n->looks == KR_NOTE_SURE) return KR_POLL_LOOK;
+    int won = kr_poll_peek(n->fd, kr_note_what(n));
+    return won != 0 ? won : KR_WAIT_TIMED_OUT;
+}
+
 /* Starts `run` in a new task when there is something to read, or for KR_POLL_OUT when there is room
  * to write. Also at the end, after an error, after the limit, or if `stop` is set and somebody
  * calls `kr_poll_stop_all`. The first bytes of `args` are an `int` that says why, see `kr_note_why`.
@@ -663,12 +681,13 @@ KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const at
         if (!atomic_load(&kr_tasks.watched)) kr_tasks_add_worker();
         kr_sys_unlock(&kr_tasks.lock);
     }
+    bool is_late = kr_time_left(limit) == 0;
     kr_sys_lock(&f->lock);
     n->version = f->version;
-    int won = kr_note_wait(n);
+    int won = is_late ? kr_note_late(n) : kr_note_wait(n);
     kr_sys_unlock(&f->lock);
     if (won == 0) return 0;
-    if (won > 0) {
+    if (won > 0 || is_late) {
         kr_wait_win(&n->place.wait, won);
         kr_wait_wake(&n->place.wait);
         return 0;

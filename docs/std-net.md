@@ -154,6 +154,7 @@ struct TcpStream
 ```
 
 A connected TCP stream. Closed automatically when it goes out of scope.
+Two tasks can share one connection via `clone_handle` (one reading and one writing).
 
 | Field | Meaning |
 | :--- | :--- |
@@ -192,6 +193,10 @@ fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str
 ```
 
 Writes all bytes of `data` within `timeout_ms`.
+If another task is writing on a cloned handle, waits for that write to finish before the timeout starts.
+`shutdown` ends both.
+After an error, also when the time is over, part of `data` may have been sent. So if there are several handles,
+no further writes succeed on any of them.
 
 ### TcpStream.write_str
 
@@ -200,6 +205,7 @@ fn write_str(&mut self, text: &str, timeout_ms: int) fails str
 ```
 
 Writes all bytes of `text` within `timeout_ms`.
+Shares the same concurrency and error behavior as `write_all`.
 
 ### TcpStream.write_parts
 
@@ -210,6 +216,7 @@ fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: in
 Sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow reader has enough time.
 `timeout_ms` must be enough for about 2 MB, however small `part` is, because the system only reports in large
 steps what the other side has read. Fails if `part` is `0`.
+Shares the same concurrency and error behavior as `write_all`.
 
 ### TcpStream.write_some
 
@@ -219,7 +226,10 @@ fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str
 
 Sends as much of `first` and then of `rest` as there is room for right now, and never waits. Returns how many
 bytes of both together that was, or `0` if there is no room. The next write must go on with exactly the bytes
-after these. Only one task may write at a time, and after an error the connection is of no more use.
+after these.
+
+It also fails while another handle writes, with the error `Another handle is writing`. That sends nothing, and the
+connection is still good. After any other error it is of no more use.
 
 ### TcpStream.shutdown_write
 
@@ -228,6 +238,7 @@ fn shutdown_write(&mut self) fails str
 ```
 
 Half-closes the write side of the TCP connection (reading still works).
+If another task is writing on a cloned handle, waits for that write to finish.
 
 ### TcpStream.park
 
@@ -250,6 +261,36 @@ Parks an idle connection with one extra owned value `state` (which cannot contai
 Process any data already read before calling this; the runtime only watches for unread data.
 Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
 runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+
+### TcpStream.shutdown
+
+```api
+fn shutdown(&self)
+```
+
+Ends the connection at once for all handles and in both directions. Whoever waits on it, or has parked it, wakes
+up as if the other side had left: `read` returns `0` or fails, on Linux after the bytes that were already there.
+Writing fails.
+
+What was written before can get lost: if the other side sends anything after this, Linux resets the connection.
+For a clean end, use `shutdown_write`.
+
+### TcpStream.close_now
+
+```api
+fn close_now(&mut self, timeout_ms: int)
+```
+
+Releases this handle immediately (safe to call more than once).
+If this is the last handle, drains and closes the connection, waiting up to `timeout_ms`.
+
+### TcpStream.close
+
+```api
+auto fn close(self)
+```
+
+Releases this handle (also runs automatically at end of scope). The last one closes the connection.
 
 ## UnixListener
 
