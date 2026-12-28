@@ -10,6 +10,9 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **Markdown pages are made two to nine times as fast**, and `escape_html` is two to fifty times as fast. Pages inside a template and a manual with `std/docs` gain from it too. The results are the same.
 - **`std/csv` is faster with long values and many quotes**: it looks at 16 bytes at once for the next special one.
+### Repaired
+
+- `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
 
 ## 0.5.1
 
