@@ -42,7 +42,7 @@ An import gives the module a name, or takes single things out of it. See [Import
 
 | Module | What it is for |
 | :--- | :--- |
-| [`std/http`](std-http.md) | A web server, with routes, cookies and forms |
+| [`std/http`](std-http.md) | A web server with routes, cookies and forms, and calls to web services |
 | [`std/template`](std-template.md) | Putting values into HTML safely |
 | [`std/markdown`](std-markdown.md) | Markdown to HTML |
 | [`std/docs`](std-docs.md) | A manual like this one, from Markdown files |

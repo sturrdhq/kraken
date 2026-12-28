@@ -27,7 +27,7 @@ In the folder of a library, `kraken reach` shows the list that programs will see
 | On the list | After `--allow` | What it stands for |
 | :--- | :--- | :--- |
 | files | `files` | [`read_file`](ref-built-in-functions.md), [`std/fs`](std-fs.md), [`std/sqlite`](std-sqlite.md), and [`os.chdir`](std-os.md#chdir) |
-| the network | `net` | [`std/net`](std-net.md), [`std/tls`](std-tls.md), and a server of [`std/http`](std-http.md) |
+| the network | `net` | [`std/net`](std-net.md), [`std/tls`](std-tls.md), and in [`std/http`](std-http.md) a server, a call, `Response.stream` and `Response.take_over` |
 | other programs | `programs` | [`std/exec`](std-exec.md) |
 | C code | `c` | [`extern "C"`](ref-c.md), and `[c]` in `kraken.toml` |
 | environment variables | `env` | [`os.env`](std-os.md#env) and [`os.env_all`](std-os.md#env_all) |

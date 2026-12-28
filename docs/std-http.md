@@ -1,6 +1,6 @@
 # std/http
 
-A web server for HTTP/1.1, and everything around it: routes, cookies, forms and files.
+A web server for HTTP/1.1, calls to other servers, and everything around both: routes, cookies, forms and files.
 
 ## A server
 
@@ -72,6 +72,84 @@ fn main() fails str {
 ```
 
 Text from visitors has to go through [`escape_html`](std-markdown.md#escape_html) or a [template](std-template.md) before it is put into HTML.
+
+## Call a web service
+
+```kraken check
+import "std/http"
+
+fn main() {
+    let page = http.get("https://example.com") else err {
+        print("It didn't work:", err)
+        return
+    }
+    print(page.status, page.text())
+}
+```
+
+[`Call`](#call) does everything else, such as sending JSON with a key. [Web Services](web-services.md) shows how.
+
+## Send an answer bit by bit
+
+With [`Response.stream`](#responsestream), a page can send news when they happen. The browser gets the start of the answer at once, and the function writes the rest:
+
+```kraken check
+import { Connection, Request, Response, Server } from "std/http"
+import WakeReason from "std/net"
+import "std/os"
+
+fn ticks(_request: &Request) -> Response {
+    return Response.stream("text/event-stream", tick)
+}
+
+fn tick(conn: Connection) {
+    let mut conn = conn
+    while conn.wait(1000) == WakeReason.TimedOut {
+        conn.write_str("data: tick\n\n", 5000) else _ { return }
+    }
+}
+
+fn main() {
+    let mut server = Server.new()
+    server.get("/ticks", ticks) else err { os.eprint(&err); os.exit(1) }
+    server.listen("127.0.0.1", 8080) else err { os.eprint(&err); os.exit(1) }
+}
+```
+
+- **`wait`** pauses here for a second. It ends earlier if the visitor leaves or the server stops, and then it gives another reason than `TimedOut`.
+- **The answer ends** when the function returns.
+- **In the browser,** `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
+
+## WebSockets and other protocols
+
+[`Response.take_over`](#responsetake_over) leaves HTTP. The server agrees to the other protocol, and the function gets the [`Connection`](#connection):
+
+```kraken check
+import { Connection, Request, Response } from "std/http"
+import WakeReason from "std/net"
+
+fn echo(_request: &Request) -> Response {
+    return Response.take_over("echo", talk)
+}
+
+fn talk(conn: Connection) {
+    let mut conn = conn
+    while conn.wait(60000) == WakeReason.Ready {
+        let mut data: [u8] = []
+        let size = conn.read(&mut data, 4096, 0) else _ { return }
+        if size == 0 { return }
+        conn.write_all(&data, 10000) else _ { return }
+    }
+}
+```
+
+`std/http` only does the change to the other protocol. What both sides send after that is up to you. For a WebSocket, that is also the header `sec-websocket-accept`, which the page has to set.
+
+For this and for `stream`:
+
+- **Give each wait a time.** The limits of the server don't count any more, and a visitor who is gone doesn't always say so.
+- **A connection keeps its task,** which needs about 12 KB while it waits. For many silent ones, [`park_with`](#connectionpark_with) needs less than 1 KB for each.
+- **At most 10,000** can be open at once. The next visitor gets a 503. `max_taken_connections` in [`ServerConfig`](#serverconfig) changes that.
 
 ## Addresses
 
