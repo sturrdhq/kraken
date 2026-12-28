@@ -46,7 +46,7 @@ fn found(src: &str, analysis: &Analysis, line: Span, target: &Expr, value: &Expr
     let is_same = text(map) == text(get) && text(own_key) == text(looked_up);
     let (span, ty) = analysis.value_around(map.span)?;
     let Ty::Map(key_type, _) = ty.target() else { return None };
-    if !is_plain || !is_same || span != map.span {
+    if !is_plain || !is_same || *span != map.span {
         return None;
     }
     // A `&str` is enough for a `str`. Other keys are given away, so a copy stays one.
