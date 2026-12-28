@@ -2322,10 +2322,37 @@ impl<'a> Parser<'a> {
         self.parse_expr_bp(0, true)
     }
 
-    /// Parses an expression before a `{ ... }` header (`if`, `while`, `for`, `when`),
-    /// disabling bare `else { ... }` / `else ident { ... }` so `{` stays with the outer header.
+    /// Parses an expression before the `{ ... }` of an `if`, `while`, `for` or `when`. In `if a else b { ... }`, the
+    /// block belongs to the `if`, see `names_an_error`.
     fn parse_cond_expr(&mut self) -> Result<Expr, ()> {
         self.parse_expr_bp(0, false)
+    }
+
+    /// True for the `err { ... }` of `x else err { ... }`. In front of a block, as in `if a else b { ... }`, that would be
+    /// the value `b`. There, only `_` is always a name for the error, and others are one if a second block comes right
+    /// after the first: `for x in load() else err { ... } { ... }`.
+    fn names_an_error(&self, is_in_front_of_block: bool) -> bool {
+        let TokenKind::Ident(name) = self.peek_kind() else {
+            return false;
+        };
+        if !matches!(self.peek_at(1).kind, TokenKind::LBrace) {
+            return false;
+        }
+        if !is_in_front_of_block || name == "_" {
+            return true;
+        }
+        let mut open = 0usize;
+        for (i, token) in self.tokens.iter().enumerate().skip(self.pos + 1) {
+            match token.kind {
+                TokenKind::LBrace => open += 1,
+                TokenKind::RBrace if open == 1 => {
+                    return self.tokens.get(i + 1).is_some_and(|next| next.kind == TokenKind::LBrace);
+                }
+                TokenKind::RBrace => open -= 1,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// What is between the `[` and `]` of `xs[i]`. Only here, a range can leave out an end: `xs[1..]`,
@@ -2559,7 +2586,7 @@ impl<'a> Parser<'a> {
 
     fn parse_else_tail(&mut self, lhs: Expr, lhs_h: usize, allow_else_block: bool) -> Result<Expr, ()> {
         self.bump(); // `else`
-        if allow_else_block && matches!(self.peek_kind(), TokenKind::LBrace) {
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
             let block = self.parse_block()?;
             let h = lhs_h.max(self.expr_height) + 1;
             self.check_expr_height(h)?;
@@ -2573,10 +2600,7 @@ impl<'a> Parser<'a> {
                 },
                 span,
             })
-        } else if allow_else_block
-            && matches!(self.peek_kind(), TokenKind::Ident(_))
-            && matches!(self.peek_at(1).kind, TokenKind::LBrace)
-        {
+        } else if self.names_an_error(!allow_else_block) {
             let binding = self.expect_ident("error variable name")?;
             let block = self.parse_block()?;
             let h = lhs_h.max(self.expr_height) + 1;

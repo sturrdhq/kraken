@@ -366,6 +366,9 @@ fn with_errors(
     remove_allowed(src, &mut lints);
     let lines = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &lines);
+    // What a comment says about the block would be lost, or be in the wrong place.
+    let has_comment = |at: Span| comments.iter().any(|c| at.start <= c.start && c.start < at.end);
+    lints.retain(|l| l.rule != "long-else" || !has_comment(l.span));
     let tokens = without_lines(lines.clone());
     let repair = Repair {
         src,
@@ -2106,7 +2109,7 @@ fn all() -> int fails str {
         );
         expect(
             "let u = _find(1) else { print(1) }\n_show(&u)",
-            &[("else-must-exit", "{ print(1) }")],
+            &[("else-without-value", "{ print(1) }")],
         );
         expect("let u = _find(1) else { return }\n_show(&u)", &[]);
         expect("fail \"x\"", &[("cannot-fail", "fail \"x\"")]);

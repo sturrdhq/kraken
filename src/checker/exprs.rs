@@ -2689,6 +2689,11 @@ impl<'a> FnChecker<'a> {
             return unwrapped;
         }
         let last = value_of(block).filter(|_| other.ty != Type::Void);
+        // Such as `|n| { load(n) else err { print(err) } }`, which gives nothing, as with an `if`.
+        if last.is_none() && self.gives_nothing_yet() && self.closures.last().is_some_and(|c| c.result == Some(span)) {
+            self.findings.expr_types.insert(span, Type::Void);
+            return ExprInfo { ty: Type::Void, ..ExprInfo::error() };
+        }
         let Some(last) = last else {
             if !unwrapped.ty.is_error() {
                 self.report(self.else_gives_nothing(&unwrapped.ty, binding, block));
@@ -2704,6 +2709,13 @@ impl<'a> FnChecker<'a> {
     /// The error for a block after `else` that goes on without a value, although a `ty` is needed.
     fn else_gives_nothing(&self, ty: &Type, binding: Option<&Ident>, block: &Block) -> Diagnostic {
         let message = format!("this block has to give a value of type `{ty}`, or leave");
+        if let Some(Stmt { kind: StmtKind::Expr { has_semi: true, expr }, .. }) = block.stmts.last()
+            && !matches!(expr.kind, ExprKind::If { .. } | ExprKind::When { .. })
+        {
+            return Diagnostic::error(message, block.span)
+                .with_code("wrong-else")
+                .with_help("if the last line is the value, leave out the `;` after it");
+        }
         let name = binding.map(|b| format!("{} ", b.name)).unwrap_or_default();
         let simple = match ty {
             Type::Int(_) => Some("0"),

@@ -4165,7 +4165,7 @@ impl Walker {
             } => {
                 let found = self.expr(value);
                 self.check_handled(value, &found);
-                self.check_else_exits(value);
+                self.check_else_length(value);
                 let mut found = found;
                 if let Some(ty) = ty {
                     self.type_expr(ty);
@@ -4181,7 +4181,7 @@ impl Walker {
             StmtKind::Assign { target, op, value } => {
                 let found = self.expr(value);
                 self.check_handled(value, &found);
-                self.check_else_exits(value);
+                self.check_else_length(value);
                 if *op == AssignOp::Assign && same_place(target, value) {
                     self.warn(
                         "self-assign",
@@ -4701,8 +4701,7 @@ impl Walker {
                     }
             }
             ExprKind::When { arms, .. } => arms.iter().all(|arm| self.gives_ascii(&arm.body)),
-            // The block has to leave, so it gives no value.
-            ExprKind::ElseBlock { expr, .. } => self.is_ascii(expr),
+            ExprKind::ElseBlock { expr, block, .. } => self.is_ascii(expr) && self.gives_ascii(block),
             ExprKind::Range { start, end } => start.iter().chain(end).all(|e| self.is_ascii(e)),
             ExprKind::Index {
                 object: a,
@@ -4834,7 +4833,9 @@ impl Walker {
     fn check_handled(&mut self, expr: &Expr, ty: &Ty) {
         if let Ty::Fails(_, err) = ty {
             let can_pass_on = self.function.can_fail && self.function.error == **err;
-            let handle = format!("add `else err {{ ... }}` to handle the `{err}`");
+            let gives_nothing = matches!(&ty, Ty::Fails(ok, _) if **ok == Ty::Void);
+            let ignore = if gives_nothing { ", or `else _ { }` if it doesn't matter" } else { "" };
+            let handle = format!("add `else err {{ ... }}` to handle the `{err}`{ignore}");
             self.error(
                 "unhandled-error",
                 "this call can fail, and nothing handles the error",
@@ -4932,7 +4933,7 @@ impl Walker {
         self.remember(cond.span, &Ty::named("bool"));
         let found = self.expr(value);
         self.check_handled(value, &found);
-        self.check_else_exits(value);
+        self.check_else_length(value);
         let found = match found {
             Ty::Fails(ok, _) => *ok,
             found => found,
@@ -4952,17 +4953,44 @@ impl Walker {
         last
     }
 
-    fn check_else_exits(&mut self, value: &Expr) {
-        if let ExprKind::ElseBlock { block, .. } = &value.kind
-            && !block_exits(block, &self.function.ends)
-        {
-            self.error(
-                "else-must-exit",
-                "this `else` block has to leave with `return`, `fail`, `break` or `continue`",
-                block.span,
-            );
-            self.help("to use a fallback value, write `else value` without braces");
+    /// Checks a block after `else` that goes on. `types` has the type that is needed, and the one that the block gives.
+    fn check_else_goes_on(&mut self, block: &Block, hides_error: bool, types: Option<(&Ty, &Ty)>) {
+        if hides_error {
+            self.error("unhandled-error", "this block goes on, but doesn't say that there was an error", block.span);
+            self.help("write `else err { .. }` to use the error, or `else _ { .. }` if it doesn't matter");
         }
+        if let Some((needed, Ty::Void)) = types
+            && !matches!(needed, Ty::Void | Ty::Unknown)
+        {
+            self.error("else-without-value", "this block has to give a value, or leave", block.span);
+            self.help("write the value in its last line, or leave with `return`, `fail`, `break` or `continue`");
+        }
+    }
+
+    /// `load() else _ { 0 }` is `load() else 0`. Only for all of a `let` or an assignment, where nothing comes after it.
+    fn check_else_length(&mut self, value: &Expr) {
+        let ExprKind::ElseBlock { expr, binding, block } = &value.kind else {
+            return;
+        };
+        let [Stmt { kind: StmtKind::Expr { expr: only, has_semi: false }, .. }] = &block.stmts[..] else {
+            return;
+        };
+        let is_name = |e: &Expr| matches!(&e.kind, ExprKind::Ident(name) if binding.as_ref().is_some_and(|b| b.name == *name));
+        let has_none_too = matches!(self.type_of_value(expr), Ty::Fails(ok, _) if matches!(*ok, Ty::Opt(_)));
+        if has_none_too || !matches!(only.kind, ExprKind::Literal(_) | ExprKind::Ident(_)) || is_name(only) {
+            return;
+        }
+        let start = binding.as_ref().map_or(block.span.start, |b| b.span.start);
+        self.warn("long-else", "this block only gives a value", Span::new(start, block.span.end));
+        self.help("write the value right after `else`");
+        self.fix(
+            "Write the value right after `else`",
+            true,
+            vec![
+                (Span::new(start, only.span.start), String::new()),
+                (Span::new(only.span.end, block.span.end), String::new()),
+            ],
+        );
     }
 
     fn check_zero(&mut self, divisor: &Expr) {
@@ -5224,10 +5252,22 @@ impl Walker {
                     let id = self.declare_local(name, Kind::Binding, name.span, err);
                     self.symbols[id].visible = block.span;
                 }
-                self.block(block, false);
+                let other = self.block(block, is_value);
                 self.block_ends.pop();
                 self.scopes.pop();
-                unwrap(expr, ty)
+                let hides_error = binding.is_none() && matches!(ty, Ty::Fails(..));
+                let given = unwrap(expr, ty);
+                if block_exits(block, &self.function.ends) {
+                    return given;
+                }
+                self.check_else_goes_on(block, hides_error, is_value.then_some((&given, &other)));
+                if !is_value {
+                    return given;
+                }
+                if given.decides() {
+                    self.expect_last(block, &given);
+                }
+                either(given, other)
             }
             ExprKind::Block(block) => self.block(block, is_value),
             ExprKind::Closure(closure) => self.closure(closure, expr.span),
@@ -5329,10 +5369,10 @@ impl Walker {
                 };
                 let value = unwrap(call, result);
                 self.remember(expr.span, &value);
-                if let ExprKind::ElseValue { fallback, .. } = &expr.kind
-                    && value.decides()
-                {
-                    self.expect(fallback, &value);
+                match &expr.kind {
+                    ExprKind::ElseValue { fallback, .. } if value.decides() => self.expect(fallback, &value),
+                    ExprKind::ElseBlock { block, .. } if value.decides() => self.expect_last(block, &value),
+                    _ => {}
                 }
             }
             ExprKind::List(items) => {
@@ -8729,7 +8769,7 @@ pub(crate) mod tests {
                 errors.is_empty(),
                 "{body}"
             );
-            assert_eq!(find("else-must-exit"), "", "{body}");
+            assert_eq!(find("else-without-value"), "", "{body}");
         }
     }
 
