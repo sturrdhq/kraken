@@ -1291,6 +1291,7 @@ fn many_tasks_share_a_few_threads() {
         "running",
         "turns",
         "quiet",
+        "visitors",
         "reuse",
         "order",
         // The same, while one of the threads waits for connections.
