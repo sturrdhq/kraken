@@ -426,7 +426,7 @@ fn all(r: &int, s: &int, f: &float) {
     //~ let b = first(1, *r)
     let c = first(r, s)
     let d: int = first(r, s)
-    //~ let d: int = first(*r, *s)
+    //~ let d: int = *first(r, s)
     print(a + 1, b + 1, c + 1, d, same_place(c, r))
     //~ print(a + 1, b + 1, *c + 1, d, same_place(c, r))
     print(out(r) + 1, out(f) + 0.5, first(f, 2.5))
