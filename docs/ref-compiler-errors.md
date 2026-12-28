@@ -764,6 +764,21 @@ error: cannot find constant `Red`
 
 **Fix:** Use a value or a [constant](ref-when.md#constants) of the same type, or a variant of the enum. For all other values, write `_`. A name never makes a new variable there.
 
+### letter-range
+
+A range between two letters without its end. `'a'..'z'` would leave out the `z`, and nobody means that.
+
+```kraken body error
+for c in 'a'..'z' { print(c) }
+```
+
+```text
+error: `..` leaves out the end, so `'z'` isn't in `'a'..'z'`
+  = help: write `'a'..='z'`
+```
+
+**Fix:** Write `..=`, which has the end in it.
+
 ### pattern-names
 
 In an arm with `|`, every side has to name the same values.
@@ -845,7 +860,7 @@ error: this is always `none`
 
 ### wrong-else
 
-`else` is used on a value that is always there, or its block doesn't leave.
+`else` is used on a value that is always there, its block hides an error, or its block goes on without a value.
 
 ```kraken body error
 let n = 5 else 0
@@ -856,7 +871,22 @@ print(n)
 error: `else` requires an optional (`T?`) or `fails` expression, found `i64`
 ```
 
-**Fix:** Remove the `else`, or end the block with `return`, `fail`, `break` or `continue`.
+A block that goes on has to say that there was an error:
+
+```kraken error
+fn save() fails str { fail "disk full" }
+
+fn main() {
+    save() else { print("not saved") }
+}
+```
+
+```text
+error: this block goes on, but doesn't say that there was an error
+  = help: write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter
+```
+
+**Fix:** Remove the `else`, or name the error with `else err { ... }` or `else _ { ... }`. If a value is needed, write it in the last line of the block, or leave with `return`, `fail`, `break` or `continue`.
 
 ### ambiguous-else
 

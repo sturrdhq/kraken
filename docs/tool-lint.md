@@ -93,6 +93,14 @@ A text that is [copied by itself](ref-text.md#where-a-str-is-needed), but for no
 
 A function of the library that has a new name, such as `clone_handle`, which is called [`share`](std-sync.md#share) now. Both are the same function. `--fix` changes it.
 
+### long-else
+
+A block after `else` that only gives a value: `load() else _ { 0 }`. Write `load() else 0`. `--fix` does it, if there is no comment in the block.
+
+### letter-cast
+
+A letter with an `as u8` that isn't needed: `b == '0' as u8`. A [letter of one byte](ref-bool-and-char.md#a-letter-as-a-byte) fits a `u8` by itself. `--fix` takes the `as u8` away.
+
 ### split-character
 
 A range such as `text[i..i + 1]` that can cut a character with several bytes in half, which is a [panic](ref-panics.md). Use [`slice`](ref-text.md#slice).
