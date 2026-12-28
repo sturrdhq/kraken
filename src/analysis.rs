@@ -13,7 +13,7 @@ use crate::ast::*;
 use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
-use crate::names::name_before;
+use crate::names::{name_before, without_modules};
 use crate::span::Span;
 use crate::types::{HASHABLE, NumberOp, built_in_members};
 
@@ -3408,7 +3408,7 @@ impl Walker {
         }
         let ty = self.ty(&decl.ty);
         let owner = ty.fill(&types).to_string();
-        let is_for_maps = of_trait.is_some_and(|id| self.is_from(id, LANGUAGE_MODULE, HASHABLE));
+        let is_for_maps = of_trait.is_some_and(|id| self.is_from(id, LANGUAGE_MODULE, &without_modules(HASHABLE)));
         let mut written = Vec::new();
         for f in &decl.functions {
             let result = self.fn_result(f);
@@ -9390,8 +9390,6 @@ pub(crate) mod tests {
         let files = [
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
-            include_str!("../tests/programs/hashable_run.txt"),
-            include_str!("../tests/programs/equatable_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9693,8 +9691,6 @@ pub(crate) mod tests {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
-            include_str!("../tests/programs/hashable_run.txt"),
-            include_str!("../tests/programs/equatable_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10496,8 +10492,6 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
-            include_str!("../tests/programs/hashable_run.txt"),
-            include_str!("../tests/programs/equatable_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10910,8 +10904,6 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
-            include_str!("../tests/programs/hashable_run.txt"),
-            include_str!("../tests/programs/equatable_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

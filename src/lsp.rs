@@ -13994,6 +13994,10 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         )));
         all.extend(programs_in(include_str!("../tests/programs/debug_run.txt")));
         all.extend(programs_in(include_str!("../tests/programs/try_run.txt")));
+        for file in [include_str!("../tests/programs/hashable_run.txt"), include_str!("../tests/programs/equatable_run.txt")] {
+            let one_file = |(name, src, want): (&str, String, String)| (name.to_string(), vec![("main.kr".to_string(), src)], want);
+            all.extend(crate::checker::tests::programs(file).into_iter().map(one_file));
+        }
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
@@ -14059,6 +14063,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                     "`close` has to keep",
                                     "`next` has to keep",
                                     "`equals` has to keep",
+                                    "`key` has to keep",
                                 ];
                                 let is_right = is_right.iter().any(|start| e.starts_with(start));
                                 assert!(is_right, "{place}: {e}");
