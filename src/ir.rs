@@ -8,7 +8,7 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, CWay, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, RESULT_BY_ADDRESS,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, RESULT_BY_ADDRESS,
     SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
@@ -6621,22 +6621,24 @@ impl<'a> FnLowerer<'a> {
         Some(dst)
     }
 
-    /// C only reads a struct that it gets through a pointer. So that can lead to the variable itself and not to a copy of
-    /// it, if nothing after `start` could change the variable before the call.
+    /// A large struct is copied by the call itself, or the small function only reads it through a pointer. So the call can
+    /// have the variable and not a copy of it, if nothing after `start` could change the variable before the call.
     fn pass_in_place(&mut self, values: &mut [LocalId], start: &(BlockId, usize)) {
-        let through_pointer = |ty: &Type| matches!(ty, Type::Struct(name) if self.registry.way_to_c(name) == CWay::Pointer);
-        if self.cur_bb != start.0 || !values.iter().any(|value| through_pointer(&self.locals[*value].ty)) {
+        if self.cur_bb != start.0 || !values.iter().any(|value| self.registry.is_large_in_c(&self.locals[*value].ty)) {
             return;
         }
         let new = &self.blocks[self.cur_bb].insts[start.1..];
-        let only_reads = |inst: &IrInst| matches!(inst, IrInst::Const { .. } | IrInst::CopyLocal { .. } | IrInst::LoadPlace { .. });
+        let only_reads =
+            |inst: &IrInst| matches!(inst, IrInst::Const { .. } | IrInst::CopyLocal { .. } | IrInst::LoadPlace { .. });
         if !new.iter().all(only_reads) {
             return;
         }
         let copies: HashMap<LocalId, LocalId> = new
             .iter()
             .filter_map(|inst| match inst {
-                IrInst::CopyLocal { dst, src } if through_pointer(&self.locals[*dst].ty) => Some((*dst, *src)),
+                IrInst::CopyLocal { dst, src } if self.registry.is_large_in_c(&self.locals[*dst].ty) => {
+                    Some((*dst, *src))
+                }
                 _ => None,
             })
             .collect();

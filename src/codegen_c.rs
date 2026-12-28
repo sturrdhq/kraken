@@ -6917,12 +6917,16 @@ impl<'a> CGenerator<'a> {
         for sig in functions {
             // The small function knows the real type of a function pointer.
             let c_type = |ty: &Type| if ty.in_sum().as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
-            let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| match self.way_to_c(ty) {
-                CWay::Itself => c_type(ty),
-                CWay::Words(count) => format!("KrWords{count}"),
-                // C is done with it when it returns.
-                CWay::Pointer => format!("{} const* __attribute__((noescape))", c_type(ty)),
-            }).collect();
+            let types: Vec<String> = sig
+                .params
+                .iter()
+                .map(|(_, ty, _)| match self.way_to_c(ty) {
+                    CWay::Itself => c_type(ty),
+                    CWay::Words(count) => format!("KrWords{count}"),
+                    // C is done with it when it returns.
+                    CWay::Pointer => format!("{} const* __attribute__((noescape))", c_type(ty)),
+                })
+                .collect();
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
             let result = match self.way_from_c(&sig.return_type) {
                 CWay::Words(count) => format!("KrWords{count}"),

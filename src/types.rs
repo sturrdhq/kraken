@@ -3517,8 +3517,12 @@ impl TypeRegistry {
 
     /// Whether the program calls this C function itself, and gets a struct that is too large for registers.
     pub fn gives_in_memory(&self, function: &str) -> bool {
-        let is_large = |ty: &Type| matches!(ty, Type::Struct(name) if self.c_layouts[name].size > IN_REGISTERS);
-        self.calls_itself(function) && is_large(&self.functions[function].return_type)
+        self.calls_itself(function) && self.is_large_in_c(&self.functions[function].return_type)
+    }
+
+    /// Whether this is a struct of C that is too large for registers, apart from one with only decimal numbers on ARM.
+    pub fn is_large_in_c(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Struct(name) if self.c_layouts[name].size > IN_REGISTERS)
     }
 
     /// Whether a C function on ARM gets the address of a copy if a program gives it this struct. Four `f64` go in registers.

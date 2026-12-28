@@ -1631,7 +1631,8 @@ impl CType {
 
 /// The words that the types of numbers in C are made of.
 const NUMBERS: [&str; 13] = [
-    "void", "char", "short", "int", "long", "signed", "unsigned", "float", "double", "_Bool", "bool", "__int128", "_Float16",
+    "void", "char", "short", "int", "long", "signed", "unsigned", "float", "double", "_Bool", "bool", "__int128",
+    "_Float16",
 ];
 
 /// The name of a struct that isn't behind a pointer, and the word in front of it. `is_struct` is the same as below.

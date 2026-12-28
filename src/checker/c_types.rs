@@ -165,7 +165,9 @@ pub(super) fn c_help(registry: &TypeRegistry, ty: &Type) -> String {
         Type::Void => "leave out the `->`".to_string(),
         Type::Fn(_) => "C can't give a function to Kraken yet".to_string(),
         Type::Struct(name) if registry.is_c_value(ty) => {
-            format!("a function that C calls can't take or give the struct itself yet, only a pointer such as `*{name}`")
+            format!(
+                "a function that C calls can't take or give the struct itself yet, only a pointer such as `*{name}`"
+            )
         }
         Type::Struct(_) | Type::Enum(_) => {
             "declare the struct in the `extern` block, and use a pointer to it".to_string()

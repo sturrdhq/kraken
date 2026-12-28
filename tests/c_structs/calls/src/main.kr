@@ -23,6 +23,7 @@ extern "C" from "calls.h" {
     fn with_text(text: *u8, b: big, out: *mut i64) -> i64
     fn nothing(b: big)
     fn kept() -> big
+    fn mix(p: *big, b: big) -> big
     fn div(a: i32, b: i32) -> div_t
 
     fn labelled(b: big) -> i64
@@ -103,9 +104,51 @@ fn loops() {
     print(scene.view.a, scene.view.c, scene.count, list[0].c, list[1].c)
 }
 
+fn last_step(b: big) -> big {
+    let next = step(b)
+    return next
+}
+
+/// C can write a result right into the variable that gets it in the end, but only if nobody sees the old value there.
+fn straight() {
+    let mut a = make(1)
+    let mut t = 0i64
+    for i in 0..3 {
+        let b = step(a)
+        t = t * 10 + a.a
+        a = b
+        let c = step(a)
+        a = c.copy()
+        t = t * 10 + c.a - a.a
+        a = mix(&a, a)
+        let d = mix(&a, a)
+        let old = &a
+        t = t * 10 + old.a - i
+        a = d
+        let mut e = step(a)
+        e = step(e)
+        e.b = a.a
+        a = e
+    }
+    print(a.a, a.b, a.c, t)
+    let mut from = make(1)
+    let mut to = make(2)
+    for i in 0..5 {
+        let next = step(from)
+        if i % 2 == 0 {
+            from = to
+            to = next
+        } else {
+            from = next
+        }
+    }
+    print(from.a, from.c, to.a, to.c, last_step(last_step(from.copy())).c, from.c)
+}
+
 fn main() {
     copies()
     loops()
+    straight()
     let p = turn(point(x: 1.5, y: 2.0), 3.0)
     let q = scale(quad(x: 1.0, y: 2.0, z: 3.0, w: 4.0), 0.5)
     let f = flip(flip(flags(on: false, n: -3i8)))

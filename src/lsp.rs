@@ -10345,8 +10345,13 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             assert_eq!(sent[0].get("params").get("diagnostics").to_string(), "[]", "{right}");
         }
         // What a pointer of C points to.
-        let block_with_pointers = block_with_more.replace("}\n}", "}\n    fn next() -> *mut Event\n    fn last() -> *Key?\n}");
-        let program = |rest: &str| format!("import \"std/c\"\n{block_with_pointers}fn main() {{\n    let key = last() else {{ return }}\n    {rest}\n}}\n");
+        let block_with_pointers =
+            block_with_more.replace("}\n}", "}\n    fn next() -> *mut Event\n    fn last() -> *Key?\n}");
+        let program = |rest: &str| {
+            format!(
+                "import \"std/c\"\n{block_with_pointers}fn main() {{\n    let key = last() else {{ return }}\n    {rest}\n}}\n"
+            )
+        };
         let members = labels(&program("print(c.read(next()).|)"));
         assert!(["kind", "key"].iter().all(|name| members.contains(&name.to_string())), "{members:?}");
         assert!(hover(&program("print(c.read(key).do|wn)")).contains("down: bool"));

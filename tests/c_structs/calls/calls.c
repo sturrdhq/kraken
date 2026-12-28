@@ -15,6 +15,8 @@ int64_t with_text(const char *text, big b, int64_t *out) { *out = b.b; return te
 void nothing(big b) { (void)b; }
 static big last;
 big kept(void) { last.a++; return last; }
+// Writes a part of the result before it reads `p`.
+big mix(const big *p, big b) { big all = {b.a + 1, 0, 0}; __asm__ volatile("" : : "r"(&all) : "memory"); all.b = p->a; all.c = p->a + p->c; return all; }
 
 int64_t labelled(big b) { return b.a + 10; }
 extern inline int64_t inlined(big b);

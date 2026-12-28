@@ -735,7 +735,9 @@ impl Names<'_> {
         };
         if earlier.is_none() {
             problem = problem.with_help(match declared.kind {
-                ItemKind::Struct => format!("give it another name in a header of your own: `typedef {text} my_{text};`"),
+                ItemKind::Struct => {
+                    format!("give it another name in a header of your own: `typedef {text} my_{text};`")
+                }
                 ItemKind::Const => "write a small C function with another name that gives it".to_string(),
                 _ => "write a small C function with another name that calls it".to_string(),
             });

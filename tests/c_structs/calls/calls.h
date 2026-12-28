@@ -28,6 +28,7 @@ int64_t with_numbers(int8_t a, uint8_t b, int16_t c, uint16_t d, int e, unsigned
 int64_t with_text(const char *text, big b, int64_t *out);
 void nothing(big b);
 big kept(void);
+big mix(const big *p, big b);
 
 // These only through the small function.
 #ifdef __APPLE__
