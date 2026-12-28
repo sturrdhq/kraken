@@ -243,10 +243,9 @@ struct TakenPlace {
         stream.shutdown_write() else _ { return }
         let mut ignored: [u8] = []
         // Most have left already, or do it soon.
-        let is_there = (stream.read(&mut ignored, READ_BYTES, 0) else 1) > 0
-        if !is_there { return }
-        let ends_at = clock.monotonic_ns() + LAST_MS * 1000000
-        stream.park_with(LAST_MS, ends_at, leave) else _ { return }
+        let size = read_now(&mut stream, &mut ignored, READ_BYTES) else _ { return }
+        if size == 0 { return }
+        stream.park_with(LAST_MS, clock.monotonic_ns() + LAST_MS * 1000000, leave)
     }
 }
 
