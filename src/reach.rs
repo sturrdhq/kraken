@@ -125,7 +125,7 @@ pub fn with_more_than_its_type(ty: &str, function: &str) -> Option<&'static str>
 
 /// Whether `item` names `other` only because of that place.
 fn is_only_for_those(item: &str, other: &str) -> bool {
-    item == "std/http::Response" && other == "std/http::Connection"
+    item == "std/http::Response" && matches!(other, "std/http::Connection" | "std/http::Leaving")
 }
 
 /// What an item reaches by itself, and not through another one.

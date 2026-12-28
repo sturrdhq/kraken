@@ -262,8 +262,8 @@ fn other_pages_can_ask_for_it(port: u16) fails str {
 }
 
 fn a_wrong_page_gets_500(port: u16) fails str {
-    let mut visitor = try Visitor.new(port)
     for path in ["/status", "/another"] {
+        let mut visitor = try Visitor.new(port)
         try visitor.send(&f"GET {path} HTTP/1.1\r\n{ASKS}")
         print(try visitor.response())
     }
@@ -302,7 +302,9 @@ fn only_so_many_at_once(port: u16, app: &App) fails str {
     let mut fourth = try Visitor.new(port)
     try fourth.send(&f"GET /echo HTTP/1.1\r\n{ASKS}")
     print(try fourth.response())
-    // They can still get a normal page.
+    print((try fourth.take(1)).is_empty())
+    // There is still room for normal pages.
+    fourth = try Visitor.new(port)
     try fourth.send("GET / HTTP/1.1\r\nhost: a\r\n\r\n")
     print(try fourth.response())
     print(second.hears_nothing(20))
@@ -344,7 +346,6 @@ fn visit_all(port: u16, app: &App, crashes: bool) fails str {
     try what_comes_next_belongs_to_the_function(port)
     try wrong_requests_get_426(port, app)
     try other_pages_can_ask_for_it(port)
-    try a_wrong_page_gets_500(port)
     try only_so_many_at_once(port, app)
     try the_limits_of_the_server_are_over(port)
     print(try both_hear_of_the_end(port))
@@ -352,6 +353,7 @@ fn visit_all(port: u16, app: &App, crashes: bool) fails str {
 
 /// A crash only closes its own connection. The program ends with 1, so this is in another process.
 fn crash(port: u16) fails str {
+    try a_wrong_page_gets_500(port)
     let mut visitor = try enter_soon(port, "/crasher")
     print((try visitor.take(1)).is_empty())
     print(try free_places(port, 3))
@@ -404,6 +406,8 @@ fn main() fails str {
         try without_a_server()
         let out = try exec.run(&args[0], &["crash"], 60000)
         print(f"{out.stdout}exit {out.code}, {out.stderr.contains("list index out of bounds")}")
+        print(out.stderr.contains("the status `SwitchingProtocols` only works with"))
+        print(out.stderr.contains("`Response.take_over` needs the status `SwitchingProtocols`"))
     }
     // The server waits for this task when it stops.
     sync.spawn3(visit, port, mine, crashes)
@@ -414,10 +418,14 @@ fn main() fails str {
 //> SwitchingProtocols Echo 0
 //> HTTP/1.1 101 Switching Protocols|upgrade: Echo|connection: Upgrade||
 //> `max_taken_connections` can't be less than 0
+//> HTTP/1.1 500 Internal Server Error | connection: close > 500 Internal Server Error
+//> HTTP/1.1 500 Internal Server Error | connection: close > 500 Internal Server Error
 //> true
 //> 3
 //> the server has ended
 //> exit 1, true
+//> true
+//> true
 //> HTTP/1.1 200 OK | connection: keep-alive > hello
 //> HTTP/1.1 101 Switching Protocols | upgrade: Echo | connection: Upgrade
 //> early
@@ -438,13 +446,12 @@ fn main() fails str {
 //> true
 //> HTTP/1.1 426 Upgrade Required | upgrade: websocket | connection: Upgrade, keep-alive > newer
 //> HTTP/1.1 426 Upgrade Required | upgrade: websocket | connection: Upgrade, close > newer
-//> HTTP/1.1 500 Internal Server Error | connection: keep-alive > 500 Internal Server Error
-//> HTTP/1.1 500 Internal Server Error | connection: keep-alive > 500 Internal Server Error
 //> true
 //> 3
 //> 1
 //> x
-//> HTTP/1.1 503 Service Unavailable | connection: keep-alive > 503 Service Unavailable
+//> HTTP/1.1 503 Service Unavailable | connection: close > 503 Service Unavailable
+//> true
 //> HTTP/1.1 200 OK | connection: keep-alive > hello
 //> true
 //> 1

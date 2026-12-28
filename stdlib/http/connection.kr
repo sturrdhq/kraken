@@ -213,19 +213,19 @@ struct Common {
 
 /// A place among the connections that can be taken over. It goes back when the last handle is gone.
 struct TakenPlace {
-    taken: Mutex[int]
+    waiting: Mutex[Waiting]
 
-    auto fn close(self) { self.taken.update(|count| *count -= 1) }
+    auto fn close(self) { self.waiting.update(|waiting| waiting.taken -= 1) }
 }
 
 /// Returns `none` if there are `most` already.
-fn take_place(taken: &Mutex[int], most: int) -> Shared[TakenPlace]? {
-    let has_room: bool = taken.with_lock(|count| {
-        if *count >= most { return false }
-        *count += 1
+fn take_place(waiting: Mutex[Waiting], most: int) -> Shared[TakenPlace]? {
+    let has_room: bool = waiting.with_lock(|waiting| {
+        if waiting.taken >= most { return false }
+        waiting.taken += 1
         return true
     })
-    return has_room ? sync.shared(TakenPlace(taken: taken.clone_handle())) : none
+    return has_room ? sync.shared(TakenPlace(waiting: waiting)) : none
 }
 
 struct Early {
@@ -264,4 +264,76 @@ fn wake[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
     let is_closed = reason == WakeReason.Closed
     let conn = Connection(stream: stream, common: parked.common, is_closed: is_closed)
     (parked.handler)(conn, parked.state, parked.is_ready && !is_closed ? WakeReason.Ready : reason)
+}
+
+/// What a page wants to do with the connection instead of the next request. The server only calls these two functions. So
+/// a program that doesn't use `Response.take_over` has no code for it.
+struct Leaving {
+    // Gets the response, this, the request and whether that came with HTTP/1.0. Returns the response with this in it
+    // again, or what the visitor gets instead.
+    check: fn(Response, Leaving, &Request, bool) -> Response
+    leave: fn(Leaver)
+
+    fn after_upgrade(run: fn(Connection)) -> Leaving {
+        return Leaving(check: check_upgrade, leave: |visitor| visitor.start(&run))
+    }
+}
+
+/// A visitor who leaves HTTP.
+struct Leaver {
+    stream: net.TcpStream
+    // The start of the response, which nobody has sent yet.
+    start: [u8]
+    // It has what arrived after the request.
+    reader: RequestReader
+    waiting: Mutex[Waiting]
+    config: ServerConfig
+
+    /// Sends the start of the response and calls `run`, or says that there is no room.
+    fn start(self, run: &fn(Connection)) {
+        let mut stream = self.stream
+        let place = take_place(self.waiting, self.config.max_taken_connections) else {
+            refuse(stream, &self.config)
+            return
+        }
+        stream.write_all(&self.start, self.config.write_timeout_ms) else _ { return }
+        run(connection_of(stream, self.reader, place))
+    }
+}
+
+/// The reader is freed here, because the function that gets the connection can run for days.
+fn connection_of(
+    stream: net.TcpStream,
+    reader: RequestReader,
+    place: Shared[TakenPlace],
+) -> Connection {
+    return Connection.with_place(stream, reader.rest(), place)
+}
+
+/// Returns `response` with `leaving` in it, or what the visitor gets if the connection can't change to what it wants.
+/// `is_old` says if the request came with HTTP/1.0.
+fn check_upgrade(
+    response: Response,
+    leaving: Leaving,
+    request: &Request,
+    is_old: bool,
+) -> Response {
+    assert(
+        response.status == Status.SwitchingProtocols,
+        "`Response.take_over` needs the status `SwitchingProtocols`",
+    )
+    let mut response = response
+    let protocol = str(response.headers.get("upgrade") else "")
+    // HTTP/1.0 doesn't know this, and a proxy may have sent on such a header by mistake.
+    if !is_old &&
+        request.method != Method.Head &&
+        request.headers.has_word("connection", "upgrade") &&
+        request.headers.has_word("upgrade", &protocol.to_lower())
+    {
+        response.then = leaving
+        return response
+    }
+    response = Response.error(Status.UpgradeRequired)
+    response.headers.items.push(Header(name: str("upgrade"), value: protocol))
+    return response
 }
