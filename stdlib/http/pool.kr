@@ -107,7 +107,7 @@ fn close(_old: [Kept]) {}
 fn keep_open(wire: Wire, place: &Address, trust: &(Trust?), answer: &Headers) {
     let limit_ms = kept_ms(answer)
     if limit_ms <= 0 { return }
-    let own = if let list = trust { list.clone_handle() } else { none }
+    let own = if let list = trust { list.share() } else { none }
     let mut here = place.copy()
     // They can have a key in them, and only the server counts.
     here.path = str("")

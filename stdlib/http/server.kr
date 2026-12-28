@@ -575,7 +575,7 @@ fn accept_one[A](
     read_timeout_ms: int,
 ) fails str {
     let stream = try listener.accept(-1)
-    let visitor = Visitor(site: site.clone_handle(), count: 0, quiet_since: 0)
+    let visitor = Visitor(site: site.share(), count: 0, quiet_since: 0)
     stream.park_with(read_timeout_ms, visitor, go_on[A])
 }
 
@@ -723,7 +723,7 @@ fn leaver[A](stream: net.TcpStream, half: Half[A], start: [u8]) -> Leaver {
         stream: stream,
         start: start,
         reader: half.reader,
-        waiting: site.waiting.clone_handle(),
+        waiting: site.waiting.share(),
         config: site.config.copy(),
     )
 }

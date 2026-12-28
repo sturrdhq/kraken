@@ -92,18 +92,18 @@ struct Server {
             rests: sync.mutex(0),
             ended: sync.mutex(0),
         )
-        let own = server.clone_handle()
+        let own = server.share()
         sync.spawn3(accept_all, listener, tls, own)
         return server
     }
 
-    fn clone_handle(&self) -> Server {
-        let arrived = self.arrived.clone_handle()
-        let ended = self.ended.clone_handle()
+    fn share(&self) -> Server {
+        let arrived = self.arrived.share()
+        let ended = self.ended.share()
         return Server(
             port: self.port,
             arrived: arrived,
-            rests: self.rests.clone_handle(),
+            rests: self.rests.share(),
             ended: ended,
         )
     }
@@ -125,8 +125,8 @@ fn accept_all(listener: net.TcpListener, tls: TlsServer?, server: Server) {
     while true {
         let stream = listener.accept(20000) else _ { return }
         number += 1
-        let own = if let tls = &tls { tls.clone_handle() } else { none }
-        sync.spawn3(serve, Accepted(stream: stream, tls: own), number, server.clone_handle())
+        let own = if let tls = &tls { tls.share() } else { none }
+        sync.spawn3(serve, Accepted(stream: stream, tls: own), number, server.share())
     }
 }
 
@@ -366,7 +366,7 @@ fn for_whom() fails str {
     let own = try Trust.from_pem(CERT)
     let call = Call.get(&address).trust(&own)
     show("own list", &call)
-    show("same list", &Call.get(&address).trust(&own.clone_handle()))
+    show("same list", &Call.get(&address).trust(&own.share()))
     print("the list of the system: not trusted", is_refused(&Call.get(&address)))
     show("another list", &Call.get(&address).trust(&try Trust.from_pem(CERT)))
     show("own list", &call)
