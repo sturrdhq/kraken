@@ -111,7 +111,7 @@ fn show(title: &str, call: &Call, server: &Script) {
     }
     let place = server.without_port(&answer.address)
     print(
-        f"{title}: {answer.status} from {place}, {answer.body.len()} bytes: {shorten(&answer.text())}",
+        f"{title}: {answer.status} from {place}, {answer.body.len()} bytes `{shorten(&answer.text())}`",
     )
 }
 
@@ -354,7 +354,7 @@ fn main() {
     }
 }
 
-//> get: 200 from http://127.0.0.1:PORT/a%20b?c=d, 2 bytes: hi
+//> get: 200 from http://127.0.0.1:PORT/a%20b?c=d, 2 bytes `hi`
 //>   > GET /a%20b?c=d HTTP/1.1
 //>   > host: 127.0.0.1:PORT
 //>   > user-agent: kraken
@@ -362,7 +362,7 @@ fn main() {
 //>   > accept-encoding: gzip
 //>   >
 //>   >
-//> post: 200 from http://127.0.0.1:PORT/users/..%2Fadmin?q=a%26b&r=, 2 bytes: hi
+//> post: 200 from http://127.0.0.1:PORT/users/..%2Fadmin?q=a%26b&r=, 2 bytes `hi`
 //>   > POST /users/..%2Fadmin?q=a%26b&r= HTTP/1.1
 //>   > authorization: Bearer secret
 //>   > x-own: second
@@ -374,7 +374,7 @@ fn main() {
 //>   > content-length: 25
 //>   >
 //>   > {"name":"ä\"b","size":3}
-//> form: 200 from http://127.0.0.1:PORT/, 2 bytes: hi
+//> form: 200 from http://127.0.0.1:PORT/, 2 bytes `hi`
 //>   > PUT / HTTP/1.1
 //>   > authorization: Basic YWRhOnA6dw==
 //>   > content-type: application/x-www-form-urlencoded
@@ -385,7 +385,7 @@ fn main() {
 //>   > content-length: 22
 //>   >
 //>   > a=1%202&b%26=%C3%A4%3D
-//> empty: 200 from http://127.0.0.1:PORT/, 2 bytes: hi
+//> empty: 200 from http://127.0.0.1:PORT/, 2 bytes `hi`
 //>   > POST / HTTP/1.1
 //>   > host: 127.0.0.1:PORT
 //>   > user-agent: kraken
@@ -404,10 +404,10 @@ fn main() {
 //> password: error: an address can't have a name or a password before the host. Use `basic(user, password)`
 //> user: error: the name for `basic` can't have a `:` in it
 //> nothing comes back: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came
-//> length: 201 from http://127.0.0.1:PORT/x?key=1, 3 bytes: abc
-//> chunks: 200 from http://127.0.0.1:PORT/x?key=1, 3 bytes: abc
-//> until the end: 200 from http://127.0.0.1:PORT/x?key=1, 3 bytes: abc
-//> early answers: 204 from http://127.0.0.1:PORT/x?key=1, 0 bytes:
+//> length: 201 from http://127.0.0.1:PORT/x?key=1, 3 bytes `abc`
+//> chunks: 200 from http://127.0.0.1:PORT/x?key=1, 3 bytes `abc`
+//> until the end: 200 from http://127.0.0.1:PORT/x?key=1, 3 bytes `abc`
+//> early answers: 204 from http://127.0.0.1:PORT/x?key=1, 0 bytes ``
 //> cut off: error: the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
 //> cut off chunk: error: the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
 //> too large: error: the answer of 127.0.0.1:PORT is larger than 2 KB. `max_bytes` changes the limit
@@ -415,9 +415,9 @@ fn main() {
 //> not found: error: 404 Not Found from http://127.0.0.1:PORT/x: { "error": "no such" }
 //> own number: error: 529 from http://127.0.0.1:PORT/x
 //> not changed: error: 304 Not Modified from http://127.0.0.1:PORT/x
-//> broken text: 200 from http://127.0.0.1:PORT/x?key=1, 2 bytes: ä
-//> head: 200 from http://127.0.0.1:PORT/, 0 bytes:
-//> followed: 200 from http://127.0.0.1:PORT/b, 0 bytes:
+//> broken text: 200 from http://127.0.0.1:PORT/x?key=1, 2 bytes `ä`
+//> head: 200 from http://127.0.0.1:PORT/, 0 bytes ``
+//> followed: 200 from http://127.0.0.1:PORT/b, 0 bytes ``
 //>   > GET /a/b HTTP/1.1
 //>   > authorization: Bearer secret
 //>   > x-api-key: secret
@@ -447,9 +447,9 @@ fn main() {
 //>   >
 //>   >
 //> post: error: a POST to http://127.0.0.1:PORT/a isn't sent again to its new address http://127.0.0.1:PORT/c
-//> post with any status: 301 from http://127.0.0.1:PORT/a, 1 bytes: x
+//> post with any status: 301 from http://127.0.0.1:PORT/a, 1 bytes `x`
 //> no redirects: error: more than 0 redirects, the last one to http://127.0.0.1:PORT/c
-//> no redirects with any status: 301 from http://127.0.0.1:PORT/a, 1 bytes: x
+//> no redirects with any status: 301 from http://127.0.0.1:PORT/a, 1 bytes `x`
 //> it has moved to http://127.0.0.1:PORT/c?key=1
 //> unpacked: true
 //>   x-other: 1
