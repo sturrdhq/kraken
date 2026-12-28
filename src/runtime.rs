@@ -1771,15 +1771,12 @@ static inline uint64_t kr_utf8_word(const uint8_t* p) {
     return w;
 }
 
-static inline bool kr_ascii_32(const uint8_t* p) {
-    return ((kr_utf8_word(p) | kr_utf8_word(p + 8) | kr_utf8_word(p + 16) | kr_utf8_word(p + 24)) & KR_UTF8_MARKS) == 0;
+/* Not 0 if one of the next 32 bytes isn't ASCII. */
+static inline uint64_t kr_utf8_marks_32(const uint8_t* p) {
+    return (kr_utf8_word(p) | kr_utf8_word(p + 8) | kr_utf8_word(p + 16) | kr_utf8_word(p + 24)) & KR_UTF8_MARKS;
 }
 
-/* How far the text is ASCII from `i` on, in steps of 32 bytes. */
-static inline size_t kr_ascii_until(const uint8_t* p, size_t i, size_t len) {
-    while (len - i >= 32 && kr_ascii_32(p + i)) i += 32;
-    return i;
-}
+static inline uint64_t kr_utf8_marks_64(const uint8_t* p) { return kr_utf8_marks_32(p) | kr_utf8_marks_32(p + 32); }
 
 /* How many bytes the character at `i` has, where a byte that isn't ASCII is. 0 if it isn't valid UTF-8. */
 static inline size_t kr_utf8_size(const uint8_t* p, size_t i, size_t len) {
@@ -2017,11 +2014,16 @@ KR_UNUSED static inline __attribute__((always_inline)) bool kr_utf8_check(const 
 #if defined(KR_UTF8_FAST)
         if (tables && kr_utf8_can()) return kr_utf8_to_31(p, len);
 #endif
-    } else {
-        i = kr_ascii_until(p, 0, len);
-        if (len - i < 32 && kr_ascii_32(p + len - 32)) return true;
+    } else if (len <= 64) {
+        if ((kr_utf8_marks_32(p) | kr_utf8_marks_32(p + len - 32)) == 0) return true;
 #if defined(KR_UTF8_FAST)
-        if (tables && kr_utf8_can()) return len <= 64 ? kr_utf8_to_64(p, len) : kr_utf8_from_65(p, i, len);
+        if (tables && kr_utf8_can()) return kr_utf8_to_64(p, len);
+#endif
+    } else {
+        while (len - i >= 64 && kr_utf8_marks_64(p + i) == 0) i += 64;
+        if (len - i < 64 && kr_utf8_marks_64(p + len - 64) == 0) return true;
+#if defined(KR_UTF8_FAST)
+        if (tables && kr_utf8_can()) return kr_utf8_from_65(p, i, len);
 #endif
     }
     return kr_utf8_simple(p, i, len);
