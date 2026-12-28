@@ -2397,10 +2397,14 @@ impl<'a> FnChecker<'a> {
             let is_part = |(written, _): &(&TypeExpr, &Expr)| {
                 !matches!(written.kind, TypeKind::Named(_)) && mentions(written, &|other: &str| other == name)
             };
-            if args.iter().any(is_part) || number_behind(&self.type_of(arg).0).is_some() {
+            if args.iter().any(is_part) {
                 continue;
             }
-            if self.type_if(arg, Some(&number)).0 == number {
+            let ty = match fits_several_types(arg) {
+                true => self.try_out(|me| me.check_expr(arg, Some(&number)).ty).0,
+                false => self.type_of(arg).0,
+            };
+            if ty == number {
                 found.insert(name.clone(), number);
             }
         }
