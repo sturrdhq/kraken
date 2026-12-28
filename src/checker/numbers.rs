@@ -153,7 +153,7 @@ impl<'a> FnChecker<'a> {
         let number = number_behind(ty).filter(|_| can_change(ty))?;
         let (at, _) = self.first_values.iter().find(|(_, value)| value.span == moved_at)?;
         let new = self.vars.iter().find(|var| var.decl_span == *at)?;
-        let (word, new) = (if new.mutable { "let mut" } else { "let" }, &new.name);
+        let (word, new) = (if new.is_mut { "let mut" } else { "let" }, &new.name);
         Some(format!("`{new}` has the pointer now. To keep only the value from before, write `{word} {new}: {number} = {name}`"))
     }
 }
