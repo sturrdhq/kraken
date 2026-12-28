@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Clearer messages**: if a type can't be the key of a map, the message says why, and what to write instead: `[str: int]` with `f"{point}"`, or the `id` of a struct. For a `*` or a `&` that is too much, and for a `*` that is missing, it shows your line without the mistake. A mistake with a type from the library, such as `Set[User]`, shows your own line first.
+
 ## 0.5.1
 
 The compiler no longer crashes on some programs with a mistake, and large programs build faster. No change breaks programs.

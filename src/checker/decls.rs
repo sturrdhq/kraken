@@ -1158,17 +1158,6 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
     or_in_docs(or_similar(found, name, built_in.chain(in_module_of(name, declared)), "defined here"), name)
 }
 
-pub(super) fn wrong_map_key(ty: &Type, span: Span) -> Diagnostic {
-    // `Uuid.number` is such a number.
-    let own = match ty {
-        Type::Struct(name) => format!(", such as a number that says which `{}` it is", short(name)),
-        _ => String::new(),
-    };
-    Diagnostic::error(format!("`{ty}` cannot be used as a map key"), span)
-        .with_code("map-key-type")
-        .with_help(format!("map keys must be an integer, `bool`, `char`, `str`, or `&str`{own}"))
-}
-
 /// Works out a type. With `is_result`, it is what a function or a task gives, so it can also be `void` or say how
 /// it fails.
 pub(super) fn resolve_type_with_registry(
@@ -1288,10 +1277,11 @@ pub(super) fn resolve_type_with_registry(
         }
         TypeKind::Map(k, v) => {
             let kt = resolve_type_with_registry(registry, k, false, diagnostics);
-            if !kt.is_valid_map_key() {
-                diagnostics.push(wrong_map_key(&kt, k.span));
-            }
+            let at = diagnostics.len();
             let vt = resolve_type_with_registry(registry, v, false, diagnostics);
+            if !kt.is_valid_map_key() {
+                diagnostics.insert(at, wrong_map_key(registry, &kt, Some(&vt), k.span));
+            }
             Type::Map(Box::new(kt), Box::new(vt))
         }
         TypeKind::Ref { mutable, inner } => {

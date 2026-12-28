@@ -562,7 +562,7 @@ fn main() {}
 //> main.kr:36:13 array repeat `[value; 3]` requires a copyable element type, found `T`
 //> main.kr:40:49 `str(...)` expects `&str`, found `&T`
 //> main.kr:42:43 `.join()` can only be called on `[str]` or `[&str]`, found `[T]`
-//> main.kr:44:46 cannot dereference non-pointer type `T`
+//> main.kr:44:46 cannot use `*` on `x`, because it isn't a pointer
 //> main.kr:46:46 cannot index value of type `T`
 
 === keys_of_maps

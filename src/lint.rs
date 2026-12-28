@@ -192,6 +192,16 @@ fn places(error: &Diagnostic) -> Vec<Diagnostic> {
     std::iter::once(first).chain(others).collect()
 }
 
+/// What the help of an error shows, as a fix.
+fn change_of(error: &Diagnostic) -> Option<Fix> {
+    let edits = error.change.clone();
+    // The line that comes out of it is below the words.
+    let mut lines = error.help.as_ref()?.lines().skip(1).map(str::trim);
+    let (line, more) = (lines.next(), lines.next());
+    let title = line.filter(|_| more.is_none()).map_or("Change this as the help says".to_string(), |line| format!("Write `{line}`"));
+    (!edits.is_empty()).then_some(Fix { title, safe: false, edits })
+}
+
 fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
     tokens.retain(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
     tokens
@@ -393,6 +403,7 @@ fn with_errors(
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
         let repairs = repair.for_error(&diag);
+        let change = change_of(&diag);
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
@@ -403,7 +414,7 @@ fn with_errors(
             repair.fill_arms(lint.span, fix);
         }
         let ref_fix = fix_extra_ref(&tokens, &lint);
-        lint.fix = lint.fix.or(from_fix).or(ref_fix);
+        lint.fix = lint.fix.or(from_fix).or(ref_fix).or(change);
         lint.more = repairs;
         if lint.fix.is_none() && !lint.more.is_empty() {
             lint.fix = Some(lint.more.remove(0));

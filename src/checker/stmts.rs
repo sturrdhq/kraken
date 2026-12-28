@@ -199,7 +199,7 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut val_info, value);
 
                 let final_ty = if let Some(exp) = &annotated {
-                    self.check_assignable_type(exp, &mut val_info, value.span)
+                    self.check_type_for(exp, &mut val_info, value, Wanted::Here)
                 } else {
                     self.finalize_inferred_type(&val_info.ty, value.span)
                 };
@@ -265,7 +265,7 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(expr, Some(&err_ty));
                 self.needs_value(&mut info, expr);
                 self.closure_fails(&info.ty);
-                self.check_assignable_type(&err_ty, &mut info, expr.span);
+                self.check_type_for(&err_ty, &mut info, expr, Wanted::Here);
                 self.consume_value(&info, expr.span);
                 if info.value_depth > self.result_depth() {
                     let source = self.short_lived_source(&info.borrowed_vars, self.result_depth());
@@ -475,7 +475,7 @@ impl<'a> FnChecker<'a> {
 
                 let mut v_info = self.check_expr(value, Some(&v_ty));
                 self.needs_value(&mut v_info, value);
-                self.check_assignable_type(&v_ty, &mut v_info, value.span);
+                self.check_type_for(&v_ty, &mut v_info, value, Wanted::Here);
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
                 self.consume_value(&v_info, value.span);
                 self.unlock_to(k_lock_start);
@@ -622,7 +622,7 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut val_info, value);
 
         if op == AssignOp::Assign {
-            self.check_assignable_type(&target_info.ty, &mut val_info, value.span);
+            self.check_type_for(&target_info.ty, &mut val_info, value, Wanted::Here);
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
             self.unlock_to(lock_start);
@@ -1331,8 +1331,8 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The same for a `value` that has to have the type of a parameter or of the result.
-    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr, wanted: Wanted) {
-        self.check_type(expected, actual, Some(value), value.span, wanted);
+    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr, wanted: Wanted) -> Type {
+        self.check_type(expected, actual, Some(value), value.span, wanted)
     }
 
     fn check_type(

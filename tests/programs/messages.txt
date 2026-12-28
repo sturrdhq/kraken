@@ -1764,7 +1764,7 @@ fn main() {
 //>    |
 //> 12 |     let m = [s: 1]
 //>    |              ^
-//>    = help: map keys must be an integer, `bool`, `char`, `str`, or `&str`
+//>    = note: only whole numbers, `bool`, `char` and text can be keys
 
 === C pointers stay in their task
 import "std/sync"
@@ -1974,7 +1974,7 @@ fn main() {
 //>   |
 //> 7 |     r.body = bytes
 //>   |              ^^^^^
-//>   = help: many responses can share a body now: `http.Body.Bytes(content: ...)`
+//>   = help: many responses can share a body now: `http.Body.Bytes(content: bytes)`
 
 === a body for a function that wants a list of its own
 import { Response, Status, to_text } from "std/http"
@@ -2016,14 +2016,14 @@ fn main() {
 //>    |
 //> 10 |     let old: [u8] = r.body
 //>    |                     ^^^^^^
-//>    = help: many responses can share a body now, and `.bytes().copy()` gives what is in it
+//>    = help: many responses can share a body now: `r.body.bytes().copy()`
 //>
 //> error: type mismatch: expected `std/http.Body`, found `&[u8]`
 //>   --> main.kr:11:14
 //>    |
 //> 11 |     r.body = "b".bytes()
 //>    |              ^^^^^^^^^^^
-//>    = help: many responses can share a body now: `http.Body.Bytes(content: ...)` with a `.copy()` of the bytes
+//>    = help: many responses can share a body now: `http.Body.Bytes(content: "b".bytes().copy())`
 
 === the whole channel for a function that wants one end
 import { Channel, Receiver, Sender, channel, spawn1 } from "std/sync"
@@ -2078,7 +2078,7 @@ fn main() {
 //>    |
 //> 14 |     let out: Sender[int] = c
 //>    |                            ^
-//>    = help: a channel has two ends now: take the `sender` of it
+//>    = help: a channel has two ends now: `c.sender`
 
 === two numbers behind pointers
 fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }

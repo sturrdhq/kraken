@@ -523,7 +523,7 @@ impl<'a> FnChecker<'a> {
                 borrows.clear();
             }
             if let Some(et) = &inferred_elem {
-                self.check_assignable_type(et, &mut info, el.span);
+                self.check_type_for(et, &mut info, el, Wanted::Here);
             } else if info.ty.is_error() {
                 wrong = true;
             } else if !open && (is_known(&info.ty) || !wrong) {
@@ -573,7 +573,7 @@ impl<'a> FnChecker<'a> {
         for el in elems {
             let mut info = self.check_expr(el, Some(exp_elem));
             self.needs_value(&mut info, el);
-            self.check_assignable_type(exp_elem, &mut info, el.span);
+            self.check_type_for(exp_elem, &mut info, el, Wanted::Here);
             self.consume_value(&info, el.span);
 
             self.hold_argument(&info);
@@ -692,7 +692,7 @@ impl<'a> FnChecker<'a> {
             } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
                 if !inf.is_valid_map_key() {
-                    self.report(wrong_map_key(&inf, k.span));
+                    self.report(wrong_map_key(self.registry, &inf, v_ty.as_ref(), k.span));
                 }
                 k_ty = Some(inf);
             }
@@ -842,7 +842,7 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     other => {
-                        self.mistake("operand-type", format!("cannot dereference non-pointer type `{other}`"), span);
+                        self.report(self.needs_pointer(&other, inner, span));
                         ExprInfo::error()
                     }
                 }

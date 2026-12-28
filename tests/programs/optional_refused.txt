@@ -6,7 +6,7 @@ fn f(o: &mut (int?)) {
 }
 
 fn main() {}
-//> cannot dereference non-pointer type `i64`
+//> cannot use `*` on `v`, because it isn't a pointer
 === changed_while_it_is_used
 fn main() {
     let mut a: str? = str("x")

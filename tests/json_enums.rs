@@ -45,7 +45,7 @@ fn enums_with_a_mistake() {
     let empty = |name: &str| format!("recursive enum `{name}` has no base case");
     let twice = |what: &str| format!("duplicate {what} | ^");
     // Also without JSON.
-    let no_key = "`Inner` cannot be used as a map key | help: map keys must be an integer, `bool`, `char`, `str`, or `&str`";
+    let no_key = "`Inner` cannot be used as a map key | help: use the text of each `Inner` instead: `[str: int]`, with `f\"{inner}\"` as the key";
     for (types, wanted) in [
         ("enum Shape {}", vec![empty("Shape")]),
         ("enum Inner {}\nstruct Shape { a: Inner? }", vec![empty("Inner")]),

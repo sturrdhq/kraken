@@ -17,7 +17,7 @@ use crate::libraries::{self, Library, Words};
 use crate::manifest::Manifest;
 use crate::reach::{self, Part};
 use crate::{checker, lexer, manifest, names, parser, stdlib};
-use crate::span::{Diagnostic, SourceFile, Span};
+use crate::span::{Diagnostic, LabelStyle, SourceFile, Span};
 use crate::token::TokenKind;
 use crate::types::TypeRegistry;
 
@@ -146,9 +146,37 @@ impl Project {
         let (registry, found) = checker::check_with_recovery(&program);
         errors.extend(found);
         checker::drop_consequences(&mut errors);
-        errors.iter_mut().for_each(|error| names::show(self, error));
+        let files: Vec<_> = self.files.iter().map(|file| (&file.source, file.start)).collect();
+        for error in &mut errors {
+            names::show(self, error);
+            diagnostics::show_change(error, &files);
+            self.show_own_code_first(error);
+        }
+        let mut seen = HashSet::new();
+        errors.retain(|error| seen.insert((error.span, error.message.clone())));
         self.say_written_for(errors.iter_mut().map(|error| (self.file_at(error.span.start).module, error)));
         (program, registry, errors)
+    }
+
+    /// A mistake in the generic code of a library comes from a line outside of it, which has types that don't fit. That line is
+    /// the one to change, so it is shown first.
+    fn show_own_code_first(&self, error: &mut Diagnostic) {
+        let library = |at: usize| {
+            let file = self.file_at(at);
+            (file.path.starts_with("<std>"), self.modules[file.module].library)
+        };
+        let there = error.span;
+        let Some(origin) = error.origin.filter(|origin| library(origin.start) != library(there.start)) else { return };
+        if library(there.start) == (false, None) || library(origin.start).0 {
+            return;
+        }
+        for label in &mut error.labels {
+            label.style = if label.span == origin { LabelStyle::Primary } else { LabelStyle::Secondary };
+        }
+        if error.labels.iter().all(|label| label.span != there) {
+            *error = std::mem::replace(error, Diagnostic::error("", there)).with_label(there, "needed here in the library");
+        }
+        (error.span, error.origin) = (origin, None);
     }
 
     /// Adds to the first mistake in each library that it was written for an older Kraken.

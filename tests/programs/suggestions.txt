@@ -1,0 +1,485 @@
+Programs with a mistake, after `//>` everything that `kraken check` writes about it, and after `//=` the program that does what
+the help says. That one has to be without mistakes, and has all code in it that the help shows.
+
+=== a struct as a key
+struct Point { x: int, y: int }
+
+fn main() {
+    let mut names: [Point: str] = [:]
+    print(names.len())
+}
+//> error: `Point` cannot be used as a map key
+//>  --> main.kr:4:21
+//>   |
+//> 4 |     let mut names: [Point: str] = [:]
+//>   |                     ^^^^^
+//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = help: use the text of each `Point` instead: `[str: str]`, with `f"{point}"` as the key
+//=
+struct Point { x: int, y: int }
+
+fn main() {
+    let point = Point(x: 1, y: 2)
+    let mut names: [str: str] = [:]
+    names[f"{point}"] = "home"
+    print(names.len())
+}
+
+=== a struct with an id as a key
+struct HttpUser { id: str, name: str }
+
+fn main() {
+    let mut ages: [HttpUser: str] = [:]
+    print(ages.len())
+}
+//> error: `HttpUser` cannot be used as a map key
+//>  --> main.kr:4:20
+//>   |
+//> 4 |     let mut ages: [HttpUser: str] = [:]
+//>   |                    ^^^^^^^^
+//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = help: use the `id` of each `HttpUser` instead: `[str: str]`, with `http_user.id` as the key
+//=
+struct HttpUser { id: str, name: str }
+
+fn main() {
+    let http_user = HttpUser(id: "a", name: "b")
+    let mut ages: [str: str] = [:]
+    ages[http_user.id.copy()] = "old"
+    print(ages.len())
+}
+
+=== a struct with one field as a key
+struct Key { text: str }
+
+fn main() {
+    let mut ages: [Key: str] = [:]
+    print(ages.len())
+}
+//> error: `Key` cannot be used as a map key
+//>  --> main.kr:4:20
+//>   |
+//> 4 |     let mut ages: [Key: str] = [:]
+//>   |                    ^^^
+//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = help: use the `text` of each `Key` instead: `[str: str]`, with `key.text` as the key
+//=
+struct Key { text: str }
+
+fn main() {
+    let key = Key(text: "a")
+    let mut ages: [str: str] = [:]
+    ages[key.text] = "old"
+    print(ages.len())
+}
+
+=== an enum as a key
+enum Color { Red, Mix(int, int) }
+
+fn main() {
+    let mut names: [Color: str] = [:]
+    print(names.len())
+}
+//> error: `Color` cannot be used as a map key
+//>  --> main.kr:4:21
+//>   |
+//> 4 |     let mut names: [Color: str] = [:]
+//>   |                     ^^^^^
+//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = help: use the text of each `Color` instead: `[str: str]`, with `f"{color}"` as the key
+//=
+enum Color { Red, Mix(int, int) }
+
+fn main() {
+    let color = Color.Mix(1, 2)
+    let mut names: [str: str] = [:]
+    names[f"{color}"] = "a"
+    names[f"{Color.Red}"] = "b"
+    print(names.len())
+}
+
+=== a struct that has more than its text as a key
+struct Job { run: fn(), name: str }
+
+fn main() {
+    let mut names: [Job: str] = [:]
+    print(names.len())
+}
+//> error: `Job` cannot be used as a map key
+//>  --> main.kr:4:21
+//>   |
+//> 4 |     let mut names: [Job: str] = [:]
+//>   |                     ^^^
+//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = help: use a number for each `Job` instead: `[int: str]`
+//=
+struct Job { run: fn(), name: str }
+
+fn main() {
+    let mut names: [int: str] = [:]
+    print(names.len())
+}
+
+=== a decimal number as a key
+fn main() {
+    let mut names: [float: str] = [:]
+    print(names.len())
+}
+//> error: `f64` cannot be used as a map key
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     let mut names: [float: str] = [:]
+//>   |                     ^^^^^
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
+//>   = help: use a whole number, such as hundredths, instead: `[int: str]`, with `(x * 100.0).round() as int` as the key
+//=
+fn main() {
+    let x = 1.25
+    let mut names: [int: str] = [:]
+    names[(x * 100.0).round() as int] = "a"
+    print(names.len())
+}
+
+=== a list as a key
+fn main() {
+    let mut names: [[int]: str] = [:]
+    print(names.len())
+}
+//> error: `[i64]` cannot be used as a map key
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     let mut names: [[int]: str] = [:]
+//>   |                     ^^^^^
+//>   = note: a list can't be a key, only whole numbers, `bool`, `char` and text can
+//>   = help: use the text of the list instead: `[str: str]`, with `f"{list}"` as the key
+//=
+fn main() {
+    let list = [1, 2]
+    let mut names: [str: str] = [:]
+    names[f"{list}"] = "a"
+    print(names.len())
+}
+
+=== a map as a key
+fn main() {
+    let mut names: [[int: int]: str] = [:]
+    print(names.len())
+}
+//> error: `[i64: i64]` cannot be used as a map key
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     let mut names: [[int: int]: str] = [:]
+//>   |                     ^^^^^^^^^^
+//>   = note: a map has no order, so two maps with the same entries can look different
+//>   = help: use a name or a number for each map instead: `[str: str]`
+//=
+fn main() {
+    let mut names: [str: str] = [:]
+    print(names.len())
+}
+
+=== a function as a key
+fn main() {
+    let mut names: [fn(): str] = [:]
+    print(names.len())
+}
+//> error: `fn()` cannot be used as a map key
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     let mut names: [fn(): str] = [:]
+//>   |                     ^^^^
+//>   = note: there is no way to tell whether two functions do the same
+//>   = help: use a name for each function instead: `[str: str]`
+//=
+fn main() {
+    let mut names: [str: str] = [:]
+    print(names.len())
+}
+
+=== an optional as a key
+fn main() {
+    let mut names: [str?: str] = [:]
+    print(names.len())
+}
+//> error: `str?` cannot be used as a map key
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     let mut names: [str?: str] = [:]
+//>   |                     ^^^^
+//>   = note: `none` can't be a key
+//>   = help: use a key that is always there instead: `[str: str]`
+//=
+fn main() {
+    let mut names: [str: str] = [:]
+    print(names.len())
+}
+
+=== a pointer as a key
+fn main() {
+    let mut names: [&bool: str] = [:]
+    print(names.len())
+}
+//> error: `&bool` cannot be used as a map key
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     let mut names: [&bool: str] = [:]
+//>   |                     ^^^^^
+//>   = note: the keys of a map can't be pointers, except for `&str`
+//>   = help: use the value itself instead: `[bool: str]`
+//=
+fn main() {
+    let mut names: [bool: str] = [:]
+    print(names.len())
+}
+
+=== a key that is written out
+struct Point { x: int, y: int }
+
+fn main() {
+    let names = [Point(x: 1, y: 2): "home"]
+    print(names.len())
+}
+//> error: `Point` cannot be used as a map key
+//>  --> main.kr:4:18
+//>   |
+//> 4 |     let names = [Point(x: 1, y: 2): "home"]
+//>   |                  ^^^^^^^^^^^^^^^^^
+//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = help: use the text of each `Point` instead, with `f"{point}"` as the key
+//=
+struct Point { x: int, y: int }
+
+fn main() {
+    let point = Point(x: 1, y: 2)
+    let names = [f"{point}": "home"]
+    print(names.len())
+}
+
+=== a struct in a set
+import "std/collections"
+
+struct User { id: str, name: str }
+
+fn main() {
+    let mut seen: collections.Set[User] = collections.Set.new()
+    print(seen.len())
+}
+//> error: `User` cannot be used in a set
+//>   --> main.kr:6:19
+//>    |
+//>  6 |     let mut seen: collections.Set[User] = collections.Set.new()
+//>    |                   ^^^^^^^^^^^^^^^^^^^^^ used here
+//>    |
+//>   ::: <std>/collections/set.kr:12:14
+//>    |
+//> 12 |     values: [T: Nothing]
+//>    |              - needed here in the library
+//>    = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>    = note: in `Set[User]` (`T` is `User`)
+//>    = help: use the `id` of each `User` instead: `Set[str]`, with `user.id` as the value
+//=
+import { Set } from "std/collections"
+
+struct User { id: str, name: str }
+
+fn main() {
+    let user = User(id: "a", name: "b")
+    let mut seen: Set[str] = Set.new()
+    seen.insert(user.id)
+    print(seen.len())
+}
+
+=== a star on a number
+fn main() {
+    let mut sum = 0
+    for x in [1, 2, 3] {
+        sum += *x
+    }
+    print(sum)
+}
+//> error: cannot use `*` on `x`, because it isn't a pointer
+//>  --> main.kr:4:16
+//>   |
+//> 4 |         sum += *x
+//>   |                ^^
+//>   = help: `x` is the `i64` itself, so leave out the `*`:
+//>               sum += x
+
+=== a star on other values
+struct User { name: str, age: int }
+
+fn main() {
+    let user = User(name: "a", age: 1)
+    let names = [str("a")]
+    print(*user.age, *names)
+    if *user.age > 2 { print(*user) }
+}
+//> error: cannot use `*` on `user.age`, because it isn't a pointer
+//>  --> main.kr:6:11
+//>   |
+//> 6 |     print(*user.age, *names)
+//>   |           ^^^^^^^^^
+//>   = help: `user.age` is the `i64` itself, so leave out the `*`:
+//>               print(user.age, *names)
+//>
+//> error: cannot use `*` on `names`, because it isn't a pointer
+//>  --> main.kr:6:22
+//>   |
+//> 6 |     print(*user.age, *names)
+//>   |                      ^^^^^^
+//>   = help: `names` is the `[str]` itself, so leave out the `*`:
+//>               print(*user.age, names)
+//>
+//> error: cannot use `*` on `user.age`, because it isn't a pointer
+//>  --> main.kr:7:8
+//>   |
+//> 7 |     if *user.age > 2 { print(*user) }
+//>   |        ^^^^^^^^^
+//>   = help: `user.age` is the `i64` itself, so leave out the `*`:
+//>               if user.age > 2 { print(*user) }
+//>
+//> error: cannot use `*` on `user`, because it isn't a pointer
+//>  --> main.kr:7:30
+//>   |
+//> 7 |     if *user.age > 2 { print(*user) }
+//>   |                              ^^^^^
+//>   = help: `user` is the `User` itself, so leave out the `*`:
+//>               if *user.age > 2 { print(user) }
+
+=== a pointer where a number is expected
+fn show(n: int) { print(n) }
+
+fn main() {
+    let n = 5
+    show(&n)
+    show(&(n + 1))
+    let p = &n
+    show(p)
+    let mut m = 4
+    show(&mut m)
+}
+//> error: type mismatch: expected `i64`, found `&i64`
+//>  --> main.kr:5:10
+//>   |
+//> 1 | fn show(n: int) { print(n) }
+//>   |         ------ parameter takes `i64`
+//> ...
+//> 5 |     show(&n)
+//>   |          ^^ expected `i64`, found `&i64`
+//>   = help: leave out the `&`:
+//>               show(n)
+//>
+//> error: type mismatch: expected `i64`, found `&i64`
+//>  --> main.kr:6:10
+//>   |
+//> 1 | fn show(n: int) { print(n) }
+//>   |         ------ parameter takes `i64`
+//> ...
+//> 6 |     show(&(n + 1))
+//>   |          ^^^^^^^^ expected `i64`, found `&i64`
+//>   = help: leave out the `&`:
+//>               show((n + 1))
+//>
+//> error: type mismatch: expected `i64`, found `&i64`
+//>  --> main.kr:8:10
+//>   |
+//> 1 | fn show(n: int) { print(n) }
+//>   |         ------ parameter takes `i64`
+//> ...
+//> 8 |     show(p)
+//>   |          ^ expected `i64`, found `&i64`
+//>   = help: `p` is a pointer, and a `*` gives the value behind it:
+//>               show(*p)
+//>
+//> error: type mismatch: expected `i64`, found `&mut i64`
+//>   --> main.kr:10:10
+//>    |
+//>  1 | fn show(n: int) { print(n) }
+//>    |         ------ parameter takes `i64`
+//> ...
+//> 10 |     show(&mut m)
+//>    |          ^^^^^^ expected `i64`, found `&mut i64`
+//>    = help: leave out the `&mut`:
+//>                show(m)
+
+=== a pointer where a value of its own is expected
+struct User { name: str }
+
+fn take(names: [str]) { print(names) }
+
+fn first(user: &User, names: &[str]) {
+    take(names)
+    let own: User = user
+    print(own)
+}
+
+fn main() {
+    let names = [str("a")]
+    first(&User(name: "a"), &names)
+    take(&names)
+}
+//> error: type mismatch: expected `[str]`, found `&[str]`
+//>  --> main.kr:6:10
+//>   |
+//> 3 | fn take(names: [str]) { print(names) }
+//>   |         ------------ parameter takes `[str]`
+//> ...
+//> 6 |     take(names)
+//>   |          ^^^^^ expected `[str]`, found `&[str]`
+//>   = help: `names` is only borrowed here, so give a copy of it:
+//>               take(names.copy())
+//>
+//> error: type mismatch: expected `User`, found `&User`
+//>  --> main.kr:7:21
+//>   |
+//> 7 |     let own: User = user
+//>   |                     ^^^^
+//>   = help: `user` is only borrowed here, so give a copy of it:
+//>               let own: User = user.copy()
+//>
+//> error: type mismatch: expected `[str]`, found `&[str]`
+//>   --> main.kr:14:10
+//>    |
+//>  3 | fn take(names: [str]) { print(names) }
+//>    |         ------------ parameter takes `[str]`
+//> ...
+//> 14 |     take(&names)
+//>    |          ^^^^^^ expected `[str]`, found `&[str]`
+//>    = help: pass a copy with `names.copy()`, or leave out the `&` to give `names` away:
+//>                take(names)
+
+=== a pointer in other places
+struct Point { x: int, y: int }
+
+fn main() {
+    let n = 5
+    let m: int = &n
+    let point = Point(x: &n, y: 2)
+    let mut k = 1
+    k = &m
+    let all = [k, &n]
+    print(point, all)
+}
+//> error: type mismatch: expected `i64`, found `&i64`
+//>  --> main.kr:5:18
+//>   |
+//> 5 |     let m: int = &n
+//>   |                  ^^
+//>   = help: leave out the `&`:
+//>               let m: int = n
+//>
+//> error: type mismatch: expected `i64`, found `&i64`
+//>  --> main.kr:6:26
+//>   |
+//> 6 |     let point = Point(x: &n, y: 2)
+//>   |                          ^^
+//>   = help: leave out the `&`:
+//>               let point = Point(x: n, y: 2)
+//>
+//> error: type mismatch: expected `i64`, found `&i64`
+//>  --> main.kr:9:19
+//>   |
+//> 9 |     let all = [k, &n]
+//>   |                   ^^
+//>   = help: leave out the `&`:
+//>               let all = [k, n]
