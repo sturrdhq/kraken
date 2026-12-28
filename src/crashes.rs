@@ -107,8 +107,8 @@ pub fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
 /// The functions of `std/tls` that can run, for `has_tls` and `asks_system`. Others can be in the program too: a library
 /// has functions that this program doesn't use.
 ///
-/// `close`, `equals` and the function of an `impl Debug` count without looking for a value of their type, because the C
-/// code calls these where the program only drops, compares or shows one. Without a `main` and without tests, everything
+/// `close`, `equals` and the functions of an `impl Debug` and `impl Hashable` count without looking for a value of their
+/// type, because the C code calls these where the program only drops, compares or shows one, or looks for a key. Without a `main` and without tests, everything
 /// counts.
 pub fn tls_that_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
     let is_tls = |name: &&str| module_of(name) == "std/tls";
@@ -119,6 +119,7 @@ pub fn tls_that_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashS
     let is_called_in_c = |f: &&IrFunction| match f.name.rsplit_once('.') {
         Some((owner, "close")) => registry.closes_itself(owner),
         Some((owner, "equals")) => registry.has_equals(owner),
+        Some(_) if registry.is_own_key(&f.name) => true,
         Some((owner, name)) => registry.own_string(owner).is_some_and(|own| name.starts_with(own)),
         None => false,
     };
@@ -366,7 +367,7 @@ fn reached(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> Option
         let mut called: Vec<String> = names_in(f).map(str::to_string).collect();
         // Closing or showing a value can run a function of its type. Only the types tell where that is.
         for local in &f.locals {
-            if registry.compares_by_equals(&local.ty) {
+            if registry.compares_by_function(&local.ty) {
                 return None;
             }
             // What a pointer leads to can be closed as well, for example by `all.clear()`.
@@ -504,7 +505,8 @@ impl<'a> Crashes<'a> {
     /// whole program ends. The same is true if there is no memory left.
     pub fn can_crash(&self, f: &IrFunction, inst: &IrInst) -> bool {
         let ty = |local: &LocalId| &f.locals[*local].ty;
-        let own_equals = |ty: &Type| self.registry.compares_by_equals(ty);
+        let own_equals = |ty: &Type| self.registry.compares_by_function(ty);
+        let own_key = |ty: &Type| !self.registry.by_key(ty).is_empty();
         match inst {
             IrInst::Call { callee: IrCallee::Text(_), .. } => false,
             IrInst::Call { callee, .. } => callee.function().is_none_or(|name| !self.calm.contains(name)),
@@ -545,8 +547,8 @@ impl<'a> Crashes<'a> {
             | IrInst::ListPop { list: place, .. } => is_checked(place),
             IrInst::MapSet { map, key_ty, .. }
             | IrInst::MapGetOrInsert { map, key_ty, .. }
-            | IrInst::MapRemove { map, key_ty, .. } => is_checked(map) || own_equals(key_ty),
-            IrInst::MapGet { key_ty, .. } | IrInst::MapContains { key_ty, .. } => own_equals(key_ty),
+            | IrInst::MapRemove { map, key_ty, .. } => is_checked(map) || own_key(key_ty),
+            IrInst::MapGet { key_ty, .. } | IrInst::MapContains { key_ty, .. } => own_key(key_ty),
             IrInst::Const { .. }
             | IrInst::CopyLocal { .. }
             | IrInst::SetFlag { .. }

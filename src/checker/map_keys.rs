@@ -5,7 +5,7 @@ use crate::ast::{TypeExpr, TypeKind};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
 use crate::token::TokenKind;
-use crate::types::{NoKey, Type, TypeRegistry, WhyNoKey};
+use crate::types::{NoKey, PartOfKey, Type, TypeRegistry, WhyNoKey};
 
 /// What a set keeps for each of its values, which are the keys of a map.
 const IN_SET: &str = "std/collections::Nothing";
@@ -66,7 +66,8 @@ pub(super) fn wrong_map_key(registry: &TypeRegistry, ty: &Type, value: Option<&T
     // The place of a set is in the library.
     let at = if is_set { Span::default() } else { span };
     let found = registry.no_key(ty).unwrap_or(NoKey { ty: ty.clone(), why: WhyNoKey::Kind, fields: Vec::new() });
-    let instead = key_instead(registry, ty, found.why, at);
+    let write = impl_to_write(registry, ty, at).filter(|_| found.why != WhyNoKey::Limit);
+    let instead = key_instead(registry, ty, found.why, at).filter(|_| write.is_none());
     let (what, place) = if is_set { ("in a set", "value") } else { ("as a map key", "key") };
     let help = instead.map(|Instead { what, key, code }| {
         let form = match value {
@@ -77,13 +78,45 @@ pub(super) fn wrong_map_key(registry: &TypeRegistry, ty: &Type, value: Option<&T
         let code = code.map_or(String::new(), |code| format!(", with `{code}` as the {place}"));
         format!("use {what} instead{form}{code}")
     });
-    let mut error = Diagnostic::error(format!("`{ty}` cannot be used {what}"), span).with_code("map-key-type");
-    if let Some(last) = found.fields.last() {
-        let way: Vec<&str> = found.fields.iter().map(|field| field.name.as_str()).collect();
-        let is = if last.is_in_variant { "has" } else { "is" };
-        error = error.with_label(last.at, format!("`{}` {is} a `{}`", way.join("."), last.ty));
-    }
-    error.with_note(why_no_key(&found)).with_some_help(help)
+    let error = Diagnostic::error(format!("`{ty}` cannot be used {what}"), span).with_code("map-key-type");
+    with_way(error, &found, 0).with_note(why_no_key(&found)).with_some_help(write.or(help))
+}
+
+/// Adds where the part is that can't be a key, without the first `known` steps to it.
+pub(super) fn with_way(error: Diagnostic, found: &NoKey, known: usize) -> Diagnostic {
+    let Some([.., last]) = found.fields.get(known..) else { return error };
+    let way: Vec<&str> = found.fields[known..].iter().map(|field| field.name.as_str()).collect();
+    let does = match last.part {
+        PartOfKey::Field => "is",
+        PartOfKey::Variant => "has",
+        PartOfKey::Key => "gives",
+    };
+    error.with_label(last.at, format!("`{}` {does} a `{}`", way.join("."), last.ty))
+}
+
+/// The help with an `impl Hashable` for the struct `ty`. It has to stand next to the type, so this is only for a type in the
+/// file of the key at `at`, and for one in the main file if nobody knows where the key is.
+fn impl_to_write(registry: &TypeRegistry, ty: &Type, at: Span) -> Option<String> {
+    let Type::Struct(name) = ty else { return None };
+    let place = registry.type_places.get(name).filter(|_| !registry.own_keys.contains_key(name))?;
+    let is_here = if at == Span::default() { module_of(name).is_empty() } else { registry.are_in_one_file(*place, at) };
+    let key = key_to_write(registry, ty).filter(|_| is_here)?;
+    Some(format!("say what counts: `impl Hashable for {} {{ {key} }}`", short(name)))
+}
+
+/// The `key` of a struct for its field `id`, or for the first field that can be a key.
+pub(super) fn key_to_write(registry: &TypeRegistry, ty: &Type) -> Option<String> {
+    let Type::Struct(name) = ty else { return None };
+    let fields = &registry.structs.get(name)?.fields;
+    let is_key = |(_, ty, _): &&(String, Type, Span)| !ty.is_error() && registry.no_key(ty).is_none();
+    let id = fields.iter().find(|(field, ..)| field == "id").filter(is_key);
+    let (field, ty, _) = id.or_else(|| fields.iter().find(is_key))?;
+    let (gives, value) = match ty {
+        Type::Str => ("&str".to_string(), format!("&self.{field}")),
+        ty if ty.is_made_of_keys() => (format!("&{}", short(&ty.to_string())), format!("&self.{field}")),
+        ty => (ty.to_string(), format!("self.{field}")),
+    };
+    Some(format!("fn key(&self) -> {gives} {{ return {value} }}"))
 }
 
 /// The type of the values of a map for the help above, or None if it can't be repeated: another module can have another name for
@@ -96,21 +129,22 @@ pub(super) fn value_to_show(ty: &Type, written: Option<Span>) -> Option<&Type> {
 }
 
 /// What can be the key instead.
-struct Instead {
+pub(super) struct Instead {
     /// In words: "the `id` of each `User`".
-    what: String,
+    pub(super) what: String,
     /// The type of the key.
-    key: String,
+    pub(super) key: String,
     /// How to get it.
-    code: Option<String>,
+    pub(super) code: Option<String>,
 }
 
 /// Why no value of the type in `found` can be a key or a part of one.
-fn why_no_key(found: &NoKey) -> String {
+pub(super) fn why_no_key(found: &NoKey) -> String {
     let ty = &found.ty;
     match (found.why, ty) {
         (WhyNoKey::ContainsItself, _) => format!("a `{ty}` can have another `{ty}` inside, and such a type can't be a key"),
         (WhyNoKey::OwnEquals, _) => format!("`{ty}` has its own `equals`, and a map can't know which fields that looks at"),
+        (WhyNoKey::KeyGivesItself, _) => format!("the `key` of `{ty}` gives another `{ty}` again"),
         (WhyNoKey::UnknownParts, _) => format!("only C knows everything that is in a `{ty}`"),
         (WhyNoKey::Limit, _) => format!("a `{ty}` can be of any type, also of one that can't be a key"),
         (_, Type::Float(_)) => {
@@ -126,13 +160,13 @@ fn why_no_key(found: &NoKey) -> String {
 
 /// What can be the key instead of a value of the type `ty`. That can only be a field without `pub` in the file of the type itself.
 /// `at` is where the key is written.
-fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, at: Span) -> Option<Instead> {
+pub(super) fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, at: Span) -> Option<Instead> {
     let instead = |what: &str, key: &str, code: Option<&str>| {
         Some(Instead { what: what.to_string(), key: key.to_string(), code: code.map(str::to_string) })
     };
     let is_key = |ty: &Type| !ty.is_error() && registry.no_key(ty).is_none();
     match ty {
-        Type::Struct(_) if why == WhyNoKey::Limit => None,
+        _ if why == WhyNoKey::Limit => None,
         Type::Struct(name) | Type::Enum(name) => {
             let (each, value) = (format!("each `{}`", short(name)), variable_for(short(name)));
             let field = registry.structs.get(name).and_then(|def| {

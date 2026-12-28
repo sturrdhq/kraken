@@ -3181,7 +3181,7 @@ impl<'a> FnChecker<'a> {
             Type::Map(k_ty, v_ty) => match method.name.as_str() {
                 "next_key" => self.check_user_fn_call(&FnSig::next_key(*k_ty, *v_ty), Some((object, recv)), args, span),
                 "get_or_insert" => {
-                    self.check_key_by_limit(&k_ty, args.first().map_or(span, |key| key.span));
+                    self.check_key(&k_ty, args.first().map_or(span, |key| key.span));
                     let keeps = [&k_ty, &v_ty].map(|ty| self.registry.contains_borrow(ty));
                     let sig = FnSig::get_or_insert(*k_ty, *v_ty, keeps);
                     self.check_user_fn_call(&sig, Some((object, recv)), args, span)
@@ -3368,9 +3368,7 @@ impl<'a> FnChecker<'a> {
                     span,
                 );
             } else {
-                for owner in compared.by_equals {
-                    self.use_by_itself(&owner, "equals", span);
-                }
+                self.use_compared(compared, span);
             }
         }
         let lock_start = self.lock_object(recv, deref_place, span);

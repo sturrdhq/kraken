@@ -5,8 +5,12 @@
 //! more, each word is multiplied by its own random number of 128 bits and the results are added up, which processors do
 //! for several words at once. A text is one word, its own hash. Like for a number, the chance that two keys which were
 //! chosen without knowing these numbers get the same hash is about 1 in 2 to the power of 63.
+//!
+//! A type with an `impl Hashable` that has a `key` is another matter: both functions call that, and take what it gives in
+//! place of the value. It can crash, and then the map has to stay as it was.
 
 use super::*;
+use crate::types::behind_reads;
 
 /// With more words than this, SipHash makes the hash out of all of them.
 const MOST_WORDS: usize = 16;
@@ -70,6 +74,54 @@ impl CGenerator<'_> {
         }
     }
 
+    /// Whether looking for a key of type `k` can crash in the middle, and something has to be freed then. Without tasks, a
+    /// crash ends the program.
+    fn can_crash_on(&self, k: &Type) -> bool {
+        self.crashes.is_some() && !self.registry.by_key(k).is_empty()
+    }
+
+    /// C code for a function that gets a new key at `key` and its value in `val`: it closes both if a `key` crashes, until the
+    /// second code runs.
+    pub(super) fn emit_lost_entry(&mut self, k: &Type, v: &Type, key: &str) -> (String, String) {
+        let drops = [self.emit_drop_call(k, "lost->key"), self.emit_drop_call(v, "lost->val")];
+        if !self.can_crash_on(k) || drops.iter().all(Option::is_none) {
+            return (String::new(), String::new());
+        }
+        let MapNames { prefix, key: key_ct, val, .. } = self.map_names(k, v);
+        if self.lost_entries.insert((k.clone(), v.clone())) {
+            let drops: Vec<String> = drops.into_iter().flatten().collect();
+            writeln!(
+                self.out,
+                "typedef struct {{ {key_ct}* key; {val}* val; }} {prefix}_Lost;\n\
+                 KR_UNUSED static inline void {prefix}_lost({prefix}_Lost* lost) {{ if (lost->key != NULL) {{ {}; }} }}",
+                drops.join("; ")
+            )
+            .unwrap();
+        }
+        let guard = format!("    __attribute__((cleanup({prefix}_lost))) {prefix}_Lost lost = {{ {key}, &val }};\n");
+        (guard, "    lost.key = NULL;\n".to_string())
+    }
+
+    /// C code for the function that makes a map larger: it frees the new table if a `key` crashes, until the second code runs.
+    /// The map has all of its entries until then.
+    pub(super) fn emit_new_table_guard(&mut self, k: &Type) -> (String, String) {
+        if !self.can_crash_on(k) {
+            return (String::new(), String::new());
+        }
+        if !std::mem::replace(&mut self.has_new_tables, true) {
+            writeln!(
+                self.out,
+                "typedef struct {{ void* entries; size_t cap; size_t entry; }} KrMapNewTable;\n\
+                 KR_UNUSED static void kr_map_lost_table(KrMapNewTable* lost) {{\n\
+                 \x20   if (lost->entries != NULL) kr_map_free(lost->entries, lost->cap, lost->entry);\n\
+                 }}"
+            )
+            .unwrap();
+        }
+        let guard = "    __attribute__((cleanup(kr_map_lost_table))) KrMapNewTable lost = { entries, cap, entry };\n";
+        (guard.to_string(), "            lost.entries = NULL;\n".to_string())
+    }
+
     /// The functions for the hash of a key of type `k`, and to compare two of them.
     pub(super) fn emit_made_key(&mut self, k: &Type) {
         if k.is_made_of_keys() {
@@ -78,11 +130,60 @@ impl CGenerator<'_> {
         }
     }
 
+    /// The full name of the `key` that says what counts in a key of type `ty`, and what it gives. None if all of it counts.
+    fn own_key(&self, ty: &Type) -> Option<(String, Type)> {
+        let (Type::Struct(name) | Type::Enum(name)) = ty else { return None };
+        self.registry.own_key(name, &[])
+    }
+
+    /// C code that calls the `key` in `own` for the value behind each pointer in `calls`, and keeps what it gives in the
+    /// variable of this name until the function ends, also after a crash.
+    fn ask_key(&mut self, ty: &Type, own: &(String, Type), calls: &[(&str, &str)]) -> String {
+        let (function, gives) = own;
+        let (m, ct) = (self.mangle(ty), self.c_type(gives));
+        let mut guard = String::new();
+        if let Some(drop) = self.emit_drop_call(gives, "given") {
+            guard = format!("__attribute__((cleanup(kr_key_end_{m}))) ");
+            if self.ended_keys.insert(ty.clone()) {
+                writeln!(self.out, "KR_UNUSED static inline void kr_key_end_{m}({ct}* given) {{ {drop}; }}").unwrap();
+            }
+        }
+        let is_there = self.module.functions.iter().any(|f| f.name == *function);
+        let ask = |(name, from): &(&str, &str)| match is_there {
+            true => format!("    {guard}{ct} {name} = {}({from});\n", c_fn_name(function)),
+            // The program has the type of this map, but never looks for a key in one.
+            false => format!("    (void){from};\n    kr_fatal(\"`{function}` is missing\");\n    {guard}{ct} {name};\n    memset(&{name}, 0, sizeof({name}));\n"),
+        };
+        calls.iter().map(ask).collect()
+    }
+
+    /// What a `key` gave in the variable `name`, without the pointers in front of it.
+    fn given_key<'t>(gives: &'t Type, name: &str) -> (&'t Type, String) {
+        let inner = behind_reads(gives);
+        let mut place = name.to_string();
+        let mut ty = gives;
+        while ty != inner
+            && let Type::Ref { inner, .. } = ty
+        {
+            place = format!("(*{place})");
+            ty = inner;
+        }
+        (inner, place)
+    }
+
     fn emit_same(&mut self, ty: &Type) {
         if !ty.is_made_of_keys() || !self.same_keys.insert(ty.clone()) {
             return;
         }
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
+        if let Some(own) = self.own_key(ty) {
+            let ((inner, x), (_, y)) = (Self::given_key(&own.1, "x"), Self::given_key(&own.1, "y"));
+            self.emit_same(inner);
+            let ask = self.ask_key(ty, &own, &[("x", "a"), ("y", "b")]);
+            let same = self.same_part(inner, &x, &y);
+            writeln!(self.out, "KR_UNUSED static inline bool kr_same_{m}({ct} const* a, {ct} const* b) {{\n{ask}    return {same};\n}}").unwrap();
+            return;
+        }
         let body = match ty {
             Type::Struct(name) => {
                 let fields = self.structs_by_name.get(name).map(|s| s.fields.clone()).unwrap_or_default();
@@ -139,6 +240,20 @@ impl CGenerator<'_> {
     /// Writes the function for the hash of the key at `k`.
     fn emit_key_hash(&mut self, ty: &Type) {
         if !self.hashed_keys.insert(ty.clone()) {
+            return;
+        }
+        if let Some(own) = self.own_key(ty) {
+            let (inner, x) = Self::given_key(&own.1, "x");
+            let hash = match inner.is_made_of_keys() {
+                true => {
+                    self.emit_key_hash(inner);
+                    format!("kr_key_hash_{}(&{x}, salt)", self.mangle(inner))
+                }
+                false => self.emit_hash_expr(inner, &x, "salt"),
+            };
+            let ask = self.ask_key(ty, &own, &[("x", "k")]);
+            let (m, ct) = (self.mangle(ty), self.c_type(ty));
+            writeln!(self.out, "KR_UNUSED static inline uint64_t kr_key_hash_{m}({ct} const* k, uint64_t salt) {{\n{ask}    return {hash};\n}}").unwrap();
             return;
         }
         let mut words = Words::default();
@@ -295,7 +410,7 @@ impl CGenerator<'_> {
     }
 
     fn add_part(&self, ty: &Type, place: &str, all: bool, to: &mut Words) {
-        if all || !ty.is_made_of_keys() {
+        if !ty.is_made_of_keys() || all && self.own_key(ty).is_none() {
             return self.add_words(ty, place, all, to);
         }
         to.add(64, &format!("kr_key_hash_{}(&{place}, salt)", self.mangle(ty)));

@@ -11,7 +11,7 @@ use super::own_names::Used;
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, name_now, without_impls};
-use crate::types::{CODABLE, DEBUG, EQUALS, EQUATABLE, FROM, FROM_FN, HasTrait, ImplDef, Limit, STRING, TraitDef, TraitFn, version_name};
+use crate::types::{CODABLE, DEBUG, EQUALS, EQUATABLE, FROM, FROM_FN, FloatType, HASHABLE, HasTrait, ImplDef, Limit, STRING, TraitDef, TraitFn, version_name};
 use std::sync::Arc;
 
 /// What a limit is, for something else after the `:`.
@@ -236,7 +236,7 @@ impl<'p> ProgramChecker<'p> {
             self.traits.lost.extend(names);
             return;
         }
-        if let Some(found) = wrong_equatable(of_trait, &owner, i) {
+        if let Some(found) = wrong_rule(of_trait, &owner, i) {
             self.report(found);
             self.traits.lost.extend(names);
             return;
@@ -278,7 +278,7 @@ impl<'p> ProgramChecker<'p> {
         for f in &i.functions {
             let name = crate::names::without_impl(&f.name.name);
             let of = t.functions.iter().find(|of| of.name.name == name);
-            if of.is_some() || json_own::functions_of(of_trait).contains(&name) {
+            if of.is_some() || json_own::functions_of(of_trait).contains(&name) || hashable::is_key(of_trait, name) {
                 let has_self = |ty: &Option<TypeExpr>| ty.as_ref().is_some_and(TypeExpr::mentions_self);
                 let repeats_from = |of: &FnDecl| {
                     !of.return_from.is_empty() && has_self(&of.return_type)
@@ -296,6 +296,7 @@ impl<'p> ProgramChecker<'p> {
                 self.report(or_similar(found, name, known, "declared here"));
             }
         }
+        self.read_own_key(i, &owner);
         // JSON has two ways to write an `impl`, and only one of them is in the trait.
         let own_json = self.own_json_in(i, &owner, &mut functions);
         let asked = if own_json.is_some() { &[][..] } else { &t.functions };
@@ -1145,9 +1146,7 @@ impl<'a> FnChecker<'a> {
             let (ty, _) = self.type_of(&arg.value);
             pointers.push(pointers_of(&ty));
         }
-        for owner in self.registry.compared(ty).by_equals {
-            self.use_by_itself(&owner, EQUALS, span);
-        }
+        self.use_compared(self.registry.compared(ty), span);
         self.findings.compared.insert(span, pointers);
         self.check_user_fn_call(&sig, None, args, span)
     }
@@ -1213,21 +1212,24 @@ impl<'a> FnChecker<'a> {
     }
 }
 
-/// The error for an `impl Equatable` that can't be the rule for `==`.
-fn wrong_equatable(of_trait: &str, owner: &str, i: &ImplDecl) -> Option<Diagnostic> {
-    if of_trait != EQUATABLE {
-        return None;
-    }
+/// The error for an `impl Equatable` or `impl Hashable` that can't be the rule of the type for `==` or for keys.
+fn wrong_rule(of_trait: &str, owner: &str, i: &ImplDecl) -> Option<Diagnostic> {
+    let (says, what) = match of_trait {
+        EQUATABLE => ("when two of its values are equal", "rule for `==`"),
+        HASHABLE => ("what counts when it is a key", "rule for keys"),
+        _ => return None,
+    };
     if is_builtin_type(owner) {
-        let found = Diagnostic::error(format!("`{owner}` already has the trait `Equatable`"), i.head())
+        let has = if of_trait == HASHABLE && FloatType::from_name(owner).is_some() { "can't have" } else { "already has" };
+        let found = Diagnostic::error(format!("`{owner}` {has} the trait `{}`", short(of_trait)), i.head())
             .with_code("built-in-impl")
-            .with_help("only a struct or an enum can say itself when two of its values are equal");
+            .with_help(format!("only a struct or an enum can say itself {says}"));
         return Some(found);
     }
     (module_of(owner) != i.module).then(|| {
         Diagnostic::error(format!("`impl {of_trait} for {owner}` has to be in the module of `{owner}`"), i.head())
             .with_code("impl-elsewhere")
-            .with_note("otherwise two modules could each give one type another rule for `==`")
+            .with_note(format!("otherwise two modules could each give one type another {what}"))
             .with_help(format!("write it next to the type `{}`", short(owner)))
     })
 }

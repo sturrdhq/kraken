@@ -755,6 +755,7 @@ impl<'p> ProgramChecker<'p> {
     }
 
     pub(super) fn check_top_level_array_sizes(&mut self, items: &[Item]) {
+        self.check_own_keys();
         for item in items {
             match item {
                 Item::Struct(s) => {

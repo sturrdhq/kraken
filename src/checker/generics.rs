@@ -1971,8 +1971,7 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             };
             let origin = Origin::mention(Span::default());
-            let limited = alone.limited_in(name);
-            alone.registry.limit(limited);
+            alone.limit_as_in(name);
             let (owner, args) = match (t.origin, name.rsplit_once('.')) {
                 (TemplateOrigin::Trait, Some((of_trait, _))) => {
                     (Some(of_trait.to_string()), of_owner.into_iter().chain(own).collect())
@@ -1981,7 +1980,7 @@ impl<'p> ProgramChecker<'p> {
             };
             alone.write_out_function(name, owner, args, origin, Impossible::RefuseIfCertain);
         }
-        alone.registry.limit(HashSet::new());
+        alone.registry.limit(HashSet::new(), HashSet::new());
         alone.settle_new_types();
         let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
         own.sort_by_key(|v| v.decl.span.start);
@@ -2007,8 +2006,7 @@ impl<'p> ProgramChecker<'p> {
             alone.in_versions.append(&mut v.found);
             let before = alone.diagnostics.len();
             let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
-            let limited = alone.limited_in(&template);
-            alone.registry.limit(limited);
+            alone.limit_as_in(&template);
             alone.check_function(&v.decl, &v.env);
             let found = match holds_borrow {
                 true => alone.take_stored_by_limits(before),

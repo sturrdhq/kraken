@@ -808,6 +808,11 @@ struct CGenerator<'a> {
     same_keys: HashSet<Type>,
     hashed_keys: HashSet<Type>,
     has_word_keys: bool,
+    /// The types whose `key` gives something that has to be closed, with the function for that.
+    ended_keys: HashSet<Type>,
+    /// The maps with a function that closes a new entry after a crash, and whether there is one for a new table.
+    lost_entries: HashSet<(Type, Type)>,
+    has_new_tables: bool,
     number_ops: Vec<NumberOp>,
     map_set: HashSet<(Type, Type)>,
     optionals: Vec<Type>,
@@ -961,6 +966,9 @@ impl<'a> CGenerator<'a> {
             same_keys: HashSet::new(),
             hashed_keys: HashSet::new(),
             has_word_keys: false,
+            ended_keys: HashSet::new(),
+            lost_entries: HashSet::new(),
+            has_new_tables: false,
             number_ops: Vec::new(),
             map_set: HashSet::new(),
             optionals: Vec::new(),
@@ -3063,11 +3071,13 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
         } else {
-            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, and showing one its `string`.
+            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, showing one its `string`,
+            // and a map the `key` of its keys.
             for f in &self.module.functions {
                 let is_used = match f.name.rsplit_once('.') {
                     Some((owner, "close")) => self.registry.closes_itself(owner),
                     Some((owner, "equals")) => self.registry.has_equals(owner),
+                    Some(_) if self.registry.is_own_key(&f.name) => true,
                     Some((owner, name)) => self.registry.own_string(owner) == Some(name.trim_end_matches(SHOW)),
                     _ => false,
                 };
@@ -4253,6 +4263,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
+        let (new_table, new_is_used) = self.emit_new_table_guard(k);
         // `grow` moves all entries to a new table. If there also is a new key, it gives the slot of the key, which is
         // already marked.
         writeln!(
@@ -4260,6 +4271,7 @@ impl<'a> CGenerator<'a> {
             "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, size_t cap, bool add, {key} new_key) {{\n\
              \x20   KrMapAny m = kr_map_read(map);\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
+             {new_table}\
              \x20   uint8_t* marks = entries + cap * entry;\n\
              \x20   uint64_t salt = kr_map_salt(marks, cap);\n\
              \x20   uint64_t counts = 0;\n\
@@ -4279,6 +4291,7 @@ impl<'a> CGenerator<'a> {
              \x20           marks[to] = (uint8_t)(hash >> 57);\n\
              \x20       }}\n\
              \x20       if (!more) {{\n\
+             {new_is_used}\
              \x20           kr_map_free(m.entries, m.cap, entry);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, cap), cap);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + add);\n\
@@ -4414,9 +4427,11 @@ impl<'a> CGenerator<'a> {
             none if none.is_empty() => none,
             drop => format!(" else {{\n{drop}    }}"),
         };
+        let (guard, done) = self.emit_lost_entry(k, v, "own");
         writeln!(
             self.out,
             "KR_UNUSED static inline {val}* {prefix}_get_or_insert({map}* m, {lookup} key{own}, {val} val) {{\n\
+             {guard}\
              \x20   KrMapFound found = {{ KR_MAP_NOWHERE, 0 }};\n\
              \x20   if (KR_LIKELY(m->cap != 0)) {{\n\
              \x20       {find}\n\
@@ -4425,6 +4440,7 @@ impl<'a> CGenerator<'a> {
              \x20       found.slot = {keys}_add(m, sizeof({entry}), key, found.hash);\n\
              \x20       m->entries[found.slot].key = {store_key};\n\
              \x20       {set_val}\n\
+             {done}\
              \x20   }}{drop}\n\
              \x20   return &{entry_val};\n\
              }}"
@@ -4534,10 +4550,13 @@ impl<'a> CGenerator<'a> {
             format!("    if (put.old) {{ {drop_key}{drop_val}}}\n")
         };
 
+        let (guard, done) = self.emit_lost_entry(k, v, "&key");
         writeln!(
             self.out,
             "{link}void {prefix}_set({map}* m, {key} key, {val} val) {{\n\
+             {guard}\
              \x20   KrMapPut put = {keys}_put(m, sizeof({entry}), {key_view});\n\
+             {done}\
              \x20   size_t i = put.slot;\n\
              {drop_old}\
              \x20   m->entries[i].key = key;\n\

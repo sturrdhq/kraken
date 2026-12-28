@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::BinaryOp;
 use crate::crashes::{is_in_c, template_of};
-use crate::ir::{BlockId, IrCallee, IrFormatPart, IrFunction, IrInst, IrModule};
+use crate::ir::{BlockId, IrCallee, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace};
 use crate::types::{Type, TypeRegistry};
 
 pub struct ReachesC<'a> {
@@ -68,7 +68,27 @@ impl<'a> ReachesC<'a> {
             let is_known = !types.iter().any(|ty| self.registry.owns_kept_closure(ty));
             is_known.then(|| self.names(types, |ty| self.registry.closers(ty), |_| "close"))
         };
-        let comparing = |ty: &Type| self.names(&[ty], |ty| self.registry.compared(ty).by_equals, |_| "equals");
+        let looking = |key: &Type| self.registry.by_key(key).into_iter().collect::<Vec<_>>();
+        let looking_in = |mut place: &IrPlace| {
+            let mut names = Vec::new();
+            loop {
+                place = match place {
+                    IrPlace::Field { base, .. } => base,
+                    IrPlace::Index { base, container_ty, .. } => {
+                        if let Type::Map(key, _) = container_ty {
+                            names.extend(looking(key));
+                        }
+                        base
+                    }
+                    IrPlace::Local(_) | IrPlace::Const(_) | IrPlace::Deref(_) => return names,
+                };
+            }
+        };
+        let comparing = |ty: &Type| {
+            let compared = self.registry.compared(ty);
+            let equals = compared.by_equals.iter().map(|owner| format!("{owner}.equals"));
+            equals.chain(compared.by_key.iter().cloned()).collect::<Vec<_>>()
+        };
         let showing = |types: &[&Type]| {
             self.names(types, |ty| self.registry.shown(ty), |owner| self.registry.own_string(owner).unwrap_or_default())
         };
@@ -89,8 +109,8 @@ impl<'a> ReachesC<'a> {
             IrInst::ListChange { elem_ty, .. } => closing(&[elem_ty])?,
             IrInst::MapSet { key_ty, val_ty, .. }
             | IrInst::MapGetOrInsert { key_ty, val_ty, .. }
-            | IrInst::MapRemove { key_ty, val_ty, .. } => [closing(&[key_ty, val_ty])?, comparing(key_ty)].concat(),
-            IrInst::MapGet { key_ty, .. } | IrInst::MapContains { key_ty, .. } => comparing(key_ty),
+            | IrInst::MapRemove { key_ty, val_ty, .. } => [closing(&[key_ty, val_ty])?, looking(key_ty)].concat(),
+            IrInst::MapGet { key_ty, .. } | IrInst::MapContains { key_ty, .. } => looking(key_ty),
             IrInst::Binary { op: BinaryOp::Eq | BinaryOp::NotEq, left, .. } => comparing(ty(*left)),
             IrInst::EqBehind { ty, .. } => comparing(ty),
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => comparing(elem_ty),
@@ -98,6 +118,14 @@ impl<'a> ReachesC<'a> {
             IrInst::Format { parts, .. } | IrInst::AddFormat { parts, .. } => {
                 showing(&parts.iter().filter_map(IrFormatPart::value).map(|(_, ty)| ty).collect::<Vec<_>>())
             }
+            // The place can be in a map, as in `m[key].name`.
+            IrInst::AddrOf { place, .. }
+            | IrInst::LoadPlace { place, .. }
+            | IrInst::StorePlace { place, .. }
+            | IrInst::UnwrapSomeRef { place, .. }
+            | IrInst::TakeOptional { place, .. }
+            | IrInst::ListPush { list: place, .. }
+            | IrInst::ListPop { list: place, .. } => looking_in(place),
             _ => Vec::new(),
         })
     }

@@ -1520,7 +1520,7 @@ pub struct NoKey {
 pub struct FieldOnTheWay {
     /// The name of the field, or of the variant that it is in.
     pub name: String,
-    pub is_in_variant: bool,
+    pub part: PartOfKey,
     pub ty: Type,
     pub at: Span,
 }
@@ -3545,7 +3545,8 @@ impl TypeRegistry {
     }
 
     fn add_by_key(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut BTreeSet<String>) {
-        if let Some((function, gives)) = Self::named_directly(ty).and_then(|name| self.own_key(name, &[])) {
+        let own = if let Type::Struct(name) | Type::Enum(name) = ty { self.own_key(name, &[]) } else { None };
+        if let Some((function, gives)) = own {
             if found.insert(function) {
                 self.add_by_key(behind_reads(&gives), visited, found);
             }
@@ -3570,6 +3571,15 @@ impl TypeRegistry {
     /// True if comparing two values of type `ty` can call an `equals`.
     pub fn compares_by_equals(&self, ty: &Type) -> bool {
         !self.own_equals.is_empty() && !self.compared(ty).by_equals.is_empty()
+    }
+
+    /// The same with the `key` of the keys of a map too.
+    pub fn compares_by_function(&self, ty: &Type) -> bool {
+        if self.own_equals.is_empty() && self.own_keys.is_empty() {
+            return false;
+        }
+        let compared = self.compared(ty);
+        !compared.by_equals.is_empty() || !compared.by_key.is_empty()
     }
 
     /// The name that the type `owner` has the function under that shows its values, if it has an `impl Debug`.

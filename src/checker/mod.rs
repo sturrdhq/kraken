@@ -24,6 +24,7 @@ mod consts;
 mod decls;
 mod exprs;
 mod generics;
+mod hashable;
 mod json;
 mod json_fields;
 mod json_own;
@@ -49,6 +50,7 @@ pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
+pub(crate) use json::type_in_impl;
 use map_keys::{check_map_keys, value_to_show, wrong_map_key};
 use exprs::After;
 pub(crate) use generics::bracket_types;
