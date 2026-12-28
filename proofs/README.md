@@ -64,6 +64,8 @@ accepted program never does any of that either. Only the value in a mutex can be
   round has to be right after every `continue`. Moving `s` and then doing `break` is fine inside the loop,
   but `s` can't be used after it.
 - **A branch that leaves,** such as `else { return }`, has no effect on the code right after it.
+- **A block after `else` that goes on,** as in `load() else err { print(err); 0 }`, is a branch like any other and needs no rule of its
+  own. After it, the value can point at everything that one of the two ways points at, and what one of them moved is gone.
 - **Errors.** `fn f(..) -> T from a fails E from b`: the result depends only on `a`, and the error only
   on `b`. A `fail` with a pointer to a local variable is rejected, and so is a `try` that could pass one on.
 - **Unusable variables.** When a variable becomes unusable, so does everything that points into it. The
@@ -643,6 +645,7 @@ is missing. Nothing can go wrong there, so they are only counted.
 | `MovedFields.lean` | programs that move fields out of structs, also in only one branch or in a loop |
 | `Order.lean` | the order inside one statement: five bugs that the compiler had, as small steps |
 | `Unnamed.lean` | the same for values without a name: five more bugs that the compiler had |
+| `ElseBlocks.lean` | a block after `else` that goes on: what the value points at, and what the block moves |
 | `MovedOut.lean` | where a pointer can lead, and programs with values that a function moves out of a `&mut` |
 | `FnValues.lean` | what a function value can do, and programs that call functions through one |
 | `Traits.lean` | calls through a trait, and which `impl` counts |

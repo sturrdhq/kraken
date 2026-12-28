@@ -251,6 +251,30 @@ error: duplicate `when` arm: `FIFTH` is `0.2`, and so is an earlier arm
     assert_eq!(folder.error(&["build", "main.kr"]), expected);
 }
 
+/// A constant of C can be in a range that comes before it, and only clang says so.
+#[test]
+fn constants_of_c_next_to_ranges() {
+    let program = |arms: &str| {
+        let consts = "extern \"C\" from \"constants.h\" {\n    const ZERO: i32\n    const THREE: i32\n}\n\n";
+        let main = "fn main() {\n    for n in [0i32, 1, 3, 4, 9, 10] { print(name(n)) }\n}\n";
+        format!("{consts}fn name(n: i32) -> int {{\n    return when n {{\n        {arms}\n        _ {{ 9 }}\n    }}\n}}\n\n{main}")
+    };
+    let folder = Folder::new(&[("constants.h", HEADER), ("main.kr", "")]);
+    folder.write("main.kr", &program("THREE { 1 }\n        1..=9 { 2 }\n        ZERO { 3 }"));
+    assert_eq!(folder.run(&["run", "main.kr"]), "3\n2\n1\n2\n2\n9\n");
+    for (arms, message) in [
+        ("0..=9 { 1 }\n        THREE { 2 }", "an earlier arm already covers `THREE`, so this one never runs"),
+        ("THREE { 1 }\n        0..3 { 2 }\n        0..=3 { 3 }", "earlier arms already cover `0..=3`, so this one never runs"),
+        ("THREE { 1 }\n        3 { 2 }", "duplicate `when` arm for `3`"),
+        ("ZERO..=9 { 1 }", "the value of this constant comes from C, so it can't be the end of a range"),
+    ] {
+        folder.write("main.kr", &program(arms));
+        let error = folder.error(&["build", "main.kr"]);
+        assert_eq!(error.lines().next(), Some(&*format!("error: {message}")), "{error}");
+        assert_eq!(error.matches("error: ").count(), 1, "{error}");
+    }
+}
+
 #[test]
 fn tests_and_their_files_know_the_constants() {
     let program = r#"extern "C" from "constants.h" {

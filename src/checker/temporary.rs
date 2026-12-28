@@ -192,7 +192,7 @@ impl Expr {
         let is_simple = matches!(
             self.kind,
             ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Call { .. }
-                | ExprKind::Literal(_) | ExprKind::List(_)
+                | ExprKind::Literal(_) | ExprKind::List(_) | ExprKind::Format(_)
         );
         if is_simple { text } else { format!("({text})") }
     }
@@ -220,7 +220,9 @@ impl Expr {
             ExprKind::Ident(name) => self.written_name(name)?,
             ExprKind::Field { object: of, field } => format!("{}.{}", place(of)?, field.name),
             ExprKind::Index { object: of, index } => format!("{}[{}]", place(of)?, index.text_with(new)?),
-            ExprKind::Range { start, end: to } => format!("{}..{}", end(start)?, end(to)?),
+            ExprKind::Range { start, end: to, with_last } => {
+                format!("{}{}{}", end(start)?, if *with_last { "..=" } else { ".." }, end(to)?)
+            },
             ExprKind::Call { callee, args } => {
                 let args = args.iter().map(|arg| {
                     let name = arg.name.as_ref().map(|name| format!("{}: ", name.name));

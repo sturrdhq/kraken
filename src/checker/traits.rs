@@ -767,7 +767,13 @@ impl<'a> FnChecker<'a> {
         // A struct or an enum can have its own `string`, and it can have one from a trait.
         let is_own = name.name == STRING && TypeRegistry::named(ty).is_some();
         if !is_own && built_in_methods(ty).any(|method| method == name.name) {
-            return Ok(None);
+            // The methods of a letter came after the traits. With one of its own, a program still does the same as before.
+            let gives_way = LetterOp::is_for(ty.behind_pointers()) && LetterOp::method(&name.name).is_some();
+            let is_usable = |i: &ImplDef| self.registry.traits.get(&i.of_trait).is_some_and(|t| t.is_seen_at(name.span));
+            let known = self.registry.impls.get(owner).filter(|_| gives_way);
+            if !known.is_some_and(|all| all.with_function(&name.name).any(is_usable)) {
+                return Ok(None);
+            }
         }
         self.of_impls(owner, name)
     }

@@ -7,7 +7,7 @@ use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
-use crate::types::{IntType, SigPlaces, TraitDef, built_in_members};
+use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -94,7 +94,61 @@ pub(super) fn how_to_fit(a: &Type, b: &Type) -> Option<&'static str> {
             _ => Some("read the value behind the pointer with `*`"),
         };
     }
-    (a.is_numeric() && b.is_numeric() && a != b).then_some("convert one side explicitly with `as`")
+    let is_letter = |a: &Type, b: &Type| *a == Type::Char && b.is_int();
+    let is_number = a.is_numeric() && b.is_numeric() && a != b;
+    (is_number || is_letter(a, b) || is_letter(b, a)).then_some("convert one side explicitly with `as`")
+}
+
+/// The help for `a == b` or `a < b` with the types `a_ty` and `b_ty`, which aren't the same.
+pub(super) fn how_to_compare(a_ty: &Type, a: &Expr, b_ty: &Type, b: &Expr) -> Option<String> {
+    let letter = one_letter(a_ty, b).or_else(|| one_letter(b_ty, a));
+    let text = || text_as_bytes(a_ty, b_ty, b).or_else(|| text_as_bytes(b_ty, a_ty, a));
+    let whole = || all_items(a_ty, a, b_ty).or_else(|| all_items(b_ty, b, a_ty));
+    letter.or_else(text).or_else(whole).or_else(|| how_to_fit(a_ty, b_ty).map(str::to_string))
+}
+
+/// The help for a text where its bytes are needed.
+fn text_as_bytes(needed: &Type, actual: &Type, value: &Expr) -> Option<String> {
+    let is_list = matches!(needed, Type::List(_)) && is_bytes(needed);
+    let is_needed = (is_list || *needed == bytes_view()) && actual.behind_pointers().is_text();
+    let text = value.behind_ref().unwrap_or(value).text_before_dot().filter(|_| is_needed)?;
+    Some(match is_list {
+        true => format!("a list with a copy of its bytes is `{text}.bytes().copy()`"),
+        false => format!("the bytes of a text are `{text}.bytes()`"),
+    })
+}
+
+/// The help for a comparison of a list or an array with a part of one, such as `list == other[1..3]`.
+fn all_items(ty: &Type, value: &Expr, other: &Type) -> Option<String> {
+    let (Type::List(item) | Type::Array(item, _)) = ty.behind_pointers() else { return None };
+    let part = Type::make_ref(false, Type::List(item.clone()));
+    let is_quoted = part == bytes_view() && *other == Type::StrView;
+    let text = value.text_before_dot().filter(|_| *ty != part && (*other == part || is_quoted))?;
+    Some(format!("compare all its items: `{text}[..]`"))
+}
+
+/// The help for `'a'` where a text or bytes are needed.
+pub(super) fn one_letter_text(needed: &Type, value: &Expr) -> Option<String> {
+    let ExprKind::Literal(Literal::Char(letter)) = &value.kind else { return None };
+    (*needed == Type::StrView || *needed == bytes_view()).then(|| format!("in double quotes it is a text: `{:?}`", letter.to_string()))
+}
+
+/// The help for `"a"` where a letter is needed.
+pub(super) fn one_letter(needed: &Type, value: &Expr) -> Option<String> {
+    let ExprKind::Literal(Literal::Str(text)) = &value.kind else {
+        return None;
+    };
+    let mut letters = text.chars();
+    let (letter, None) = (letters.next()?, letters.next()) else {
+        return None;
+    };
+    let fits = *needed == Type::Char || (*needed == Type::Int(IntType::U8) && letter.is_ascii());
+    fits.then(|| format!("a single letter is written `{letter:?}`"))
+}
+
+/// For a letter such as `'é'` where a `u8` is needed.
+pub(super) fn letter_too_large(c: char) -> String {
+    format!("`{c:?}` has {} bytes, so it doesn't fit in a `u8`", c.len_utf8())
 }
 
 pub(super) fn takes_self(name: &str, span: Span) -> Diagnostic {
@@ -122,6 +176,8 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
         Type::Optional(_) => &[On::Optional],
         Type::Float(_) => &[On::Float],
         Type::Int(it) if it.is_signed() => &[On::SignedInt, On::Int],
+        Type::Int(IntType::U8) => &[On::UnsignedInt, On::Int, On::Letter],
+        Type::Char => &[On::Letter],
         Type::Int(_) => &[On::UnsignedInt, On::Int],
         _ => &[],
     };
@@ -130,8 +186,12 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
 }
 
 /// True if the language gives the built-in type `owner` something with this name: a constant such as `int.max`, a
-/// function such as `char.from`, or a method.
+/// function such as `char.from`, or a method. The methods of `LetterOp` don't count, because one of the program is used
+/// instead of them.
 pub(super) fn is_built_in_member(owner: &str, name: &str) -> bool {
+    if LetterOp::method(name).is_some() {
+        return false;
+    }
     let ty = built_in_type(owner);
     built_in_members(owner).iter().any(|member| member == name)
         || ty.is_some_and(|ty| built_in_methods(&ty).any(|method| method == name))
@@ -259,6 +319,11 @@ impl<'a> FnChecker<'a> {
         let mut own = owner.map(|owner| self.known_methods(owner, true)).unwrap_or_default();
         if let Some(owner) = TypeRegistry::owner_name(ty) {
             own.extend(self.functions_by_traits(owner, true, method.span));
+        }
+        if let Some(better) = LetterOp::instead_of(name).filter(|_| own.is_empty()) {
+            let is_one = LetterOp::is_for(ty.behind_pointers());
+            let help = if is_one { format!("write {better}") } else { format!("only a `char` and a `u8` have {better}") };
+            return found.with_help(help);
         }
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
         let found = or_similar(found, name, built_in.chain(own), "defined here");
@@ -657,10 +722,13 @@ impl<'a> FnChecker<'a> {
             (Some(name), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
             _ => format!("unhandled error on `{ty}`"),
         };
-        let handle = "handle the error with `else err { ... }`";
+        // `save() else _ {}` only works if nobody needs a value.
+        let gives_nothing = matches!(ty, Type::Fallible { ok, .. } if **ok == Type::Void);
+        let ignore = if gives_nothing { ", or write `else _ {}` if it doesn't matter" } else { "" };
+        let handle = format!("handle the error with `else err {{ ... }}`{ignore}");
         let help = match &self.error_type {
             Some(own) if own == err => {
-                "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
+                format!("use `try ...` to pass the error to the caller, or `else err {{ ... }}` to handle it here{ignore}")
             }
             _ if takes_bytes(expr) => format!("{handle}, or borrow the list with `&` to get a `str?`"),
             None if self.fn_name != "main" && !self.is_test() && !self.in_closure() => {
@@ -814,8 +882,18 @@ impl<'a> FnChecker<'a> {
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);
         }
-        if expected.is_numeric() && actual.ty.is_numeric() {
+        let is_letter = match (expected, &actual.ty) {
+            (Type::Int(_), Type::Char) | (Type::Char, Type::Int(IntType::U8)) => true,
+            _ => expected.is_numeric() && actual.ty.is_numeric(),
+        };
+        if is_letter {
             return Some(format!("convert explicitly with `as {expected}`"));
+        }
+        if let Some(help) = value.and_then(|value| one_letter(expected, value).or_else(|| one_letter_text(expected, value))) {
+            return Some(help);
+        }
+        if let Some(help) = value.and_then(|value| text_as_bytes(expected, &actual.ty, value)) {
+            return Some(help);
         }
         if let Some(help) = self.type_since_change(expected, &actual.ty, value) {
             return Some(help);

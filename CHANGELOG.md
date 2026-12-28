@@ -9,6 +9,59 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - **Structs and enums can be keys of maps**: `let mut names: [Point: str] = [:]`, `names[Point(x: 1, y: 2)] = "home"`, and `Set[Point]`. There is nothing to write for it: two keys are the same if all of their fields are the same, as with `==`. The fields can be integers, `bool`, `char`, text, and other structs, enums, optionals and arrays of these. `int?` and `[u8; 4]` can be keys by themselves too, and a `Uuid`. Looking for a key only reads it. If a field can't be part of a key, such as a `float` or a list, the error names it.
+- **A block after `else` can go on**: `save() else err { print(err) }` and `let n = load() else err { print(err); 0 }`. Its last line is the value then, as in an `if`. Before, it had to leave with `return`, `fail`, `break` or `continue`. If the call can fail, the block has to name the error, or say with `else _ { .. }` that it doesn't matter. In front of a block, `if load() else { 0 } == 0 { .. }` now compares the result, as in a `let`. `kraken lint` suggests `else 0` for `else _ { 0 }`.
+- **A letter fits a `u8`**: `if b == '0'`, `n = n * 10 + (b - '0') as int`, `out.push('\n')` and `when b { '+' | '-' { .. } _ { .. } }` need no `as u8` any more. It works wherever a `u8` is needed, and only for a letter that is written there. One with more bytes, such as `'é'`, is an error. `kraken lint --fix` takes the old `as u8` away. If you write `"a"` where a letter is needed, the message shows `'a'`.
+- **Ranges with their end**: `'0'..='9'` and `200..300` can be an arm of a `when`, also with `|`. `for i in 1..=n`, `for c in 'a'..='z'` and `xs[1..=3]` work too. `..` still leaves out the end, and between two letters it is an error that shows `..=`. If the arms have every value of the type, such as `0..=127` and `128..=255` for a `u8`, no `_` is needed.
+- **Bytes are as easy as text**: text in quotes fits a `&[u8]`, so `line[..3] == "GET"`, `out.extend("\r\n")` and `when method { "GET" { .. } _ { .. } }` need no `.bytes()`. Bytes also have `starts_with`, `ends_with`, `split`, `lines` and `trim`, and `contains` and `index_of` take one byte or several: `line.index_of(',')`, `line.index_of("\r\n")`. Two `&[u8]` can be compared with `<`. All of them are as fast as for text.
+- **`is_digit()`, `is_letter()` and `is_space()`** for a `char` and a `u8`. For a `char`, the letters and white space of all languages count, and for a `u8` only the ones of ASCII. If your program has a trait with one of these names for `char` or `u8`, yours is still used.
+- **`bytes.text()`** looks at bytes as text without copying them, and gives `none` if they aren't valid UTF-8: `let name = data[..n].text() else { return }`. It works for a `[u8]`, a `[u8; N]` and parts of them.
+- If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
+- `for x in -100..end` counts in the type of `end`, also if that is an `i8` or an `i128`. The numbers were counted as `int` before, so an `i8` could be -200.
+- `x as int` and the other conversions from a decimal number to a whole one are faster, with the same results. On ARM each one up to 64 bits is only a few instructions now, for an `int` a single one, as in Rust. In a loop over a list they take between half and a twentieth of the time. On x86-64, only the ones to `i128` and `u128` are faster, and the others stay as they were.
+
+### Changes that break programs
+
+**A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
+
+Before:
+
+```kraken
+struct Parser {
+    text: &str
+    buffer: [u8]
+
+    fn word(&mut self) -> &str {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+
+fn two(parser: &mut Parser) -> bool {
+    let first = parser.word()
+    let second = parser.word()
+    return first == second
+}
+```
+
+Now:
+
+```kraken
+struct Parser {
+    text: &str
+    buffer: [u8]
+
+    fn word(&mut self) -> &str from self.text {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+
+fn two(parser: &mut Parser) -> bool {
+    let first = parser.word()
+    let second = parser.word()
+    return first == second
+}
+```
 
 ## 0.5.1
 

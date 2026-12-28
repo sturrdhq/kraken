@@ -133,6 +133,7 @@ USUAL = {
     "viewfuzz": (SOME, 40, 0),
     "jumpfuzz": (SOME, 60, 0.3),
     "letfuzz": (SOME, 60, 0.3),
+    "elsefuzz": (SOME, 60, 0.3),
     "shiftfuzz": (SOME, 480, 0.3),
     "traitfuzz": (SOME, 440, 0.2),
     "limitfuzz": (SOME, 1, 1),
@@ -798,6 +799,11 @@ def main():
         (
             "letfuzz",
             [py, os.path.join(FUZZ_DIR, "letfuzz.py"), kraken, os.path.join(tmp, "let"), str(seed), str(cnt(12, 2))],
+            check_lets,
+        ),
+        (
+            "elsefuzz",
+            [py, os.path.join(FUZZ_DIR, "elsefuzz.py"), kraken, os.path.join(tmp, "else"), str(seed), str(cnt(12, 2))],
             check_lets,
         ),
         (

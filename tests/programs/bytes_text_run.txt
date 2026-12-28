@@ -1,0 +1,344 @@
+// Text in quotes as bytes, and the methods that bytes have in common with text.
+=== text in quotes as bytes
+struct Part { name: &[u8], end: &[u8]? }
+
+enum Word { Known(&[u8]), Other }
+
+fn len(b: &[u8]) -> usize { return b.len() }
+
+fn method(n: int) -> &[u8] {
+    if n == 0 { return "GET" }
+    return n == 1 ? "PUT" : "POST"
+}
+
+fn show(part: &Part) {
+    print(
+        str.from_utf8(part.name),
+        when part.end {
+            none { "none" }
+            "\r\n" { "a line end" }
+            _ { "?" }
+        },
+    )
+}
+
+fn main() {
+    let first: &[u8] = "é\n"
+    let words: [&[u8]] = ["a", "", "bc"]
+    let both: [&[u8]; 2] = ["x", first]
+    print(first, words, both, len("abc"), len(""), method(0), method(1), method(2))
+    show(&Part(name: "head", end: none))
+    show(&Part(name: "body", end: "\r\n"))
+    let mut out: [u8] = []
+    out.extend("HTTP/1.1 ")
+    out.extend(out.len() > 5 ? "200" : "")
+    out.extend("\r\n")
+    print(str.from_utf8(&out))
+    let line = out[..4]
+    print(line == "HTTP", "HTTP" == line, line != "http", "a" == line, out[..] == "HTTP")
+    print(line < "HTTQ", "HTT" < line, line >= "HTTP", "b" <= line)
+    let word = Word.Known("abc")
+    when word {
+        Known(b) { print(b == "abc") }
+        Other { print("other") }
+    }
+    let known: [&[u8]] = ["GET", "PUT"]
+    print(known.contains("PUT"), known.index_of("GET"), known.contains(line))
+}
+//> [195, 169, 10] [[97], [], [98, 99]] [[120], [195, 169, 10]] 3 0 [71, 69, 84] [80, 85, 84] [80, 79, 83, 84]
+//> "head" none
+//> "body" a line end
+//> "HTTP/1.1 200\r\n"
+//> true true true false false
+//> true true true false
+//> true
+//> true 0 false
+=== bytes in a when
+fn code(b: &[u8]) -> int {
+    return when b {
+        "GET" { 1 }
+        "PUT" | "POST" { 2 }
+        "" { 3 }
+        "é" { 4 }
+        "\0" { 5 }
+        _ { 0 }
+    }
+}
+
+fn maybe(b: &[u8]?) -> int {
+    return when b {
+        "GET" { 1 }
+        none { 2 }
+        _ { 3 }
+    }
+}
+
+fn main() {
+    print(
+        code("GET"),
+        code("PUT"),
+        code("POST"),
+        code(""),
+        code("é"),
+        code(&[0]),
+        code("GE"),
+        code("GETS"),
+    )
+    print(maybe("GET"), maybe(none), maybe("PUT"))
+    let own = "POST".bytes().copy()
+    let four = [80u8, 79, 83, 84]
+    print(
+        when own {
+            "POST" { "own" }
+            _ { "?" }
+        },
+        when four {
+            "POST" { "four" }
+            _ { "?" }
+        },
+        when own[..2] {
+            "PO" { "part" }
+            _ { "?" }
+        },
+    )
+}
+//> 1 2 2 3 4 5 0 0
+//> 1 2 3
+//> own four part
+=== search in bytes
+struct Request { line: [u8], end: [u8; 2] }
+
+fn find(line: &[u8], part: &[u8]) -> usize? { return line.index_of(part) }
+
+fn main() {
+    let line = "GET /a,b HTTP/1.1\r\n".bytes()
+    print(
+        line.contains("HTTP"),
+        line.contains("http"),
+        line.contains(""),
+        line.contains('/'),
+        line.contains(0),
+    )
+    print(
+        line.index_of("\r\n"),
+        line.index_of("nope"),
+        line.index_of(""),
+        line.index_of('/'),
+        line.index_of(line[4]),
+    )
+    print(
+        line.starts_with("GET "),
+        line.starts_with(""),
+        line.starts_with("GET /a,b HTTP/1.1\r\n "),
+        line.ends_with("\r\n"),
+    )
+    print(find(line, "a"), find(line, line), find("", ""), find("", "a"))
+    let request = Request(line: line.copy(), end: [13, 10])
+    let part = str("a,b")
+    let several = [47u8, 97]
+    print(
+        request.line.index_of(&request.end),
+        request.line.ends_with(&request.end),
+        request.end.starts_with("\r"),
+    )
+    print(
+        request.line.contains(part.bytes()),
+        request.line.index_of(&several),
+        request.line.contains(several[1]),
+    )
+    let pointer = &request.line
+    print(pointer.contains(line.len() > 3 ? "GET" : "PUT"), pointer.index_of(several[..1]))
+    // 0 and bytes above 127 are bytes like all others.
+    let odd = [0u8, 200, 0, 255, 200]
+    print(
+        odd.index_of(&[0, 255]),
+        odd.contains(&[0xFF, 0xC8, 0]),
+        odd.ends_with(&[200]),
+        odd[..] > "zz",
+    )
+    print(odd.contains(&[]), odd.split(&[0xFF, 0xC8]).len(), odd.contains(&odd))
+}
+//> true false true true false
+//> 17 none 0 4 4
+//> true true false true
+//> 5 0 0 none
+//> 17 true true
+//> true 4 true
+//> true 4
+//> 2 false true false
+//> true 2 true
+=== parts of bytes
+struct Table { rows: [u8] }
+
+fn make() -> [u8] { return "x=1&y=2".bytes().copy() }
+
+fn second(line: &[u8]) -> &[u8] { return line.trim().split(" ")[1] }
+
+fn main() {
+    let text = "  GET /a?b=1 HTTP/1.1\r\nHost: x\r\n\r\nlast"
+    let b = text.bytes()
+    print(b.trim() == text.trim().bytes(), str.from_utf8(second(b)))
+    for line in b.lines() { print(line.len(), str.from_utf8(line)) }
+    for i, part in b.trim().split(" ") { print(i, str.from_utf8(part)) }
+    let parts = b.split(" ")
+    print(
+        parts.len(),
+        parts[3],
+        b.split("Host").len(),
+        b.lines().len(),
+        b.lines()[1],
+        b.split("GET")[0].len(),
+    )
+    let all = b.lines()
+    for line in &all { print(line.len()) }
+    let table = Table(rows: "a,b\n\nc".bytes().copy())
+    print(table.rows.lines(), table.rows.split(","), table.rows.split("\n").len())
+    print(make().split("=").len(), make().trim().len(), make().lines()[0].len())
+    for pair in make().split("&") {
+        for side in pair.split("=") { print(side) }
+    }
+    print(
+        "a,b".bytes().split(""),
+        "".bytes().split(","),
+        "".bytes().lines(),
+        ",".bytes().split(","),
+    )
+    let long = b.split(" ").filter(|p| p.len() > 3)
+    print(
+        long.len(),
+        b.split(" ").map(|p| p.len()),
+        b.lines().count(|l| l.is_empty()),
+        b.lines().find(|l| l.starts_with("Host")),
+    )
+    let four = [32u8, 65, 32, 66]
+    print(four.trim(), four.split(" "))
+}
+//> true "/a?b=1"
+//> 21 "  GET /a?b=1 HTTP/1.1"
+//> 7 "Host: x"
+//> 0 ""
+//> 4 "last"
+//> 0 "GET"
+//> 1 "/a?b=1"
+//> 2 "HTTP/1.1\r\nHost:"
+//> 3 "x\r\n\r\nlast"
+//> 6 [47, 97, 63, 98, 61, 49] 2 4 [72, 111, 115, 116, 58, 32, 120] 2
+//> 21
+//> 7
+//> 0
+//> 4
+//> [[97, 44, 98], [], [99]] [[97], [98, 10, 10, 99]] 3
+//> 3 7 7
+//> [120]
+//> [49]
+//> [121]
+//> [50]
+//> [[97, 44, 98]] [[]] [] [[], []]
+//> 3 [0, 0, 3, 6, 15, 9] 1 [72, 111, 115, 116, 58, 32, 120]
+//> [65, 32, 66] [[], [65], [66]]
+=== white space of bytes
+fn main() {
+    // Only the white space of ASCII counts. A text knows more of it.
+    let text = "\u{a0} \t\r\n\u{b}\u{c}a b\u{b} \u{2003}"
+    print(text.trim().bytes(), text.bytes().trim())
+    print(
+        " \t\r\n\u{b}\u{c}a b\u{b} ".bytes().trim(),
+        "   ".bytes().trim(),
+        "".bytes().trim(),
+        [133u8, 32, 160, 32].trim(),
+    )
+}
+//> [97, 32, 98] [194, 160, 32, 9, 13, 10, 11, 12, 97, 32, 98, 11, 32, 226, 128, 131]
+//> [97, 32, 98] [] [] [133, 32, 160]
+=== all places for text in quotes as bytes
+struct R { name: &[u8], other: &[u8]? }
+
+fn make(n: int) -> [u8] { return n == 0 ? [120, 61, 49] : [1] }
+
+fn may(n: int) -> &[u8]? {
+    if n == 0 { return "zero" }
+    return n == 1 ? "one" : none
+}
+
+fn can(n: int) -> &[u8] fails str {
+    if n == 0 { fail str("no") }
+    return "yes"
+}
+
+fn len(b: &[u8]) -> usize { return b.len() }
+
+fn main() {
+    let list: [&[u8]] = ["a", "GET"]
+    print(
+        when list[1] {
+            "GET" { 1 }
+            _ { 2 }
+        },
+        when list.get(0) {
+            "a" { 1 }
+            none { 2 }
+            _ { 3 }
+        },
+    )
+    print(
+        when make(0) {
+            "x=1" { "own" }
+            _ { "?" }
+        },
+        when make(1) {
+            "x=1" { "own" }
+            _ { "?" }
+        },
+    )
+    print(
+        "a".bytes() == "a",
+        may(0) == none,
+        may(1),
+        may(2),
+        may(2) else "x",
+        can(0) else "y",
+        can(1) else _ { "z" },
+    )
+    let mut xs: [&[u8]] = []
+    xs.push("ab")
+    xs.insert(0, "a")
+    xs[1] = "bcd"
+    let old = replace(&mut xs[0], "new")
+    print(xs, old)
+    let mut r = R(name: "x", other: "y")
+    r.name = "xx"
+    r.other = "yy"
+    print(r)
+    let f: fn(&[u8]) -> usize = len
+    let g = |b: &[u8]| b.len() + 1
+    print(f("abc"), g("abc"))
+    let m: [str: &[u8]] = ["k": "v"]
+    print(m.get("k"))
+    let long: &[u8] = """
+        two
+        lines
+        """
+    print(long.lines().len(), long)
+    let mut out: [u8] = []
+    out.extend(f"{1 + 1}\r\n".bytes())
+    out.extend("\"\\\t\0")
+    print(out)
+    let n = 3
+    let which: &[u8] = when n {
+        1 { "one" }
+        3 { "three" }
+        _ { "?" }
+    }
+    let other: &[u8] = if n == 3 { "a" } else { out[1..] }
+    print(which == "three", other)
+}
+//> 1 1
+//> own ?
+//> true false [111, 110, 101] none [120] [121] [121, 101, 115]
+//> [[110, 101, 119], [98, 99, 100]] [97]
+//> R(name: [120, 120], other: [121, 121])
+//> 3 4
+//> [118]
+//> 2 [116, 119, 111, 10, 108, 105, 110, 101, 115]
+//> [50, 13, 10, 34, 92, 9, 0]
+//> true [97]
