@@ -67,12 +67,6 @@ typedef unsigned __int128 kr_u128;
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
-/* What is always true, for `clang`. If it's wrong, the program can do anything. */
-#if defined(__clang__)
-#define KR_ASSUME(x) __builtin_assume(x)
-#else
-#define KR_ASSUME(x) ((void)0)
-#endif
 /* For code where the size counts and the time doesn't. */
 #if defined(__has_attribute)
 #if __has_attribute(minsize)
