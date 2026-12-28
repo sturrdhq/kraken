@@ -8,7 +8,9 @@
 #include "sync.h"
 #include "net.h"
 /* The compiler compares the declarations in tls.h with these. */
+#include <openssl/aead.h>
 #include <openssl/err.h>
+#include <openssl/hkdf.h>
 #include <openssl/pem.h>
 #include <openssl/pool.h>
 #include <openssl/rand.h>
@@ -2942,6 +2944,114 @@ static void alerts_middle(void) {
     drop_pem(&p);
 }
 
+/* Somebody who starts with TLS 1.3 like everybody else, and then says goodbye in place of the first message that they have
+ * to encrypt. For a client that is its last message. It is encrypted too, with the right key, so this is no error. */
+typedef struct Leaver {
+    int fd;
+    SSL* ssl;
+    uint8_t secret[32];
+    bool has_secret;
+    bool said;
+    pthread_t thread;
+} Leaver;
+
+static void leaver_key(const SSL* s, const char* line) {
+    Leaver* l = SSL_get_app_data(s);
+    const char* name = SSL_is_server(s) ? "SERVER_HANDSHAKE_TRAFFIC_SECRET " : "CLIENT_HANDSHAKE_TRAFFIC_SECRET ";
+    if (strncmp(line, name, strlen(name)) != 0) return;
+    const char* hex = strrchr(line, ' ') + 1;
+    CHECK(strlen(hex) == 64, "a secret for SHA-256");
+    for (int i = 0; i < 32; i++) {
+        unsigned byte;
+        CHECK(sscanf(hex + 2 * i, "%2x", &byte) == 1, "a secret");
+        l->secret[i] = (uint8_t)byte;
+    }
+    l->has_secret = true;
+}
+
+/* RFC 8446, 7.1. All that is encrypted with a secret begins with two of these. */
+static void leaver_derive(const Leaver* l, const char* name, uint8_t* out, uint8_t len) {
+    uint8_t info[32] = {0, len, (uint8_t)(6 + strlen(name))};
+    size_t n = 3 + (size_t)snprintf((char*)info + 3, sizeof(info) - 3, "tls13 %s", name);
+    info[n++] = 0;
+    CHECK(HKDF_expand(out, len, EVP_sha256(), l->secret, 32, info, n) == 1, "derive");
+}
+
+static void leaver_goodbye(const Leaver* l) {
+    uint8_t key[16];
+    uint8_t iv[12]; /* for the first message, with the number 0, it is used as it is */
+    leaver_derive(l, "key", key, sizeof(key));
+    leaver_derive(l, "iv", iv, sizeof(iv));
+    const uint8_t goodbye[] = {1, 0, 21}; /* the last byte says that this is an alert */
+    uint8_t out[5 + sizeof(goodbye) + 16] = {23, 3, 3, 0, sizeof(goodbye) + 16};
+    EVP_AEAD_CTX c;
+    size_t len;
+    CHECK(EVP_AEAD_CTX_init(&c, EVP_aead_aes_128_gcm(), key, sizeof(key), 16, NULL) == 1, "key");
+    CHECK(EVP_AEAD_CTX_seal(&c, out + 5, &len, sizeof(out) - 5, iv, 12, goodbye, sizeof(goodbye), out, 5) == 1, "seal");
+    EVP_AEAD_CTX_cleanup(&c);
+    CHECK(len == sizeof(out) - 5 && write(l->fd, out, sizeof(out)) == (ssize_t)sizeof(out), "send");
+}
+
+static void* leaves(void* arg) {
+    Leaver* l = arg;
+    BIO* in = SSL_get_rbio(l->ssl);
+    BIO* out = SSL_get_wbio(l->ssl);
+    static _Thread_local uint8_t part[5 + 65535];
+    while (!l->said) {
+        SSL_do_handshake(l->ssl);
+        while (!l->said && BIO_read(out, part, 5) == 5) {
+            int len = part[3] << 8 | part[4];
+            CHECK(BIO_read(out, part + 5, len) == len, "a whole message");
+            l->said = part[0] == 23;
+            if (l->said) leaver_goodbye(l);
+            else CHECK(write(l->fd, part, 5 + (size_t)len) == 5 + len, "send");
+        }
+        if (l->said) break;
+        ssize_t n = read(l->fd, part, sizeof(part));
+        if (n <= 0) break;
+        CHECK(BIO_write(in, part, (int)n) == n, "receive");
+    }
+    /* It stays until we have closed. */
+    while (read(l->fd, part, sizeof(part)) > 0) {}
+    return NULL;
+}
+
+static void alerts_sealed(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    KrTlsServer* server;
+    IS(kr_tls_server(&cert, 1, lit(""), &server), 0, "server");
+    for (int serves = 0; serves < 2; serves++) {
+        SSL_CTX* with = serves == 1 ? SSL_CTX_new(TLS_client_method()) : settings(HOSTS, 10, NULL, NULL);
+        CHECK(with != NULL && SSL_CTX_set_min_proto_version(with, TLS1_3_VERSION) == 1, "version");
+        CHECK(SSL_CTX_set_ciphersuites(with, "TLS_AES_128_GCM_SHA256") == 1, "cipher");
+        SSL_CTX_set_keylog_callback(with, leaver_key);
+        Leaver l = {.ssl = SSL_new(with)};
+        CHECK(l.ssl != NULL && SSL_set_app_data(l.ssl, &l) == 1, "leaver");
+        SSL_set_bio(l.ssl, BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
+        if (serves == 1) SSL_set_connect_state(l.ssl);
+        else SSL_set_accept_state(l.ssl);
+        int fd;
+        pair(&fd, &l.fd);
+        plain(l.fd);
+        CHECK(pthread_create(&l.thread, NULL, leaves, &l) == 0, "thread");
+        KrTls* t;
+        int64_t from = kr_time_timer_ns();
+        IS(serves == 1 ? kr_tls_accept(server, &fd, 20000, &t)
+                       : kr_tls_client(&fd, lit("kraken.test"), lit(""), trust, 20000, &t),
+           KR_ERR_TLS_CUT, "an encrypted goodbye");
+        soon(from, "an encrypted goodbye");
+        CHECK(t == NULL && fd == -1, "it does not start");
+        pthread_join(l.thread, NULL);
+        CHECK(l.said && l.has_secret, "it was said");
+        close(l.fd);
+        SSL_free(l.ssl);
+        SSL_CTX_free(with);
+    }
+    kr_tls_server_drop(&server);
+    drop_pem(&p);
+}
+
 /* What everything else says after an alert. `err` is 0 after a goodbye. */
 static void alerts_then(KrTls* t, int err) {
     int64_t from = kr_time_timer_ns();
@@ -3179,6 +3289,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "alerts") == 0) {
         both(alerts_start);
         both(alerts_middle);
+        both(alerts_sealed);
         alerts_after();
         alerts_much();
         both(closes_at_once);
