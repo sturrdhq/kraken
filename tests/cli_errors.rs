@@ -127,7 +127,7 @@ fn docs() {
 #[test]
 fn docs_in_messages() {
     let help = |line: &str| {
-        let folder = Folder::with(&[("a.kr", &format!("fn main() {{\n    let text = \"a b\"\n    {line}\n    print(text)\n}}\n"))]);
+        let folder = Folder::with(&[("a.kr", &format!("struct P {{ x: int }}\n\nfn main() {{\n    let text = \"a b\"\n    {line}\n    print(text)\n}}\n"))]);
         let err = kraken(&folder.0, &["check", "a.kr"]).2;
         err.lines().find_map(|line| line.trim().strip_prefix("= help: ")).unwrap_or("").to_string()
     };
@@ -137,12 +137,20 @@ fn docs_in_messages() {
         ("let m: HashMap[str, int] = [:]", "HashMap"),
         ("let v = Vec.new()", "Vec"),
         ("console.log(text)", "console"),
+        ("print(Math.max(1, 2))", "Math"),
+        ("print(True)", "True"),
+        ("print([1, 2].length)", "length"),
+        ("print(text.size)", "size"),
     ] {
         assert_eq!(help(line), format!("`kraken docs {name}` shows what to use in Kraken"), "{line}");
     }
     // The name is almost right, or it is a variable that isn't there.
     assert_eq!(help("print(text.contain(\"a\"))"), "did you mean `contains`?");
     assert_eq!(help("print(last)"), "");
+    // For a type of the program, the docs have no answer.
+    for line in ["P(x: 1).chars()", "print(P(x: 1).length)", "P.println()"] {
+        assert_eq!(help(line), "", "{line}");
+    }
 }
 
 #[test]

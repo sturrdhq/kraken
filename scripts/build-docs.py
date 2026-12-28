@@ -194,8 +194,12 @@ def built_in_methods() -> dict[str, list[tuple[str, str, str]]]:
     for page, kind in TYPES.items():
         text = (DOCS / f"{page}.md").read_text(encoding="utf-8")
         for level, title, link, about in headings(text):
-            if level == 3 and title.isidentifier() and f"\n### {title}\n\n```api\n" in text:
-                out.setdefault(title, []).append((kind, f"{page}.html#{link}", about))
+            code = text.split(f"\n### {title}\n\n```api\n", 1)
+            if level == 3 and title.isidentifier() and len(code) == 2:
+                # `checked_sub` stands at `checked_add`.
+                names = re.findall(r"^fn (\w+)", code[1].split("\n```", 1)[0], re.M)
+                for name in dict.fromkeys([title, *names]):
+                    out.setdefault(name, []).append((kind, f"{page}.html#{link}", about))
     return out
 
 

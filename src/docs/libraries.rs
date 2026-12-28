@@ -5,9 +5,11 @@ use std::path::Path;
 
 use crate::ast::{FnDecl, Item};
 use crate::diagnostics::shown;
+use crate::lexer::lex_with_recovery;
 use crate::lsp::comment_at_the_start;
 use crate::modules::{self, LoadedFile, Module, Unsaved};
 use crate::span::Span;
+use crate::token::{Token, TokenKind};
 use crate::{libraries, manifest};
 
 /// Why there are no pages, although the project names libraries.
@@ -86,12 +88,30 @@ impl Text<'_> {
         entry("###", &name, &self.code(Span { start: f.span.start, end }), &self.comment(f.span))
     }
 
-    /// The code at a place in one line, without its `pub`.
+    /// The code at a place in one line, without its `pub` and without comments. What is in quotes stays as it is.
     fn code(&self, span: Span) -> String {
         let code = &self.0.source.src[span.start - self.0.start..span.end - self.0.start];
-        let lines: Vec<&str> = code.trim_end_matches(['{', ',', ' ', '\n']).lines().map(str::trim).collect();
-        let code = lines.join(" ").replace("( ", "(").replace(", )", ")");
-        code.strip_prefix("pub ").unwrap_or(&code).to_string()
+        let (mut out, mut end) = (String::new(), 0);
+        for Token { kind, span } in lex_with_recovery(code).0 {
+            if matches!(kind, TokenKind::Newline | TokenKind::Eof) {
+                continue;
+            }
+            let text = &code[span.start..span.end];
+            match kind {
+                _ if span.start == end => {}
+                TokenKind::RParen | TokenKind::RBracket => out.truncate(out.trim_end_matches(',').len()),
+                TokenKind::Comma => {}
+                _ if out.is_empty() || out.ends_with(['(', '[']) => {}
+                _ => out.push(' '),
+            }
+            // Of a text over several lines, the first one is enough.
+            let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+            out.push_str(first.trim_end());
+            out.push_str(if rest.is_empty() { "" } else { "..." });
+            end = span.end;
+        }
+        let out = out.trim_end_matches(['{', ',', ' ']);
+        out.strip_prefix("pub ").unwrap_or(out).to_string()
     }
 
     /// `struct Stack[T]`, without what is in it.
@@ -110,8 +130,12 @@ impl Text<'_> {
     /// becomes bold.
     fn comment(&self, span: Span) -> String {
         let above = &self.0.source.src[..span.start - self.0.start];
-        // What is left of the line itself is the last one.
-        let mut lines: Vec<&str> = above.lines().rev().skip(usize::from(!above.ends_with('\n'))).map(str::trim).collect();
+        let (above, same_line) = above.rsplit_once('\n').unwrap_or(("", above));
+        // In `struct Point { x: int }`, the comment above belongs to the type and not to `x`.
+        if !same_line.trim().is_empty() {
+            return String::new();
+        }
+        let mut lines: Vec<&str> = above.lines().rev().map(str::trim).collect();
         lines.truncate(lines.iter().take_while(|line| line.starts_with("///")).count());
         let mut is_code = false;
         let lines = lines.into_iter().rev().map(|line| {

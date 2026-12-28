@@ -245,13 +245,26 @@ pub struct Color {
 
 pub enum Problem { Missing(name: str), Broken }
 
+/// What stands around it.
+pub const AROUND: &str = \"( a  b, ) // c\"
+
+/// The help.
+pub const HELP = \"\"\"
+    one ( two
+    ```
+    \"\"\"
+
+/// A point.
+pub struct Point { pub x: int, pub y: int }
+
 /// Makes one.
 ///
 /// ```
 /// # not a heading
 pub fn make[T](
-    red: int,
-    parts: &[T],
+    // the first one, with ( and {
+    red: int /* one */, // é
+    parts: &[T], /* all, */
 ) -> Color? {
     return none
 }
@@ -263,6 +276,17 @@ program shop
 [dependencies]
 colors = { path = \"../colors\" }
 --- shop/src/main.kr
+fn main() {}
+--- http/kraken.toml
+library http
+--- http/src/http.kr
+/// My own.
+pub fn get(address: &str) -> str { return str(address) }
+--- next_to_std/kraken.toml
+program next_to_std
+[dependencies]
+http = { path = \"../http\" }
+--- next_to_std/src/main.kr
 fn main() {}
 --- broken/kraken.toml
 program broken
@@ -283,15 +307,33 @@ $ ";
     assert_eq!(docs("shop/src", "colors.make").1, format!("{make}{end}"));
     assert!(docs("shop", "MOST").1.starts_with("## colors.MOST\n\n```kraken\nconst MOST = 255\n```\n\nThe most"));
     assert!(docs("shop", "Problem").1.contains("\n| `Missing(name: str)` |  |\n| `Broken` |  |\n"));
+    assert!(docs("shop", "AROUND").1.contains("\nconst AROUND: &str = \"( a  b, ) // c\"\n```\n\nWhat stands around it.\n"));
+    assert!(docs("shop", "HELP").1.contains("\nconst HELP = \"\"\"...\n```\n\nThe help.\n"));
+    // The comment of a type isn't about what stands on the same line.
+    let point = docs("shop", "Point").1;
+    assert!(point.contains("\nA point.\n") && point.contains("\n| `x: int` |  |\n| `y: int` |  |\n"), "{point}");
     let find = docs("shop", "names.find").1;
     assert!(find.starts_with("## colors/names.find\n") && find.contains("\nFinds \u{fffd}[31ma name.\u{fffd}\n"), "{find:?}");
     assert!(docs("shop", "--page").1.ends_with("\n- `colors`: Mixes colours.\n- `colors/names`\n"));
     for private in ["HIDDEN", "colors.Color.hidden"] {
         assert_eq!(docs("shop", private).0, Some(1), "{private}");
     }
-    // If a library can't be read, the rest is there, and only a name that nobody knows says it.
-    let (code, found, err) = docs("broken", "parse_int");
-    assert!(code == Some(0) && found.starts_with("## str.parse_int\n") && err.is_empty(), "{found}{err}");
+    // If a library can't be read, the rest is there, and every answer says it.
+    let left_out = "\nThe libraries of this project can't be read, `kraken check` says why.\n";
+    for (name, start) in [("parse_int", "## str.parse_int\n"), ("--page", "To see a page: ")] {
+        let (code, found, err) = docs("broken", name);
+        let is_right = found.starts_with(start) && found.ends_with(left_out);
+        assert!(code == Some(0) && is_right && err.is_empty(), "{found}{err}");
+    }
+    // A library with the name of a module in `std/`.
+    let headings = |name: &str| {
+        let found = docs("next_to_std", name).1;
+        found.lines().filter(|line| line.starts_with('#')).map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(headings("http.get"), ["## http.get", "## std/http.get"]);
+    assert_eq!(headings("std/http.get"), ["## std/http.get"]);
+    assert_eq!(headings("std/http.Call.get"), ["## std/http.Call.get"]);
+    assert_eq!([&headings("--page http")[0], &headings("--page std/http")[0]], ["# http", "# std/http"]);
     let (code, _, err) = docs("broken", "colors.Color.mix");
     assert!(code == Some(1) && err.ends_with("The libraries of this project can't be read, `kraken check` says why\n"), "{err}");
 }

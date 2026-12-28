@@ -257,7 +257,9 @@ impl<'a> FnChecker<'a> {
         }
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
         let found = or_similar(found, name, built_in.chain(own), "defined here");
-        or_in_docs(self.with_trait_for(found, ty, method), name)
+        let found = self.with_trait_for(found, ty, method);
+        // The docs have no answer for a type of the program.
+        if owner.is_some() { found } else { or_in_docs(found, name) }
     }
 
     /// Adds which `impl` is missing, if a trait that can be used here has a function with this name.
@@ -319,7 +321,7 @@ impl<'a> FnChecker<'a> {
         }
         let mut known = self.known_methods(owner, false);
         known.extend(self.functions_by_traits(owner, false, member.span));
-        or_in_docs(or_similar(found, name, known, "defined here"), name)
+        or_similar(found, name, known, "defined here")
     }
 
     /// `value.field`, where the type of the value has no such field.
@@ -343,8 +345,10 @@ impl<'a> FnChecker<'a> {
             let help = format!("use `.get(\"{name}\")`, or read the text into a struct: `let value: User = ");
             return found.with_help(help + "json.parse(text) ...`");
         }
-        let fields = owner.map(|owner| self.known_fields(owner)).unwrap_or_default();
-        or_similar(found, name, fields, "defined here")
+        match owner {
+            Some(owner) => or_similar(found, name, self.known_fields(owner), "defined here"),
+            None => or_in_docs(found, name),
+        }
     }
 
     /// The fields of a struct that can be used here.
