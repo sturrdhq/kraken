@@ -304,9 +304,13 @@ fn hand_over(visitor: Leaver, run: fn(Connection)) {
     }
     stream.write_all(&visitor.start, visitor.config.write_timeout_ms) else _ { return }
     // `run` can go on for days. In this task, the functions that have read the request would keep up to 4 KB of the
-    // stack for all that time.
-    sync.spawn1(run, Connection.with_place(stream, visitor.reader.rest(), place))
+    // stack for all that time. `spawn` would keep this task until there is room for another, and if all tasks do that at
+    // once, none ever ends. A parked connection waits for its task without one.
+    let conn = Connection.with_place(stream, visitor.reader.rest(), place)
+    conn.park_with(0, run, start_run) else _ { return }
 }
+
+fn start_run(conn: Connection, run: fn(Connection), _reason: WakeReason) { run(conn) }
 
 /// Returns `response` with `leaving` in it, or what the visitor gets if the connection can't change to what it wants.
 /// `is_old` says if the request came with HTTP/1.0.
