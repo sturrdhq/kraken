@@ -4,12 +4,13 @@
 //! that call them, and sees for each function where all of its calls are. A large program is cut into files, so that they
 //! can be compiled at the same time. These rules give each file what the same code needs to be as fast there:
 //!
-//! 1. A function with a single call moves into the file of its caller, if the call runs often.
+//! 1. A function that only one function calls moves into the file of that one, if a call runs often.
 //! 2. Small functions that run often are copied into the files that call them.
-//! 3. A function that no other file names is `static`, and one with a single call in each file that has a copy of it.
+//! 3. A function that no other file names is `static`, and one that only one function calls is `static` in each file that
+//!    has a copy of that function.
 //! 4. A function that runs often takes and frees small blocks of memory without a call.
 //!
-//! A function whose only call is in a recursion stays as it is: inside its caller, its variables would be on the stack once
+//! A function whose only caller is in a recursion stays as it is: inside its caller, its variables would be on the stack once
 //! for each call.
 //!
 //! "Often" means in a loop, or in a function that is called in one. Unlike `-flto`, this works with every linker, and
@@ -1120,7 +1121,8 @@ mod tests {
         assert_eq!(files.places_of("one"), [(0, false)]);
         assert!(files.placed()[1].contains("gnu_inline)) int kr_fn_one("));
         // There is no room for the copy, so that file needs the real one.
-        let large = Files::new(&[&[("one", code(MAX_SHARED_FN)), ("caller", call_in_loop("one"))], &[("main", main())]]);
+        let other = ("other", code(MAX_SHARED_FN) + &call("caller"));
+        let large = Files::new(&[&[("one", code(MAX_SHARED_FN)), ("caller", call_in_loop("one"))], &[("main", main())], &[other]]);
         assert_eq!(large.places_of("one"), [(0, false)]);
     }
 
@@ -1144,9 +1146,14 @@ mod tests {
     #[test]
     fn a_function_that_is_called_in_a_loop_gets_small_copies() {
         let some = MAX_SHARED_BELOW_LOOP - 100;
+        // Each has two callers, so that none moves.
         let is_copied = |size: usize, call_of_shade: String| {
-            let shade = code(MAX_SHARED_FN) + &call("dot") + &call("dot");
-            let files = Files::new(&[&[("dot", code(size))], &[("shade", shade)], &[("main", call_of_shade.clone() + &call_of_shade)]]);
+            let shade = code(MAX_SHARED_FN) + &call("dot");
+            let files = Files::new(&[
+                &[("dot", code(size)), ("near", call("dot"))],
+                &[("shade", shade)],
+                &[("main", call_of_shade.clone()), ("again", call_of_shade)],
+            ]);
             files.placed()[1].contains("gnu_inline)) int kr_fn_dot(")
         };
         assert!(is_copied(some, call_in_loop("shade")));
