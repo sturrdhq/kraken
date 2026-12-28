@@ -179,6 +179,9 @@ impl<'a> FnChecker<'a> {
             let same = |(old, _, _): &&mut UsedPlace| {
                 old.root == place.root && old.fields == place.fields && old.deep == place.deep && old.kind == place.kind
             };
+            // Its own variables are gone after it, and that a pointer outside still leads to one is reported there.
+            let first_var = closure.first_var;
+            let is_outside = |b: &&BorrowEntry| b.target < first_var;
             match closure.used.iter_mut().find(same) {
                 Some((old, changed, at)) => {
                     if changes && !*changed {
@@ -186,14 +189,19 @@ impl<'a> FnChecker<'a> {
                     }
                     old.place_depth = old.place_depth.max(place.place_depth);
                     old.write_depth = old.write_depth.min(place.write_depth);
-                    for b in &place.ref_targets {
+                    for b in place.ref_targets.iter().filter(is_outside) {
                         push_borrow_unique(&mut old.ref_targets, b.clone());
                     }
-                    for b in &place.passed {
+                    for b in place.passed.iter().filter(is_outside) {
                         push_borrow_unique(&mut old.passed, b.clone());
                     }
                 }
-                None => closure.used.push((place.clone(), changes, span)),
+                None => {
+                    let mut place = place.clone();
+                    place.ref_targets.retain(|b| is_outside(&b));
+                    place.passed.retain(|b| is_outside(&b));
+                    closure.used.push((place, changes, span));
+                }
             }
         }
         if let Some((head, true)) = refused {
@@ -418,7 +426,7 @@ impl<'a> FnChecker<'a> {
         let used = self.used_places(&mut closure);
         let Around { gives, leads_to, refilled, .. } = closure;
         self.leave_closure(outside);
-        ends.iter_mut().for_each(|state| state.truncate(first_var));
+        ends.iter_mut().for_each(|state| cut_vars(state, first_var));
         let mut ends = ends.into_iter();
         let Some(mut after) = ends.next() else {
             return (used, None);
@@ -543,7 +551,7 @@ impl<'a> FnChecker<'a> {
             }
             let mut next_entry = iter_entry.clone();
             for state in &mut states {
-                state.truncate(entry_len);
+                cut_vars(state, entry_len);
                 merge_into_var_state(&mut next_entry, state);
             }
             ends = states;
@@ -835,6 +843,7 @@ fn whole(target: VarId, mutable: bool, span: Span) -> BorrowEntry {
         new_value: None,
         held_in: None,
         only_mut: false,
+        assumed: None,
         mutable,
         span,
     }

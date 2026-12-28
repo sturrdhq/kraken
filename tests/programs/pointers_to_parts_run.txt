@@ -1,0 +1,857 @@
+// The same programs, but nothing changes: they must run, with what they print.
+
+=== by value, and the names of the fields are the same
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: int, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+struct Two { a: &mut [&Inner], b: &Outer }
+
+fn first(p: Two) { p.a.push(&p.b.inner) }
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: 4,
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        first(Two(a: &mut some, b: &outer))
+        let d = &*some[0].x
+        kept.push(&d.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== by value, a struct for any type
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: Data, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+struct Two[T] { a: &mut [&Inner], b: &T }
+
+fn first(p: Two[Outer]) { p.a.push(&p.b.inner) }
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: Data(items: [5], n: 2),
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        first(Two(a: &mut some, b: &outer))
+        kept.push(&some[0].x.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== by value, in another struct
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: Data, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+struct Two { a: &mut [&Inner], b: &Outer }
+
+struct More { t: Two }
+
+fn first(p: More) { p.t.a.push(&p.t.b.inner) }
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: Data(items: [5], n: 2),
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        first(More(t: Two(a: &mut some, b: &outer)))
+        kept.push(&some[0].x.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== by value, and handed on
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: Data, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+struct Two { a: &mut [&Inner], b: &Outer }
+
+fn deep(p: Two) { p.a.push(&p.b.inner) }
+
+fn first(p: Two) { deep(p) }
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: Data(items: [5], n: 2),
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        first(Two(a: &mut some, b: &outer))
+        kept.push(&some[0].x.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== by value, in an optional
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: Data, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+struct Two { a: &mut [&Inner], b: (&Outer)? }
+
+fn first(p: Two) { if let b = p.b { p.a.push(&b.inner) } }
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: Data(items: [5], n: 2),
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        first(Two(a: &mut some, b: &outer))
+        kept.push(&some[0].x.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== by value, in a list
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: Data, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+struct Two { a: &mut [&Inner], b: [&Outer] }
+
+fn first(p: Two) { p.a.push(&p.b[0].inner) }
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: Data(items: [5], n: 2),
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        first(Two(a: &mut some, b: [&outer]))
+        kept.push(&some[0].x.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== by value, in an enum
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: Data, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+enum E { B(b: &Outer), N }
+
+struct Two { a: &mut [&Inner], b: E }
+
+fn first(p: Two) {
+    when p.b {
+        B(b) { p.a.push(&b.inner) }
+        N {}
+    }
+}
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: Data(items: [5], n: 2),
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        first(Two(a: &mut some, b: E.B(b: &outer)))
+        kept.push(&some[0].x.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== by value, by a value that closes itself
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: Data, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+struct Two {
+    a: &mut [&Inner]
+    b: &Outer
+
+    auto fn close(self) { self.a.push(&self.b.inner) }
+}
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: Data(items: [5], n: 2),
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        if true { let _t = Two(a: &mut some, b: &outer) }
+        kept.push(&some[0].x.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== by value, an item of a list
+struct Data { items: [int], n: int }
+
+struct Inner { x: &mut Data, n: int }
+
+struct Outer { x: int, inner: Inner, many: [Inner], maybe: Inner?, fixed: [Inner; 1] }
+
+struct Two { a: &mut [&Inner], b: &Outer }
+
+fn first(p: Two) { p.a.push(&p.b.many[0]) }
+
+fn main() {
+    let mut data = Data(items: [1, 2, 3], n: 1)
+    let mut da2 = Data(items: [1, 2, 3], n: 1)
+    let mut da3 = Data(items: [1, 2, 3], n: 1)
+    let mut outer = Outer(
+        x: 4,
+        inner: Inner(x: &mut data, n: 1),
+        many: [Inner(x: &mut da2, n: 1)],
+        maybe: none,
+        fixed: [Inner(x: &mut da3, n: 1)],
+    )
+    let mut kept: [&[int]] = []
+    if true {
+        let mut some: [&Inner] = []
+        first(Two(a: &mut some, b: &outer))
+        kept.push(&some[0].x.items)
+    }
+
+    print(kept.len())
+    print(kept[0][0])
+}
+//> 1
+//> 1
+
+=== a pointer walks down a tree, one step
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+fn down(at: &mut &Node) { *at = &at.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut at = &tree
+    down(&mut at)
+    let kept = &at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, into a map
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+fn down(at: &mut &Node) { *at = &at.own["a"] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut at = &tree
+    down(&mut at)
+    let kept = &at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, inside a function
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+fn down(at: &mut &Node) { *at = &at.kids[0] }
+
+fn work(t: &mut Node) {
+    let mut at = &*t
+    down(&mut at)
+    let kept = &at.items
+
+    print(kept[0])
+}
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    work(&mut tree)
+}
+//> 1
+
+=== a pointer walks down a tree, in a struct
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+struct C { at: &Node, n: int }
+
+fn down(c: &mut C) { c.at = &c.at.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut c = C(at: &tree, n: 0)
+    down(&mut c)
+    let kept = &c.at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, from its root
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+struct C { root: &Node, at: &Node }
+
+fn down(c: &mut C) { c.at = &c.root.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut c = C(root: &tree, at: &tree)
+    down(&mut c)
+    let kept = &c.at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, by a method
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+struct C {
+    at: &Node
+    n: int
+
+    fn down(&mut self) { self.at = &self.at.kids[0] }
+}
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut c = C(at: &tree, n: 0)
+    c.down()
+    let kept = &c.at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, by a method of a trait
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+struct C { at: &Node, n: int }
+
+trait Go { fn go(&mut self) }
+
+impl Go for C {
+    fn go(&mut self) { self.at = &self.at.kids[0] }
+}
+
+fn run[T: Go](t: &mut T) { t.go() }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut c = C(at: &tree, n: 0)
+    run(&mut c)
+    let kept = &c.at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, in a list
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+fn down(at: &mut &Node) { *at = &at.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut l = [&tree]
+    down(&mut l[0])
+    let kept = &l[0].items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, by a struct with a `&mut` to it
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+struct W { at: &mut &Node }
+
+fn down(w: W) { *w.at = &w.at.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut at = &tree
+    down(W(at: &mut at))
+    let kept = &at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, by a value that closes itself
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+struct W {
+    at: &mut &Node
+
+    auto fn close(self) { *self.at = &self.at.kids[0] }
+}
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut at = &tree
+    if true { let _w = W(at: &mut at) }
+    let kept = &at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, by a function in a variable
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+fn down(at: &mut &Node) { *at = &at.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut at = &tree
+    let f = down
+    f(&mut at)
+    let kept = &at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, by a closure
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+fn run(f: &mut fn()) { f() }
+
+fn down(at: &mut &Node) { *at = &at.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut at = &tree
+    run(|| down(&mut at))
+    let kept = &at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, in a loop
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+fn down(at: &mut &Node) { *at = &at.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut at = &tree
+    for _i in 0..1 { down(&mut at) }
+    let kept = &at.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a pointer walks down a tree, and is copied
+struct Node { items: [int], kids: [Node], next: Node?, own: [str: Node] }
+
+fn down(at: &mut &Node) { *at = &at.kids[0] }
+
+fn main() {
+    let mut tree = Node(
+        items: [1],
+        kids: [Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+        next: none,
+        own: ["a": Node(items: [1, 2, 3], kids: [], next: none, own: [:])],
+    )
+    let mut at = &tree
+    down(&mut at)
+    let b = at
+    let kept = &b.items
+
+    print(kept[0])
+}
+//> 1
+
+=== a search in a tree
+struct Node { value: str, left: [Node], right: [Node] }
+
+fn step(at: &mut &Node, want: &str) -> bool {
+    if want < &at.value && at.left.len() > 0 {
+        *at = &at.left[0]
+        return true
+    }
+    return false
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    let mut at = &tree
+    while step(&mut at, "a") {}
+    let kept = &at.value
+    print(kept)
+    tree.left[0].value = "changed to another".copy()
+}
+//> a value on the left
+
+=== a parser that goes to the next line
+struct Line { text: str, n: int }
+
+struct File { text: int, line: Line, lines: [Line] }
+
+struct Parser { file: &File, line: &Line }
+
+fn next(p: &mut Parser) { p.line = &p.file.line }
+
+fn main() {
+    let mut file = File(
+        text: 1,
+        line: Line(text: "the first line of it".copy(), n: 1),
+        lines: [Line(text: "second line in the list".copy(), n: 2)],
+    )
+    let zero = Line(text: "".copy(), n: 0)
+    let mut p = Parser(file: &file, line: &zero)
+    next(&mut p)
+    let kept = &p.line.text
+    print(kept)
+    file.line.text = "changed to another".copy()
+}
+//> the first line of it
+
+=== a list of open nodes that grows
+struct Node { value: str, left: [Node], right: [Node] }
+
+fn grow(out: &mut [&Node]) {
+    let n = out[0]
+    for k in n.left { out.push(k) }
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    let mut out: [&Node] = [&tree]
+    grow(&mut out)
+    let kept = &out[1].value
+    print(kept)
+    tree.left[0].value = "changed to another".copy()
+}
+//> a value on the left
+
+=== the rows of a table
+struct Row { cells: [str] }
+
+struct Table { cells: int, rows: [Row], head: Row }
+
+struct Cur { t: &Table, r: &Row }
+
+fn head(c: &mut Cur) { c.r = &c.t.head }
+
+fn main() {
+    let mut t = Table(cells: 1, rows: [], head: Row(cells: ["a cell that is long".copy()]))
+    let zero = Row(cells: [])
+    let mut c = Cur(t: &t, r: &zero)
+    head(&mut c)
+    let kept = &c.r.cells[0]
+    print(kept)
+    t.head.cells[0] = "changed to another".copy()
+}
+//> a cell that is long
+
+=== an iterator over a tree
+struct Node { value: str, left: [Node], right: [Node] }
+
+struct Iter {
+    at: &Node
+
+    fn next(&mut self) -> bool {
+        if self.at.left.len() == 0 { return false }
+        self.at = &self.at.left[0]
+        return true
+    }
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    let mut it = Iter(at: &tree)
+    while it.next() {}
+    let kept = &it.at.value
+    print(kept)
+    tree.left[0].value = "changed to another".copy()
+}
+//> a value on the left
+
+=== an iterator with a stack
+struct Node { value: str, left: [Node], right: [Node] }
+
+struct Iter {
+    stack: [&Node]
+
+    fn next(&mut self) -> (&Node)? {
+        let top = self.stack.pop() else { return none }
+        for k in top.left { self.stack.push(k) }
+        return top
+    }
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    let mut it = Iter(stack: [&tree])
+    it.next()
+    let n = it.next() else { return }
+    let kept = &n.value
+    print(kept)
+    tree.left[0].value = "changed to another".copy()
+}
+//> a value on the left
+
+=== a part of the settings
+struct Part { title: str, parts: [Part] }
+
+struct Config { title: int, main: Part, more: [str: Part] }
+
+struct Path { c: &Config, p: &Part }
+
+fn to(p: &mut Path) { p.p = &p.c.main }
+
+fn main() {
+    let mut cfg = Config(
+        title: 1,
+        main: Part(title: "a title that is long".copy(), parts: []),
+        more: ["x": Part(title: "another title, long".copy(), parts: [])],
+    )
+    let zero = Part(title: "".copy(), parts: [])
+    let mut p = Path(c: &cfg, p: &zero)
+    to(&mut p)
+    let kept = &p.p.title
+    print(kept)
+    cfg.main.title = "changed to another".copy()
+}
+//> a title that is long
+
+=== a part of the settings, by name
+struct Part { title: str, parts: [Part] }
+
+struct Config { title: int, main: Part, more: [str: Part] }
+
+struct Path { c: &Config, p: &Part }
+
+fn to(p: &mut Path, name: &str) { p.p = &p.c.more[name] }
+
+fn main() {
+    let mut cfg = Config(
+        title: 1,
+        main: Part(title: "a title that is long".copy(), parts: []),
+        more: ["x": Part(title: "another title, long".copy(), parts: [])],
+    )
+    let mut p = Path(c: &cfg, p: &cfg.main)
+    to(&mut p, "x")
+    let kept = &p.p.title
+    print(kept)
+    cfg.more["x"].title = "changed to another".copy()
+}
+//> another title, long
+
+=== a part of another field with the same names
+struct Inner { items: [int] }
+
+struct Outer { items: int, inner: Inner }
+
+struct Both { a: &Outer, b: &Inner }
+
+fn turn(t: &mut Both) { t.b = &t.a.inner }
+
+fn main() {
+    let zero = Inner(items: [0])
+    let mut outer = Outer(items: 4, inner: Inner(items: [1, 2, 3]))
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Both(a: &outer, b: &zero)
+        turn(&mut t)
+        kept.push(&t.b.items)
+    }
+    print(kept[0][0])
+}
+//> 1
