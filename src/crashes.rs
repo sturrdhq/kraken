@@ -481,6 +481,8 @@ impl<'a> Crashes<'a> {
                 _ => false,
             },
             IrInst::EqBehind { ty, .. } => own_equals(ty),
+            // If the disk is full, for example.
+            IrInst::Print { .. } | IrInst::AddFormat { printed: Printed::Yes | Printed::If(_), .. } => true,
             IrInst::AddFormat { parts, .. } => self.can_crash_in_parts(parts),
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => own_equals(elem_ty),
             IrInst::ListChange { op, list, .. } => *op == ListOp::Insert || is_checked(list),
@@ -549,7 +551,6 @@ impl<'a> Crashes<'a> {
             | IrInst::FloatMathBinary { .. }
             | IrInst::IntAbs { .. }
             | IrInst::IntMath { .. }
-            | IrInst::Print { .. }
             | IrInst::Format { .. }
             | IrInst::Drop { .. }
             | IrInst::DropParts { .. } => false,

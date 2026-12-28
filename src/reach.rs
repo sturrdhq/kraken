@@ -612,7 +612,7 @@ mod tests {
     /// The other functions of the system that the runtime uses. They only work with something that is open already, or
     /// with memory, threads, time and errors.
     const HARMLESS: &str = "
-        __darwin_check_fd_set_overflow __errno_location __error __gcc_personality_v0 __isoc23_strtoll
+        __darwin_check_fd_set_overflow __errno_location __error __fpending __gcc_personality_v0 __isoc23_strtoll
         __isoc23_strtoull __memcpy_chk __memmove_chk __memset_chk __sched_cpucount __snprintf_chk __srget __stderrp
         __stdinp __stdoutp __swbuf _exit _longjmp _setjmp _tlv_atexit abort acos arc4random_buf asin
         ASN1_STRING_get0_data ASN1_STRING_length atan atan2 atan2f BIO_clear_retry_flags BIO_free BIO_get_data
@@ -621,7 +621,7 @@ mod tests {
         CFArrayCreateMutable CFDataCreate CFErrorGetCode CFRelease CFStringCreateWithCString clearerr clock_gettime
         clock_gettime_nsec_np close closedir cos cosf cosh CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 epoll_create1
         epoll_ctl epoll_wait ERR_clear_error ERR_get_error ERR_peek_last_error eventfd EVP_PKEY_free exit exp exp2
-        expf fclose fcntl ferror fflush fgetc flockfile fmod fprintf fread free freeaddrinfo fseek fstat ftell
+        expf fclose fcntl ferror fflush fgetc fileno flockfile fmod fprintf fread free freeaddrinfo fseek fstat ftell
         funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getauxval getc_unlocked getcwd gethostname
         getpeername getpid getrandom getrlimit getsockname getsockopt htonl htons hypot hypotf in6addr_any inet_ntop
         inet_pton ioctl kCFTypeArrayCallBacks kevent kqueue log log10 log2 logf lseek mach_task_self_ mach_vm_remap
@@ -649,7 +649,7 @@ mod tests {
         SSL_peek SSL_set1_host SSL_set_accept_state SSL_set_alpn_protos SSL_set_bio SSL_set_connect_state
         SSL_set_SSL_CTX SSL_set_tlsext_host_name SSL_shutdown stderr stdin stdout strchr strcmp strerror_r strlen
         strncmp strrchr syscall sysconf sysctlbyname tan tanf tanh TLS_client_method TLS_server_method waitid waitpid
-        write X509_free X509_get_ext_d2i X509_STORE_add_cert X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags
+        write writev X509_free X509_get_ext_d2i X509_STORE_add_cert X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags
         X509_VERIFY_PARAM_set_hostflags
     ";
 
