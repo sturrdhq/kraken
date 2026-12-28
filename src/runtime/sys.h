@@ -273,52 +273,68 @@ KR_UNUSED static void kr_sys_close(int* fd) {
 
 /* ---- A pipe that nobody reads any more ----
  *
- * Writing to it is an error, and it also sends SIGPIPE, which ends the program. Between these
- * two calls, it is only an error. On Linux, the thread holds the signal back and takes it away
- * before it lets signals in again. On macOS, the signal can go to any thread, but the pipe can
- * leave it out. That is not for ever, because a pipe such as /dev/stdout is also that of `print`. */
-typedef struct KrSysHeld {
+ * Writing to it is an error, and it also sends SIGPIPE, which ends the program. Between
+ * `kr_sys_hold_sigpipe` and `kr_sys_let_sigpipe`, it is only an error.
+ *
+ * On Linux, the signal goes to the thread that writes. So the first call gives the program a
+ * function for this signal. It does nothing if its thread is between the two, and otherwise ends
+ * the program, as without it. To block the signal for each write would take three calls to the
+ * system. On macOS, any thread can get the signal, but a pipe can leave it out. That is not for
+ * ever, because a pipe such as /dev/stdout is also that of `print`. */
 #if defined(__linux__)
-    sigset_t before;
-    bool was_waiting;
-#else
-    int before;
-#endif
-} KrSysHeld;
+static _Thread_local volatile sig_atomic_t kr_sys_holds_sigpipe;
 
-KR_UNUSED static KrSysHeld kr_sys_hold_sigpipe(int fd) {
-    KrSysHeld held;
-#if defined(__linux__)
-    sigset_t only_pipe;
-    sigset_t waiting;
-    (void)fd;
-    sigemptyset(&only_pipe);
-    sigaddset(&only_pipe, SIGPIPE);
-    pthread_sigmask(SIG_BLOCK, &only_pipe, &held.before);
-    sigpending(&waiting);
-    held.was_waiting = sigismember(&waiting, SIGPIPE) == 1;
-#else
-    held.before = fcntl(fd, F_GETNOSIGPIPE);
-    if (held.before == 0) (void)fcntl(fd, F_SETNOSIGPIPE, 1);
-#endif
-    return held;
+KR_UNUSED static void kr_sys_on_sigpipe(int sig) {
+    if (kr_sys_holds_sigpipe) return;
+    signal(sig, SIG_DFL);
+    raise(sig); /* it comes when this function ends */
 }
 
-/* `err` is what the write gave. */
-KR_UNUSED static void kr_sys_let_sigpipe(int fd, const KrSysHeld* held, int err) {
+/* What the program has set itself for this signal stays. */
+KR_UNUSED static void kr_sys_catch_sigpipe(void) {
+    struct sigaction act;
+    if (sigaction(SIGPIPE, NULL, &act) != 0 || (act.sa_flags & SA_SIGINFO) != 0 || act.sa_handler != SIG_DFL) return;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = kr_sys_on_sigpipe;
+    act.sa_flags = SA_RESTART | SA_ONSTACK;
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGPIPE, &act, NULL);
+}
+#endif
+
+/* Whether a write to this file can send the signal at all. On Linux, asking would take longer than
+ * holding it back. */
+KR_UNUSED static bool kr_sys_can_signal(int fd) {
 #if defined(__linux__)
     (void)fd;
-    if (err == EPIPE && !held->was_waiting) {
-        sigset_t only_pipe;
-        const struct timespec now = {0, 0};
-        sigemptyset(&only_pipe);
-        sigaddset(&only_pipe, SIGPIPE);
-        while (sigtimedwait(&only_pipe, NULL, &now) < 0 && errno == EINTR) {}
-    }
-    pthread_sigmask(SIG_SETMASK, &held->before, NULL);
+    return true;
 #else
-    (void)err;
-    if (held->before == 0) (void)fcntl(fd, F_SETNOSIGPIPE, 0);
+    struct stat st;
+    return fstat(fd, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode));
+#endif
+}
+
+/* Returns whether `kr_sys_let_sigpipe` has something to do. */
+KR_UNUSED static bool kr_sys_hold_sigpipe(int fd, bool can_signal) {
+    if (!can_signal) return false;
+#if defined(__linux__)
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    (void)fd;
+    pthread_once(&once, kr_sys_catch_sigpipe);
+    kr_sys_holds_sigpipe = 1;
+    return true;
+#else
+    return fcntl(fd, F_GETNOSIGPIPE) == 0 && fcntl(fd, F_SETNOSIGPIPE, 1) == 0;
+#endif
+}
+
+KR_UNUSED static void kr_sys_let_sigpipe(int fd, bool held) {
+    if (!held) return;
+#if defined(__linux__)
+    (void)fd;
+    kr_sys_holds_sigpipe = 0;
+#else
+    (void)fcntl(fd, F_SETNOSIGPIPE, 0);
 #endif
 }
 

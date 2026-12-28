@@ -348,13 +348,13 @@ KR_UNUSED static bool kr_exec_ended(pid_t pid, bool wait) {
  * must not end this program with SIGPIPE. */
 KR_UNUSED static void kr_exec_feed(int* fd, KrStrView input, size_t* sent) {
     int err = 0;
-    KrSysHeld held = kr_sys_hold_sigpipe(*fd);
+    bool held = kr_sys_hold_sigpipe(*fd, true);
     while (*sent < input.len && err == 0) {
         ssize_t n = kr_sys_write(*fd, input.ptr + *sent, input.len - *sent);
         if (n < 0) err = errno;
         else *sent += (size_t)n;
     }
-    kr_sys_let_sigpipe(*fd, &held, err);
+    kr_sys_let_sigpipe(*fd, held);
     if (err != EAGAIN) kr_sys_close(fd);
 }
 

@@ -79,28 +79,37 @@ KR_UNUSED static int kr_fs_open_read(KrStrView path, int* fd) {
     return err;
 }
 
-/* Opens a file for `kr_fs_write_more`, which has to know whether it is a pipe. */
-KR_UNUSED static int kr_fs_open_out(KrStrView path, int flags, int* fd, bool* is_pipe) {
-    struct stat st;
+/* Opens a file for `kr_fs_write_more`, which needs `can_signal`. */
+KR_UNUSED static int kr_fs_open_out(KrStrView path, int flags, int* fd, bool* can_signal) {
     int err = kr_fs_open(path, flags, fd);
     if (err != 0) return err;
-    *is_pipe = fstat(*fd, &st) == 0 && S_ISFIFO(st.st_mode);
+    *can_signal = kr_sys_can_signal(*fd);
+#if defined(__APPLE__)
+    /* If it is only open here, it can leave the signal out for ever, and writing takes no more calls. */
+    struct stat st;
+    struct stat own;
+    bool is_own = *can_signal && fstat(*fd, &st) == 0;
+    for (int i = 0; i <= 2 && is_own; i++) {
+        is_own = fstat(i, &own) != 0 || own.st_dev != st.st_dev || own.st_ino != st.st_ino;
+    }
+    if (is_own && fcntl(*fd, F_SETNOSIGPIPE, 1) == 0) *can_signal = false;
+#endif
     return 0;
 }
 
 /* Makes a file, or empties the one that is there. Every write goes to the end of the file,
  * wherever that is by then, so it never leaves a hole after `kr_fs_resize`, and two programs
  * that write to the same file do not overwrite each other. */
-KR_UNUSED static int kr_fs_create(KrStrView path, int* fd, bool* is_pipe) {
+KR_UNUSED static int kr_fs_create(KrStrView path, int* fd, bool* can_signal) {
     *fd = -1;
-    return kr_fs_open_out(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, fd, is_pipe);
+    return kr_fs_open_out(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, fd, can_signal);
 }
 
 /* Opens a file to read it from its start and to add to its end, and makes it first if needed.
  * It is only open for writing if this user may not read it, and for a pipe: with a reader of
  * its own, the program would never notice that the other one has gone. A pipe has to be known
  * before it is opened, because whoever waits for it takes the first close for the end. */
-KR_UNUSED static int kr_fs_open_append(KrStrView path, int* fd, bool* is_pipe) {
+KR_UNUSED static int kr_fs_open_append(KrStrView path, int* fd, bool* can_signal) {
     const int flags = O_CREAT | O_APPEND;
     *fd = -1;
     KrStr name;
@@ -109,8 +118,8 @@ KR_UNUSED static int kr_fs_open_append(KrStrView path, int* fd, bool* is_pipe) {
     struct stat st;
     bool only_write = stat((const char*)name.ptr, &st) == 0 && S_ISFIFO(st.st_mode);
     kr_str_drop(&name);
-    err = only_write ? EACCES : kr_fs_open_out(path, O_RDWR | flags, fd, is_pipe);
-    return err == EACCES ? kr_fs_open_out(path, O_WRONLY | flags, fd, is_pipe) : err;
+    err = only_write ? EACCES : kr_fs_open_out(path, O_RDWR | flags, fd, can_signal);
+    return err == EACCES ? kr_fs_open_out(path, O_WRONLY | flags, fd, can_signal) : err;
 }
 
 /* What went wrong in the last call, or `text` if the file is only open for `other`. For that,
@@ -124,15 +133,13 @@ KR_UNUSED static int kr_fs_error(int fd, int other, int text) {
 
 /* Adds to the end of the file, in the same way as `print` and `os.output()` write. After an
  * error, part of the data can be there. If nobody reads the pipe any more, that is an error too. */
-KR_UNUSED static int kr_fs_write_more(int fd, bool is_pipe, KrStrView data) {
+KR_UNUSED static int kr_fs_write_more(int fd, bool can_signal, KrStrView data) {
     struct iovec part = {(uint8_t*)(uintptr_t)data.ptr, data.len};
-    if (is_pipe) {
-        KrSysHeld held = kr_sys_hold_sigpipe(fd);
-        int err = kr_out_all(fd, &part, 1);
-        kr_sys_let_sigpipe(fd, &held, err);
-        return err;
-    }
-    if (kr_out_all(fd, &part, 1) == 0) return 0;
+    bool held = kr_sys_hold_sigpipe(fd, can_signal);
+    int err = kr_out_all(fd, &part, 1);
+    kr_sys_let_sigpipe(fd, held);
+    if (err == 0) return 0;
+    errno = err;
     return kr_fs_error(fd, O_RDONLY, KR_ERR_ONLY_READS);
 }
 
@@ -191,7 +198,9 @@ KR_UNUSED static int kr_fs_put(KrStrView path, KrStrView data, int flags) {
     int fd;
     int err = kr_fs_open(path, O_WRONLY | O_CREAT | flags, &fd);
     if (err != 0) return err;
+    bool held = kr_sys_hold_sigpipe(fd, kr_sys_can_signal(fd));
     err = kr_sys_write_all(fd, data);
+    kr_sys_let_sigpipe(fd, held);
     /* Some disks only report a failed write here. Never close twice: the number
      * may already belong to a file that another thread opened. */
     if (close(fd) != 0 && err == 0 && errno != EINTR) err = errno;
@@ -255,7 +264,11 @@ KR_UNUSED static int kr_fs_copy_file(KrStrView from, KrStrView to) {
     while (err == 0 && S_ISREG(b.st_mode) && ftruncate(out, 0) != 0) {
         if (errno != EINTR) err = errno;
     }
-    if (err == 0) err = kr_fs_copy_rest(in, out);
+    if (err == 0) {
+        bool held = kr_sys_hold_sigpipe(out, kr_sys_can_signal(out));
+        err = kr_fs_copy_rest(in, out);
+        kr_sys_let_sigpipe(out, held);
+    }
     close(in);
     if (out >= 0 && close(out) != 0 && err == 0 && errno != EINTR) err = errno;
     return err;

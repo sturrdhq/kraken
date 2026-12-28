@@ -902,6 +902,8 @@ fn every_module_builds_in_a_large_program() {
         ("math", "print(math.sin(0.0) == 0.0)"),
         ("net", "print((try net.TcpListener.bind(\"127.0.0.1\", 0)).port() > 0)"),
         ("os", "print(os.pid() > 0)"),
+        ("os", "let mut out = os.output()\nout.write_str(\"true\\n\")\n"),
+        ("random", "print(random.float() < 1.0)"),
         ("sqlite", "print(sqlite.fts5_quote(\"hi\").len() == 4)"),
         ("sync", "print(sync.spawn(|| 1).wait() == 1)"),
         ("tls", "let _ = tls.Trust.from_pem(\"no certificate\") else err {\n    print(err.len() > 0)\n    return\n}"),
