@@ -1489,6 +1489,7 @@ static void read_now(void) {
     CHECK(kr_net_read_now(a, &got, 100, &n) == ECONNRESET, "it says so");
     kr_net_close(&a);
     CHECK(kr_net_read_now(-1, &got, 100, &n) == EBADF, "no connection");
+    CHECK(kr_net_read_now(-1, &got, 0, &n) == EINVAL, "read nothing");
     kr_str_drop(&got);
 }
 

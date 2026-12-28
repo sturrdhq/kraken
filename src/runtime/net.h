@@ -831,6 +831,7 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
 /* The same without waiting. `got` is -1 if nothing is there. The error of `kr_net_read` for that looks like the one of a
  * connection that has broken down. */
 KR_UNUSED static int kr_net_read_now(int fd, KrStr* to, size_t most, int64_t* got) {
+    if (most == 0) return EINVAL; /* 0 bytes would look like the end */
     KrNetSeen seen = kr_net_seen(fd, false);
     size_t asked;
     ssize_t n;
