@@ -8,7 +8,7 @@ use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
-use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
+use crate::types::{EQUATABLE, IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -409,6 +409,10 @@ impl<'a> FnChecker<'a> {
         let Some((name, def)) = traits.filter(|(_, t)| has_it(t)).min_by_key(|(name, _)| *name) else {
             return found;
         };
+        // `==` needs no `impl`, and a number can't have one.
+        if name == EQUATABLE && !self.registry.compared(ty.behind_pointers()).has_function {
+            return found.with_help("two values are compared with `==`");
+        }
         let help = format!("the trait `{name}` has it, but there is no `impl {} for {}`", short(name), short(owner));
         found.with_label(def.span, "the trait is defined here").with_help(help)
     }

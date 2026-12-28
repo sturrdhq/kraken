@@ -1295,6 +1295,8 @@ mod tests {
         include_str!("../../tests/programs/lengths_run.txt"),
         include_str!("../../tests/programs/loops_run.txt"),
         include_str!("../../tests/programs/struct_keys_run.txt"),
+        include_str!("../../tests/programs/hashable_run.txt"),
+        include_str!("../../tests/programs/equatable_run.txt"),
         include_str!("../../tests/programs/equality_run.txt"),
         include_str!("../../tests/programs/lists_run.txt"),
         include_str!("../../tests/programs/slices_run.txt"),

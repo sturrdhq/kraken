@@ -322,3 +322,46 @@ fn main() {
     print(filled, added, looked, written, removed)
 }
 //> 0 0 0 0 0
+
+=== a_crash_at_every_place_while_a_map_grows
+import "std/sync"
+
+struct Moody { n: int, name: str, left: &sync.Mutex[int] }
+
+impl Hashable for Moody {
+    fn key(&self) -> str {
+        let few = [1]
+        let mut left = 0
+        self.left.update(|n| {
+            *n -= 1
+            left = *n
+        })
+        return if left < 0 { f"{few[9 + self.n as usize]}" } else { f"{self.name} {self.n}" }
+    }
+}
+
+fn main() {
+    let mut done = 0
+    let mut stopped = 0
+    for most in 0..150 {
+        let left = sync.Mutex.new(most)
+        let len = sync.catch_panic(|| {
+            let mut m: [Moody: str] = [:]
+            for i in 0..20 {
+                m[Moody(
+                    n: i,
+                    name: "a name that is long",
+                    left: &left,
+                )] = f"a long enough value {i}"
+                *m.get_or_insert(
+                    Moody(n: i / 2, name: "a name that is long", left: &left),
+                    str("a new one"),
+                ) = "changed"
+            }
+            m.len()
+        }) else 0
+        if len == 20 { done += 1 } else { stopped += 1 }
+    }
+    print(done + stopped, done > 0, stopped > 80)
+}
+//> 150 true true
