@@ -1586,7 +1586,7 @@ KR_UNUSED static KrTask* kr_worker_next_in_turn(KrWorker* w) {
         if (t != NULL || only_others) return t;
     }
     /* If there are too many for the queue here, the others also get their turns. */
-    KrTask* t = ++w->yields % 8u == 0 ? kr_shared_pop_tasks(w, KR_YIELDED) : NULL;
+    KrTask* t = ++w->yields % 16u == 0 ? kr_shared_pop_tasks(w, KR_YIELDED) : NULL;
     if (t == NULL) t = kr_worker_next_of(w, KR_YIELDED);
     else kr_worker_takes(w, KR_YIELDED);
     if (t == NULL) return kr_worker_next_of(w, KR_IN_TURN); /* somebody else has taken it */
