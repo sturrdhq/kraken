@@ -203,7 +203,7 @@ fn unknown_to_c(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
                 "a function that C calls can't take or give the struct itself yet. If C gives a pointer to it, write `&{ty}`"
             )
         }
-        _ => c_help(registry, ty),
+        _ => c_help(registry, own),
     };
     Diagnostic::error(format!("C doesn't know the type `{ty}`"), span).with_code("c-type").with_help(help)
 }
