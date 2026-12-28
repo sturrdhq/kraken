@@ -1915,6 +1915,8 @@ static KrTls* hand_start(Hand* h, int version) {
 static KrTls* hand_start_local(Hand* h) {
     int fd;
     CHECK(gap_ends(&fd, &h->fd) && kr_net_prepare(fd, AF_UNIX) == 0, "a connection inside of this computer");
+    /* The visitor waits in its system calls, as over TCP. */
+    CHECK(fcntl(h->fd, F_SETFL, fcntl(h->fd, F_GETFL) & ~O_NONBLOCK) == 0, "the visitor waits");
     return hand_start_with(h, TLS1_3_VERSION, fd);
 }
 
