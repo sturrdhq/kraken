@@ -3475,7 +3475,9 @@ impl<'a> CGenerator<'a> {
         let alone: HashSet<LocalId> =
             guards.iter().filter(can_be_alone).take(MANY_TO_CLOSE).map(|guard| guard.flag).collect();
         let together: Vec<&Guard> = guards.iter().filter(|guard| !alone.contains(&guard.flag)).collect();
-        self.struct_of_many(f, &together, given, out);
+        // A loop can be a function of its own in C, with other values of the same function.
+        let own = format!("KrOwn_{}_{}", c_fn_name(&f.name), together[0].local);
+        self.struct_of_many(f, &own, &together, given, out);
         // What is declared last in C closes first.
         let (mut open, mut lists): (Vec<&Guard>, Vec<&Guard>) = (Vec::new(), Vec::new());
         for guard in guards {
@@ -3485,7 +3487,7 @@ impl<'a> CGenerator<'a> {
             }
             if !lists.is_empty() && !only_frees(guard) {
                 if !open.iter().all(|guard| only_frees(guard)) {
-                    self.guard_together(f, &std::mem::take(&mut open), &mut out.inside);
+                    self.guard_together(f, &own, &std::mem::take(&mut open), &mut out.inside);
                 }
                 for list in lists.drain(..) {
                     self.guard_alone(f, list, &mut out.inside);
@@ -3493,7 +3495,7 @@ impl<'a> CGenerator<'a> {
             }
             open.push(guard);
         }
-        self.guard_together(f, &open, &mut out.inside);
+        self.guard_together(f, &own, &open, &mut out.inside);
         for list in lists {
             self.guard_alone(f, list, &mut out.inside);
         }
@@ -3502,15 +3504,14 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// The struct with these values and their flags.
-    fn struct_of_many(&mut self, f: &IrFunction, guards: &[&Guard], given: &[LocalId], out: &mut Guards) {
-        let name = c_fn_name(&f.name);
+    /// The struct `own` with these values and their flags.
+    fn struct_of_many(&mut self, f: &IrFunction, own: &str, guards: &[&Guard], given: &[LocalId], out: &mut Guards) {
         let flags: BTreeSet<LocalId> = guards.iter().flat_map(|guard| guard.flags()).collect();
         let values: BTreeSet<LocalId> = guards.iter().map(|guard| guard.local).collect();
         let names: String = flags.iter().map(|id| format!(", v{id}")).collect();
         let fields: String = values.iter().map(|id| format!(" {} v{id};", self.local_c_type(f, *id))).collect();
-        writeln!(self.out, "typedef struct {{ bool done{names};{fields} }} KrOwn_{name};").unwrap();
-        writeln!(out.inside, "    KrOwn_{name} kr_own;").unwrap();
+        writeln!(self.out, "typedef struct {{ bool done{names};{fields} }} {own};").unwrap();
+        writeln!(out.inside, "    {own} kr_own;").unwrap();
         writeln!(out.inside, "    __builtin_memset(&kr_own, 0, {});", flags.len() + 1).unwrap();
         out.in_struct = values.into_iter().chain(flags).collect();
         for id in &out.in_struct {
@@ -3522,10 +3523,9 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// One guard for all of these, which are in the struct.
-    fn guard_together(&mut self, f: &IrFunction, guards: &[&Guard], inside: &mut String) {
-        let own = format!("KrOwn_{}", c_fn_name(&f.name));
-        let name = format!("{}_{}", c_fn_name(&f.name), guards[0].local);
+    /// One guard for all of these, which are in the struct `own`.
+    fn guard_together(&mut self, f: &IrFunction, own: &str, guards: &[&Guard], inside: &mut String) {
+        let name = format!("{}_{}", c_fn_name(&f.name), guards[0].flag);
         writeln!(self.out, "KR_UNUSED static __attribute__((noinline, cold, minsize, nothrow)) void kr_lost_{name}(const {own}* own) {{").unwrap();
         for guard in guards.iter().rev() {
             let Guard { local, flag, parts } = guard;
@@ -3547,7 +3547,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
-        writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) {own}* const kr_own_{} = &kr_own;", guards[0].local).unwrap();
+        writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) {own}* const kr_own_{} = &kr_own;", guards[0].flag).unwrap();
     }
 
     fn emit_drop_call(&self, ty: &Type, ptr_expr: &str) -> Option<String> {

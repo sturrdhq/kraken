@@ -282,6 +282,16 @@ impl TempDir {
         Self(dir)
     }
 
+    fn c_code(&self, src: &str) -> String {
+        fs::write(self.0.join("main.kr"), src).expect("a new file");
+        let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
+            .args(["emit-c", "main.kr"])
+            .current_dir(&self.0)
+            .output()
+            .expect("kraken runs");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    }
+
     /// Builds `src` and runs it. Gives the exit code, if it wasn't stopped, and what it wrote.
     fn run(&self, src: &str, mode: &str) -> (Option<i32>, String, String) {
         fs::write(self.0.join("main.kr"), src).expect("a new file");
@@ -1058,6 +1068,64 @@ fn main() {{
     }
 }
 
+/// Each of these loops is a function of its own in C, and so is what is left of the function around them. All three have
+/// many values, and a list that changes in place between them.
+#[test]
+fn many_values_in_two_loops_and_around_them() {
+    let many = |kind: &str| -> String {
+        let note = |i: usize| format!("let {kind}{i} = note(\"{kind}{i}\")\n");
+        let list = format!("let mut {kind}s: [int] = []\n{kind}s.push(n)\n");
+        (0..10).map(note).chain([list]).chain((10..20).map(note)).collect()
+    };
+    let lengths = |kind: &str| -> String { (0..20).map(|i| format!("{kind}{i}.name.len() as int + ")).collect() };
+    let src = format!(
+        r#"{START}
+fn check(n: int) {{ assert(n != 2, "two") }}
+
+fn go(n: int, m: int) {{
+    let mut xs: [int] = []
+    for i in 0..3 {{ xs.push(i) }}
+    {}
+    let mut sum = 0
+    for x in xs {{
+        {}
+        check(x + n)
+        sum += x + {} bs.len() as int
+    }}
+    for x in xs {{
+        {}
+        check(x + m)
+        sum += x + {} cs.len() as int
+    }}
+    print("sum", sum + {} aas.len() as int)
+}}
+
+fn main() {{
+    print(sync.catch_panic(|| go(0, 3)))
+    print(sync.catch_panic(|| go(3, 0)))
+    print(sync.catch_panic(|| go(3, 3)))
+}}
+"#,
+        many("aa"),
+        many("b"),
+        lengths("b"),
+        many("c"),
+        lengths("c"),
+        lengths("aa"),
+    );
+    let closed = |kind: &str| -> String { (0..20).rev().map(|i| format!("closed {kind}{i}\n")).collect() };
+    let (a, b, c) = (closed("aa"), closed("b").repeat(3), closed("c").repeat(3));
+    // 10 names with one digit and 10 with two: 50 letters in a round of a loop, and 70 around them.
+    let sum = 6 * (50 + 1) + 2 * 3 + 70 + 1;
+    let dir = TempDir::new("loops");
+    assert_eq!(dir.c_code(&src).matches(" kr_own;").count(), 3);
+    for mode in ["--debug", "--release"] {
+        let (code, out, err) = dir.run(&src, mode);
+        assert_eq!(code, Some(1), "{mode}\n{out}{err}");
+        assert_eq!(out, format!("{b}{a}false\n{b}{c}{a}false\n{b}{c}sum {sum}\n{a}true\n"), "{mode}");
+    }
+}
+
 #[test]
 fn a_crash_closes_what_a_thread_owns() {
     check_all("--release", "sync.spawn_os1", 0);
@@ -1352,13 +1420,7 @@ fn a_list_beside_a_close_has_a_guard_of_its_own() {
     for (body, order) in list_and_struct {
         let main = "fn main() { print(sync.catch_panic(|| work(1))) }\n";
         let src = format!("{START}fn work(n: int) {{\n{values}{body}{used}    print(own.name, all.len())\n}}\n{main}");
-        fs::write(dir.0.join("main.kr"), src).expect("a new file");
-        let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
-            .args(["emit-c", "main.kr"])
-            .current_dir(&dir.0)
-            .output()
-            .expect("kraken runs");
-        let c = String::from_utf8(out.stdout).expect("UTF-8");
+        let c = dir.c_code(&src);
         let work = c.split("\n}\n").find(|function| function.contains(" kr_own;")).expect("the guard for many values");
         let guards = work.lines().filter(|line| line.contains("__attribute__((cleanup("));
         let found: String = guards.map(|line| if line.contains("KrGuard_L_i64 g") { 'L' } else { 'S' }).collect();
@@ -1372,13 +1434,7 @@ fn a_program_without_tasks_has_no_code_for_it() {
     let dir = TempDir::new("plain");
     let src = format!("{START}fn main() {{\n    let a = note(\"a\")\n    print(item(1))\n}}\n");
     for (src, has) in [(src.clone(), false), (src.replace("print(item(1))", "sync.spawn1(eat, a)"), true)] {
-        fs::write(dir.0.join("main.kr"), src).expect("a new file");
-        let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
-            .args(["emit-c", "main.kr"])
-            .current_dir(&dir.0)
-            .output()
-            .expect("kraken runs");
-        let c = String::from_utf8(out.stdout).expect("UTF-8");
+        let c = dir.c_code(&src);
         assert_eq!(c.contains("cleanup(kr_guard_"), has);
         assert_eq!(c.contains("#define KR_CLEANS_UP 1\n"), has);
     }
