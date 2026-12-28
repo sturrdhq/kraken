@@ -2047,9 +2047,12 @@ fn in_version(d: Diagnostic, name: &str, env: &HashMap<String, Type>, origin: Or
         .with_origin(origin.span)
 }
 
-/// `T` is `i64`, `U` is `str`
+/// `T` is `i64`, `U` is `str`, `E` is nothing
 fn types_note(env: &HashMap<String, Type>) -> String {
     let show = |(param, ty): (&String, &Type)| {
+        if *ty == Type::Void {
+            return format!("`{param}` is nothing");
+        }
         let ty = ty.to_string();
         if ty.chars().count() <= 60 {
             return format!("`{param}` is `{ty}`");
