@@ -1968,8 +1968,8 @@ mod tests {
     use crate::limit::InTime;
     use crate::placement::generated_names;
     use crate::runtime::{
-        KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H,
-        KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
+        KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H,
+        KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
         KRAKEN_WRITER_H,
     };
 
@@ -2088,7 +2088,7 @@ mod tests {
         let std = [
             KRAKEN_MAP_H, KRAKEN_BYTES_H, KRAKEN_SYS_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_CLOCK_H, KRAKEN_EXEC_H,
             KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H, KRAKEN_RANDOM_H,
-            KRAKEN_WRITER_H,
+            KRAKEN_WRITER_H, KRAKEN_CRYPTO_H,
         ];
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
