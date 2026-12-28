@@ -27,9 +27,11 @@ mod generics;
 mod json;
 mod json_fields;
 mod json_own;
+mod lending;
 mod library;
 mod limits;
 mod lists;
+mod map_keys;
 mod nothing;
 mod own_names;
 mod quoted;
@@ -39,6 +41,7 @@ mod temporary;
 mod traits;
 mod uses;
 mod wording;
+mod written;
 #[cfg(test)]
 mod stored_views;
 #[cfg(test)]
@@ -46,7 +49,8 @@ pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
-use decls::wrong_map_key;
+use lending::{Origin, TakenFrom};
+use map_keys::{value_to_show, wrong_map_key};
 use exprs::After;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
@@ -63,8 +67,8 @@ pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_compare, how_to_fit,
-    in_module_of, is_built_in_member, letter_too_large, listed, one_letter, one_letter_text, or_in_docs, or_similar,
-    short, takes_no_self, takes_self,
+    in_module_of, is_built_in_member, letter_too_large, listed, or_in_docs, or_similar, short,
+    takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -871,6 +875,8 @@ struct FnChecker<'a> {
     vars: Vec<VarInfo>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
+    /// What the variables of loops, `if let` and `when` come from, by the place of the name.
+    taken_from: HashMap<Span, TakenFrom<'a>>,
     /// What a result could borrow from if its function had a `from`, by the place of the call.
     choices: HashMap<Span, Choices>,
     /// Stack of lexical scopes mapping variable name -> `VarId`.
@@ -1016,6 +1022,7 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
+            taken_from: HashMap::new(),
             choices: HashMap::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],
@@ -1147,6 +1154,19 @@ impl<'a> FnChecker<'a> {
         self.reported_len = self.diagnostics.len();
         let known = *self.reported.get(&span)?.get(message)?;
         is_there(known, message, span).then_some(known)
+    }
+
+    /// Takes back the last error at `span` with one of these codes, because another one says more about the same mistake.
+    /// Where a generic function is checked by itself, that other one can be left out, because it has a `T` in it.
+    fn take_back(&mut self, span: Span, codes: &[&str]) {
+        if self.kind == BodyKind::Alone {
+            return;
+        }
+        let is_it = |d: &Diagnostic| d.span == span && d.code.is_some_and(|code| codes.contains(&code));
+        if let Some(i) = self.diagnostics.iter().rposition(is_it) {
+            self.diagnostics.remove(i);
+            self.reported_len = self.reported_len.min(i);
+        }
     }
 
     /// Takes back the errors that came after the first `before`.

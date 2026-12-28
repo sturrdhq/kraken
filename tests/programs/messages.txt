@@ -701,7 +701,7 @@ fn main() {
 //>   |             ^^^^^^^^^^
 //>   = help: `main` cannot declare `fails`; handle the error with `else err { ... }`
 //>
-//> error: unhandled error on `i64 fails str`
+//> error: unhandled error on `int fails str`
 //>  --> main.kr:6:11
 //>   |
 //> 6 |     print(a, b, helper())
@@ -712,13 +712,13 @@ fn main() {
 fn load() -> int fails str { return 1 }
 fn helper() -> int fails int { return try load() }
 fn main() {}
-//> error: `try` error type `str` does not match `helper`'s `fails i64`
+//> error: `try` error type `str` does not match `helper`'s `fails int`
 //>  --> main.kr:2:39
 //>   |
 //> 2 | fn helper() -> int fails int { return try load() }
 //>   |                          ---          ^^^^^^^^^^
 //>   |                          |
-//>   |                          declared `fails i64` here
+//>   |                          declared `fails int` here
 //>   = help: handle the error here with `else err { ... }`
 
 === could be none
@@ -1039,12 +1039,12 @@ import "std/sync"
 struct Box[T] { x: T }
 struct Both { a: sync.Mutex[&int], b: Box[int] }
 fn main() {}
-//> error: cannot send `&i64` across tasks
+//> error: cannot send `&int` across tasks
 //>  --> main.kr:3:18
 //>   |
 //> 3 | struct Both { a: sync.Mutex[&int], b: Box[int] }
 //>   |                  ^^^^^^^^^^^^^^^^
-//>   = note: `&i64` contains a borrow that may not outlive the task
+//>   = note: `&int` contains a borrow that may not outlive the task
 //>   = help: send owned data without borrows instead
 
 === borrows for other tasks
@@ -1058,23 +1058,23 @@ fn main() {
     sync.spawn1(work, &xs)
     start(&xs)
 }
-//> error: cannot send `&[i64]` across tasks
+//> error: cannot send `&[int]` across tasks
 //>  --> main.kr:7:5
 //>   |
 //> 7 |     sync.spawn1(work, &xs)
 //>   |     ^^^^^^^^^^^
-//>   = note: `&[i64]` contains a borrow that may not outlive the task
+//>   = note: `&[int]` contains a borrow that may not outlive the task
 //>   = help: send owned data without borrows instead
 //>
-//> error: cannot send `&[i64]` across tasks
+//> error: cannot send `&[int]` across tasks
 //>  --> main.kr:8:5
 //>   |
 //> 8 |     sync.spawn1(work, &xs)
 //>   |     ^^^^^^^^^^^
-//>   = note: `&[i64]` contains a borrow that may not outlive the task
+//>   = note: `&[int]` contains a borrow that may not outlive the task
 //>   = help: send owned data without borrows instead
 //>
-//> error: cannot send `&[i64]` across tasks
+//> error: cannot send `&[int]` across tasks
 //>  --> main.kr:3:21
 //>   |
 //> 3 | fn start[T](x: T) { sync.spawn1(show[T], x) }
@@ -1082,8 +1082,8 @@ fn main() {
 //> ...
 //> 9 |     start(&xs)
 //>   |     ----- called here
-//>   = note: `&[i64]` contains a borrow that may not outlive the task
-//>   = note: in `start[&[i64]]` (`T` is `&[i64]`)
+//>   = note: `&[int]` contains a borrow that may not outlive the task
+//>   = note: in `start[&[int]]` (`T` is `&[int]`)
 //>   = help: send owned data without borrows instead
 
 === borrows out of a lock
@@ -1094,20 +1094,20 @@ fn main() {
     let a = count.with_lock(show)
     let b = count.with_lock(show)
 }
-//> error: cannot return `&i64` from a mutex lock
+//> error: cannot return `&int` from a mutex lock
 //>  --> main.kr:5:19
 //>   |
 //> 5 |     let a = count.with_lock(show)
 //>   |                   ^^^^^^^^^
-//>   = note: `&i64` contains a borrow that would outlive the lock
+//>   = note: `&int` contains a borrow that would outlive the lock
 //>   = help: return owned data without borrows instead
 //>
-//> error: cannot return `&i64` from a mutex lock
+//> error: cannot return `&int` from a mutex lock
 //>  --> main.kr:6:19
 //>   |
 //> 6 |     let b = count.with_lock(show)
 //>   |                   ^^^^^^^^^
-//>   = note: `&i64` contains a borrow that would outlive the lock
+//>   = note: `&int` contains a borrow that would outlive the lock
 //>   = help: return owned data without borrows instead
 
 === changing something inside catch_panic
@@ -1118,20 +1118,20 @@ fn main() {
     let a = sync.catch_panic(add, &mut n)
     let b = sync.catch_panic(add, &mut n)
 }
-//> error: `&mut i64` can't be changed inside `catch_panic`
+//> error: `&mut int` can't be changed inside `catch_panic`
 //>  --> main.kr:5:13
 //>   |
 //> 5 |     let a = sync.catch_panic(add, &mut n)
 //>   |             ^^^^^^^^^^^^^^^^
-//>   = note: after a panic, the `i64` behind the `&mut` could be half changed
+//>   = note: after a panic, the `int` behind the `&mut` could be half changed
 //>   = help: move the value into the function, and return it together with the result
 //>
-//> error: `&mut i64` can't be changed inside `catch_panic`
+//> error: `&mut int` can't be changed inside `catch_panic`
 //>  --> main.kr:6:13
 //>   |
 //> 6 |     let b = sync.catch_panic(add, &mut n)
 //>   |             ^^^^^^^^^^^^^^^^
-//>   = note: after a panic, the `i64` behind the `&mut` could be half changed
+//>   = note: after a panic, the `int` behind the `&mut` could be half changed
 //>   = help: move the value into the function, and return it together with the result
 
 === generic method of a generic type
@@ -1226,7 +1226,7 @@ fn main() {
     let xs = [1, 2]
     print(sum(&xs[1..]))
 }
-//> error: this part is already a `&[i64]`
+//> error: this part is already a `&[int]`
 //>  --> main.kr:4:15
 //>   |
 //> 4 |     print(sum(&xs[1..]))
@@ -1265,7 +1265,8 @@ fn main() {
 //> ...
 //> 6 |     show(&s)
 //>   |          ^^ expected `&str`, found `&&str`
-//>   = help: leave out the `&`
+//>   = help: leave out the `&`:
+//>               show(s)
 //>
 //> error: this part is a `&str`, so it can only be read
 //>  --> main.kr:7:13
@@ -1279,7 +1280,7 @@ fn main() {
     let mut xs = [1, 2]
     let p = &mut xs[..1]
 }
-//> error: this part is a `&[i64]`, so it can only be read
+//> error: this part is a `&[int]`, so it can only be read
 //>  --> main.kr:3:13
 //>   |
 //> 3 |     let p = &mut xs[..1]
@@ -1303,16 +1304,16 @@ fn main() {
     let mut a: [int; 2] = [1, 2]
     grow(&mut a)
 }
-//> error: type mismatch: expected `&mut [i64]`, found `&mut [i64; 2]`
+//> error: type mismatch: expected `&mut [int]`, found `&mut [int; 2]`
 //>  --> main.kr:4:10
 //>   |
 //> 1 | fn grow(xs: &mut [int]) { xs.push(1) }
-//>   |         -------------- parameter takes `&mut [i64]`
+//>   |         -------------- parameter takes `&mut [int]`
 //> ...
 //> 4 |     grow(&mut a)
-//>   |          ^^^^^^ expected `&mut [i64]`, found `&mut [i64; 2]`
-//>   = note: `&mut [i64]` points to a dynamic list, not a fixed array
-//>   = help: use `&mut [i64; 2]` as the parameter type
+//>   |          ^^^^^^ expected `&mut [int]`, found `&mut [int; 2]`
+//>   = note: `&mut [int]` points to a dynamic list, not a fixed array
+//>   = help: use `&mut [int; 2]` as the parameter type
 
 === none and else
 fn main() {
@@ -1705,14 +1706,14 @@ fn main() {
 //>    |          ^^^^ expected `*mut i32`, found `[i32]`
 //>    = help: pass it with `&mut`
 //>
-//> error: type mismatch: expected `*mut i32`, found `&mut i64`
+//> error: type mismatch: expected `*mut i32`, found `&mut int`
 //>   --> main.kr:18:10
 //>    |
 //>  5 |     fn fill(out: *mut i32, n: usize)
 //>    |             ------------- parameter takes `*mut i32`
 //> ...
 //> 18 |     fill(&mut n, 1)
-//>    |          ^^^^^^ expected `*mut i32`, found `&mut i64`
+//>    |          ^^^^^^ expected `*mut i32`, found `&mut int`
 //>
 //> error: type mismatch: expected `*u8`, found `&([u8]?)`
 //>   --> main.kr:20:18
@@ -1804,7 +1805,7 @@ fn main() {
 //>    |
 //> 12 |     let m = [s: 1]
 //>    |              ^
-//>    = help: map keys must be an integer, `bool`, `char`, `str`, or `&str`
+//>    = note: only whole numbers, `bool`, `char` and text can be keys
 
 === C pointers stay in their task
 import "std/sync"
@@ -1932,35 +1933,35 @@ fn main() {
     spawn1(work, c.clone_handle())
     print(c.recv(), all.jobs.recv_timeout(5))
 }
-//> error: `std/sync.Channel[i64]` has no method `send`
+//> error: `std/sync.Channel[int]` has no method `send`
 //>  --> main.kr:6:17
 //>   |
 //> 6 |     let _ = out.send(1)
 //>   |                 ^^^^
 //>   = help: a channel has two ends now: `out.sender.send(...)`
 //>
-//> error: `std/sync.Channel[i64]` has no method `close_channel`
+//> error: `std/sync.Channel[int]` has no method `close_channel`
 //>  --> main.kr:7:9
 //>   |
 //> 7 |     out.close_channel()
 //>   |         ^^^^^^^^^^^^^
 //>   = help: a channel has two ends now: `out.sender.close()`
 //>
-//> error: `std/sync.Channel[i64]` has no method `clone_handle`
+//> error: `std/sync.Channel[int]` has no method `clone_handle`
 //>   --> main.kr:13:20
 //>    |
 //> 13 |     spawn1(work, c.clone_handle())
 //>    |                    ^^^^^^^^^^^^
 //>    = help: a channel has two ends now: give the task the one that it needs, `c.sender` or `c.receiver`. For more tasks, both have `share()`, but a receiver waits until every sender is gone
 //>
-//> error: `std/sync.Channel[i64]` has no method `recv`
+//> error: `std/sync.Channel[int]` has no method `recv`
 //>   --> main.kr:14:13
 //>    |
 //> 14 |     print(c.recv(), all.jobs.recv_timeout(5))
 //>    |             ^^^^
 //>    = help: a channel has two ends now: `c.receiver.recv()`
 //>
-//> error: `std/sync.Channel[i64]` has no method `recv_timeout`
+//> error: `std/sync.Channel[int]` has no method `recv_timeout`
 //>   --> main.kr:14:30
 //>    |
 //> 14 |     print(c.recv(), all.jobs.recv_timeout(5))
@@ -1976,17 +1977,17 @@ fn main() {
     let c = channel[int](4)
     spawn1(work, c.sender)
 }
-//> error: type mismatch: expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//> error: type mismatch: expected `std/sync.Channel[int]`, found `std/sync.Sender[int]`
 //>   --> main.kr:7:18
 //>    |
 //>  7 |     spawn1(work, c.sender)
-//>    |                  ^^^^^^^^ expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//>    |                  ^^^^^^^^ expected `std/sync.Channel[int]`, found `std/sync.Sender[int]`
 //>    |
 //>   ::: <std>/sync/sync.kr:45:28
 //>    |
 //> 45 | pub fn spawn1[A](f: fn(A), arg: A) {}
-//>    |                            ------ parameter takes `std/sync.Channel[i64]`
-//>    = help: a channel has two ends now: the function can take `std/sync.Sender[i64]`
+//>    |                            ------ parameter takes `std/sync.Channel[int]`
+//>    = help: a channel has two ends now: the function can take `std/sync.Sender[int]`
 
 === a body from before many responses could share one
 import { Response, Status, to_text } from "std/http"
@@ -2014,7 +2015,7 @@ fn main() {
 //>   |
 //> 7 |     r.body = bytes
 //>   |              ^^^^^
-//>   = help: many responses can share a body now: `http.Body.Bytes(content: ...)`
+//>   = help: many responses can share a body now: `http.Body.Bytes(content: bytes)`
 
 === a body for a function that wants a list of its own
 import { Response, Status, to_text } from "std/http"
@@ -2063,7 +2064,7 @@ fn main() {
 //>    |
 //> 11 |     r.body = "b".bytes()
 //>    |              ^^^^^^^^^^^
-//>    = help: many responses can share a body now: `http.Body.Bytes(content: ...)` with a `.copy()` of the bytes
+//>    = help: many responses can share a body now: `http.Body.Bytes(content: "b".bytes().copy())`
 
 === the whole channel for a function that wants one end
 import { Channel, Receiver, Sender, channel, spawn1 } from "std/sync"
@@ -2081,57 +2082,57 @@ fn main() {
     look(&c)
     let out: Sender[int] = c
 }
-//> error: type mismatch: expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//> error: type mismatch: expected `std/sync.Sender[int]`, found `std/sync.Channel[int]`
 //>   --> main.kr:11:17
 //>    |
 //> 11 |     spawn1(put, c)
-//>    |                 ^ expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//>    |                 ^ expected `std/sync.Sender[int]`, found `std/sync.Channel[int]`
 //>    |
 //>   ::: <std>/sync/sync.kr:45:28
 //>    |
 //> 45 | pub fn spawn1[A](f: fn(A), arg: A) {}
-//>    |                            ------ parameter takes `std/sync.Sender[i64]`
+//>    |                            ------ parameter takes `std/sync.Sender[int]`
 //>    = help: a channel has two ends now: `c.sender`
 //>
-//> error: type mismatch: expected `std/sync.Receiver[i64]`, found `std/sync.Channel[i64]`
+//> error: type mismatch: expected `std/sync.Receiver[int]`, found `std/sync.Channel[int]`
 //>   --> main.kr:12:10
 //>    |
 //>  5 | fn read(all: Receiver[int]) { print(all.recv() else 0) }
-//>    |         ------------------ parameter takes `std/sync.Receiver[i64]`
+//>    |         ------------------ parameter takes `std/sync.Receiver[int]`
 //> ...
 //> 12 |     read(c)
-//>    |          ^ expected `std/sync.Receiver[i64]`, found `std/sync.Channel[i64]`
+//>    |          ^ expected `std/sync.Receiver[int]`, found `std/sync.Channel[int]`
 //>    = help: a channel has two ends now: `c.receiver`
 //>
-//> error: type mismatch: expected `&std/sync.Sender[i64]`, found `&std/sync.Channel[i64]`
+//> error: type mismatch: expected `&std/sync.Sender[int]`, found `&std/sync.Channel[int]`
 //>   --> main.kr:13:10
 //>    |
 //>  7 | fn look(out: &Sender[int]) {}
-//>    |         ----------------- parameter takes `&std/sync.Sender[i64]`
+//>    |         ----------------- parameter takes `&std/sync.Sender[int]`
 //> ...
 //> 13 |     look(&c)
-//>    |          ^^ expected `&std/sync.Sender[i64]`, found `&std/sync.Channel[i64]`
+//>    |          ^^ expected `&std/sync.Sender[int]`, found `&std/sync.Channel[int]`
 //>    = help: a channel has two ends now: `&c.sender`
 //>
-//> error: type mismatch: expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//> error: type mismatch: expected `std/sync.Sender[int]`, found `std/sync.Channel[int]`
 //>   --> main.kr:14:28
 //>    |
 //> 14 |     let out: Sender[int] = c
 //>    |                            ^
-//>    = help: a channel has two ends now: take the `sender` of it
+//>    = help: a channel has two ends now: `c.sender`
 
 === two numbers behind pointers
 fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
 
 fn main() { print(more(&1, &2)) }
-//> error: cannot compare `&i64` and `&i64` with `>`
+//> error: cannot compare `&int` and `&int` with `>`
 //>  --> main.kr:1:44
 //>   |
 //> 1 | fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
 //>   |                                            ^^^^^
 //>   = help: read the values behind the pointers with `*`
 //>
-//> error: cannot apply `+` to `&i64` and `&i64`
+//> error: cannot apply `+` to `&int` and `&int`
 //>  --> main.kr:1:53
 //>   |
 //> 1 | fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
@@ -2152,14 +2153,14 @@ fn main() {
     let mut step = Step.Done
     print(next(&mut step, 3))
 }
-//> error: cannot compare `&mut i64` and `i64` with `>`
+//> error: cannot compare `&mut int` and `int` with `>`
 //>  --> main.kr:5:27
 //>   |
 //> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
 //>   |                           ^^^^^^^^^
 //>   = help: read the value behind the pointer with `*`
 //>
-//> error: cannot apply `+` to `&mut i64` and `i64`
+//> error: cannot apply `+` to `&mut int` and `int`
 //>  --> main.kr:5:40
 //>   |
 //> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
@@ -2214,14 +2215,14 @@ fn main() {
 //>    |
 //> 22 |     grow(&mut [1, 2, 3])
 //>    |          ^^^^^^^^^^^^^^
-//>    = help: write `let mut list = [1, 2, 3]` first, and then `&mut list`, or let `grow` take the value itself: `numbers: [i64]`
+//>    = help: write `let mut list = [1, 2, 3]` first, and then `&mut list`, or let `grow` take the value itself: `numbers: [int]`
 //>
 //> error: cannot take `&mut` of a temporary value
 //>   --> main.kr:23:10
 //>    |
 //> 23 |     grow(&mut dice().list)
 //>    |          ^^^^^^^^^^^^^^^^
-//>    = help: write `let mut value = dice()` first, and then `&mut value.list`, or let `grow` take the value itself: `numbers: [i64]`
+//>    = help: write `let mut value = dice()` first, and then `&mut value.list`, or let `grow` take the value itself: `numbers: [int]`
 //>
 //> error: cannot take `&mut` of a temporary value
 //>   --> main.kr:24:18
@@ -2271,7 +2272,7 @@ fn main() {
 //> 33 |     xs[..1] = [3]
 //>    |     ^^^^^^^
 //>
-//> error: this part is a `&[i64]`, so it can only be read
+//> error: this part is a `&[int]`, so it can only be read
 //>   --> main.kr:34:10
 //>    |
 //> 34 |     grow(&mut xs[..1])
@@ -2702,7 +2703,7 @@ fn main() { print(apply(|a, b| a + b)) }
 //>   |
 //> 3 | fn main() { print(apply(|a, b| a + b)) }
 //>   |                         ^^^^^^
-//>   = help: it has to fit `fn(i64) -> i64`
+//>   = help: it has to fit `fn(int) -> int`
 
 === break in a closure
 fn call(f: &fn()) { f() }
@@ -2792,7 +2793,7 @@ fn f(page: &Page) {
 }
 
 fn main() {}
-//> error: `std/sync.Mutex[i64]` has no method `get`
+//> error: `std/sync.Mutex[int]` has no method `get`
 //>  --> main.kr:6:22
 //>   |
 //> 6 |     print(page.count.get())
@@ -3039,7 +3040,7 @@ fn main() {
     let n = load() else err { print(err) }
     print(n)
 }
-//> error: this block has to give a value of type `i64`, or leave
+//> error: this block has to give a value of type `int`, or leave
 //>  --> main.kr:3:29
 //>   |
 //> 3 |     let n = load() else err { print(err) }
@@ -3052,7 +3053,7 @@ fn main() {
     let n = load() else err { print(err); 0; }
     print(n)
 }
-//> error: this block has to give a value of type `i64`, or leave
+//> error: this block has to give a value of type `int`, or leave
 //>  --> main.kr:3:29
 //>   |
 //> 3 |     let n = load() else err { print(err); 0; }
@@ -3065,7 +3066,7 @@ fn main() {
     let n = load() else _ { "none" }
     print(n)
 }
-//> error: type mismatch: expected `i64`, found `&str`
+//> error: type mismatch: expected `int`, found `&str`
 //>  --> main.kr:3:29
 //>   |
 //> 3 |     let n = load() else _ { "none" }

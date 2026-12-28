@@ -130,7 +130,7 @@ fn main() {
     let task = sync.spawn(|| xs.map(|x| x + "a"))
     print(task.wait())
 }
-//> cannot apply `+` to `i64` and `&str`
+//> cannot apply `+` to `int` and `&str`
 
 === a_field_is_gone_after_the_task
 import "std/sync"

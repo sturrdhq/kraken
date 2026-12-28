@@ -303,7 +303,7 @@ fn main() {
 fn one(n: int) -> int { return n }
 
 fn main() { print(one(|| 1)) }
-//> expected `i64`, found a closure
+//> expected `int`, found a closure
 
 === too_many_parameters
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
@@ -321,13 +321,13 @@ fn main() { print(apply(|a| a)) }
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
 
 fn main() { print(apply(|a: str| 1)) }
-//> this parameter is a `i64`, not a `str`
+//> this parameter is a `int`, not a `str`
 
 === it_gives_another_type
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
 
 fn main() { print(apply(|_| "a")) }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === it_gives_nothing
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
@@ -339,7 +339,7 @@ fn main() { print(apply(|a| { print(a) })) }
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
 
 fn main() { print(apply(|a| { if a > 2 { return 1 } })) }
-//> this closure has to give a `i64`
+//> this closure has to give a `int`
 
 === break_in_a_closure
 fn call(f: &fn()) { f() }
@@ -432,7 +432,7 @@ fn use(f: &fn(int) -> int) -> int {
 }
 
 fn main() { print(use(|x| x)) }
-//> cannot copy `&fn(i64) -> i64`
+//> cannot copy `&fn(int) -> int`
 
 === the_pointer_of_the_first_call_after_the_second
 fn use(f: &mut fn() -> &str) {
@@ -631,7 +631,7 @@ fn main() {
 fn call(f: &(fn(int) -> int)) -> int { return f(1) }
 
 fn main() { print(call(|x| x + 1)) }
-//> expected `&(fn(i64) -> i64)`, found a closure
+//> expected `&(fn(int) -> int)`, found a closure
 //> give the closure a name first, such as `let f = |x: int| x > 0`, and write `&f` here
 
 === a_closure_in_a_function_that_the_trait_does_not_have

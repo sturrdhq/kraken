@@ -146,6 +146,11 @@ impl<'a> FnChecker<'a> {
         !self.closures.is_empty()
     }
 
+    /// Whether the variable `id` is outside of a closure that can't change it.
+    pub(super) fn is_only_read_here(&self, id: VarId) -> bool {
+        self.closures.iter().any(|closure| id < closure.first_var && !closure.can_change)
+    }
+
     /// Whether a `break` or `continue` here would leave a closure.
     pub(super) fn leaves_closure(&self) -> bool {
         self.closures.last().is_some_and(|c| c.round + 1 == self.loop_frames.len())

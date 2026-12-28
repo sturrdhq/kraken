@@ -59,6 +59,8 @@ fn two(parser: &mut Parser) -> bool {
 - **`is_digit()`, `is_letter()` and `is_space()`** for a `char` and a `u8`. For a `char`, the letters and white space of all languages count, and for a `u8` only the ones of ASCII. If your program has a trait with one of these names for `char` or `u8`, yours is still used.
 - **`bytes.text()`** looks at bytes as text without copying them, and gives `none` if they aren't valid UTF-8: `let name = data[..n].text() else { return }`. It works for a `[u8]`, a `[u8; N]` and parts of them.
 - **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
+- **Clearer messages**: if a type can't be the key of a map, the message says why, and what to write instead: `[str: int]` with `f"{point}"`, or the `id` of a struct. For a `*`, a `&` or a `&mut` that is too much or missing, it says why, and shows your line without the mistake: `greet(&ada)`. A mistake with a type from the library, such as `Set[User]`, shows your own line first.
+- **Messages say `int` and `float`** where the program does. Before, they said `i64` and `f64` in every program.
 - If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
 
 ### Faster

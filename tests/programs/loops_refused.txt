@@ -122,7 +122,7 @@ fn main() { for i, x in [1, 2] { i += x as usize } }
 
 === the_number_of_an_item_is_a_usize
 fn main() { for i, x in [1, 2] { let n: int = i + x } }
-//> cannot apply `+` to `usize` and `i64`
+//> cannot apply `+` to `usize` and `int`
 
 === the_list_stays_the_same_with_a_number
 fn main() {

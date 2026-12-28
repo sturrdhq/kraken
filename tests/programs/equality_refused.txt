@@ -82,7 +82,7 @@ fn main() {
     let d = Deque(items: [double])
     print(d == d)
 }
-//> cannot compare `[fn(i64) -> i64]` with `==`: functions cannot be compared
+//> cannot compare `[fn(int) -> int]` with `==`: functions cannot be compared
 
 === comparing_locks_the_left_side
 struct A {

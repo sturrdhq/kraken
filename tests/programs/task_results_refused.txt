@@ -101,7 +101,7 @@ fn main() {
 import "std/sync"
 fn f(t: sync.Task[&int]) {}
 fn main() {}
-//> cannot send `&i64` across tasks
+//> cannot send `&int` across tasks
 
 === wrong_type
 import "std/sync"
@@ -110,7 +110,7 @@ fn main() {
     let t: sync.Task[str] = sync.spawn(n)
     print(t.wait())
 }
-//> type mismatch: expected `std/sync.Task[str]`, found `std/sync.Task[i64]`
+//> type mismatch: expected `std/sync.Task[str]`, found `std/sync.Task[int]`
 
 === function_with_parameters
 import "std/sync"
@@ -134,7 +134,7 @@ fn main() {
 import "std/sync"
 
 fn main() { sync.spawn_os(5) }
-//> `sync.spawn_os` starts a function, but this is a `i64`
+//> `sync.spawn_os` starts a function, but this is a `int`
 
 === void_in_another_type
 struct Box[T] { v: T }
@@ -174,7 +174,7 @@ fn main() {
     let t = sync.spawn(n)
     print(t.raw)
 }
-//> field `raw` of `std/sync.Task[i64]` is private
+//> field `raw` of `std/sync.Task[int]` is private
 
 === a_list_of_tasks_thrown_away
 import "std/sync"
@@ -201,7 +201,7 @@ fn number() -> int { return 1 }
 fn main() {
     sync.spawn[void](number)
 }
-//> type mismatch: expected `fn()`, found `fn() -> i64`
+//> type mismatch: expected `fn()`, found `fn() -> int`
 
 === written_as_failing
 import "std/sync"
@@ -211,7 +211,7 @@ fn number() -> int { return 1 }
 fn main() {
     let t = sync.spawn[int fails str](number)
 }
-//> type mismatch: expected `fn() -> i64 fails str`, found `fn() -> i64`
+//> type mismatch: expected `fn() -> int fails str`, found `fn() -> int`
 
 === two_written_types
 import "std/sync"
@@ -232,7 +232,7 @@ fn main() {
     let start = sync.spawn
     start(number)
 }
-//> type mismatch: expected `fn()`, found `fn() -> i64`
+//> type mismatch: expected `fn()`, found `fn() -> int`
 
 === a_task_or_nothing
 import "std/sync"

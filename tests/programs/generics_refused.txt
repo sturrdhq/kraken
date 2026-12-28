@@ -74,7 +74,7 @@ fn main() {}
 fn f[T](x: T) -> bool { return 1 + 2 }
 
 fn main() {}
-//> type mismatch: expected `bool`, found `i64`
+//> type mismatch: expected `bool`, found `int`
 
 === moved_twice_in_unused_function
 fn f[T](xs: [T]) -> [T] {
@@ -151,7 +151,7 @@ fn main() { let d = first[int, str](1) }
 fn first[T](x: T) -> T { return x }
 
 fn main() { let d = first(1, 2) }
-//> `first[i64]` takes 1 argument, found 2
+//> `first[int]` takes 1 argument, found 2
 
 === cannot_tell_new
 struct Stack[T] {
@@ -231,7 +231,7 @@ fn sum[T](xs: &[T]) -> T {
 }
 
 fn main() { print(sum(&[1, 2])) }
-//> cannot apply `+=` to `i64` and `&i64`
+//> cannot apply `+=` to `int` and `&int`
 
 === endless_type
 struct A[T] { x: T, next: A[[T]]? }
@@ -273,7 +273,7 @@ struct Big[T] { xs: [T; 300000] }
 fn use_it(b: &Big[int]) {}
 
 fn main() {}
-//> fixed array `[i64; 300000]` is too large for the stack (2400000 bytes, limit is 2097152)
+//> fixed array `[int; 300000]` is too large for the stack (2400000 bytes, limit is 2097152)
 
 === wrong_argument_type
 struct Stack[T] {
@@ -286,7 +286,7 @@ fn main() {
     let mut s: Stack[int] = Stack(items: [])
     s.push("a")
 }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === different_versions_dont_match
 struct Stack[T] { items: [T] }
@@ -295,7 +295,7 @@ fn main() {
     let s: Stack[int] = Stack(items: [])
     let t: Stack[str] = s
 }
-//> type mismatch: expected `Stack[str]`, found `Stack[i64]`
+//> type mismatch: expected `Stack[str]`, found `Stack[int]`
 
 === arguments_disagree
 fn same[T](a: T, b: T) -> bool { return a == b }
@@ -388,7 +388,7 @@ fn main() {
 struct Stack[T] { items: [T] }
 
 fn main() { let a = Stack[int].nope() }
-//> `Stack[i64]` has no method `nope`
+//> `Stack[int]` has no method `nope`
 
 === unknown_variant
 enum Tree[T] { Leaf(T) }
@@ -481,7 +481,7 @@ struct Big[T] { xs: [T; 300000] }
 fn f[T]() -> int { return 1 }
 
 fn main() { print(f[Big[int]]()) }
-//> fixed array `[i64; 300000]` is too large for the stack (2400000 bytes, limit is 2097152)
+//> fixed array `[int; 300000]` is too large for the stack (2400000 bytes, limit is 2097152)
 
 === used_type_bad_map_key
 struct U { a: int }
@@ -532,13 +532,13 @@ fn main() {}
 fn f[T](a: &T) -> int from a { return 1 }
 
 fn main() {}
-//> a returned `i64` cannot hold a borrow from `a`
+//> a returned `int` cannot hold a borrow from `a`
 
 === from_on_number_result_used
 fn f[T](a: &T) -> int from a { return 1 }
 
 fn main() { print(f(&"x"), f(&1)) }
-//> a returned `i64` cannot hold a borrow from `a`
+//> a returned `int` cannot hold a borrow from `a`
 
 === unknown_type_inside_an_argument
 fn two[T](x: T, y: T?) {}
@@ -602,7 +602,7 @@ fn grow[T](xs: &[T]) -> usize {
 }
 
 fn main() {}
-//> branch types do not match: `i64` vs `usize`
+//> branch types do not match: `int` vs `usize`
 
 === endless_optionals_in_list
 struct F[T] {
@@ -664,7 +664,7 @@ fn main() {
     let x: int = keep("a") else { return }
     print(x)
 }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === arguments_against_the_type_after_try
 fn all[T](x: T) -> [T] fails str { return [x] }
@@ -674,7 +674,7 @@ fn main() fails str {
     let xs: [u8] = try all(n)
     print(xs)
 }
-//> type mismatch: expected `[u8]`, found `[i64]`
+//> type mismatch: expected `[u8]`, found `[int]`
 
 === an_optional_that_can_fail_before_else
 fn read[T](text: &str) -> T? fails str { fail str("no") }
@@ -683,7 +683,7 @@ fn main() {
     let x: int? = read("5") else { return }
     print(x)
 }
-//> ambiguous `else` on `i64? fails str`
+//> ambiguous `else` on `int? fails str`
 
 === an_optional_of_an_optional_that_can_fail_before_else
 fn read[T](text: &str) -> T fails str { fail str("no") }
@@ -692,7 +692,7 @@ fn main() {
     let x: int?? = read("5") else { return }
     print(x)
 }
-//> ambiguous `else` on `i64?? fails str`
+//> ambiguous `else` on `int?? fails str`
 
 === an_argument_that_is_optional_before_else
 fn same[T](x: T) -> T fails str { return x }
@@ -702,7 +702,7 @@ fn main() {
     let x: int? = same(o) else { return }
     print(x)
 }
-//> ambiguous `else` on `i64? fails str`
+//> ambiguous `else` on `int? fails str`
 
 === unknown_type_in_a_generic_type
 struct Big[T] { xs: [T] }

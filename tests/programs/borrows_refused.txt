@@ -1026,7 +1026,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> type mismatch: expected `&[i64]`, found `&mut &[i64]`
+//> type mismatch: expected `&[int]`, found `&mut &[int]`
 
 === param_store__sep_pop
 struct R { a: &[int], b: [int] }
@@ -1112,7 +1112,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot copy exclusive borrow `&mut [&[i64]]`
+//> cannot copy exclusive borrow `&mut [&[int]]`
 
 === param_store__sep_swapout
 struct R { a: &[int], b: [int] }

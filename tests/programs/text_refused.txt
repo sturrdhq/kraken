@@ -168,15 +168,15 @@ fn main() { print("a".replace(what: "a", to: "b")) }
 //> argument name `what` does not match parameter `from`
 === byte of a float
 fn main() { print("a".byte(1.5) else 0) }
-//> `.byte` index must be an integer, found `f64`
+//> `.byte` index must be an integer, found `float`
 === char from int
 fn main() { let n = 65
 print(char.from(n) else 'x') }
-//> type mismatch: expected `u32`, found `i64`
+//> type mismatch: expected `u32`, found `int`
 === char from i
 fn main() { let n: int = 65
 print(char.from(n) else 'x') }
-//> type mismatch: expected `u32`, found `i64`
+//> type mismatch: expected `u32`, found `int`
 === char other
 fn main() { print(char.of(5)) }
 //> `char` only has the function `char.from(n)`
@@ -234,12 +234,12 @@ for i in (n > 1 ? 300 : 2)..n { print(i) } }
 === numbers with a point in a range
 fn main() { let n: usize = 5
 for i in (n > 1 ? 1.5 : 2.5)..n { print(i) } }
-//> range start must be an integer, found `f64`
+//> range start must be an integer, found `float`
 === one side has a type
 fn main() { let n: usize = 5
 let k = 3
 for i in (n > 1 ? k : 2)..n { print(i) } }
-//> range endpoints must have the same type, found `i64` and `usize`
+//> range endpoints must have the same type, found `int` and `usize`
 === moved in the condition
 fn eat(s: str) -> bool { return true }
 fn main() { let s = str("abc")
