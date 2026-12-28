@@ -1176,7 +1176,7 @@ fn run_modes(dir: &TempDir, name: &str, modes: &[&str]) {
     });
 }
 
-/// The same with ThreadSanitizer, where that can start.
+/// The same with ThreadSanitizer, except in an emulator.
 fn check_threads(dir: &TempDir, name: &str, source: &str, modes: &[&str]) {
     match thread_sanitizer(dir) {
         Some(flags) => check_modes(dir, name, source, flags, modes),
