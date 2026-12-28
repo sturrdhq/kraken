@@ -4943,38 +4943,51 @@ def nobody_reads(program):
         problem = f"no answer while others don't read theirs: {err}"
     if time.monotonic() - start > limit:
         problem = "no answer while others don't read theirs"
-    if MAC:
-        problem = problem or closed_in_time(server, silent, limit + 4)
-    else:
-        # A connection that is closed by now gives only what the system has kept.
-        time.sleep(max(0, start + limit + 2 - time.monotonic()))
+    problem = problem or closed_in_time(server, silent, limit + 4)
+    if not MAC and not problem:
+        # A connection that is closed gives only what the system has kept.
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
-        if held:
-            problem = problem or f"after {limit + 2} seconds, {held} of 30 connections were still open, although nobody read"
+            whole = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
+        if whole:
+            problem = f"{whole} of 30 visitors who read too late got everything"
     for visitor in silent:
         visitor.close()
     server.process.send_signal(signal.SIGTERM)
     return server.end() or problem
 
 
+def unsent_by_system(server):
+    """The connections that the server has open, by the number of the visitor, with how much the system still holds for each.
+    None if the server doesn't listen any more. The second value is what the system said."""
+    if MAC:
+        command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
+        found = subprocess.run(command, capture_output=True, text=True).stdout
+        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
+        listens = f"n127.0.0.1:{server.port}\n" in found
+        return {int(port): int(size) for port, size in sizes} if listens else None, found
+    found = "".join(open(name).read() for name in ("/proc/net/tcp", "/proc/net/tcp6") if os.path.exists(name))
+    # The number of the server, the one of the visitor, the state, and the bytes that nobody has taken yet. A connection that the
+    # server has closed isn't in the state 01 any more.
+    lines = re.findall(r"^ *\d+: \w+:(\w+) \w+:(\w+) (\w+) (\w+):", found, re.M)
+    here = [(int(port, 16), state, int(size, 16)) for at, port, state, size in lines if int(at, 16) == server.port]
+    listens = any(state == "0A" for _, state, _ in here)
+    return {port: size for port, state, size in here if state == "01"} if listens else None, found
+
+
 def closed_in_time(server, visitors, limit):
     """Waits until the server has closed all connections. As in the server, the time starts again for a connection if the
     system takes 64 KB more. macOS sometimes takes 1 MB more after 6 seconds, although nobody reads."""
-    command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
     numbers = {visitor.getsockname()[1]: visitor for visitor in visitors}
     taken = {}
     while True:
-        found = subprocess.run(command, capture_output=True, text=True).stdout
-        # What the system still holds for the server, for each connection by the number of the visitor.
-        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
-        unsent = {int(port): int(size) for port, size in sizes if int(port) in numbers}
+        unsent, found = unsent_by_system(server)
         now = time.monotonic()
+        # The server still listens. Otherwise the system gave no answer, and that doesn't mean that all are closed.
+        if unsent is None:
+            return f"the system doesn't show the server any more: {found[:300]}"
+        unsent = {port: size for port, size in unsent.items() if port in numbers}
         if not taken and len(unsent) != len(visitors):
-            return f"lsof shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
-        # The server still listens. Otherwise lsof has failed, and that doesn't mean that all are closed.
-        if f"n127.0.0.1:{server.port}\n" not in found:
-            return f"lsof doesn't show the server any more: {found[:300]}"
+            return f"the system shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
         if not unsent:
             return None
         for port, size in unsent.items():
