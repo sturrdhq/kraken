@@ -63,6 +63,8 @@ struct Server {
     arrived: Mutex[int]
     // Answers that nobody has asked for, and that the server has sent.
     rests: Mutex[int]
+    // Connections that the other side has ended.
+    ended: Mutex[int]
 
     /// Its connections have numbers of their own, from 1 on.
     fn start(is_safe: bool) -> Server fails str {
@@ -70,7 +72,12 @@ struct Server {
         let port = listener.port()
         let certs = [TlsCert(chain: str(CERT), key: str(KEY))]
         let tls = is_safe ? try TlsServer.new(&certs, "") : none
-        let server = Server(port: port, arrived: sync.mutex(0), rests: sync.mutex(0))
+        let server = Server(
+            port: port,
+            arrived: sync.mutex(0),
+            rests: sync.mutex(0),
+            ended: sync.mutex(0),
+        )
         let own = server.clone_handle()
         sync.spawn3(accept_all, listener, tls, own)
         return server
@@ -78,7 +85,13 @@ struct Server {
 
     fn clone_handle(&self) -> Server {
         let arrived = self.arrived.clone_handle()
-        return Server(port: self.port, arrived: arrived, rests: self.rests.clone_handle())
+        let ended = self.ended.clone_handle()
+        return Server(
+            port: self.port,
+            arrived: arrived,
+            rests: self.rests.clone_handle(),
+            ended: ended,
+        )
     }
 
     fn address(&self, path: &str) -> str { return f"http://127.0.0.1:{self.port}/{path}" }
@@ -118,7 +131,10 @@ fn serve(accepted: Accepted, number: int, server: Server) {
     let mut count = 0
     while true {
         let request = read_request(&mut line)
-        if request.is_empty() { return }
+        if request.is_empty() {
+            server.ended.update(|n| *n += 1)
+            return
+        }
         count += 1
         let first = request.split("\r\n")[0]
         let what = first.split(" ")[1]
@@ -338,22 +354,45 @@ fn how_many() fails str {
     }
 }
 
+/// This has to be the first part, because old ones are only closed when the one that has waited longest is old.
 fn after_a_while() fails str {
     let server = try Server.start(false)
+    let other = try Server.start(false)
     let call = Call.get(&server.address("two-seconds"))
     show("kept for a second", &call)
+    let _two = try at_once(2, &other.address("together/2"))
+    print("one of the two:", try which_call(&other))
     sync.sleep_ms(1100)
+    print("the same one:", try which_call(&other))
+    // That call has closed the old one, although it was for another server.
+    wait_until(&server.ended, 1)
     show("too old", &call)
+}
+
+/// The ones of the parts before are still good and wait in front of it, so it isn't closed yet.
+fn behind_others() fails str {
+    let server = try Server.start(false)
+    let call = Call.get(&server.address("two-seconds"))
+    show("behind others", &call)
+    sync.sleep_ms(1100)
+    show("too old there", &call)
+}
+
+/// Either of the two connections can be the last one.
+fn which_call(server: &Server) -> str fails str {
+    let text = (Call.get(&server.address("ok")).send() else err { fail f"{err}" }).text()
+    return str(text.split(", ")[1])
 }
 
 fn main() {
     for part in [
+        after_a_while,
         which_ones_stay,
         when_it_dies,
         nothing_of_another_call,
         for_whom,
         how_many,
-        after_a_while,
+        behind_others,
     ] {
         part() else err {
             print("failed:", err)
@@ -365,6 +404,10 @@ fn main() {
     print("all have ended:", sync.wait_all(5000))
 }
 
+//> kept for a second: 200 `connection 1, call 1`
+//> one of the two: call 2
+//> the same one: call 3
+//> too old: 200 `connection 2, call 1`
 //> ok: 200 `connection 1, call 1`
 //>   again: 200 `connection 1, call 2`
 //>   and /ok: 200 `connection 1, call 3`
@@ -449,6 +492,6 @@ fn main() {
 //> 5 at once, up to number 5
 //> 105 at once, up to number 105
 //> 105 at once, up to number 105
-//> kept for a second: 200 `connection 1, call 1`
-//> too old: 200 `connection 2, call 1`
+//> behind others: 200 `connection 1, call 1`
+//> too old there: 200 `connection 2, call 1`
 //> all have ended: true
