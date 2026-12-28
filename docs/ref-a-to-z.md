@@ -602,6 +602,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.remove`](ref-all-methods.md#remove) |  |
 | [`remove`](std-fs.md#remove) | `std/fs` · Deletes the file or empty directory at `path`. |
 | [`remove_all`](std-fs.md#remove_all) | `std/fs` · Deletes a file, symbolic link, or directory and all of its contents. |
+| [`.remove_range`](ref-lists.md#remove_range) | Removes the items from start to just before end, and moves the ones after them down. |
 | [`rename`](std-fs.md#rename) | `std/fs` · Moves or renames `from` to `to`. |
 | [`render`](std-markdown.md#render) | `std/markdown` · Makes HTML from Markdown, as CommonMark describes it: headings, paragraphs, bold and italic text, code, links, images, lists, quotes and lines. |
 | [`.replace`](ref-text.md#replace) | New text with every from replaced by to. |
