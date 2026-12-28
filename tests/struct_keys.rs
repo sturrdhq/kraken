@@ -5,6 +5,8 @@ mod common;
 use common::{Source, blocks_left, must_be_refused, must_run, programs, wrong_ones};
 
 const RUN: &str = concat!(include_str!("programs/struct_keys_run.txt"), "\n", include_str!("programs/struct_keys_library_run.txt"));
+/// Types with their own `impl Hashable`.
+const HASHABLE: &str = include_str!("programs/hashable_run.txt");
 
 #[test]
 fn keys_made_of_others_are_found_again() {
@@ -16,10 +18,21 @@ fn the_error_says_which_field_is_no_key() {
     must_be_refused(include_str!("programs/struct_keys_refused.txt"), 17);
 }
 
+#[test]
+fn the_key_function_says_what_counts() {
+    must_run(HASHABLE, 8);
+}
+
+#[test]
+fn the_error_says_what_is_wrong_with_a_key_function() {
+    must_be_refused(include_str!("programs/hashable_refused.txt"), 23);
+}
+
 /// A map owns its keys, and the ones that it doesn't keep are closed as well.
 #[test]
 fn every_key_is_freed_once() {
-    let wrong = wrong_ones(&programs(RUN), |_, code, want| {
+    let all = [programs(RUN), programs(HASHABLE)].concat();
+    let wrong = wrong_ones(&all, |_, code, want| {
         let (printed, blocks) = blocks_left(code);
         (blocks != 0 || printed.lines().ne(want.iter().copied()))
             .then(|| format!("{blocks} blocks stay, and it printed {printed}"))
@@ -33,8 +46,9 @@ fn large_programs_find_their_keys_too() {
     let more: String = (0..70).map(|i| format!("fn more{i}(n: int) -> int {{ return n * {i} + 1 }}\n")).collect();
     let calls: String = (0..70).map(|i| format!("    sum += more{i}(sum % 7)\n")).collect();
     let more = format!("{more}\nfn all_of_them() -> int {{\n    let mut sum = 1\n{calls}    return sum\n}}\n\nfn main() {{\n");
-    let large = RUN.replace("fn main() {\n", &format!("{more}    if all_of_them() == 0 {{ print(\"no\") }}\n"));
-    must_run(&large, 19);
+    let is_large = |all: &str| all.replace("fn main() {\n", &format!("{more}    if all_of_them() == 0 {{ print(\"no\") }}\n"));
+    must_run(&is_large(RUN), 19);
+    must_run(&is_large(HASHABLE), 8);
 }
 
 /// The hash of an enum has the fields of all of its variants in the code. Enums inside each other must not multiply that.

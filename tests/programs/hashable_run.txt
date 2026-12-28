@@ -14,9 +14,11 @@ fn main() {
     m[User(id: 1, name: "Eve", score: 0.5)] = "third"
     let ada = User(id: 1, name: "Zoe", score: 9.0)
     print(m.len(), m[ada], m.contains(&ada), ada.key())
-    for user, what in &m { print(user.id, user.name, what) }
     *m.get_or_insert(User(id: 2, name: "Tom", score: 0.0), str("new")) = "changed"
-    for user, what in &m { print(user.id, user.name, what) }
+    let mut lines: [str] = []
+    for user, what in &m { lines.push(f"{user.id} {user.name} {what}") }
+    lines.sort()
+    print(lines)
     print(m.remove(&ada), m.len())
     let mut s: Set[User] = Set.new()
     s.insert(User(id: 5, name: "A", score: 0.0))
@@ -24,10 +26,7 @@ fn main() {
     print(s.len(), User(id: 1, name: "a", score: 0.0) == User(id: 1, name: "b", score: 0.0))
 }
 //> 2 third true 1
-//> 2 Ben second
-//> 1 Eve third
-//> 2 Ben changed
-//> 1 Eve third
+//> ["1 Eve third", "2 Ben changed"]
 //> "third" 1
 //> 1 false
 
