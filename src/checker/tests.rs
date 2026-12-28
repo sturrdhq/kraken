@@ -39,7 +39,8 @@ pub(crate) fn programs(file: &str) -> Vec<(&str, String, String)> {
         let want: Vec<String> = want.iter().map(line).collect();
         (name, code.join("\n"), want.join("\n"))
     };
-    file.split("=== ").skip(1).map(program).collect()
+    // Code can have a `===` too.
+    file.split("\n=== ").skip(1).map(program).collect()
 }
 
 /// Every way we know to hide where a borrow comes from: through a method, a `from` that
@@ -95,6 +96,17 @@ fn closures_are_checked() {
     for (name, src, want) in all {
         let errs = refused(&src);
         assert_eq!(errs[0].message, want.lines().next().unwrap(), "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+#[test]
+fn a_closure_that_cannot_fail_makes_a_call_that_cannot_fail() {
+    let all = programs(include_str!("../../tests/programs/closure_errors_refused.txt"));
+    assert!(all.len() > 25);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
         assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
     }
 }
@@ -633,7 +645,7 @@ fn with_text(src: &str) -> Option<(String, Vec<Diagnostic>)> {
 }
 
 /// Programs that are refused, and ones that are fine. In most of them, a `&str` points into a `str`.
-fn programs_with_texts() -> ([&'static str; 17], [&'static str; 12]) {
+fn programs_with_texts() -> ([&'static str; 18], [&'static str; 12]) {
     let refused = [
         include_str!("../../tests/programs/borrows_refused.txt"),
         include_str!("../../tests/programs/closing_refused.txt"),
@@ -650,6 +662,7 @@ fn programs_with_texts() -> ([&'static str; 17], [&'static str; 12]) {
         include_str!("../../tests/programs/pointer_fields_refused.txt"),
         include_str!("../../tests/programs/slices_refused.txt"),
         include_str!("../../tests/programs/stored_closures_refused.txt"),
+        include_str!("../../tests/programs/closure_errors_refused.txt"),
         include_str!("../../tests/programs/taken_refused.txt"),
         include_str!("../../tests/programs/moved_refused.txt"),
     ];
@@ -1430,7 +1443,7 @@ fn bad(p: &&mut Node) {
 p.value = 10
 }
 "#,
-        "cannot change what `p` points at, because `p` is a `&`",
+        "cannot change this, because it is behind a `&`",
         );
     }
 

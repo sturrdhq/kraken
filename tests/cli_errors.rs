@@ -137,16 +137,21 @@ fn docs_in_messages() {
     };
     for (line, name) in [
         ("for c in text.chars() { print(c) }", "chars"),
-        ("println(text)", "println"),
         ("let m: HashMap[str, int] = [:]", "HashMap"),
         ("let v = Vec.new()", "Vec"),
         ("console.log(text)", "console"),
         ("print(Math.max(1, 2))", "Math"),
-        ("print(True)", "True"),
-        ("print([1, 2].length)", "length"),
-        ("print(text.size)", "size"),
     ] {
         assert_eq!(help(line), format!("`kraken docs {name}` shows what to use in Kraken"), "{line}");
+    }
+    // One word is enough of an answer, and the line with it follows.
+    for (line, answer) in [
+        ("println(text)", "this is `print` in Kraken:"),
+        ("print(True)", "this is written `true`:"),
+        ("print([1, 2].length)", "this is `.len()` in Kraken:"),
+        ("print(text.size)", "this is `.len()` in Kraken:"),
+    ] {
+        assert_eq!(help(line), answer, "{line}");
     }
     // The name is almost right, or it is a variable that isn't there.
     assert_eq!(help("print(text.contain(\"a\"))"), "did you mean `contains`?");

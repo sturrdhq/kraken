@@ -180,6 +180,25 @@ fn main() {
 //>   |                 ^^
 //>   = help: store owned data in `xs` instead of borrows
 
+=== a shorter life, borrowed afterwards
+fn main() {
+    let a = 1
+    let mut r = &a
+    if true { let c = 2; r = &c }
+    let d = &r
+    print(d)
+}
+//> error: cannot assign a shorter-lived borrow into `r`
+//>  --> main.kr:4:30
+//>   |
+//> 3 |     let mut r = &a
+//>   |             - `r` outlives the borrowed value
+//> 4 |     if true { let c = 2; r = &c }
+//>   |                   -          ^^
+//>   |                   |
+//>   |                   dropped before `r`
+//>   = help: store owned data in `r` instead of borrows
+
 === borrow of a temporary value
 fn make() -> str { return str("a") }
 fn main() {
@@ -1255,7 +1274,8 @@ fn main() {
 //> ...
 //> 6 |     show(&s)
 //>   |          ^^ expected `&str`, found `&&str`
-//>   = help: leave out the `&`
+//>   = help: leave out the `&`:
+//>               show(s)
 //>
 //> error: this part is a `&str`, so it can only be read
 //>  --> main.kr:7:13

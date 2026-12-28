@@ -401,12 +401,17 @@ fn with_errors(
         let (start, end) = (diag.span.start, diag.span.end);
         // A `let mut` only helps if the compiler asks for it. It doesn't if a `&` is in the way, and both
         // can have the same code.
-        let needs_mut = diag.code == Some("not-mutable") && !diag.change.is_empty();
+        let needs_mut = checker::WITHOUT_MUT.iter().any(|end| diag.message.ends_with(end));
         let fits = |l: &Lint| l.rule != "not-mutable" || l.fix.is_none() || needs_mut;
+        // The checker marks the place in the function that needs the `return`.
+        let is_missing = |l: &Lint| {
+            let is_in = l.span.start <= start && end <= l.span.end;
+            is_in && l.rule == "missing-return" && diag.code == Some("missing-return")
+        };
         let closest = advice
             .iter()
             .enumerate()
-            .filter(|(_, l)| (l.span.start == start || l.span.end == end) && fits(l))
+            .filter(|(_, l)| (l.span.start == start || l.span.end == end) && fits(l) || is_missing(l))
             .min_by_key(|(_, l)| l.span.start.abs_diff(start) + l.span.end.abs_diff(end))
             .map(|(i, _)| i);
         // What the checker says about a `from` is exact, so other advice for the same place is about
@@ -415,7 +420,8 @@ fn with_errors(
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
         let repairs = repair.for_error(&diag);
-        let change = change_of(&diag);
+        // A repair knows more about the program around it, and has better words.
+        let change = change_of(&diag).filter(|_| repairs.is_empty());
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
@@ -2195,10 +2201,7 @@ fn all() -> int fails str {
         expect("return 1", &[("wrong-return", "1")]);
         assert_eq!(
             found("fn f(a: int) -> int {\n    if a > 1 { return 1 }\n}"),
-            [(
-                "missing-return",
-                "{\n    if a > 1 { return 1 }\n}".to_string()
-            )]
+            [("missing-return", "a > 1".to_string())]
         );
         assert_eq!(
             found("fn f(a: int) -> int { if a > 1 { return 1 } else { return 2 } }"),
@@ -2700,6 +2703,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
             include_str!("../tests/programs/stored_closures_refused.txt"),
+            include_str!("../tests/programs/closure_errors_refused.txt"),
             include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
@@ -2890,6 +2894,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -3087,6 +3092,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -3654,6 +3660,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
             include_str!("../tests/programs/stored_closures_refused.txt"),
+            include_str!("../tests/programs/closure_errors_refused.txt"),
             include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),

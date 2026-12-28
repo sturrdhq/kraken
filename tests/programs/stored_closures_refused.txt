@@ -307,3 +307,19 @@ fn main() {
 }
 //> the result of `filter` would point into a value that is gone by then
 //> give that value a name in a line before this one, or copy what you need from it
+
+=== a_closure_that_gives_one_without_a_type
+fn main() {
+    let make = || |x| x + 1
+    print(make()(1))
+}
+//> nothing says what type `x` has
+//> write it after the name: `x: int`
+
+=== a_closure_that_is_called_at_once_and_gives_one_without_a_type
+fn main() {
+    let add = (|| |x| x + 1)()
+    print(add(1))
+}
+//> nothing says what type `x` has
+//> write it after the name: `x: int`

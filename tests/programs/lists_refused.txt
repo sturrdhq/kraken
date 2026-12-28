@@ -34,7 +34,7 @@ xs.insert(1) }
 === clear_with_argument
 fn main() { let mut xs = [1]
 xs.clear(1) }
-//> `.clear()` takes no arguments
+//> `.clear()` takes no arguments, found 1
 
 === append_named
 fn main() { let mut xs = [1]

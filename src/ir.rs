@@ -4,7 +4,9 @@ use std::fmt::Write;
 use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
+use crate::joined::join;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
+use crate::handed_on::hand_on;
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
@@ -1104,6 +1106,12 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     }
     keep_used_shows(registry, &mut functions, &tests);
     let mut functions = with_ways_from_c(functions);
+    let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
+    all.for_each(|f| {
+        hand_on(f);
+        join(f, registry);
+    });
+
     if RESULT_BY_ADDRESS {
         let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
         all.for_each(|f| write_straight(f, |name| registry.gives_in_memory(name)));
@@ -5654,7 +5662,7 @@ impl<'a> FnLowerer<'a> {
                 let mutable = op == UnaryOp::RefMut;
                 let (place, place_ty) = match pointee_expected(inner, expected) {
                     Some(ty) => {
-                        let made = self.lower_expr(inner, Some(ty))?;
+                        let made = self.lower_expr(inner, Some(&ty))?;
                         (IrPlace::Local(made), self.locals[made].ty.clone())
                     }
                     None => {
@@ -6614,8 +6622,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(f) = known.and_then(Type::as_fn) {
             let sig = f.to_sig("");
             let mut value = match &callee.kind {
-                // The checker calls the closures of `filter` and the others right where they stand.
-                ExprKind::Closure(closure) => {
+                // The checker calls the closures of `filter` and the others right where they stand. One that is written like
+                // that, as in `(|| 5)()`, is a value like any other.
+                ExprKind::Closure(closure) if known.is_some_and(|ty| ty.as_closure().is_some()) => {
                     let ty = known.cloned()?;
                     self.lower_closure(closure, &ty)?
                 }
@@ -7399,13 +7408,17 @@ impl<'a> FnLowerer<'a> {
             f.params.push(self.place_type(&taken.place)?);
             f.param_from.push(Vec::new());
         }
-        let result = f.return_type.clone();
+        let result = f.to_sig("").result();
+        let (caught, error) = match caught {
+            Type::Fallible { ok, err } => (*ok, Some(*err)),
+            caught => (caught, None),
+        };
         let ty = Type::make_ref(false, Type::Fn(Box::new(f)));
         let value = self.lower_closure(closure, &ty)?;
 
         self.catch_count += 1;
         let name = format!("catch {} in {}", self.catch_count, self.name);
-        let mut start = Self::empty(self.registry, self.key.clone(), name.clone(), &caught, &None);
+        let mut start = Self::empty(self.registry, self.key.clone(), name.clone(), &caught, &error);
         let (_, f) = ty.as_closure()?;
         for (i, ty) in std::iter::once(&ty).chain(&f.params).enumerate() {
             let id = start.new_local(format!("_{i}"), ty.clone());
@@ -7419,7 +7432,8 @@ impl<'a> FnLowerer<'a> {
         start.starts = Some(IrStart { result, way: IrWay::Caught });
 
         let types = start.params.iter().map(|(_, _, ty)| ty.clone()).collect();
-        let sig = FnType { params: types, return_type: caught, error_type: None, is_closure: false, ..f.clone() }.to_sig("");
+        let sig =
+            FnType { params: types, return_type: caught, error_type: error, is_closure: false, ..f.clone() }.to_sig("");
         self.closures.push(start);
         let given: Vec<CallArg> = closure
             .taken

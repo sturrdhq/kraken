@@ -503,11 +503,22 @@ def file_of(programs, start, which):
     return out + 'fn main() {\n' + ''.join(f'    {say}("@{p.number}"){end}\n    go_{p.number}(1){end}\n' for p in programs) + f'    {say}("@end"){end}\n}}\n', starts
 
 
+def rustc(f): return subprocess.run(['rustc', '--edition', '2021', '--emit=metadata', '-o', f[:-3] + '.rmeta', f], capture_output=True, text=True)
+
+
 def rust_errors(f, starts):
-    x = subprocess.run(['rustc', '--edition', '2021', '--emit=metadata', '-o', f[:-3] + '.rmeta', f], capture_output=True, text=True); found = {}
+    x = rustc(f); found = {}
     for message, line in re.findall(r'^(error.*)\n +--> .*?:(\d+):', x.stderr, re.M):
         found.setdefault([n for n, s in starts.items() if s <= int(line)][-1], []).append(message)
     return found
+
+
+def fields_apart(text):
+    """The Rust program with two variables for each Store. rustc treats a variable as one thing: as long as one field of a Store is used,
+    everything that its `views` ever led to stays borrowed. Kraken looks at each field, and so does rustc with this. What needs a whole Store
+    doesn't compile any more, so it stays suspect."""
+    text = re.sub(r'let mut (s\d+): Store = Store \{ views: (.*?), data: (.*) \};', r'let mut \1_views = \2; let mut \1_data = \3;', text)
+    return re.sub(r'\b(s\d+)\.(views|data)\b', r'\1_\2', text)
 
 
 def parts(output): return {n: rest.strip() for n, _, rest in (p.partition('\n') for p in output.split('@')[1:])}
@@ -541,7 +552,9 @@ def one(kraken, out, seed, at):
                 if a != b: report('OUTPUT', p, f'is {a[:200]}, and in Rust {b[:200]}')
         else:
             for p in some:
+                text, _ = file_of([p], start[1], 1); is_taken = rustc(write(f'{name}_{p.number}.rs', fields_apart(text))).returncode == 0
                 text, _ = file_of([p], start[0], 0); _, problem = build_and_run(kraken, write(f'{name}_{p.number}.kr', text))
+                if is_taken and not problem: n['taken by rustc with the fields apart'] += 1; continue
                 n['memory' if problem else 'suspect'] += 1
                 report('MEMORY' if problem else 'SUSPECT', p, f'{problem[:160]} / {refused[p.number][0]}')
     return n, bad, why

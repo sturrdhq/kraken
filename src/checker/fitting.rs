@@ -1,16 +1,20 @@
 //! What to write where a value has another type than the one that is needed: why, and the changed line.
 
+use super::written::{Edits, around, at, behind, has_brackets, is_one, is_one_with_dot};
 use super::*;
 use crate::types::IntType;
+
+/// The end of the help for an error that the function can pass on. The editor offers that then.
+pub(crate) const TO_CALLER: &str = "with a `try`";
 
 /// The help for one place, and what it changes there.
 pub(super) struct Fit {
     help: String,
-    change: Vec<(Span, String)>,
+    change: Edits,
 }
 
 impl Fit {
-    fn new(help: impl Into<String>, change: Vec<(Span, String)>) -> Self {
+    fn new(help: impl Into<String>, change: Edits) -> Self {
         Self { help: help.into(), change }
     }
 
@@ -23,40 +27,6 @@ impl Fit {
     }
 }
 
-/// True if this was written with brackets around it.
-fn has_brackets(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::Binary { left, .. } if expr.span.start < left.span.start)
-}
-
-/// True if something can stand directly behind this: an `as`, or with `is_method`, a `.`.
-fn is_short(expr: &Expr, is_method: bool) -> bool {
-    match &expr.kind {
-        ExprKind::Literal(Literal::Int { .. } | Literal::Float { .. }) | ExprKind::Cast { .. } | ExprKind::Unary { .. } => !is_method,
-        ExprKind::Literal(_) | ExprKind::Format(_) | ExprKind::Ident(_) | ExprKind::List(_) | ExprKind::Map(_) => true,
-        ExprKind::Call { .. } | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
-        _ => has_brackets(expr),
-    }
-}
-
-fn at(place: usize) -> Span {
-    Span::new(place, place)
-}
-
-/// Puts `before` and `after` around a value.
-fn around(value: &Expr, before: &str, after: &str) -> Vec<(Span, String)> {
-    let (start, end) = (at(value.span.start), at(value.span.end));
-    let both = [(start, before.to_string()), (end, after.to_string())];
-    both.into_iter().filter(|(_, text)| !text.is_empty()).collect()
-}
-
-/// Puts `after` behind a value, and brackets around it if it needs them there.
-fn behind(value: &Expr, before: &str, after: &str) -> Vec<(Span, String)> {
-    match is_short(value, after.starts_with('.')) {
-        true => around(value, before, after),
-        false => around(value, &format!("{before}("), &format!("){after}")),
-    }
-}
-
 /// The text of a literal such as `"5"`, if it is written on one line and exactly like that.
 fn plain_text(value: &Expr) -> Option<&str> {
     let ExprKind::Literal(Literal::Str(text)) = &value.kind else { return None };
@@ -65,7 +35,7 @@ fn plain_text(value: &Expr) -> Option<&str> {
 }
 
 /// Replaces the quotes around a literal.
-fn other_quotes(value: &Expr, before: &str, after: &str) -> Vec<(Span, String)> {
+fn other_quotes(value: &Expr, before: &str, after: &str) -> Edits {
     let Span { start, end, .. } = value.span;
     vec![(Span::new(start, start + 1), before.to_string()), (Span::new(end - 1, end), after.to_string())]
 }
@@ -76,7 +46,7 @@ fn can_be_shown(ty: &Type) -> bool {
 }
 
 /// `n` as a part of a formatted text. A number that is written there needs no name.
-fn as_text(value: &Expr) -> Vec<(Span, String)> {
+fn as_text(value: &Expr) -> Edits {
     let is_plain = |letter: char| !letter.is_control() && !matches!(letter, '"' | '\'' | '\\');
     match &value.kind {
         ExprKind::Literal(Literal::Char(letter)) if is_plain(*letter) => other_quotes(value, "\"", "\""),
@@ -130,7 +100,7 @@ fn larger<'t>(a: &'t Type, b: &'t Type) -> Option<&'t Type> {
 
 /// `left + right + ..` as one formatted text: `"Hello " + name + "!"` becomes `f"Hello {name}!"`. `whole` is the longest
 /// sum that starts with these two.
-fn one_text(left: &Expr, right: &Expr, whole: Option<&Expr>) -> Option<Vec<(Span, String)>> {
+fn one_text(left: &Expr, right: &Expr, whole: Option<&Expr>) -> Option<Edits> {
     let (mut rest, mut sum) = (Vec::new(), whole);
     loop {
         match sum.map(|sum| (&sum.kind, has_brackets(sum))) {
@@ -346,13 +316,13 @@ impl FnChecker<'_> {
 
     /// What to write for `text += value`.
     pub(super) fn add_to_text(&self, target: &Expr, ty: &Type, value: &Expr) -> Option<Fit> {
-        if !self.env.is_empty() || !can_be_shown(ty) || !is_short(target, true) {
+        if !self.env.is_empty() || !can_be_shown(ty) || !is_one_with_dot(target) {
             return None;
         }
         let call = if *ty == Type::Char { "push" } else { "push_str" };
         let (before, after) = match ty {
             Type::Char | Type::StrView => ("", ""),
-            Type::Str if is_short(value, false) => ("&", ""),
+            Type::Str if is_one(value) => ("&", ""),
             Type::Str => ("&(", ")"),
             _ => ("f\"{", "}\""),
         };
@@ -469,7 +439,7 @@ impl FnChecker<'_> {
         let is_alone = self.stands_alone(value);
         let name = self.this_function();
         if self.error_type.as_ref() == Some(err) {
-            let help = format!("handle it here with `else err {{ ... }}`, or give it to whoever calls {name} with a `try`");
+            let help = format!("handle it here with `else err {{ ... }}`, or give it to whoever calls {name} {TO_CALLER}");
             return Some(Fit::new(help, if is_alone { around(value, "try ", "") } else { around(value, "(try ", ")") }));
         }
         let can_declare = self.error_type.is_none() && self.fn_name != "main" && !self.is_test() && !self.in_closure();

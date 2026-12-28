@@ -657,6 +657,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Request.cookie`](std-http.md#requestcookie) | `std/http` · Returns the value of the first cookie with this name. |
 | [`Request.cookies`](std-http.md#requestcookies) | `std/http` · Returns all cookies in the order they were sent. |
 | [`Request.form`](std-http.md#requestform) | `std/http` · Reads a form with files in it, which a browser sends as `multipart/form-data`. |
+| [`Request.json`](std-http.md#requestjson) | `std/http` · Reads the body as JSON, into the type that the result goes to. |
 | [`Request.new`](std-http.md#requestnew) | `std/http` · Makes a request for a test. |
 | [`Request.param`](std-http.md#requestparam) | `std/http` · Returns the part of the path that has this name in the route, such as `id` for `/users/:id`. |
 | [`Request.query`](std-http.md#requestquery) | `std/http` · Returns the names and values after the `?`, or `none` if they can't be read. |

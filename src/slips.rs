@@ -516,6 +516,7 @@ impl<'a> Place<'a> {
             first = first.or(Some((span, word)));
         }
         let (span, word) = first?;
+        change.dedup();
         Some(slip("`and` is written `&&`, `or` is `||`, and `not` is `!`", change).without(span, word))
     }
 

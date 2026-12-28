@@ -27,8 +27,8 @@ __attribute__((constructor)) static void kr_start(void) {{ char* n = getenv("KR_
 '''
 # A call that ends the program because of a check in the Kraken code: its last argument is the place.
 CALL = re.compile(r'\bkr_panic\w*\([^;]*(?:\bat|&kr_at_\w+\[\d+\])\);')
-# A `close`, also one of a generic struct: its declaration, or the function itself.
-CLOSE = re.compile(r'^(?:[\w()]+ )*?kr_\w+close\((\w+) v0\)( \{|;)')
+# A `close`, also one of a generic struct: its declaration, or the function itself. On x86-64 it gets the address of a large struct.
+CLOSE = re.compile(r'^(?:[\w()]+ )*?kr_\w+close\((\w+) (?:v0|KR_ITS_OWN p0)\)( \{|;)')
 
 def hooked(c):
     """The C code with a call of `kr_trip` in each check, and the checks where that didn't work."""
@@ -63,7 +63,7 @@ def counted(c):
         # A piece only knows the functions that it calls. So each one counts what it makes, and the one with the `close` says that this kind closes.
         if (m := CLOSE.match(l)) and l.endswith('{') and 'std_F' not in l:
             n = kind(m.group(1)); lines[i] = f'__attribute__((constructor)) static void kr_closes_{n}(void) {{ kr_closes[{n}] = 1; }}\n{l} kr_closed[{n}]++;'
-        elif re.search(r'\bkr_\w+close\(\*v\);$', l): lines[i] = f'kr_closing++;\n{l}\nkr_closing--;'
+        elif re.search(r'\bkr_\w+close\(\*?v\);$', l): lines[i] = f'kr_closing++;\n{l}\nkr_closing--;'
         elif l == '} KrCrashes;': lines[i] = '    int closing, locks;\n} KrCrashes;'   # what the runtime keeps for each task
         # There is another one for programs that don't clean up, and those have no `KrCrashes`.
         elif re.search(r'^KR_CRASH_LINK .*\bkr_crash\(void\) \{$', l): lines[i] = 'int* kr_closing_here(void) { return &kr_crashes_here()->closing; }\n' + l + ' fprintf(stderr, "CRASH %s\\n", kr_closing ? "in close" : kr_crashes_here()->locks ? "with a lock" : "outside");'
