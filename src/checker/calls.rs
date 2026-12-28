@@ -291,10 +291,10 @@ impl<'a> FnChecker<'a> {
                 }
                 return self.check_caught_closure(closure, arg.value.span, callee.span);
             }
-            if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first()) {
-                if !self.has_result(&function.value) {
-                    fname = generics::CATCH_PANIC_ONLY;
-                }
+            if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first())
+                && !self.has_result(&function.value)
+            {
+                fname = generics::CATCH_PANIC_ONLY;
             }
             if let ("std/sync::spawn" | "std/sync::spawn_os", [arg]) = (fname, args)
                 && let ExprKind::Closure(closure) = &arg.value.kind
