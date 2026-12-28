@@ -2170,6 +2170,16 @@ KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out)
 #define KR_FLOAT_TO(name, type, v) ((type)(v))
 #else
 #define KR_FLOAT_TO(name, type, v) kr_f64_to_##name((double)(v))
+#endif
+
+/* The same for types where the comparisons in these functions are faster on x86-64: in a loop over a list, clang then does
+ * several numbers at once. With clang 18, the plain cast takes up to twice as long there. */
+#if defined(KR_CASTS_FIT) && __clang_major__ >= 14 && defined(__aarch64__)
+#define KR_FLOAT_TO_CHECKED(name, type, v) ((type)(v))
+#else
+#define KR_FLOAT_TO_CHECKED(name, type, v) kr_f64_to_##name((double)(v))
+#endif
+
 KR_UNUSED static inline int8_t kr_f64_to_i8(double v) {
     if (isnan(v)) return 0;
     if (v <= -128.0) return INT8_MIN;
@@ -2229,7 +2239,6 @@ KR_UNUSED static inline uint64_t kr_f64_to_u64(double v) {
 KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
     return sizeof(size_t) == 8 ? (size_t)kr_f64_to_u64(v) : (size_t)kr_f64_to_u32(v);
 }
-#endif
 
 /* 128 bits, without the function that clang would call. Most numbers fit into 64 bits. The others have no decimals, so their
  * 53 bits only have to be moved to the left. */

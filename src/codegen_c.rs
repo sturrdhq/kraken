@@ -8449,7 +8449,9 @@ impl<'a> CGenerator<'a> {
                     if it.bits() == 128 {
                         writeln!(self.out, "    v{dst} = kr_f64_to_{name}((double){v});").unwrap();
                     } else {
-                        writeln!(self.out, "    v{dst} = KR_FLOAT_TO({name}, {ct}, {v});").unwrap();
+                        let is_plain = it.is_signed() && (it.bits() == 64 || *src_ty == Type::Float(FloatType::F64));
+                        let checked = if is_plain { "" } else { "_CHECKED" };
+                        writeln!(self.out, "    v{dst} = KR_FLOAT_TO{checked}({name}, {ct}, {v});").unwrap();
                     }
                 } else {
                     let ct = self.c_type(to);
