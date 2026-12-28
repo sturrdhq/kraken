@@ -55,6 +55,7 @@ pub fn changed_in_place(f: &IrFunction) -> HashSet<LocalId> {
         | IrInst::ListSwap { list: place, .. }
         | IrInst::Reserve { object: place, .. }
         | IrInst::ArraySwap { arr: place, .. }
+        | IrInst::WriteNumber { data: place, .. }
         | IrInst::MapSet { map: place, .. }
         | IrInst::MapRemove { map: place, .. } => place.path_in_local().map(|(local, _)| local),
         _ => None,
@@ -275,6 +276,8 @@ fn can_be_seen(inst: &IrInst) -> bool {
         | IrInst::ListContains { .. }
         | IrInst::ListJoin { .. }
         | IrInst::ListSwap { .. }
+        | IrInst::ReadNumber { .. }
+        | IrInst::WriteNumber { .. }
         | IrInst::ArrayInit { .. }
         | IrInst::ArrayConst { .. }
         | IrInst::ArrayRepeat { .. }
@@ -524,6 +527,9 @@ impl<'a> Crashes<'a> {
             IrInst::AddFormat { parts, .. } => self.can_crash_in_parts(parts),
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => own_equals(elem_ty),
             IrInst::ListChange { op, list, .. } => *op == ListOp::Insert || is_checked(list),
+            IrInst::ReadNumber { data, bounds_elided, .. } | IrInst::WriteNumber { data, bounds_elided, .. } => {
+                !bounds_elided || is_checked(data)
+            }
             IrInst::AddrOf { place, .. }
             | IrInst::LoadPlace { place, .. }
             | IrInst::StorePlace { place, .. }

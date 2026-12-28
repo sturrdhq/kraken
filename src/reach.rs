@@ -112,8 +112,30 @@ fn by_runtime(module: &str, item: &str) -> Option<Kind> {
     }
 }
 
+/// Functions that reach more than their type. A `Response` has a place for a function that gets the connection of a
+/// visitor, and only these put one there. So they count, and a `Response` alone doesn't, or every library that makes a page
+/// would reach the network. They have no `self`, so the type is always written in front of them.
+const BY_FUNCTION: [(&str, Kind); 1] = [("std/http::Response.take_over", Kind::Network)];
+
+/// The full name of `function` of the type `ty`, if it is one of those. `is_any` says that `ty` is a type parameter, which
+/// can stand for each of their types.
+pub fn with_more_than_its_type(ty: &str, function: &str, is_any: bool) -> Option<&'static str> {
+    BY_FUNCTION
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| name.rsplit_once('.').is_some_and(|(owner, last)| last == function && (is_any || owner == ty)))
+}
+
+/// Whether `item` names `other` only because of that place.
+fn is_only_for_those(item: &str, other: &str) -> bool {
+    item == "std/http::Response" && matches!(other, "std/http::Connection" | "std/http::Leaving")
+}
+
 /// What an item reaches by itself, and not through another one.
 fn by_itself(name: &str, has_code: bool) -> Option<Kind> {
+    if let Some((_, kind)) = BY_FUNCTION.iter().find(|(function, _)| *function == name) {
+        return Some(*kind);
+    }
     if name == "read_file" {
         return Some(Kind::Files);
     }
@@ -156,8 +178,9 @@ impl<'a> Graph<'a> {
             // Nobody can name a test, but what it names has to be known too.
             let own = item.item.as_ref().map(|name| number(name, &mut graph, &mut named_by));
             for (other, _) in &item.names {
-                let other = number(other, &mut graph, &mut named_by);
-                named_by[other].extend(own);
+                let place = number(other, &mut graph, &mut named_by);
+                let is_left_out = item.item.as_deref().is_some_and(|name| is_only_for_those(name, other));
+                named_by[place].extend(own.filter(|_| !is_left_out));
             }
         }
         while let Some((item, kind)) = open.pop_front() {
@@ -224,7 +247,9 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
             let kinds = graph.kinds(name);
             // A name of C is in the file whose `extern` block has it. With `pub`, other modules can use it too.
             let c_file = || names::c_file(module_of(name));
-            let other = file_of.get(name.as_str()).copied().or_else(c_file);
+            let function = BY_FUNCTION.iter().find(|(function, _)| function == name);
+            let owner = function.and_then(|(function, _)| Some(function.rsplit_once('.')?.0));
+            let other = file_of.get(owner.unwrap_or(name)).copied().or_else(c_file);
             // What the part has itself is in its list anyway, and so is the header of a C function.
             if kinds.is_empty() || other.is_some_and(|other| parts[other] == Some(part)) {
                 continue;
@@ -233,7 +258,8 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
                 let (from, to) = (project.files[item.file].module, project.files[other].module);
                 project.import_path(from, to).unwrap_or_else(|| project.modules[to].shown().to_string())
             });
-            let through = through.as_deref().unwrap_or(name);
+            // Nobody has to import `std/http` for `T.take_over`.
+            let through = through.as_deref().unwrap_or(if function.is_some() { module_of(name) } else { name });
             kinds.iter().for_each(|&kind| add(part, kind, through, span.start, item.is_test));
         }
     }
@@ -419,6 +445,62 @@ mod tests {
             // Only the type is named, so somebody can hand one over.
             ("import \"std/sqlite\"\npub fn a(db: &sqlite.Db) -> int { return db.changes() }", "files: std/sqlite 2:22"),
             ("import { Db } from \"std/sqlite\"\npub struct Red { db: Db }", "files: std/sqlite 2:22"),
+            // A page that is only a text reaches nothing, but this one keeps an open connection.
+            (
+                "import { Response } from \"std/http\"\nfn a() -> Response { return Response.take_over(\"x\", |conn| { let _ = conn.peer_port() }) }",
+                "the network: std/http 2:29",
+            ),
+            (
+                "import { Response } from \"std/http\"\nfn a() { let f = Response.take_over\n let _ = f(\"x\", |conn| {}) }",
+                "the network: std/http 2:18",
+            ),
+            (
+                "import { Response as Page } from \"std/http\"\nfn a() -> Page { return Page.take_over(\"x\", |conn| {}) }",
+                "the network: std/http 2:25",
+            ),
+            (
+                "import Response from \"std/http\"\nfn a() -> Response { return Response.take_over(\"x\", |conn| {}) }",
+                "the network: std/http 2:29",
+            ),
+            (
+                "import Response as Page from \"std/http\"\nfn a() -> Page { return Page.take_over(\"x\", |conn| {}) }",
+                "the network: std/http 2:25",
+            ),
+            (
+                "import \"std/http\" as web\nfn a() -> web.Response { return web.Response.take_over(\"x\", |conn| {}) }",
+                "the network: std/http 2:33",
+            ),
+            (
+                "import \"std/http\"\nfn a() -> http.Response { return (http.Response).take_over(\"x\", |conn| {}) }",
+                "the network: std/http 2:34",
+            ),
+            (
+                "import { Response } from \"std/http\"\ntrait Red { fn a(&self) -> Response }\n\
+                 impl Red for Response { fn a(&self) -> Response { return Self.take_over(\"x\", |conn| {}) } }",
+                "the network: std/http 3:58",
+            ),
+            // `T` can stand for `Response`, and nothing else has to say so in this library.
+            ("fn a[T](x: T) -> T { return T.take_over(\"x\", |conn| {}) }", "the network: std/http 1:29"),
+            ("fn a[T](x: T) { let f = T.take_over }", "the network: std/http 1:25"),
+            (
+                "import { Response } from \"std/http\"\nfn a[T = Response]() -> T { return T.take_over(\"x\", |conn| {}) }",
+                "the network: std/http 2:36",
+            ),
+            (
+                "import { Response } from \"std/http\"\nfn a[T]() -> T { return T.take_over(\"x\", |conn| {}) }\n\
+                 fn b() -> Response { return a[Response]() }",
+                "the network: std/http 2:25",
+            ),
+            (
+                "struct Red[T] { x: T\n fn a(&self) -> T { return T.take_over(\"x\", |conn| {}) } }",
+                "the network: std/http 2:28",
+            ),
+            (
+                "struct Red[T] { x: T }\ntrait Blue { fn a(&self) }\n\
+                 impl Blue for Red[T] { fn a(&self) { let f = T.take_over } }",
+                "the network: std/http 3:46",
+            ),
+            ("import { Connection } from \"std/http\"\npub fn a(conn: &Connection) {}", "the network: std/http 2:17"),
             // Every kind, and more than one.
             ("import \"std/tls\"\npub fn a(s: &tls.TlsStream) {}", "the network: std/tls 2:18"),
             ("import \"std/exec\"\nfn a() { let _ = exec.run }", "other programs: std/exec 2:23"),
@@ -457,10 +539,20 @@ mod tests {
             // Only the parts that need no files.
             ("import \"save\"\nfn a() -> int { return save.blue() }", ""),
             ("import \"between\"\nfn a() -> int { return between.blue() }", ""),
+            // A page that keeps an open connection, and next to it one that is only a text.
+            ("import \"pages\"\nfn a() { let _ = pages.live }", "the network: pages 2:24"),
+            ("import \"pages\"\nfn a() { pages.live_as_value() }", "the network: pages 2:16"),
+            ("import \"pages\"\nfn a() { let _ = pages.plain() }", ""),
+            ("import \"pages\"\nfn a() { let _ = pages.any(pages.plain()) }", "the network: pages 2:24"),
         ];
+        let pages = "--- pages/p.kr\nimport { Response, Status } from \"std/http\"\n\
+                     pub fn live() -> Response { return Response.take_over(\"x\", |conn| {}) }\n\
+                     pub fn live_as_value() { let _ = Response.take_over }\n\
+                     pub fn any[T](x: T) -> T { return T.take_over(\"x\", |conn| {}) }\n\
+                     pub fn plain() -> Response { return Response.html(Status.Ok, \"<h1>x</h1>\") }\n";
         let between = "--- between/b.kr\nimport \"save\"\npub fn red() -> bool { return save.red() }\npub fn blue() -> int { return save.blue() }\n";
         for (file, want) in cases {
-            assert_eq!(colors_with(file, &format!("{save}{between}")), want, "{file}");
+            assert_eq!(colors_with(file, &format!("{save}{between}{pages}")), want, "{file}");
         }
         let c = "--- save/s.kr\nextern \"C\" from \"math.h\" { fn sqrt(x: f64) -> f64 }\npub fn root(x: float) -> float { return sqrt(x) }";
         assert_eq!(colors_with("import \"save\"\nfn a() -> float { return save.root(4.0) }", c), "C code: save 2:31");
@@ -508,6 +600,12 @@ mod tests {
             "struct Fs { x: int\n fn exists(&self, name: &str) -> bool { return name.len() > 0 } }\nfn a(fs: &Fs) -> bool { return fs.exists(\"x\") }",
             "import \"std/fs\"\nfn a() {}",
             "import { Request, Response, Status, percent_encode } from \"std/http\"\nfn a(r: &Request) -> Response { return Response.text(Status.Ok, &percent_encode(\"x\")) }",
+            "import { Response, Status } from \"std/http\"\nfn a() -> Response { return Response.html(Status.Ok, \"<h1>x</h1>\") }",
+            // Another type with the same names.
+            "struct Response { x: int\n fn take_over() -> int { return 1 } }\nfn a() -> int { return Response.take_over() }",
+            // The limit says whose function that is.
+            "trait Red { fn take_over() -> int }\nfn a[T: Red](x: T) -> int { return T.take_over() }",
+            "trait Red { fn take_over() -> int }\nstruct Blue[T: Red] { x: T\n fn a(&self) -> int { return T.take_over() } }",
             "import \"std/json\"\nimport \"std/csv\"\nimport \"std/regex\"\nimport \"std/template\"\nfn a(j: &json.Json) {}",
             "import \"std/sqlite\"\nfn a() -> str { return sqlite.fts5_quote(\"x\") }",
             "import \"std/net\"\nfn a() -> bool { return net.stopping() }",
@@ -738,6 +836,8 @@ mod tests {
             ("std/fs::make_temp_dir", Kind::Environment),
             // Only the file of its own socket.
             ("std/net::UnixListener", Kind::Files),
+            // Only what is in BY_FUNCTION, and that counts by itself.
+            ("std/http::Response", Kind::Network),
         ];
         // What the list has although the C code calls nothing for it.
         let more_in_list = [

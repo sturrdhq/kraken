@@ -1,5 +1,7 @@
 /// How a request went. These are the codes that a server can end a request with.
 pub enum Status {
+    // Only for `Response.take_over`.
+    SwitchingProtocols
     Ok
     Created
     Accepted
@@ -45,6 +47,7 @@ pub enum Status {
     /// Returns the number, such as 404.
     pub fn code(&self) -> int {
         return when self {
+            SwitchingProtocols { 101 }
             Ok { 200 }
             Created { 201 }
             Accepted { 202 }
@@ -92,6 +95,7 @@ pub enum Status {
     /// Returns the name from the HTTP standard, such as `Not Found`.
     pub fn reason(&self) -> &str {
         return when self {
+            SwitchingProtocols { "Switching Protocols" }
             Ok { "OK" }
             Created { "Created" }
             Accepted { "Accepted" }

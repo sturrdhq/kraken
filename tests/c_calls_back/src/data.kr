@@ -12,6 +12,7 @@ extern "C" from "calls.h" {
     )
     fn again(f: &fn(i32, f.data) -> i32, f.data) -> i32
     fn once_more(depth: i32) -> i32
+    fn each_row(count: i32, row: (&mut fn(row.data, i32) -> i32)?, row.data) -> i32
 }
 
 struct Window {
@@ -44,6 +45,47 @@ fn each[T](xs: &[T], f: &mut fn(&T)) {
         i += 1
         return n
     })
+}
+
+/// It doesn't know whether there is a function.
+fn may_have(row: (&mut fn(i32) -> i32)?) -> i32 { return each_row(3, row) }
+
+fn has_one(row: &mut fn(i32) -> i32) -> i32 { return each_row(9, row) }
+
+fn only_reads(row: &fn(i32) -> i32) -> i32 { return each_row(3, row) }
+
+fn says_so(n: i32) -> i32 {
+    print("row", n)
+    return 0
+}
+
+fn rows() {
+    let mut sum = 0
+    print(each_row(3, |n| {
+        sum += n as int
+        return 0
+    }))
+    print(has_one(|n| {
+        sum += n as int
+        return n == 4 ? 9 : 0
+    }))
+    print(
+        may_have(|n| {
+            sum += n as int
+            return 0
+        }),
+        sum,
+    )
+    print(each_row(3, none), may_have(none), each_row(2, says_so), may_have(says_so))
+    let end: i32 = 1
+    print(only_reads(|n| n * end), only_reads(says_so))
+    let waits = sync.spawn(
+        || may_have(|n| {
+            sync.sleep_ms(1)
+            return n
+        }),
+    )
+    print(waits.wait())
 }
 
 fn main() {
@@ -105,4 +147,5 @@ fn main() {
     let mut got = 0
     for _ in 0..80 { got += ids.receiver.recv() else 0 }
     print(got, sync.wait_each(tasks).len())
+    rows()
 }

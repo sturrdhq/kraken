@@ -29,6 +29,10 @@ pub struct ServerConfig {
     pub shutdown_timeout_ms: int
     // How many requests can come over one connection. 0 is for any number.
     pub max_requests_per_conn: int
+    // How many connections can be taken over at once, see `Response.take_over`. The next visitor who wants that gets a
+    // 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of
+    // tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page.
+    pub max_taken_connections: int
     // Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end.
     pub handle_signals: bool
     // Whether each response gets the header `Date`, if it doesn't have it yet.
@@ -42,6 +46,7 @@ pub struct ServerConfig {
             max_waiting_bytes: standard_waiting_bytes(),
             shutdown_timeout_ms: 5000,
             max_requests_per_conn: 0,
+            max_taken_connections: 10000,
             handle_signals: true,
             add_date_header: true,
         )
@@ -53,6 +58,9 @@ pub struct ServerConfig {
         try check_time("shutdown_timeout_ms", self.shutdown_timeout_ms, 0)
         if self.max_requests_per_conn < 0 {
             fail str("`max_requests_per_conn` can't be less than 0")
+        }
+        if self.max_taken_connections < 0 {
+            fail str("`max_taken_connections` can't be less than 0")
         }
     }
 }
@@ -317,7 +325,12 @@ fn run[A](
 ) fails str {
     try config.check()
     let waiting = sync.mutex(Waiting.new(config.max_waiting_bytes))
-    let site = Site(app: app, answer: answer, config: config, waiting: waiting)
+    let site = Site(
+        app: app,
+        answer: answer,
+        config: config,
+        waiting: waiting,
+    )
     if listener.port() == 0u16 { fail str("the listener is closed") }
     if site.config.handle_signals { try net.stop_on_signals() }
     let last_ms = site.config.shutdown_timeout_ms
@@ -465,6 +478,8 @@ enum Next {
     // A large answer has its ticket already.
     // `silent_since` is there if the visitor hasn't read anything since then.
     RestOfAnswer(unsent: Unsent, ticket: Ticket?, silent_since: int?)
+    // `leave` does the rest, beginning with `start`.
+    Leave(leave: fn(Leaver), start: [u8])
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -646,12 +661,28 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             )
             stream.park_writing_with(moving_ms, reading, go_on_with_answer[A]) else _ { return }
         }
+        Leave(leave, start) {
+            // A panic in it ends only this task, and that closes the connection.
+            leave(leaver(stream, half, start))
+        }
         End {
             stream.shutdown_write() else _ { return }
             leave(stream, now + LAST_MS * 1000000, WakeReason.Ready)
         }
         Nothing {}
     }
+}
+
+/// Everything else of the visitor is freed here, because the function that gets the connection can run for days.
+fn leaver[A](stream: net.TcpStream, half: Half[A], start: [u8]) -> Leaver {
+    let site = half.visitor.site.get()
+    return Leaver(
+        stream: stream,
+        start: start,
+        reader: half.reader,
+        waiting: site.waiting.clone_handle(),
+        config: site.config.copy(),
+    )
 }
 
 /// Tells a visitor that there is no room for the rest of their request.
@@ -802,16 +833,17 @@ fn answer_all[A](
         let is_head = request.method == Method.Head
         request.peer_ip = stream.peer_ip.copy()
         // If the function has a panic, only this visitor notices.
-        let answer = sync.catch_panic(answer_one[A], Turn(site: site, request: request)) else Reply(
-            response: Response.error(Status.InternalServerError),
-            keep_open: false,
-        )
+        let answer = sync.catch_panic(
+            answer_one[A],
+            Turn(site: site, request: request, is_old: half.reader.is_old),
+        ) else Reply(response: Response.error(Status.InternalServerError), keep_open: false)
         half.visitor.count += 1
         let mut response = answer.response
         let keep_open = answer.keep_open &&
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
         let mut start = response.start(keep_open, date.text_for(&response, config))
+        if let leaving = response.then.take() { return Next.Leave(leaving.leave, start) }
         let mut ticket: Ticket? = none
         if !is_head && response.is_large() {
             // All that `keep` counts later. With less, an answer could end in the middle.
@@ -851,6 +883,8 @@ fn answer_all[A](
 struct Turn[A] {
     site: &Site[A]
     request: Request
+    // Whether it came with HTTP/1.0.
+    is_old: bool
 }
 
 struct Reply {
@@ -862,7 +896,16 @@ struct Reply {
 /// needs it any more.
 fn answer_one[A](turn: Turn[A]) -> Reply {
     let mut turn = turn
-    let response = (turn.site.answer)(&turn.site.app, &mut turn.request)
+    let mut response = (turn.site.answer)(&turn.site.app, &mut turn.request)
+    if let leaving = response.then.take() {
+        let check = leaving.check
+        response = check(response, leaving, &turn.request, turn.is_old)
+    } else {
+        assert(
+            response.status != Status.SwitchingProtocols,
+            "the status `SwitchingProtocols` only works with `Response.take_over`",
+        )
+    }
     let keep_open = response.keeps_open(&turn.request)
     return Reply(response: response, keep_open: keep_open)
 }

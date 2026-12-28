@@ -63,11 +63,9 @@ pub struct Sha512 {
         }
 
         if n - pos >= 128 {
-            let mut blk = [0u8; 128]
             let mut w = [0u64; 80]
             while n - pos >= 128 {
-                for k in 0usize..128 { blk[k] = data[pos + k] }
-                sha512_compress_block_reuse(&mut self.state, &blk, &mut w)
+                sha512_compress(&mut self.state, data[pos..pos + 128], &mut w)
                 pos += 128
             }
         }
@@ -95,23 +93,12 @@ pub struct Sha512 {
 
         let bits_hi = (self.total_hi << 3) | (self.total_lo >> 61)
         let bits_lo = self.total_lo << 3
-        store_be64_128(&mut pad, 112, bits_hi)
-        store_be64_128(&mut pad, 120, bits_lo)
+        pad.write_u64_be(112, bits_hi)
+        pad.write_u64_be(120, bits_lo)
         sha512_compress_block(&mut state, &pad)
 
         let mut out = [0u8; 64]
-        for i in 0usize..8 {
-            let w = state[i]
-            let off = i * 8
-            out[off] = (w >> 56) as u8
-            out[off + 1] = (w >> 48) as u8
-            out[off + 2] = (w >> 40) as u8
-            out[off + 3] = (w >> 32) as u8
-            out[off + 4] = (w >> 24) as u8
-            out[off + 5] = (w >> 16) as u8
-            out[off + 6] = (w >> 8) as u8
-            out[off + 7] = w as u8
-        }
+        for i in 0usize..8 { out.write_u64_be(i * 8, state[i]) }
         return out
     }
 }
@@ -144,54 +131,14 @@ const SHA512_K: [u64; 80] = [
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 ]
 
-fn store_be64_128(buf: &mut [u8; 128], off: usize, val: u64) {
-    buf[off] = (val >> 56) as u8
-    buf[off + 1] = (val >> 48) as u8
-    buf[off + 2] = (val >> 40) as u8
-    buf[off + 3] = (val >> 32) as u8
-    buf[off + 4] = (val >> 24) as u8
-    buf[off + 5] = (val >> 16) as u8
-    buf[off + 6] = (val >> 8) as u8
-    buf[off + 7] = val as u8
-}
-
-fn load_be64_128(b: &[u8; 128], o: usize) -> u64 {
-    return (b[o] as u64 << 56) |
-        (b[o + 1] as u64 << 48) |
-        (b[o + 2] as u64 << 40) |
-        (b[o + 3] as u64 << 32) |
-        (b[o + 4] as u64 << 24) |
-        (b[o + 5] as u64 << 16) |
-        (b[o + 6] as u64 << 8) |
-        (b[o + 7] as u64)
-}
-
-fn sha512_compress_block_reuse(state: &mut [u64; 8], block: &[u8; 128], w: &mut [u64; 80]) {
-    w[0] = load_be64_128(block, 0)
-    w[1] = load_be64_128(block, 8)
-    w[2] = load_be64_128(block, 16)
-    w[3] = load_be64_128(block, 24)
-    w[4] = load_be64_128(block, 32)
-    w[5] = load_be64_128(block, 40)
-    w[6] = load_be64_128(block, 48)
-    w[7] = load_be64_128(block, 56)
-    w[8] = load_be64_128(block, 64)
-    w[9] = load_be64_128(block, 72)
-    w[10] = load_be64_128(block, 80)
-    w[11] = load_be64_128(block, 88)
-    w[12] = load_be64_128(block, 96)
-    w[13] = load_be64_128(block, 104)
-    w[14] = load_be64_128(block, 112)
-    w[15] = load_be64_128(block, 120)
-    sha512_compress_words(state, w)
-}
-
 fn sha512_compress_block(state: &mut [u64; 8], block: &[u8; 128]) {
     let mut w = [0u64; 80]
-    sha512_compress_block_reuse(state, block, &mut w)
+    sha512_compress(state, block[..], &mut w)
 }
 
-fn sha512_compress_words(state: &mut [u64; 8], w: &mut [u64; 80]) {
+/// Works on the 128 bytes of `data`. `w` is only room for the words.
+fn sha512_compress(state: &mut [u64; 8], data: &[u8], w: &mut [u64; 80]) {
+    for i in 0usize..16 { w[i] = data.read_u64_be(i * 8) }
     for i in 16usize..80 {
         let x = w[i - 15]
         let y = w[i - 2]
