@@ -20,12 +20,12 @@ fn the_error_says_which_field_is_no_key() {
 
 #[test]
 fn the_key_function_says_what_counts() {
-    must_run(HASHABLE, 8);
+    must_run(HASHABLE, 7);
 }
 
 #[test]
 fn the_error_says_what_is_wrong_with_a_key_function() {
-    must_be_refused(include_str!("programs/hashable_refused.txt"), 23);
+    must_be_refused(include_str!("programs/hashable_refused.txt"), 22);
 }
 
 /// A map owns its keys, and the ones that it doesn't keep are closed as well.
@@ -48,7 +48,7 @@ fn large_programs_find_their_keys_too() {
     let more = format!("{more}\nfn all_of_them() -> int {{\n    let mut sum = 1\n{calls}    return sum\n}}\n\nfn main() {{\n");
     let is_large = |all: &str| all.replace("fn main() {\n", &format!("{more}    if all_of_them() == 0 {{ print(\"no\") }}\n"));
     must_run(&is_large(RUN), 19);
-    must_run(&is_large(HASHABLE), 8);
+    must_run(&is_large(HASHABLE), 7);
 }
 
 /// The hash of an enum has the fields of all of its variants in the code. Enums inside each other must not multiply that.

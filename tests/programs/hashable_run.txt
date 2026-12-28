@@ -1,5 +1,5 @@
 === only_the_number_counts
-import { Set } from "std/collections"
+import { Set, sort } from "std/collections"
 
 struct User { id: int, name: str, score: float }
 
@@ -17,7 +17,7 @@ fn main() {
     *m.get_or_insert(User(id: 2, name: "Tom", score: 0.0), str("new")) = "changed"
     let mut lines: [str] = []
     for user, what in &m { lines.push(f"{user.id} {user.name} {what}") }
-    lines.sort()
+    sort(&mut lines)
     print(lines)
     print(m.remove(&ada), m.len())
     let mut s: Set[User] = Set.new()
@@ -126,7 +126,10 @@ fn main() {
     teams[Team(lead: User(id: 1, tags: ["2"]), size: 1)] = 2
     teams[Team(lead: User(id: 1, tags: ["2"]), size: 2)] = 3
     print(teams.len(), teams[Team(lead: User(id: 1, tags: []), size: 1)])
-    let many: [[User?; 2]: int] = [[User(id: 1, tags: []), none]: 1, [none, User(id: 1, tags: [])]: 2]
+    let many: [[User?; 2]: int] = [
+        [User(id: 1, tags: []), none]: 1,
+        [none, User(id: 1, tags: [])]: 2,
+    ]
     print(many[[User(id: 1, tags: ["z"]), none]], many[[none, User(id: 1, tags: ["z"])]])
     let mut who: [Who: str] = [Who.Nobody: "nobody"]
     who[Who.One(User(id: 1, tags: ["a"]))] = "one"
@@ -165,9 +168,9 @@ fn count[T: Hashable](items: &[T]) -> [T: int] {
 struct Index[K: Hashable] {
     at: [K: int]
 
-    fn add(&mut self, key: K, n: int) { self.at[key] = n }
+    fn add(&mut self from key, key: K, n: int) { self.at[key] = n }
 
-    fn find(&self, key: &K) -> int { return *(self.at.get(key) else { return 0 }) }
+    fn find(&self, key: &K) -> int { return *(self.at.get(*key) else { return 0 }) }
 }
 
 fn main() {
@@ -183,7 +186,9 @@ fn main() {
     pairs[Pair(a: 1, b: 1.5)] = 2
     pairs[Pair(a: 2, b: 1.5)] = 3
     print(pairs.len(), pairs[Pair(a: 1, b: 0.0)])
-    let deep = count(&[Pair(a: User(id: 3, score: 0.1), b: [1]), Pair(a: User(id: 3, score: 0.2), b: [2, 3])])
+    let deep = count(
+        &[Pair(a: User(id: 3, score: 0.1), b: [1]), Pair(a: User(id: 3, score: 0.2), b: [2, 3])],
+    )
     print(deep.len())
     let mut index: Index[User] = Index(at: [:])
     index.add(User(id: 7, score: 0.0), 70)
@@ -279,8 +284,8 @@ struct Bad { n: int, name: str }
 impl Hashable for Bad {
     fn key(&self) -> str {
         let made = f"{self.name} with more text than fits {self.n}"
-        if self.n == 13 { panic(f"no key for {self.n}") }
-        return made
+        let few = [1, 2, 3]
+        return if self.n == 13 { f"{few[self.n as usize]}" } else { made }
     }
 }
 
