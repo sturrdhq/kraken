@@ -190,8 +190,14 @@ pub struct Server {
     /// It doesn't wait for a task that `main` has started, because that may never end. When `main` returns, the program
     /// ends, also in the middle of such a task. So if one has to finish its work, such as a queue, wait for it:
     ///
+    ///     let queue = sync.spawn(|| work_on(from))
+    ///     let mut server = ServerWith.new(jobs.sender)
     ///     try server.listen("127.0.0.1", 8080u16)
-    ///     if !sync.wait_all(5000) { fail str("the queue still has work to do") }
+    ///     queue.wait()
+    ///
+    /// Here the pages send their jobs with `jobs.sender`. After `listen`, the server and all it has are gone, so
+    /// `from.recv()` returns `none` as soon as the last job is done, and the queue can end. For a time limit, call
+    /// `sync.wait_all(5000)` instead, but that also waits for a task that never ends.
     ///
     /// With the host `127.0.0.1`, only programs on the same computer can reach it, and with an empty one,
     /// everybody can. Call it from `main` and not from a task, because it waits for other tasks to end.
