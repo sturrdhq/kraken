@@ -2128,7 +2128,7 @@ fn awslc_flags(name: &str, flags: &[&str]) -> Vec<String> {
         format!("-I{}", folder.join("include").display()),
         folder.join("libawslc.a").display().to_string(),
     ];
-    all.extend(awslc::LINK.iter().map(|flag| flag.to_string()));
+    all.extend([awslc::LINK, awslc::LINK_SYSTEM].concat().iter().map(|flag| flag.to_string()));
     all
 }
 
@@ -2192,7 +2192,8 @@ fn encrypted_connections_work() {
         all.extend(["system_many", "system_late"]);
     } else {
         all.extend(["list_file", "list_folder", "list_none", "list_bad"]);
-        all.push("list_empty");
+        all.extend(["list_empty", "list_long", "list_other", "list_refuses", "list_at_once"]);
+        all.extend(["list_spelling", "list_reader", "list_edits"]);
     }
     check_tls(dir, "tls", TLS_TEST, &all);
 
@@ -2229,6 +2230,7 @@ fn the_declarations_of_aws_lc_are_right() {
         writeln!(test, "#include <openssl/{part}.h>").unwrap();
     }
     test += "#define KR_TASKS 1\n";
+    test += awslc::ASKS_SYSTEM;
     for part in ["kraken_rt", "text", "sys", "clock", "sync", "net", "tls"] {
         writeln!(test, "#include \"{part}.h\"").unwrap();
     }
