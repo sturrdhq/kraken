@@ -64,6 +64,7 @@ use quoted::{Values, becomes_str, known_so_far, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::has_only_quoted;
 pub(crate) use traits::is_name_of;
+pub(crate) use unused_lines::without_semicolon;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{

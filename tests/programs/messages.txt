@@ -3328,6 +3328,34 @@ fn main() { print(twice(2)) }
 //>               return x * 2 -
 //>                   1
 
+=== a line that starts with an operator after a semicolon
+fn main() {
+    let a = 1
+    let y = a;
+        - a
+    print(y)
+}
+//> error: this line does nothing
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let y = a;
+//>   |             - the line ends here
+//> 4 |         - a
+//>   |         ^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `-` at its end
+
+=== a function of a module alone
+import "std/sync"
+fn main() {
+    sync.yield_now
+}
+//> error: nothing uses this name
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     sync.yield_now
+//>   |     ^^^^^^^^^^^^^^
+//>   = help: to call it, write `()` after `yield_now`
+
 === a comparison of a call alone
 fn g() -> int { return 1 }
 fn main() {

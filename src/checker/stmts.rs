@@ -64,6 +64,10 @@ impl<'a> FnChecker<'a> {
             {
                 let open = self.temp_count;
                 let mut info = self.check_expr(expr, expected_tail);
+                // After a line that leaves, nobody gets the value of the last line either.
+                if diverges {
+                    self.reject_unused_value(expr, &info, unused_lines::Line::at(&block.stmts, i, true));
+                }
                 self.reject_unhandled_fallible(&info.ty, expr);
                 self.consume_value(&info, expr.span);
                 self.close_temps(open);
@@ -258,7 +262,8 @@ impl<'a> FnChecker<'a> {
                 true
             }
 
-            StmtKind::Expr { expr, has_semi: false } if self.is_result_of_closure(stmt) => {
+            // After a line that leaves, the last line of a closure is no value of it, but a line that nobody uses.
+            StmtKind::Expr { expr, has_semi: false } if self.is_result_of_closure(stmt) && !self.line.has_left() => {
                 self.check_return(Some(expr), stmt.span);
                 true
             }

@@ -161,6 +161,10 @@ impl Project {
             if error.change.iter().any(|(place, _)| in_library(place.start)) {
                 error.change.clear();
             }
+            checker::without_semicolon(error, |position| {
+                let file = self.file_at(position);
+                (file.source.src.as_str(), file.start)
+            });
             diagnostics::show_change(error, &files);
             self.show_own_code_first(error);
         }

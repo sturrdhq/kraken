@@ -3841,8 +3841,8 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
     for (line, what, help) in [
         ("    count == 1", "comparison", "to give `count` a new value, write `=` instead of `==`".to_string()),
         ("    p.x == 2", "comparison", "to give `p.x` a new value, write `=` instead of `==`".to_string()),
-        ("    [x][0] == 2", "comparison", "to give it a new value, write `=` instead of `==`".to_string()),
-        // A call can't get a new value.
+        // An item of a list that is made on the spot, and a call, can't get a new value.
+        ("    [x][0] == 2", "comparison", other.clone()),
         ("    small(x) == true", "comparison", other.clone()),
         ("    small", "name", "to call it, write its values in `( )` after `small`".to_string()),
         ("    (x + 1) * 2", "calculation", other.clone()),
@@ -3880,7 +3880,16 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         change.iter().for_each(|(span, new)| out.replace_range(span.start..span.end, new));
         out
     };
-    for (line, op) in [("        || small(x + 1)", "||"), ("        - x", "-"), ("        &x", "&")] {
+    // In `- x * 2`, the `-` belongs to the first value only.
+    for (line, op) in [
+        ("        || small(x + 1)", "||"),
+        ("        - x", "-"),
+        ("        &x", "&"),
+        ("        - x * 2", "-"),
+        ("        - x + 1", "-"),
+        ("        - (x + 1) * 2", "-"),
+        ("        - x as float", "-"),
+    ] {
         let src = program(line);
         let found = all(&src).into_iter().find(|e| e.code == Some("unused-value")).expect(line);
         assert_eq!((&found.message[..], found.help.as_deref()), ("this line does nothing", Some(&format!("to go on with the line before, put the `{op}` at its end")[..])), "{line}");
@@ -3888,6 +3897,18 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         assert_eq!(labels, [(line.trim_start(), "so this is a line of its own"), (")", "the line ends here")], "{line}");
         let joined = format!("    let found = small(x) {op}\n        {}", line.trim_start().strip_prefix(op).unwrap().trim_start());
         assert!(changed(&src, &found).contains(&joined), "{line}: {}", changed(&src, &found));
+    }
+    // Joining helps only if the line before can go on: not after a value alone such as `print(x)`, whose line would
+    // then do nothing either, nor after `break` or a loop. But a line that is the end of the one before it can go on.
+    for (before, want) in [
+        ("    print(x)", "nothing uses this calculation"),
+        ("    for i in 0..2 { print(i) }", "nothing uses this calculation"),
+        ("    if found { print(x) }", "nothing uses this calculation"),
+        ("        - 1", "this line does nothing"),
+    ] {
+        let src = program(&format!("{before}\n        - x"));
+        let found: Vec<_> = all(&src).into_iter().filter(|e| e.code == Some("unused-value")).map(|e| e.message).collect();
+        assert_eq!(found.last().map(String::as_str), Some(want), "{before}");
     }
     // The last line of a function that gives a value needs a `return`. Then the error that the function doesn't return
     // on every path says nothing new.
@@ -3913,17 +3934,27 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         assert_eq!(found.iter().map(|e| (&e.message[..], e.help.as_deref())).collect::<Vec<_>>(), [("this line does nothing", Some("to go on with the line before, put the `-` at its end"))], "{body}");
         assert!(changed(&src, &found[0]).contains(joined), "{body}: {}", changed(&src, &found[0]));
     }
-    // The same after a line that ends with `}`, but then there are no lines to copy.
-    let found = all("fn main() {\n    let x = 5\n    if x > 1 { print(x) }\n        - x\n}\n");
+    // The same after a value that ends with `}`, but then there are no lines to copy.
+    let found = all("fn main() {\n    let x = 5\n    let y = if x > 1 { 1 } else { 2 }\n        - x\n    print(y)\n}\n");
     assert_eq!((&found[0].message[..], found[0].change.len()), ("this line does nothing", 0));
+    // After a line that leaves, nobody gets the value of the last line of a block either.
+    for src in [
+        "fn main() {\n    let f = |x: int| {\n        return x * 2\n            - 1\n    }\n    print(f(1))\n}\n",
+        "fn f(c: bool) -> int {\n    let y = if c {\n        return 5\n            - 1\n    } else { 2 }\n    return y\n}\nfn main() { print(f(true)) }\n",
+    ] {
+        let found: Vec<_> = all(src).into_iter().map(|e| e.message).collect();
+        assert_eq!(found, ["this line does nothing"], "{src}");
+    }
     // A constant and a function can't get a new value. In a test, a comparison alone was meant as a check.
     let first_help = |src: &str| errors(src).remove(0).1;
     let constant = first_help("const N: int = 1\nfn main() {\n    print(N)\n    N == 1\n}\n");
     assert_eq!(constant.as_deref(), Some("leave it out, or use it"));
     let call = first_help("fn go() { print(1) }\nfn main() {\n    go\n}\n");
     assert_eq!(call.as_deref(), Some("to call it, write `go()`"));
-    let test = first_help("fn main() {}\ntest \"one\" {\n    let a = 1\n    a == 1\n}\n");
-    assert_eq!(test.as_deref(), Some("to check it, write `assert(` in front of it and `)` after it"));
+    for line in ["a == 1", "a != 1", "a > 1 && a < 3", "!(a > 1)"] {
+        let test = first_help(&format!("fn main() {{}}\ntest \"one\" {{\n    let a = 1\n    {line}\n}}\n"));
+        assert_eq!(test.as_deref(), Some("to check it, write `assert(` in front of it and `)` after it"), "{line}");
+    }
     // A value of another type would not fit there.
     let found = errors(&format!("fn f(x: int) -> int {{\n    print(x)\n    \"one\"\n}}{main}"));
     let other = |what: &str| (format!("nothing uses this {what}"), Some("leave it out, or use it".to_string()));

@@ -21,10 +21,22 @@ pub(super) enum Line {
     /// The first line, or one that isn't in a block.
     #[default]
     First,
-    /// Another line stands before it, which is `before`. `value` is the value at the end of that line, if it is one
-    /// that could go on in the next line. `has_left` is true if the code has left before this line, with `return`,
-    /// `fail`, `break` or `continue`: then a `return` in front of it would never be reached either.
-    Later { before: Span, value: Option<Span>, has_left: bool },
+    /// Another line stands before it, which is `before`. `join` says whether this line could be the end of that one.
+    /// `has_left` is true if the code has left before this line, with `return`, `fail`, `break` or `continue`: then a
+    /// `return` in front of it would never be reached either.
+    Later { before: Span, join: Join, has_left: bool },
+}
+
+/// Whether a line that starts with an operator could be the end of the line before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Join {
+    /// No: the line before is a value alone, `break`, `continue`, `return` alone or a loop. Joining them would give
+    /// something that does nothing either, such as `print(a) - b`.
+    No,
+    /// Yes, but its value ends with `}`, so there are no lines to copy.
+    Words,
+    /// Yes, at the end of this value.
+    Lines(Span),
 }
 
 impl Line {
@@ -34,15 +46,20 @@ impl Line {
         let value = match &before.kind {
             StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } | StmtKind::Fail(value) => Some(value),
             StmtKind::Return(value) => value.as_ref(),
-            StmtKind::Expr { expr, has_semi: false } => Some(expr),
+            // A value alone only goes on if it is the end of the line before it itself, as `|| b` after `|| a`.
+            StmtKind::Expr { expr, has_semi: false } if starts_with_operator(expr).is_some() => Some(expr),
             _ => None,
         };
-        // After a `}`, an operator would not join the two lines.
-        let value = value.filter(|value| !ends_with_block(value)).map(|value| value.span);
-        Line::Later { before: before.span, value, has_left }
+        let join = match value {
+            None => Join::No,
+            // After a `}`, an operator would not join the two lines.
+            Some(value) if ends_with_block(value) => Join::Words,
+            Some(value) => Join::Lines(value.span),
+        };
+        Line::Later { before: before.span, join, has_left }
     }
 
-    fn has_left(self) -> bool {
+    pub(super) fn has_left(self) -> bool {
         matches!(self, Line::Later { has_left: true, .. })
     }
 }
@@ -100,16 +117,22 @@ fn useless(expr: &Expr) -> Option<&'static str> {
 }
 
 /// The operator that the line starts with, if it is one that also stands between two values. Then the line was
-/// probably meant as the end of the line before.
-/// Also where the rest of the line starts after it.
-fn starts_with_operator(expr: &Expr) -> Option<(&'static str, usize)> {
+/// probably meant as the end of the line before. Also where the operator stands, and where the rest of the line starts
+/// after it. In `- b * 2` the `-` belongs to `b` only, so the first value of a calculation counts.
+fn starts_with_operator(expr: &Expr) -> Option<(&'static str, usize, usize)> {
     match &expr.kind {
         ExprKind::Closure(closure) if closure.params.is_empty() && !closure.is_block => {
-            Some(("||", closure.body.stmts.first().map_or(closure.body.span.start, |line| line.span.start)))
+            let rest = closure.body.stmts.first().map_or(closure.body.span.start, |line| line.span.start);
+            Some(("||", expr.span.start, rest))
         }
-        ExprKind::Unary { op: UnaryOp::Neg, expr } => Some(("-", expr.span.start)),
-        ExprKind::Unary { op: UnaryOp::Ref, expr } => Some(("&", expr.span.start)),
-        ExprKind::Unary { op: UnaryOp::Deref, expr } => Some(("*", expr.span.start)),
+        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => Some(("-", expr.span.start, inner.span.start)),
+        ExprKind::Unary { op: UnaryOp::Ref, expr: inner } => Some(("&", expr.span.start, inner.span.start)),
+        ExprKind::Unary { op: UnaryOp::Deref, expr: inner } => Some(("*", expr.span.start, inner.span.start)),
+        ExprKind::Binary { left: first, .. }
+        | ExprKind::Cast { expr: first, .. }
+        | ExprKind::Ternary { cond: first, .. }
+        | ExprKind::ElseValue { expr: first, .. } => starts_with_operator(first),
+        ExprKind::Range { start: Some(first), .. } => starts_with_operator(first),
         _ => None,
     }
 }
@@ -164,9 +187,13 @@ impl<'a> FnChecker<'a> {
         if self.lookup_var(name).is_some() {
             return None;
         }
-        Some(match f.params.is_empty() {
-            true => format!("to call it, write `{name}()`"),
-            false => format!("to call it, write its values in `( )` after `{name}`"),
+        // A function of a module has the module in its name, as `std/sync.yield_now` for `sync.yield_now`, and the
+        // module can have another name here. Its own name is the same everywhere.
+        let own = name.rsplit(['/', '.', ':']).next().unwrap_or(name);
+        Some(match (f.params.is_empty(), own == name) {
+            (true, true) => format!("to call it, write `{name}()`"),
+            (true, false) => format!("to call it, write `()` after `{own}`"),
+            (false, _) => format!("to call it, write its values in `( )` after `{own}`"),
         })
     }
 
@@ -194,8 +221,10 @@ impl<'a> FnChecker<'a> {
         // After a line that leaves, a `return` in front of this one would never be reached.
         let gives_back = !line.has_left() && self.is_value_of_function(expr, &info.ty);
         let operator = starts_with_operator(expr).filter(|_| !gives_back);
-        if let (Some((op, rest)), Line::Later { before, value, .. }) = (operator, line) {
-            let found = line_of_its_own(expr, op, rest, before, value);
+        if let (Some((op, at, rest)), Line::Later { before, join, .. }) = (operator, line)
+            && join != Join::No
+        {
+            let found = line_of_its_own(expr, op, Span::new(at, rest), before, join);
             self.report(found);
             return true;
         }
@@ -204,7 +233,7 @@ impl<'a> FnChecker<'a> {
                 self.said_return = true;
                 format!("to give it back from {}, write `return` in front of it", self.this_function())
             }
-            ExprKind::Binary { op: BinaryOp::Eq, .. } if self.is_test() && !self.in_closure() => {
+            _ if self.is_test() && !self.in_closure() && is_check(expr, &info.ty) => {
                 "to check it, write `assert(` in front of it and `)` after it".to_string()
             }
             ExprKind::Binary { left, op: BinaryOp::Eq, .. } if self.can_get_value(left) => match simple_place(left) {
@@ -221,10 +250,30 @@ impl<'a> FnChecker<'a> {
     }
 }
 
+/// True if a line with this value in a test was probably meant as a check: a comparison, a condition or `!a`.
+fn is_check(expr: &Expr, ty: &Type) -> bool {
+    *ty == Type::Bool
+        && match &expr.kind {
+            ExprKind::Binary { op, .. } => matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+                    | BinaryOp::And
+                    | BinaryOp::Or
+            ),
+            ExprKind::Unary { op: UnaryOp::Not, .. } => true,
+            _ => false,
+        }
+}
+
 /// The error for a line that starts with an operator after another line: it was probably meant as the end of that one.
-/// `op` is the operator, `rest` is where the line goes on after it, `before` is the line before, and `value` the value
-/// at its end, if the operator could join the two.
-fn line_of_its_own(expr: &Expr, op: &str, rest: usize, before: Span, value: Option<Span>) -> Diagnostic {
+/// `op` is the operator, `sign` is it and the spaces after it, `before` is the line before, and `join` says where the
+/// operator would go there.
+fn line_of_its_own(expr: &Expr, op: &str, sign: Span, before: Span, join: Join) -> Diagnostic {
     let mut found = Diagnostic::error("this line does nothing", expr.span)
         .with_code(UNUSED_VALUE)
         .with_primary_label("so this is a line of its own")
@@ -233,9 +282,22 @@ fn line_of_its_own(expr: &Expr, op: &str, rest: usize, before: Span, value: Opti
         return found;
     }
     found = found.with_label(Span::new(before.end.saturating_sub(1), before.end), "the line ends here");
-    if let Some(value) = value.filter(|value| !value.is_hidden()) {
+    if let Join::Lines(value) = join
+        && !value.is_hidden()
+    {
         let end = Span::new(value.end, value.end);
-        found = found.with_change(end, format!(" {op}")).with_change(Span::new(expr.span.start, rest), String::new());
+        found = found.with_change(end, format!(" {op}")).with_change(sign, String::new());
     }
     found
+}
+
+/// Leaves out the lines to copy if the line before ends with `;`: the operator would come in front of it. Only the text
+/// of the file shows that. `source` gives the text of the file with a place, and where in the program it starts.
+pub(crate) fn without_semicolon<'s>(error: &mut Diagnostic, source: impl Fn(usize) -> (&'s str, usize)) {
+    let Some((end, _)) = error.change.first().filter(|_| error.code == Some(UNUSED_VALUE)) else { return };
+    let (text, start) = source(end.start);
+    let after = text.get(end.start.saturating_sub(start)..).unwrap_or_default();
+    if after.trim_start_matches([' ', '\t']).starts_with(';') {
+        error.change.clear();
+    }
 }

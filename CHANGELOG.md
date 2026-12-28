@@ -10,33 +10,29 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Changes that break programs
 
-- Changed: a line that is only a value which nobody uses is an error, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. At the end of a function that gives a value, the help says to write `return`, and in a test, to write `assert`.
+**A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. At the end of a function that gives a value, the help says to write `return`, and in a test, to write `assert`.
 
-  Before:
+Before:
+```kraken old
+fn small(x: int) -> bool { return x < 10 }
 
-  ```kraken old
-  fn small(x: int) -> bool { return x < 10 }
+fn main() {
+    let found = small(77)
+        || 77 == 77
+    print(found)
+}
+```
+Now:
+```kraken
+fn small(x: int) -> bool { return x < 10 }
 
-  fn main() {
-      let found = small(77)
-          || 77 == 77
-      print(found)
-  }
-  ```
-
-  `found` was only `small(77)`, and the second line was a closure that nobody called. Now that line is an error, and the
-  operator goes at the end of the line before:
-
-  ```kraken
-  fn small(x: int) -> bool { return x < 10 }
-
-  fn main() {
-      let found = small(77) ||
-          77 == 77
-      print(found)
-  }
-  //> true
-  ```
+fn main() {
+    let found = small(77) ||
+        77 == 77
+    print(found)
+}
+//> true
+```
 
 ### Faster
 
