@@ -199,7 +199,7 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut val_info, value);
 
                 let final_ty = if let Some(exp) = &annotated {
-                    self.check_type_for(exp, &mut val_info, value, Wanted::Here)
+                    self.check_value_type(exp, &mut val_info, value)
                 } else {
                     self.finalize_inferred_type(&val_info.ty, value.span)
                 };
@@ -463,7 +463,7 @@ impl<'a> FnChecker<'a> {
                 let lock_start = self.push_two_phase_read_locks(&place, span);
                 let mut k_info = self.check_expr(index, Some(&k_ty));
                 self.needs_value(&mut k_info, index);
-                self.check_assignable_type(&k_ty, &mut k_info, index.span);
+                self.check_value_type(&k_ty, &mut k_info, index);
                 self.check_key_by_limit(&k_ty, index.span);
                 self.consume_value(&k_info, index.span);
 
@@ -475,7 +475,7 @@ impl<'a> FnChecker<'a> {
 
                 let mut v_info = self.check_expr(value, Some(&v_ty));
                 self.needs_value(&mut v_info, value);
-                self.check_type_for(&v_ty, &mut v_info, value, Wanted::Here);
+                self.check_value_type(&v_ty, &mut v_info, value);
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
                 self.consume_value(&v_info, value.span);
                 self.unlock_to(k_lock_start);
@@ -622,7 +622,7 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut val_info, value);
 
         if op == AssignOp::Assign {
-            self.check_type_for(&target_info.ty, &mut val_info, value, Wanted::Here);
+            self.check_value_type(&target_info.ty, &mut val_info, value);
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
             self.unlock_to(lock_start);
@@ -825,7 +825,9 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn check_for_stmt(&mut self, names: &[&Ident], iter: &'a Expr, body: &'a Block) -> bool {
         let mut iter_info = match &iter.kind {
-            ExprKind::Range { start, end } => self.check_range(start.as_deref(), end.as_deref(), iter.span),
+            ExprKind::Range { start: Some(start), end: Some(end), with_last } => {
+                self.check_counted(start, end, *with_last, iter.span)
+            }
             _ => self.check_place_no_lock(iter),
         };
         self.needs_value(&mut iter_info, iter);
@@ -1328,6 +1330,11 @@ impl<'a> FnChecker<'a> {
     /// about the value: it isn't moved or borrowed either.
     pub(super) fn check_assignable_type(&mut self, expected: &Type, actual: &mut ExprInfo, span: Span) -> Type {
         self.check_type(expected, actual, None, span, Wanted::Here)
+    }
+
+    /// The same for a `value` that is written there.
+    pub(super) fn check_value_type(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr) -> Type {
+        self.check_type(expected, actual, Some(value), value.span, Wanted::Here)
     }
 
     /// The same for a `value` that has to have the type of a parameter or of the result.

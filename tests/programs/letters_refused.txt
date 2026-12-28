@@ -1,0 +1,174 @@
+// Letters where they don't fit. The line after `//>` is the first message.
+=== two bytes
+fn main() {
+    let b: u8 = 'é'
+}
+//> `'é'` has 2 bytes, so it doesn't fit in a `u8`
+=== three bytes
+fn main() {
+    let b: u8 = '中'
+}
+//> `'中'` has 3 bytes, so it doesn't fit in a `u8`
+=== four bytes in a list
+fn main() {
+    let b = [1u8, '🦀']
+}
+//> `'🦀'` has 4 bytes, so it doesn't fit in a `u8`
+=== written as a number
+fn main() {
+    let b: u8 = '\u{ff}'
+}
+//> `'ÿ'` has 2 bytes, so it doesn't fit in a `u8`
+=== compared with two bytes
+fn main() {
+    let b = 1u8
+    print(b == 'é')
+}
+//> `'é'` has 2 bytes, so it doesn't fit in a `u8`
+=== compared from the left
+fn main() {
+    let b = 1u8
+    print('é' == b)
+}
+//> `'é'` has 2 bytes, so it doesn't fit in a `u8`
+=== two bytes in a calculation
+fn main() {
+    let b = 1u8
+    print(b + 'é')
+}
+//> `'é'` has 2 bytes, so it doesn't fit in a `u8`
+=== two bytes in an arm
+fn main() {
+    let b = 1u8
+    when b {
+        'é' {}
+        _ {}
+    }
+}
+//> `'é'` has 2 bytes, so it doesn't fit in a `u8`
+=== a variable
+fn main() {
+    let c = 'a'
+    let b: u8 = c
+}
+//> type mismatch: expected `u8`, found `char`
+=== a variable that is compared
+fn main() {
+    let c = 'a'
+    let b = 1u8
+    print(b == c)
+}
+//> cannot compare `u8` and `char` with `==`
+=== an int
+fn main() {
+    let x: int = 'a'
+}
+//> type mismatch: expected `int`, found `char`
+=== an i8
+fn main() {
+    let x: i8 = 'a'
+}
+//> type mismatch: expected `i8`, found `char`
+=== compared with an int
+fn main() {
+    let i = 1
+    print(i == 'a')
+}
+//> cannot compare `int` and `char` with `==`
+=== plus an int
+fn main() {
+    print(1 + 'a')
+}
+//> cannot apply `+` to `int` and `char`
+=== two letters without a type
+fn main() {
+    print('a' + 'b')
+}
+//> cannot apply `+` to `char` and `char`
+=== minus a letter
+fn main() {
+    let b: u8 = -'a'
+}
+//> cannot apply unary `-` to unsigned type `u8`
+=== the letter comes first
+fn main() {
+    let b = ['a', 1u8]
+}
+//> type mismatch: expected `char`, found `u8`
+=== branches of two types
+fn main() {
+    let b = 1u8
+    print(b > 3 ? 'a' : b)
+}
+//> branch types do not match: `char` vs `u8`
+=== the same arm as a number
+fn main() {
+    let b = 1u8
+    when b {
+        'a' {}
+        97 {}
+        _ {}
+    }
+}
+//> duplicate `when` arm for `97`
+=== the same arm as a letter
+fn main() {
+    let b = 1u8
+    when b {
+        97 {}
+        'b' | 'a' {}
+        _ {}
+    }
+}
+//> duplicate `when` arm: `'a'` is `97`, and so is an earlier arm
+=== a number as an arm for a letter
+fn main() {
+    let c = 'a'
+    when c {
+        97 {}
+        _ {}
+    }
+}
+//> pattern type `int` does not match `when` scrutinee `char`
+=== a number for a char
+fn main() {
+    let c: char = 97
+}
+//> type mismatch: expected `char`, found `int`
+=== an index
+fn main() {
+    let xs = [1, 2]
+    print(xs['a'])
+}
+//> list index must be an integer, found `char`
+=== a letter in double quotes
+fn main() {
+    let sep: u8 = ","
+}
+//> type mismatch: expected `u8`, found `&str`
+=== a letter in double quotes that is compared
+fn main() {
+    let b = 1u8
+    print(b == "a")
+}
+//> cannot compare `u8` and `&str` with `==`
+=== a letter in double quotes for a field
+struct T { b: u8 }
+
+fn main() {
+    print(T(b: "x").b)
+}
+//> type mismatch: expected `u8`, found `&str`
+=== a letter in double quotes for a parameter
+fn first(b: u8) -> u8 { return b }
+
+fn main() {
+    print(first("x"))
+}
+//> type mismatch: expected `u8`, found `&str`
+=== a letter in double quotes for a char
+fn main() {
+    let c = 'a'
+    print("b" < c)
+}
+//> cannot compare `&str` and `char` with `<`

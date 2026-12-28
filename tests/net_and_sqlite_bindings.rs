@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -715,6 +717,9 @@ fn same_in_each_build(dir: &Path, src: &str, expected: &str) {
     let start = |bin: &Path, socket: &str| Command::new(bin).arg(socket).current_dir(dir).output().unwrap();
     std::thread::scope(|scope| {
         for kind in ["fast", "address,undefined", "thread"] {
+            if kind == "thread" && common::is_emulated() {
+                continue;
+            }
             let (c_path, dir, start) = (&c_path, dir, &start);
             scope.spawn(move || {
                 let bin = dir.join(kind);

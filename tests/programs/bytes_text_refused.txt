@@ -1,0 +1,221 @@
+// Bytes and text where they don't fit. The line after `//>` is the first message.
+=== find for bytes
+fn f(b: &[u8], name: &str) {
+    print(b.find("GET"))
+}
+//> `find` needs a closure or a function, found `&str`
+=== find for one byte
+fn f(b: &[u8], name: &str) {
+    print(b.find('G'))
+}
+//> `find` needs a closure or a function, found `char`
+=== split at a letter
+fn f(b: &[u8], name: &str) {
+    print(b.split(','))
+}
+//> type mismatch: expected `&[u8]`, found `char`
+=== split at a text
+fn f(b: &[u8], name: &str) {
+    print(b.split(name))
+}
+//> type mismatch: expected `&[u8]`, found `&str`
+=== starts with a letter
+fn f(b: &[u8], name: &str) {
+    print(b.starts_with('G'))
+}
+//> type mismatch: expected `&[u8]`, found `char`
+=== search for a text
+fn f(b: &[u8], name: &str) {
+    print(b.index_of(name))
+}
+//> type mismatch: expected `&[u8]`, found `&str`
+=== search for a char
+fn f(b: &[u8], name: &str) {
+    print(b.index_of(name.len() > 0 ? 'é' : 'a'))
+}
+//> `'é'` has 2 bytes, so it doesn't fit in a `u8`
+=== bytes compared with a text
+fn f(b: &[u8], name: &str) {
+    print(b == name)
+}
+//> cannot compare `&[u8]` and `&str` with `==`
+=== bytes smaller than a text
+fn f(b: &[u8], name: &str) {
+    print(name < b)
+}
+//> cannot compare `&str` and `&[u8]` with `<`
+=== a list compared with a text in quotes
+fn f(b: &[u8], name: &str) {
+    let own = [1u8].copy()
+    print(own == "a")
+}
+//> cannot compare `[u8]` and `&str` with `==`
+=== a list compared with bytes
+fn f(b: &[u8], name: &str) {
+    let own = [1u8].copy()
+    print(b == own)
+}
+//> cannot compare `&[u8]` and `[u8]` with `==`
+=== a text as bytes
+fn f(b: &[u8], name: &str) {
+    let x: &[u8] = name
+    print(x)
+}
+//> type mismatch: expected `&[u8]`, found `&str`
+=== a text in quotes as a list
+fn f(b: &[u8], name: &str) {
+    let x: [u8] = "abc"
+    print(x)
+}
+//> type mismatch: expected `[u8]`, found `&str`
+=== a text in quotes as an array
+fn f(b: &[u8], name: &str) {
+    let x: [u8; 3] = "abc"
+    print(x)
+}
+//> type mismatch: expected `[u8; 3]`, found `&str`
+=== bytes that can change
+fn f(b: &[u8], name: &str) {
+    let x: &mut [u8] = "abc"
+    print(x)
+}
+//> type mismatch: expected `&mut [u8]`, found `&str`
+=== several bytes for one
+fn f(b: &[u8], name: &str) {
+    let mut own: [u8] = []
+    own.push("ab")
+}
+//> type mismatch: expected `u8`, found `&str`
+=== other methods of text
+fn f(b: &[u8], name: &str) {
+    print(b.to_upper())
+}
+//> `&[u8]` has no method `to_upper`
+=== strip_prefix for bytes
+fn f(b: &[u8], name: &str) {
+    print(b.strip_prefix("a"))
+}
+//> `&[u8]` has no method `strip_prefix`
+=== no separator
+fn f(b: &[u8], name: &str) {
+    print(b.split())
+}
+//> `[u8].split` takes 1 argument, found 0
+=== trim with an argument
+fn f(b: &[u8], name: &str) {
+    print(b.trim(" "))
+}
+//> `[u8].trim` takes 0 arguments, found 1
+=== numbers that are not bytes
+fn f(b: &[u8], name: &str) {
+    print([1, 2].starts_with("a"))
+}
+//> `[int]` has no method `starts_with`
+=== a when without the rest
+fn f(b: &[u8], name: &str) {
+    print(
+        when b {
+            "a" { 1 }
+        },
+    )
+}
+//> `when` on `&[u8]` is not exhaustive
+=== a when with a letter
+fn f(b: &[u8], name: &str) {
+    print(
+        when b {
+            'a' { 1 }
+            _ { 2 }
+        },
+    )
+}
+//> pattern type `char` does not match `when` scrutinee `&[u8]`
+=== a when with the same arm
+fn f(b: &[u8], name: &str) {
+    print(
+        when b {
+            "a" { 1 }
+            "b" | "a" { 2 }
+            _ { 3 }
+        },
+    )
+}
+//> duplicate `when` arm for `"a"`
+=== a when with a text for a list of numbers
+fn f(b: &[u8], name: &str) {
+    print(
+        when [1, 2] {
+            "a" { 1 }
+            _ { 2 }
+        },
+    )
+}
+//> pattern type `&str` does not match `when` scrutinee `[int]`
+=== a part that is still used
+fn f(b: &[u8], name: &str) {
+    let mut own = b.copy()
+    let p = own.split(",")[0]
+    own.push(1)
+    print(p)
+}
+//> cannot push into `own` while it is borrowed
+=== a loop over parts
+fn f(b: &[u8], name: &str) {
+    let mut own = b.copy()
+    for p in own.split(",") { own.push(p[0]) }
+}
+//> cannot push into `own` while it is borrowed
+=== lines that are still used
+fn f(b: &[u8], name: &str) {
+    let mut own = b.copy()
+    let l = own.lines()
+    own.clear()
+    print(l.len())
+}
+//> cannot clear `own` while it is borrowed
+=== trimmed bytes that are still used
+fn f(b: &[u8], name: &str) {
+    let mut own = b.copy()
+    let t = own.trim()
+    own.clear()
+    print(t)
+}
+//> cannot clear `own` while it is borrowed
+=== trimmed bytes of a value that is gone
+fn f(b: &[u8], name: &str) {
+    let t = b.copy().trim()
+    print(t)
+}
+//> this value is gone after this statement, but `t` still needs it
+=== a letter for a text in quotes
+fn f(b: &[u8], name: &str) {
+    let t: &str = 'a'
+    print(t, b)
+}
+//> type mismatch: expected `&str`, found `char`
+=== parts of a local list
+fn f() -> &[u8] {
+    let own = [1u8].copy()
+    return own.trim()
+}
+//> cannot return a borrow of local variable `own`
+=== a number that is not a byte in a search
+fn f(b: &[u8]) {
+    print(b.contains(&[1, 300]))
+}
+//> integer literal `300` does not fit in `u8`
+=== other numbers in a search
+fn f(b: &[u8], other: &[int]) {
+    print(b.index_of(other))
+}
+//> type mismatch: expected `&[u8]`, found `&[int]`
+=== formatted text as bytes
+fn f(out: &mut [u8], n: int) {
+    out.extend(f"{n}\r\n")
+}
+//> type mismatch: expected `&[u8]`, found `str`
+=== an optional compared with a text in quotes
+fn f(b: &[u8]?) {
+    print(b == "GET")
+}
+//> cannot compare `&[u8]?` and `&[u8]` with `==`

@@ -662,7 +662,8 @@ fn main() {
 
 === from_utf8 of a text
 fn main() {
-    print(str.from_utf8("ab"))
+    let name = "ab"
+    print(str.from_utf8(name))
 }
 //> type mismatch: expected `&[u8]`, found `&str`
 
@@ -1052,3 +1053,422 @@ fn main() {
     print(data.read_u32(0))
 }
 //> `[u8]` has no method `read_u32`
+
+=== text of bytes: change after view
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let t = bytes.text() else { return }
+    bytes.push(3)
+    print(t, other)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: bytes moved away
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let t = bytes.text() else { return }
+    let gone = bytes
+    print(t, gone, other)
+}
+//> cannot move `bytes` while it is borrowed
+
+=== text of bytes: returned from a function
+fn bad() -> &str {
+    let bytes = [104u8]
+    return bytes.text() else ""
+}
+
+fn main() {
+    print(bad())
+}
+//> cannot return a borrow of local variable `bytes`
+
+=== text of bytes: pick
+fn pick(a: &[u8], b: &str) -> &str { return a.text() else b }
+
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let t = pick(&bytes, &other)
+    bytes.push(3)
+    print(t)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: pick with a struct that has bytes
+struct P { data: [u8] }
+
+fn pick(a: &P, b: &str) -> &str { return a.data.text() else b }
+
+fn main() {
+    let mut p = P(data: [104])
+    let other = str("o")
+    let t = pick(&p, &other)
+    p.data.push(3)
+    print(t)
+}
+//> cannot push into `p.data` while it is borrowed
+
+=== text of bytes: pick with a list of lists
+fn pick(a: &[[u8]], b: &str) -> &str { return a[0].text() else b }
+
+fn main() {
+    let mut p = [[104u8]]
+    let other = str("o")
+    let t = pick(&p, &other)
+    p[0].push(3)
+    print(t)
+}
+//> cannot push into `p` while it is borrowed
+
+=== text of bytes: pick with an enum
+enum E { A(data: [u8]), B }
+
+fn pick(a: &E, b: &str) -> &str { return b }
+
+fn main() {
+    let mut e = E.A(data: [104])
+    let other = str("o")
+    let t = pick(&e, &other)
+    e = E.B
+    print(t)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== text of bytes: pick with a map
+fn pick(a: &[int: [u8]], b: &str) -> &str { return b }
+
+fn main() {
+    let mut m: [int: [u8]] = [:]
+    m[1] = [104u8]
+    let other = str("o")
+    let t = pick(&m, &other)
+    m[1] = [105u8]
+    print(t)
+}
+//> cannot mutate `m` while it is borrowed
+
+=== text of bytes: pick with an optional list
+fn view(bytes: &[u8]) -> &str? { return bytes.text() }
+
+fn pick(a: &[u8]?, b: &str) -> &str { return view(a else { return b }) else b }
+
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let t = pick(&bytes, &other)
+    bytes.push(3)
+    print(t)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: a method with &self and a &str
+struct P {
+    data: [u8]
+
+    fn name(&self, or: &str) -> &str from self, or { return self.data.text() else or }
+}
+
+fn main() {
+    let mut p = P(data: [104])
+    let other = str("o")
+    let t = p.name(&other)
+    p.data.push(3)
+    print(t)
+}
+//> cannot push into `p.data` while it is borrowed
+
+=== text of bytes: a method with &mut self and a &str
+struct P {
+    data: [u8]
+
+    fn name(&mut self, or: &str) -> &str from self, or { return self.data.text() else or }
+}
+
+fn main() {
+    let mut p = P(data: [104])
+    let other = str("o")
+    let t = p.name(&other)
+    p.data.push(3)
+    print(t)
+}
+//> cannot push into `p.data` while it is mutably borrowed
+
+=== text of bytes: a method next to a &str field
+struct P {
+    data: [u8]
+    word: &str
+
+    fn name(&self) -> &str { return self.data.text() else self.word }
+}
+
+fn main() {
+    let mut p = P(data: [104], word: "w")
+    let t = p.name()
+    p.data.push(3)
+    print(t)
+}
+//> cannot push into `p.data` while it is borrowed
+
+=== text of bytes: an iterator over a &[u8]
+struct Lines {
+    data: &[u8]
+    at: int
+
+    fn next(&mut self) -> &str? { return self.data.text() }
+}
+
+fn main() {
+    let mut bytes = [104u8]
+    let mut l = Lines(data: &bytes, at: 0)
+    let t = l.next() else { return }
+    bytes.push(3)
+    print(t)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: a for over such an iterator
+struct Lines {
+    data: &[u8]
+    at: int
+
+    fn next(&mut self) -> &str? { return self.data.text() }
+}
+
+fn main() {
+    let mut bytes = [104u8]
+    let mut all: [&str] = []
+    for t in Lines(data: &bytes, at: 0) { all.push(t) }
+    bytes.push(3)
+    print(all)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: stored in a list
+fn add(a: &[u8], all: &mut [&str] from a) { all.push(a.text() else "") }
+
+fn main() {
+    let mut bytes = [104u8]
+    let mut all: [&str] = []
+    add(&bytes, &mut all)
+    bytes.push(3)
+    print(all)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: stored in a field
+struct H { word: &str }
+
+fn set(h: &mut H from a, a: &[u8]) { h.word = a.text() else "" }
+
+fn main() {
+    let mut bytes = [104u8]
+    let mut h = H(word: "")
+    set(&mut h, &bytes)
+    bytes.push(3)
+    print(h.word)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: stored in a map
+fn set(m: &mut [str: &str] from a, a: &[u8]) { m["a"] = a.text() else "" }
+
+fn main() {
+    let mut bytes = [104u8]
+    let mut m: [str: &str] = [:]
+    set(&mut m, &bytes)
+    bytes.push(3)
+    print(m)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: stored through a method
+struct H {
+    words: [&str]
+
+    fn add(&mut self from a, a: &[u8]) { self.words.push(a.text() else "") }
+}
+
+fn main() {
+    let mut bytes = [104u8]
+    let mut h = H(words: [])
+    h.add(&bytes)
+    bytes.push(3)
+    print(h.words)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: a value that points into itself
+struct P { data: [u8], word: &str }
+
+fn main() {
+    let mut p = P(data: [104], word: "w")
+    p.word = p.data.text() else ""
+}
+//> cannot store a borrow of `p` into `p` itself
+
+=== text of bytes: a value kept from two parts of one value
+struct P { data: [u8], words: [&str] }
+
+fn keep(d: &[u8], w: &mut [&str] from d) { w.push(d.text() else "") }
+
+fn main() {
+    let mut p = P(data: [104], words: [])
+    keep(&p.data, &mut p.words)
+}
+//> cannot store a borrow of `p` into `p` itself
+
+=== text of bytes: a closure with a type
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let pick = |a: &[u8], b: &str| a.text() else b
+    let t = pick(&bytes, &other)
+    bytes.push(3)
+    print(t)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: a function as a parameter
+fn use_it(f: fn(&[u8], &str) -> &str) {
+    let mut bytes = [104u8]
+    let other = str("o")
+    let t = f(&bytes, &other)
+    bytes.push(3)
+    print(t)
+}
+
+fn pick(a: &[u8], b: &str) -> &str { return a.text() else b }
+
+fn main() {
+    use_it(pick)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: a trait function
+trait Named { fn name(&self, or: &str) -> &str from self, or }
+
+struct P { data: [u8] }
+
+impl Named for P {
+    fn name(&self, or: &str) -> &str from self, or { return self.data.text() else or }
+}
+
+fn main() {
+    let mut p = P(data: [104])
+    let other = str("o")
+    let t = p.name(&other)
+    p.data.push(3)
+    print(t)
+}
+//> cannot push into `p.data` while it is borrowed
+
+=== text of bytes: a trait on a type parameter
+trait Named { fn name(&self, or: &str) -> &str from self, or }
+
+struct P { data: [u8] }
+
+impl Named for P {
+    fn name(&self, or: &str) -> &str from self, or { return self.data.text() else or }
+}
+
+fn go[T: Named](a: T, b: T) {
+    let mut x = a
+    let other = str("o")
+    let t = x.name(&other)
+    x = b
+    print(t)
+}
+
+fn main() {
+    go(P(data: [104]), P(data: [105]))
+}
+//> cannot reassign `x` while it is borrowed
+
+=== text of bytes: a part of a list
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let t = bytes[..1].text() else ""
+    bytes[0] = 255
+    print(t)
+}
+//> cannot mutate `bytes` while it is borrowed
+
+=== text of bytes: a &mut [u8] inside a function
+fn go(b: &mut [u8]) {
+    let t = b.text() else ""
+    b.push(3)
+    print(t)
+}
+
+fn main() {
+    let mut bytes = [104u8]
+    go(&mut bytes)
+}
+//> cannot push into `b` while it is borrowed
+
+=== text of bytes: words out of a view
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let t = bytes.text() else ""
+    let w = t.split(" ")
+    bytes.push(3)
+    print(w)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: bytes of the text of bytes
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let t = bytes.text() else ""
+    let b = t.bytes()
+    bytes.push(3)
+    print(b)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: a struct that is made with one
+struct H { word: &str }
+
+fn make(a: &[u8]) -> H { return H(word: a.text() else "") }
+
+fn main() {
+    let mut bytes = [104u8]
+    let h = make(&bytes)
+    bytes.push(3)
+    print(h.word)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: an error with one
+fn check(a: &[u8]) -> int fails &str { fail a.text() else "" }
+
+fn main() {
+    let mut bytes = [104u8]
+    let n = check(&bytes) else err {
+        bytes.push(3)
+        print(err)
+        return
+    }
+    print(n)
+}
+//> cannot push into `bytes` while it is borrowed
+
+=== text of bytes: two results
+struct Two { a: &str, b: &[u8] }
+
+fn two(a: &[u8], b: &str) -> Two { return Two(a: a.text() else b, b: b.bytes()) }
+
+fn main() {
+    let mut bytes = [104u8, 105]
+    let other = str("other")
+    let t = two(&bytes, &other)
+    bytes.push(3)
+    print(t.a)
+}
+//> cannot push into `bytes` while it is borrowed

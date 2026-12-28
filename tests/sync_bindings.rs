@@ -409,7 +409,7 @@ fn main() {
     print(sync.catch_panic(change, &mut list))
 }
 "#,
-            "`&mut [i64]` can't be changed inside `catch_panic`",
+            "`&mut [int]` can't be changed inside `catch_panic`",
         ),
         (
             "catch_panic_can_fail",

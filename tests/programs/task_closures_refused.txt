@@ -186,7 +186,7 @@ fn main() {
     sync.spawn(|| save())
 }
 //> unhandled error from `save`
-//> handle the error with `else err { ... }`
+//> handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
 
 === part_changed
 import "std/sync"

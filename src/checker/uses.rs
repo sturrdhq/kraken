@@ -141,7 +141,7 @@ impl<'a> Uses<'a> {
             | ExprKind::Field { object: e, .. }
             | ExprKind::TypeArgs { object: e, .. }
             | ExprKind::Try(e) => self.add_expr(e, number),
-            ExprKind::Range { start, end } => start.iter().chain(end).for_each(|e| self.add_expr(e, number)),
+            ExprKind::Range { start, end, .. } => start.iter().chain(end).for_each(|e| self.add_expr(e, number)),
             ExprKind::Binary { left, right, .. }
             | ExprKind::Index { object: left, index: right }
             | ExprKind::ElseValue { expr: left, fallback: right } => {
@@ -404,7 +404,7 @@ impl<'s> Search<'s> {
             | ExprKind::Field { object: expr, .. }
             | ExprKind::TypeArgs { object: expr, .. }
             | ExprKind::Try(expr) => read(expr),
-            ExprKind::Range { start, end } => start.iter().chain(end).find_map(|e| read(e)),
+            ExprKind::Range { start, end, .. } => start.iter().chain(end).find_map(|e| read(e)),
             ExprKind::Binary { left, right, .. }
             | ExprKind::Index { object: left, index: right }
             | ExprKind::ElseValue { expr: left, fallback: right } => read(left).or_else(|| read(right)),

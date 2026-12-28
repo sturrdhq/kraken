@@ -6,6 +6,8 @@
  *   text_test huge X   sizes that do not fit must end in a panic (X: hex, base64, add)
  *   text_test sha256   the processor's instructions give the same hashes as the plain way
  *   text_test utf8     the check for UTF-8 finds the same place as a simple one
+ *   text_test next     the next of a few bytes is the same one as with a simple loop
+ *   text_test add      a piece of each length is copied whole, and nothing outside of it is read or written
  *   text_test room     a text made of a list keeps only little room for more
  *   text_test locale   numbers must not depend on the system's language settings
  *   text_test speed    how fast each function is (not part of the tests)
@@ -338,13 +340,11 @@ static void speed(void) {
     printf("%-34s %8.0f ns each (%g)\n", "parse_float 3.14159265", (now() - start) * 1e3, sum);
 }
 
-#if defined(KR_SHA256_FAST)
 static uint32_t next_number(void) {
     static uint32_t x = 1;
     x = x * 1664525u + 1013904223u;
     return x ^ x >> 13;
 }
-#endif
 
 static void sha256(void) {
 #if defined(KR_SHA256_FAST)
@@ -498,6 +498,198 @@ static void room(void) {
     }
 }
 
+static size_t simple_next(const uint8_t* p, size_t start, size_t len, const bool* wanted) {
+    while (start < len && !wanted[p[start]]) start++;
+    return start;
+}
+
+static void next(void) {
+    /* As in `utf8`: a look before or behind the text stops the test. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* memory = (uint8_t*)mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(memory != MAP_FAILED, "memory for the texts");
+    CHECK(mprotect(memory, page, PROT_NONE) == 0 && mprotect(memory + 2 * page, page, PROT_NONE) == 0, "pages that nobody can read");
+    static const char* const sets[] = {"&<>\"'", ",\"\n\r", "{", "\x7F", "\x01\x12#4EVgx\tz+<-~/"};
+    for (size_t set = 0; set < 2 * sizeof(sets) / sizeof(*sets); set++) {
+        const char* bytes = sets[set / 2];
+        bool wanted[256] = {false};
+        uint8_t table[16] = {255};
+        if (set % 2 == 1) wanted[0] = true, table[0] = 0;
+        for (size_t i = 0; bytes[i] != 0; i++) {
+            uint8_t b = (uint8_t)bytes[i];
+            CHECK((b & 15u) != 0 && table[b & 15u] == 0, "no two with the same lower half");
+            wanted[b] = true;
+            table[b & 15u] = b;
+        }
+        uint8_t plain[256]; /* all the others, also those that differ from a wanted one in one bit */
+        size_t others = 0;
+        for (size_t b = 0; b < 256; b++) {
+            if (!wanted[b]) plain[others++] = (uint8_t)b;
+        }
+        for (size_t len = 0; len <= 210; len++) {
+            for (size_t side = 0; side < 2; side++) { /* at the start and at the end of what can be read */
+                uint8_t* p = side == 0 ? memory + page : memory + 2 * page - len;
+                for (size_t i = 0; i < len; i++) p[i] = plain[(i * 7u + len) % others];
+                for (size_t at = 0; at <= len; at++) {
+                    uint8_t old = at < len ? p[at] : 0;
+                    if (at < len) p[at] = (uint8_t)bytes[at % strlen(bytes)];
+                    if (at < len && set % 2 == 1 && at % 3u == 0) p[at] = 0;
+                    KrStrView s = {p, len};
+                    for (size_t start = 0; start <= len; start += start < 70 || start + 20 > len ? 1 : 13) {
+                        size_t want = simple_next(p, start, len, wanted);
+                        CHECK(kr_text_next_of(s, start, table) == want, "the first one from there on");
+                        CHECK(kr_text_next_of_simple(s, start, table) == want, "the way for old processors");
+                    }
+                    if (at < len) p[at] = old;
+                }
+            }
+        }
+        /* Many of them, so that one stands before the start and others behind the first. */
+        for (size_t len = 1; len <= 210; len++) {
+            uint8_t* p = memory + 2 * page - len;
+            for (size_t i = 0; i < len; i++) p[i] = (i * i + len) % 5u == 0 ? (uint8_t)bytes[i % strlen(bytes)] : plain[(i * 11u) % others];
+            KrStrView s = {p, len};
+            for (size_t start = 0; start <= len; start++) {
+                CHECK(kr_text_next_of(s, start, table) == simple_next(p, start, len, wanted), "the first one of many");
+            }
+        }
+    }
+    munmap(memory, 3 * page);
+}
+
+/* What `kr_text_add_html` has to give, one byte at a time. */
+static size_t simple_html(uint8_t* out, const uint8_t* p, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        const char* now = p[i] == '&' ? "&amp;" : p[i] == '<' ? "&lt;" : p[i] == '>' ? "&gt;" : p[i] == '"' ? "&quot;" : p[i] == '\'' ? "&#39;" : p[i] == 0 ? "\xEF\xBF\xBD" : NULL;
+        if (now == NULL) {
+            out[n++] = p[i];
+        } else {
+            memcpy(out + n, now, strlen(now));
+            n += strlen(now);
+        }
+    }
+    return n;
+}
+
+static void html_by(const uint8_t* p, size_t len, size_t before, size_t room, bool old) {
+    static uint8_t want[6 * 4000 + 32];
+    KrStr b = {NULL, 0, 0};
+    if (before + room > 0) kr_text_reserve(&b, before + room);
+    for (size_t i = 0; i < before; i++) b.ptr[i] = want[i] = (uint8_t)('a' + i % 26u);
+    b.len = before;
+    size_t n = before + simple_html(want + before, p, len);
+    if (old) kr_text_change_simple(&b, (KrStrView){p, len}, kr_text_not_in_html, kr_text_in_html);
+    else kr_text_add_html(&b, (KrStrView){p, len});
+    CHECK(b.len == n && b.len <= b.cap, "as long as it has to be");
+    CHECK(n == 0 || memcmp(b.ptr, want, n) == 0, "the text for HTML, behind what was there");
+    kr_str_drop(&b);
+}
+
+static void doubled(const uint8_t* p, size_t len) {
+    static uint8_t want[2 * 4000];
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        want[n++] = p[i];
+        if (p[i] == '"') want[n++] = '"';
+    }
+    KrStr b = {NULL, 0, 0};
+    kr_text_add_doubled(&b, (KrStrView){p, len});
+    CHECK(b.len == n && (n == 0 || memcmp(b.ptr, want, n) == 0), "each quote twice, and nothing else");
+    kr_str_drop(&b);
+}
+
+static void html_of(const uint8_t* p, size_t len, size_t before, size_t room) {
+    html_by(p, len, before, room, false);
+    html_by(p, len, before, room, true); /* the way for old processors */
+    doubled(p, len);
+}
+
+static void html(void) {
+    /* As in `next`: a look before or behind the text stops the test. The address checker finds what is written behind the room. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* memory = (uint8_t*)mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(memory != MAP_FAILED, "memory for the texts");
+    CHECK(mprotect(memory, page, PROT_NONE) == 0 && mprotect(memory + 2 * page, page, PROT_NONE) == 0, "pages that nobody can read");
+    static const uint8_t bytes[6] = {'&', '<', '>', '"', '\'', 0};
+    for (size_t len = 0; len <= 210; len++) {
+        for (size_t side = 0; side < 2; side++) {
+            uint8_t* p = side == 0 ? memory + page : memory + 2 * page - len;
+            /* One at each place, and one that directly follows it. All other bytes come up too, but none of the six. */
+            for (size_t at = 0; at <= len; at++) {
+                for (size_t i = 0; i < len; i++) {
+                    p[i] = (uint8_t)(i * 7u + len + at);
+                    if (memchr(bytes, p[i], 6) != NULL) p[i] = 'x';
+                }
+                if (at < len) p[at] = bytes[at % 6u];
+                if (at + 1u < len && at % 2u == 0) p[at + 1u] = bytes[(at / 2u) % 6u];
+                html_of(p, len, at % 3u * 9u, at % 40u);
+            }
+            /* From none to all of them. */
+            for (uint32_t often = 0; often <= 16; often++) {
+                for (size_t i = 0; i < len; i++) p[i] = next_number() % 16u < often ? bytes[next_number() % 6u] : (uint8_t)('g' + i % 20u);
+                html_of(p, len, often, len);
+            }
+        }
+    }
+    /* Long ones, with a quiet part between two that have many. */
+    for (size_t i = 0; i < 3000; i++) {
+        size_t len = 300u + next_number() % 400u;
+        size_t from = next_number() % len;
+        size_t to = from + next_number() % 300u;
+        uint8_t* p = memory + 2 * page - len;
+        for (size_t k = 0; k < len; k++) p[k] = (k < from || k >= to) && next_number() % 3u == 0 ? bytes[next_number() % 6u] : (uint8_t)('g' + k % 20u);
+        html_of(p, len, i % 7u, i % 900u);
+    }
+    /* One or two of the longest ones in every 64 bytes. With two, a long text gets longer than the room at the start. */
+    for (size_t len = 700; len <= 4000; len += 97) {
+        uint8_t* p = memory + 2 * page - len;
+        for (size_t often = 1; often <= 2; often++) {
+            for (size_t k = 0; k < len; k++) p[k] = k % (64u / often) == len % 32u ? '"' : (uint8_t)('g' + k % 20u);
+            html_of(p, len, 0, 0);
+        }
+    }
+    munmap(memory, 3 * page);
+}
+
+static void add(void) {
+    /* The piece ends or starts where the memory ends that the program can read, and so does the place for it. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* memory = (uint8_t*)mmap(NULL, 5 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(memory != MAP_FAILED, "memory for the texts");
+    for (size_t i = 0; i < 5; i += 2) CHECK(mprotect(memory + i * page, page, PROT_NONE) == 0, "pages that nobody can read");
+    for (size_t len = 0; len <= 100; len++) {
+        for (int side = 0; side < 4; side++) {
+            uint8_t* from = side % 2 == 0 ? memory + page : memory + 2 * page - len;
+            uint8_t* to = side < 2 ? memory + 3 * page : memory + 4 * page - len;
+            for (size_t i = 0; i < len; i++) from[i] = (uint8_t)(i * 37u + len);
+            memset(memory + 3 * page, 0xAA, page);
+            CHECK(kr_text_write(to, (KrStrView){from, len}) == to + len, "the place after it");
+            CHECK(memcmp(to, from, len) == 0, "each byte");
+            for (uint8_t* p = memory + 3 * page; p < memory + 4 * page; p++) CHECK((p >= to && p < to + len) || *p == 0xAA, "nothing else");
+        }
+    }
+    munmap(memory, 5 * page);
+    /* One after the other, so that the room grows at every length. */
+    char want[4096];
+    for (size_t first = 0; first <= 40; first++) {
+        KrStr all = {NULL, 0, 0};
+        size_t n = 0;
+        kr_text_add(&all, (KrStrView){NULL, 0});
+        CHECK(all.ptr == NULL && all.cap == 0, "nothing needs no memory");
+        for (size_t i = 0; i < 60; i++) {
+            char piece[40];
+            size_t len = (first + i * 7u) % 41u;
+            for (size_t k = 0; k < len; k++) want[n + k] = piece[k] = (char)('a' + (i + k) % 26u);
+            kr_text_add(&all, (KrStrView){(const uint8_t*)piece, len});
+            kr_text_add(&all, (KrStrView){NULL, 0});
+            n += len;
+            CHECK(all.len == n && all.len <= all.cap && (n == 0 || memcmp(all.ptr, want, n) == 0), "all of them");
+        }
+        kr_str_drop(&all);
+    }
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "cases") == 0) cases();
@@ -505,11 +697,14 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "huge") == 0 && argc > 2) huge(argv[2]);
     else if (strcmp(mode, "sha256") == 0) sha256();
     else if (strcmp(mode, "utf8") == 0) utf8();
+    else if (strcmp(mode, "next") == 0) next();
+    else if (strcmp(mode, "html") == 0) html();
+    else if (strcmp(mode, "add") == 0) add();
     else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "locale") == 0) locale();
     else if (strcmp(mode, "speed") == 0) speed();
     else {
-        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|room|locale|speed\n");
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|next|html|add|room|locale|speed\n");
         return 2;
     }
     return 0;
