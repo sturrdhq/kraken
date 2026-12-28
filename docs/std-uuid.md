@@ -179,7 +179,7 @@ The id with these bytes. All of them are fine, also if they say another version 
 fn number(&self) -> u128
 ```
 
-The id as one number, for the key of a map. A larger number is an id that comes later.
+The id as one number. A larger number is an id that comes later.
 
 ### Uuid.from_number
 
