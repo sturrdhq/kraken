@@ -160,14 +160,35 @@ extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
 extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
 #endif
 
+/* KR_C_PRINTED: C code has printed something that the C library still has. */
+#if defined(__APPLE__)
+#define KR_C_PRINTED (stdout->_p != stdout->_bf._base)
+#define KR_STDOUT_FD (stdout->_file) /* `fileno` would lock the file again */
+#elif defined(__GLIBC__)
+#define KR_C_PRINTED (__fpending(stdout) != 0)
+#define KR_STDOUT_FD fileno(stdout)
+#else
+#define KR_C_PRINTED true
+#define KR_STDOUT_FD fileno(stdout)
+#endif
+
+/* A crash can come while the task makes a line, when a value shows itself. Then this prints what the line has so far, see
+   `kr_show_start`. It comes after the message, because it waits if another task prints and nobody reads the output. */
+#if defined(KR_SHOWS)
+KR_COLD static void kr_show_cut(void);
+#else
+#define kr_show_cut() ((void)0)
+#endif
+
 /* The lock keeps the messages of two threads apart. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg) {
     kr_writers_here();
-    fflush(stdout);
+    if (KR_C_PRINTED) fflush(stdout); /* it would wait for a task that prints, even if there is nothing */
     flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
     kr_calls_show(false);
     funlockfile(stderr);
+    kr_show_cut();
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const char* msg) {
@@ -192,12 +213,13 @@ typedef struct KrAt {
 /* Crashes with a message about a failed check. `at` can be NULL. */
 #define KR_PANIC_SHOW(at, format, ...) do { \
     kr_writers_here(); \
-    fflush(stdout); \
+    if (KR_C_PRINTED) fflush(stdout); \
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
     else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
     kr_calls_show((at) != NULL); \
     funlockfile(stderr); \
+    kr_show_cut(); \
     kr_crash(); \
 } while (0)
 
@@ -2522,18 +2544,6 @@ typedef struct {
 } KrLine;
 
 static _Thread_local KrLine kr_line;
-
-/* KR_C_PRINTED: C code has printed something that the C library still has. */
-#if defined(__APPLE__)
-#define KR_C_PRINTED (stdout->_p != stdout->_bf._base)
-#define KR_STDOUT_FD (stdout->_file) /* `fileno` would lock the file again */
-#elif defined(__GLIBC__)
-#define KR_C_PRINTED (__fpending(stdout) != 0)
-#define KR_STDOUT_FD fileno(stdout)
-#else
-#define KR_C_PRINTED true
-#define KR_STDOUT_FD fileno(stdout)
-#endif
 
 /* Prints these parts of a line. Returns 0 or why it can't. Then the thread doesn't hold the output anymore. */
 KR_UNUSED KR_NOINLINE static int kr_line_out(struct iovec* parts, int count, bool ends) {

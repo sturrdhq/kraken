@@ -386,7 +386,7 @@ impl<'a> Crashes<'a> {
     }
 
     /// Whether a function of the program that shows one of these parts can crash.
-    pub fn can_crash_in_parts(&self, parts: &[IrFormatPart]) -> bool {
+    fn can_crash_in_parts(&self, parts: &[IrFormatPart]) -> bool {
         strings_called(self.registry, parts).iter().any(|name| !self.calm.contains(name.as_str()))
     }
 
