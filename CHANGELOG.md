@@ -51,7 +51,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - Reading a lot of data over TLS, such as a large download, takes less processor time.
 - **Shorter builds after a new function**: in a program with 60 functions or more, a new or renamed function only compiles the C files again that use it. Before, it was all of them: for the server of the playground 0.8 instead of 2.9 seconds.
-- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 38% less, with a table of points that makes a program that signs about 33 KB larger. Verifying takes about 12% less.
+- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 38% less, with a table of points that makes a program that signs about 33 KB larger. Verifying takes about 40% less, with two tables of points that make a program that verifies about 5 KB larger.
 - **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
 - **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 - On Linux with ARM, `min` and `max` of `0.0` and `-0.0` gave the wrong one of the two if both numbers were known when the program was built, as in `(-0.0).max(0.0)`. Only the sign of the zero was wrong.
