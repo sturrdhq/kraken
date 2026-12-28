@@ -348,6 +348,7 @@ impl<'a> FnChecker<'a> {
         self.push_scope();
         let data_depth = self.block_depth;
         self.push_scope();
+        self.params.push(Params { first: first_var, count: closure.params.len() });
         for (param, ty) in closure.params.iter().zip(&wanted.params) {
             let data = self.vars.len() + closure.params.len();
             let holds = first_borrows(self.registry, ty, data, param.name.span);
@@ -360,7 +361,6 @@ impl<'a> FnChecker<'a> {
             data.holds_borrows = Vec::new();
             self.vars.push(data);
         }
-        self.params.push(Params { first: first_var, count: closure.params.len() });
         let outside = self.enter_closure(&wanted);
         let once = owns == Some(Runs::Once) || owns.is_none() && self.runs_once.contains(&closure.body.span);
         let gone = if owns.is_some() || once { self.moved_places(first_var) } else { Vec::new() };
@@ -834,6 +834,7 @@ fn whole(target: VarId, mutable: bool, span: Span) -> BorrowEntry {
         in_new: 0,
         new_value: None,
         held_in: None,
+        only_mut: false,
         mutable,
         span,
     }

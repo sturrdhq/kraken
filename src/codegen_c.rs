@@ -17699,6 +17699,11 @@ fn main() {
     }
 
     #[test]
+    fn stored_views_of_data_behind_a_mut_run() {
+        run_programs(include_str!("../tests/programs/stored_views_run.txt"), 26);
+    }
+
+    #[test]
     fn parts_that_run_sometimes_or_later_run() {
         run_programs(include_str!("../tests/programs/order_run.txt"), 31);
     }

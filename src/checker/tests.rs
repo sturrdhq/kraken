@@ -293,6 +293,16 @@ fn the_way_to_a_kept_pointer_stays_as_it_is() {
     }
 }
 
+/// A function stores a `&` that was made out of a `&mut` in a list, a map, an optional or an enum.
+#[test]
+fn stored_views_lock_the_way_to_their_data() {
+    let all = programs(include_str!("../../tests/programs/stored_views_refused.txt"));
+    assert!(all.len() > 68, "{}", all.len());
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
 /// Something that may not have run, and pointers made after their target was checked.
 #[test]
 fn parts_that_run_sometimes_or_later_are_checked() {
