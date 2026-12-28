@@ -67,6 +67,59 @@ f" = ref-formatted-text.html
 // /* = ref-syntax.html#comments
 _ = ref-variables.html#let
 
+# Names from other languages, as they are in programs, only the ones that Kraken doesn't have. The search knows them too,
+# and if a program uses one, the compiler says that `kraken docs chars` shows what to use. So the place has to answer
+# that. For a variable, it only says so for a name with a capital letter and for `values`.
+names chars, char_indices, runes, charAt, char_at, nth -> ref-loops.html#collections
+names split_whitespace, split_ascii_whitespace, Fields -> ref-text.html#split
+names split_once, rsplit_once, splitn, partition, substring, substr, indexOf -> ref-text.html#parts-of-a-text
+names to_uppercase, to_ascii_uppercase, toUpperCase, ToUpper, upper -> ref-text.html#to_upper
+names to_lowercase, to_ascii_lowercase, toLowerCase, ToLower, lower -> ref-text.html#to_lower
+names trim_start, trim_end, trim_left, trim_right, lstrip, rstrip, strip, TrimSpace -> ref-text.html#trim
+names as_bytes, into_bytes -> ref-text.html#bytes
+names parseInt, Atoi, atoi -> ref-text.html#parse_int
+names len, length, size -> ref-text.html#len
+names len, length, size -> ref-lists.html#len
+names len, length, size -> ref-maps.html#len
+names String -> ref-text.html#str-and-str
+names to_string, toString, Itoa -> ref-built-in-functions.html#str
+names to_owned, into -> ref-text.html#where-a-str-is-needed
+names format, sprintf, Sprintf -> ref-formatted-text.html
+names println, printf, Println, Printf -> ref-built-in-functions.html#print
+values console, fmt -> ref-built-in-functions.html#print
+names eprintln, stderr -> std-os.html#eprint
+names panic, todo, unreachable, assert_eq -> ref-built-in-functions.html#assert
+names exit -> std-os.html#exit
+names input, readline -> std-os.html#read_line
+names sleep, setTimeout -> std-clock.html#sleep_ms
+names range -> ref-loops.html#ranges
+names Vec, vec, ArrayList -> ref-lists.html
+names iter, into_iter, iter_mut, for_each, forEach -> ref-loops.html#collections
+names enumerate -> ref-loops.html#count-the-items
+names collect, fold, reduce -> ref-lists.html#with-a-function
+names sort, sorted, sort_unstable, sort_by_key -> std-collections.html#sort
+names first, last -> ref-lists.html#read-and-change-an-item
+names HashMap, Map -> ref-maps.html
+names insert, put, set -> ref-maps.html#read-and-write-an-entry
+names contains_key, containsKey, has_key, has -> ref-maps.html#contains
+names entry, or_insert, setdefault -> ref-maps.html#get_or_insert
+names keys, values, items, entries -> ref-maps.html#go-over-a-map
+names HashSet -> std-collections.html#set
+names VecDeque -> std-collections.html#deque
+names Option, Some, None -> ref-optionals.html
+values null, nil, undefined -> ref-optionals.html
+values True, False -> ref-bool-and-char.html#bool
+values Math -> std-math.html
+names Result, Ok, Err -> ref-errors.html
+names unwrap, expect, unwrap_or, unwrap_or_else, unwrap_or_default -> ref-optionals.html#else
+names unwrap, expect, unwrap_or, unwrap_or_else, unwrap_or_default -> ref-errors.html#else
+names is_ok, is_err, ok, map_err, ok_or -> ref-errors.html#else
+names clone, cloned -> ref-ownership.html#copy
+names Box -> structs-enums-and-recursion.html#types-that-contain-themselves
+names Arc, Rc -> std-sync.html#shared-1
+names spawn, thread -> concurrency.html#start-a-task
+names max, min -> ref-integers.html#max
+
 # Words from other languages and everyday words, only for the search: words, between commas, then " -> ", then the place
 search string, strings, string type, substring -> ref-text.html
 search multiline string, multi-line string, multiline text, multi-line text, long string, triple quotes, heredoc, raw string, text block, backticks, indentation of text, dedent -> ref-text.html#over-several-lines
@@ -86,22 +139,22 @@ search or_insert, map entry, setdefault, defaultdict, computeifabsent, count wor
 search hashmap, hash map, dictionary, dict, object, associative array -> ref-maps.html
 search null, nil, undefined, option, maybe, nullable -> ref-optionals.html
 search exception, exceptions, throw, throws, catch, result, error handling -> ref-errors.html
-search crash, abort, unwrap -> ref-panics.html
+search crash, abort -> ref-panics.html
 search stack trace, backtrace, traceback, call stack, rust_backtrace -> ref-panics.html#what-it-looks-like
 search join, join handle, wait for a task, result of a task, promise.all, waitgroup, wait group -> std-sync.html#wait-for-a-result
 search class, object type, record, data class -> ref-structs.html
 search constructor, static method -> ref-structs.html#syntax
 search union, sum type, tagged union, variant -> ref-enums.html
-search match, switch, case, pattern matching -> ref-when.html
+search match, switch, case, pattern matching, => -> ref-when.html
 search ternary, conditional, elif, else if -> ref-if.html
 search enumerate, index and value, loop with index, loop counter -> ref-loops.html#count-the-items
 search foreach, loop, for each, iterate -> ref-loops.html
 search park, idle connection, idle connections, many connections, epoll, kqueue -> std-net.html#many-silent-connections
-search chars, runes, characters, code points -> ref-loops.html#collections
-search split_whitespace, fields, words, tokenize -> ref-text.html#split
+search characters, code points -> ref-loops.html#collections
+search words, tokenize -> ref-text.html#split
 search target-cpu, march, native, avx, simd, cpu -> tool-cli.html#for-one-processor
-search iterator, generator -> ref-iterators.html
-search lambda, closure, anonymous function, arrow function, capture, move closure, fnmut -> ref-closures.html
+search iterator, generator, yield -> ref-iterators.html
+search lambda, closure, anonymous function, arrow function, |x|, =>, capture, move closure, fnmut -> ref-closures.html
 search callback, function pointer -> ref-function-types.html
 search c callback, qsort, atexit -> ref-c-callbacks.html
 search void pointer, user data, userdata, f.data -> ref-c-callbacks.html#a-closure-with-variables
@@ -119,10 +172,10 @@ search trait bound, bounds, constraint, constraints, type constraint, where clau
 search serialize, deserialize, serialise, serde, marshal, unmarshal, json tag, encode json, decode json -> std-json.html
 search custom json, marshaljson, json enum, enum as json, date in json -> std-json.html#a-form-of-its-own
 search default method, default implementation, associated function -> ref-traits.html#functions-with-code
-search interface, protocol, inheritance, polymorphism, extension method, virtual, dyn -> ref-traits.html
+search interface, implements, extends, protocol, inheritance, polymorphism, extension method, virtual, dyn -> ref-traits.html
 search lifetime, lifetimes -> ref-from.html
 search reference, references, pointer, pointers, borrow, borrow checker -> ref-borrowing.html
-search move, clone, copy a value, garbage collector, gc, free, malloc -> ref-ownership.html
+search move, copy a value, garbage collector, gc, free, malloc -> ref-ownership.html
 search destructor, drop, defer, finally, raii, with -> ref-closing.html
 search cast, type conversion, casting -> ref-conversions.html
 search namespace, package, module, use, include, require, export, private, public -> ref-modules.html
@@ -136,7 +189,7 @@ search c struct, struct layout, repr -> ref-c-structs.html
 search struct by value, pass by value, raylib, game -> ref-c-structs.html#without-a-pointer
 search dereference, read a c pointer, pointer to a struct -> std-c.html#structs-and-numbers
 search union, c union, sdl event -> ref-c-structs.html#unions
-search async, await, goroutine, thread, threads, promise, future, parallel -> concurrency.html
+search async, await, go, goroutine, thread, threads, promise, future, parallel -> concurrency.html
 search lock, atomic -> std-sync.html#mutex-1
 search arc, rc, shared pointer -> std-sync.html#shared-1
 search share, clone_handle, clone a handle, arc::clone, another handle -> std-sync.html#share
@@ -173,6 +226,9 @@ search write a file, file, files, directory, folder -> std-fs.html
 search comment, semicolon, indentation -> ref-syntax.html
 search reserved words -> ref-keywords.html
 search precedence, modulo, remainder, xor, bitwise, shift -> ref-operators.html
+search var, variable -> ref-variables.html
+search def, func, function -> ref-functions.html
+search chan, message queue -> concurrency.html#send-values-through-a-channel
 search constant, global, global variable, static -> ref-variables.html#const
 search install, installation, download, setup -> getting-started.html
 search vscode, vim, neovim, zed, lsp, language server, autocomplete, syntax highlighting -> tool-editors.html
