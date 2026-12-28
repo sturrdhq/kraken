@@ -45,7 +45,7 @@ No memory left and a full stack end the program too.
 
 ## Go on after a panic
 
-[`sync.catch_panic`](std-sync.md#catch_panic) runs a [closure](ref-closures.md) and gives its result, or `none` after a panic. The closure can read the variables around it, but not change them. Everything that it owned is freed and [closed](ref-closing.md). The exit code of the program isn't 0 after that, also if it goes on to its end.
+[`sync.catch_panic`](std-sync.md#catch_panic) runs a [closure](ref-closures.md) and gives its result, or `none` after a panic. The closure can read the variables around it, but not change them. Everything that it owned is freed and [closed](ref-closing.md). The exit code of the program isn't 0 after that, also if it goes on to its end. Only a [test](ref-tests.md#test-a-panic) can still pass.
 
 ```kraken panic
 import "std/sync"

@@ -174,7 +174,9 @@ fn another_struct_with_the_same_name() {
     ];
     let check = |(name, fields, first): (&str, &str, &str)| {
         let header = format!("struct box {{ {fields} }}; static inline int width(struct box *b) {{ return b->{first}; }}\n");
-        let out = Project::with_boxes(name, PRINT_WIDTH, WIDTH, &header).kraken(&["build", "main.kr"]);
+        // Another test has a project called "list", and both can run at the same time.
+        let project = format!("same_name_{name}");
+        let out = Project::with_boxes(&project, PRINT_WIDTH, WIDTH, &header).kraken(&["build", "main.kr"]);
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(error.starts_with("error: `box` in \"b.h\" isn't the same as in \"a.h\"\n --> b.kr:4:26"), "{name}: {error}");
         assert_eq!(error.matches("error: ").count(), 1, "{name}: {error}");

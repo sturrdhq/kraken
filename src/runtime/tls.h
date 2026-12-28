@@ -1491,6 +1491,8 @@ KR_UNUSED static int kr_tls_handshake(KrTls* t, int64_t limit) {
     KrTlsTry now = {0};
     for (;;) {
         if (kr_tls_start(t, &now)) kr_tls_end(t, &now, SSL_do_handshake(t->ssl));
+        /* It needs 20 KB of the stack, and the connection can be open for hours. */
+        kr_task_shrink();
         if (now.err == 0 && now.what == KR_SSL_ERROR_NONE) return 0;
 #if defined(__APPLE__) && defined(KR_TLS_SYSTEM)
         if (now.err == 0 && now.what == KR_SSL_ERROR_WANT_CERTIFICATE_VERIFY) {
