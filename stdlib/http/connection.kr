@@ -1,6 +1,6 @@
 import "std/clock"
 import "std/net"
-import { WakeReason, park_to_try, read_now } from "std/net"
+import { WakeReason, number_of, park_to_try, read_now, stream_of } from "std/net"
 import "std/sync"
 import { Mutex, Shared } from "std/sync"
 
@@ -232,14 +232,14 @@ struct Common {
 /// A place among the connections that can be taken over. It goes back when the last handle is gone.
 struct TakenPlace {
     waiting: Mutex[Waiting]
-    // One more handle, so that the connection is still open then.
-    stream: net.TcpStream
+    // One more handle, so that the connection is still open then. See `net.number_of`.
+    number: int
 
     /// If the server closed the connection while there is something that nobody has read, the system would take the end
     /// of what was written away from the visitor. So this only says that no more comes, and then waits for them to leave.
     auto fn close(self) {
         self.waiting.update(|waiting| waiting.taken -= 1)
-        let mut stream = self.stream.clone_handle()
+        let mut stream = stream_of(self.number)
         stream.shutdown_write() else _ { return }
         let mut ignored: [u8] = []
         // Most have left already, or do it soon.
@@ -257,7 +257,7 @@ fn take_place(stream: &net.TcpStream, waiting: Mutex[Waiting], most: int) -> Sha
         return true
     })
     if !has_room { return none }
-    return sync.shared(TakenPlace(waiting: waiting, stream: stream.clone_handle()))
+    return sync.shared(TakenPlace(waiting: waiting, number: number_of(stream)))
 }
 
 struct Early {

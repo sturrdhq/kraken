@@ -550,6 +550,13 @@ fn read_now(stream: &mut TcpStream, buf: &mut [u8], max: usize) -> int fails str
 /// the system before the task starts. A report can come late, when somebody has already read what it was about.
 fn park_to_try[A](stream: TcpStream, timeout_ms: int, state: A, handler: fn(TcpStream, A, WakeReason)) {}
 
+/// One more handle of `stream`, as nothing but the number of the connection. `stream_of` has to give it back, or the
+/// connection never closes. It is for whoever keeps one for a long time, because a whole stream also has the address.
+fn number_of(stream: &TcpStream) -> int { return -1 }
+
+/// The handle that `number_of` has made, without the address.
+fn stream_of(number: int) -> TcpStream { return TcpStream(fd: number, peer_ip: str(""), peer_port: 0) }
+
 /// A connected TCP stream. Closed automatically when it goes out of scope.
 /// Two tasks can share one connection via `clone_handle` (one reading and one writing).
 pub struct TcpStream {
