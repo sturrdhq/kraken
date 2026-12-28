@@ -22,14 +22,18 @@ fn shell(script: &str) -> Command {
     command
 }
 
-/// The message of the test that this program fails.
+/// The message of the test that this program fails, because it hangs.
 fn message(script: &str) -> String {
+    message_with(script, "a program was stopped, because it was still running")
+}
+
+fn message_with(script: &str, start_of_it: &str) -> String {
     let start = Instant::now();
     let failed = catch_unwind(AssertUnwindSafe(|| shell(script).output_within(SHORT, b"")));
     let took = start.elapsed();
     assert!(took >= SHORT && took < Duration::from_secs(60), "{took:?}");
     let message = *failed.expect_err("it has to fail").downcast::<String>().expect("a text");
-    assert!(message.starts_with("a program was stopped, because it was still running after 5s: "), "{message}");
+    assert!(message.starts_with(&format!("{start_of_it} after 5s: ")), "{message}");
     assert!(message.contains(script), "{message}");
     message
 }
@@ -53,8 +57,9 @@ fn a_program_that_hangs_is_stopped_with_all_that_it_has_started() {
 
 #[test]
 fn what_a_program_leaves_behind_is_stopped_too() {
-    // The program itself has ended, but what it has started still holds its output.
-    let message = message("sleep 1000 & echo $!");
+    // The program itself has ended, but what it has started still holds its output. The message says so.
+    let start = "a program has ended, but something else still had its output open";
+    let message = message_with("sleep 1000 & echo $!", start);
     let id = message.split_once("--- its output, ").expect("the output").1.lines().nth(1);
     assert!(ends(id.expect("the number of the other program")), "{message}");
 }

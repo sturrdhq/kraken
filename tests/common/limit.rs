@@ -27,6 +27,11 @@ const MOST: usize = 1 << 28;
 /// How many bytes of each output a message shows, from the end.
 const SHOWN: usize = 4000;
 
+/// One program starts at a time. A Mac can't make a pipe that is closed in other programs from the first moment on. So
+/// a program that another thread starts in that moment has it open too, and the output of the first one only ends when
+/// both have ended.
+static STARTS: Mutex<()> = Mutex::new(());
+
 /// While this is there, the program has a limit. Drop it soon after the program has ended, because then its number can
 /// belong to another program.
 pub struct Watch {
@@ -90,6 +95,9 @@ impl InTime for Command {
         }
 
         let ran = start.elapsed();
+        if matches!(problem, Some(Problem::TooLong)) && has_ended(child.id()) {
+            problem = Some(Problem::OutputOpen);
+        }
         if problem.is_some() {
             stop(child.id());
             // `stop` needs two other programs. If the system can't start any more, this one still ends.
@@ -110,12 +118,12 @@ impl InTime for Command {
     fn spawn_within(&mut self, limit: Duration) -> io::Result<(Child, Watch)> {
         let (child, guard) = start(self)?;
         let program = child.id();
-        let message = message(self, &Problem::TooLong, limit);
+        let message = [Problem::TooLong, Problem::OutputOpen].map(|problem| message(self, &problem, limit));
         let (end, ended) = mpsc::channel();
         thread::spawn(move || {
             if ended.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
                 // The test shows this when it fails.
-                eprintln!("{message}");
+                eprintln!("{}", message[usize::from(has_ended(program))]);
                 stop(program);
             }
         });
@@ -126,6 +134,9 @@ impl InTime for Command {
 /// Why a program was stopped.
 enum Problem {
     TooLong,
+    /// The program itself has ended, but its output has not: something that it has started still has it open, or a
+    /// program that the test has started.
+    OutputOpen,
     TooMuch,
 }
 
@@ -142,9 +153,13 @@ enum Read {
 /// So this tries again, as `go test` does.
 fn start(command: &mut Command) -> io::Result<(Child, Guard)> {
     command.process_group(0);
+    shell();
     let start = Instant::now();
     loop {
-        match command.spawn() {
+        let one = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let started = command.spawn();
+        drop(one);
+        match started {
             Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && start.elapsed() < BUSY => {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -180,15 +195,30 @@ impl Drop for Guard {
 /// can't read any more, and stops the ones that are left. If the shell is gone, only that is missing, and no test
 /// fails.
 fn tell(line: &str) {
-    static SHELL: OnceLock<Mutex<Child>> = OnceLock::new();
-    let start = || {
-        let mut shell = Command::new("sh");
-        shell.args(["-c", STOP_THE_REST]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-        Mutex::new(shell.process_group(0).spawn().expect("sh"))
-    };
-    let mut shell = SHELL.get_or_init(start).lock().unwrap_or_else(PoisonError::into_inner);
+    let mut shell = shell().lock().unwrap_or_else(PoisonError::into_inner);
     let _ = shell.stdin.as_mut().expect("a pipe").write_all(line.as_bytes());
 }
+
+/// It runs until the end, so it must not have the output of any program open, see `STARTS`. That is why it starts
+/// before the first one. A test can also start programs without this file, so on a Mac it closes what it got from them.
+fn shell() -> &'static Mutex<Child> {
+    static SHELL: OnceLock<Mutex<Child>> = OnceLock::new();
+    SHELL.get_or_init(|| {
+        let mut shell = Command::new("sh");
+        let close = if cfg!(target_os = "macos") { CLOSE_THE_REST } else { "" };
+        shell.args(["-c", &format!("{close}{STOP_THE_REST}")]);
+        shell.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let _one = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+        Mutex::new(shell.process_group(0).spawn().expect("sh"))
+    })
+}
+
+const CLOSE_THE_REST: &str = "
+for file in /dev/fd/*; do
+    number=${file##*/}
+    [ $number -le 2 ] || eval \"exec $number>&-\"
+done
+";
 
 const STOP_THE_REST: &str = "
 all=
@@ -252,12 +282,19 @@ fn stop(program: u32) {
     let _ = Command::new("sh").args(["-c", &kill]).output();
 }
 
+/// Whether the program has ended, and nobody has waited for it yet.
+fn has_ended(program: u32) -> bool {
+    let ps = Command::new("ps").args(["-o", "stat=", "-p", &program.to_string()]).output();
+    ps.is_ok_and(|out| out.stdout.trim_ascii().starts_with(b"Z"))
+}
+
 fn message(command: &Command, problem: &Problem, ran: Duration) -> String {
-    let why = match problem {
-        Problem::TooLong => "it was still running",
-        Problem::TooMuch => "it had written too much, more than 256 MB,",
+    let what = match problem {
+        Problem::TooLong => "a program was stopped, because it was still running",
+        Problem::OutputOpen => "a program has ended, but something else still had its output open",
+        Problem::TooMuch => "a program was stopped, because it had written too much, more than 256 MB,",
     };
-    format!("a program was stopped, because {why} after {ran:.0?}: {command:?}")
+    format!("{what} after {ran:.0?}: {command:?}")
 }
 
 fn shown(name: &str, bytes: &[u8]) -> String {
