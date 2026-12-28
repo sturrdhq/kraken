@@ -194,7 +194,7 @@ docsIndex.catch(() => {})   // the pages work without it
     let open = 0, isText = false    // the brackets and the """ that a function, type or import still has open
     kraken.read(text).forEach((pieces, i) => {
       const line = lines[i]
-      const starts = pieces[0]?.kind !== 'm' && /^(pub |fn |struct |enum |trait |impl |import |const |test |extern )/.test(line)
+      const starts = !['m', 's'].includes(pieces[0]?.kind) && /^(pub |fn |struct |enum |trait |impl |import |const |test |extern )/.test(line)
       const here = open > 0 || isText || starts
       ;(here ? outside : inside).push([line, i + 1])
       if (!here) return
