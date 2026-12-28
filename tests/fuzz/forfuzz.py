@@ -304,8 +304,11 @@ def program(c, kind, i):
         return fill(text, place), fill(value, place)
     def around(parts, stop, place):
         """The change of `place` with `parts` around it, and `stop` behind it."""
-        text, value = change(place); text += stop
+        text, value = change(place); text += stop; leaves = False
         for a in parts:
+            # The compiler refuses a `continue` for an outer loop in the condition of a `while`.
+            if a == 'while condition' and leaves: continue
+            if re.search(r'\bC\b', AROUND[a]): leaves = not re.search(r'\b(for|while)\b', AROUND[a]) and (leaves or 'continue' in AROUND[a])
             new = AROUND[a].replace('R', read); new = re.sub(r'\bI\b', lambda _: value, new); text = re.sub(r'\bC\b', lambda _: text, new); value = f'{{ {text}; 1 }}'
         return text
     e = fill(source, here)

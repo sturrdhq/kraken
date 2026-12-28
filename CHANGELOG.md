@@ -42,6 +42,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 - **`share()` is the new name of `clone_handle()`**, on every type of the library that has it: `sender.share()`, `count.share()` for a `Mutex`, and `trust.share()`. The old name stays valid and is the same function. `kraken lint` gives a tip, and `kraken lint --fix` changes it. If you have a trait of your own with a function called `share` for one of these types, `count.share()` now means the one of the library
 - If a task has collected the start of a line with `os.output()`, and a value crashes while `print` shows the rest of it, the line of another task no longer gets between the two.
+- **After a caught panic, a `close` could read memory that was already freed.** That happened in functions with more than 16 values to close, if a list, a map or a text changed in place and a value declared after it still looked at it in its own `close`. A list of closures could also close too early there. Now everything closes in the same order as without a panic.
 
 ## 0.4.2
 
