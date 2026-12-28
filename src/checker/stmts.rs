@@ -1407,6 +1407,13 @@ impl<'a> FnChecker<'a> {
             ..ExprInfo::error()
         };
         let actual = std::mem::replace(actual, after);
+        // `&mut make()` where the value itself is needed is one mistake, and not also a `&mut` that can't be there.
+        if matches!(&actual.ty, Type::Ref { inner, mutable: true } if **inner == *expected)
+            && value.is_some_and(|value| matches!(value.kind, ExprKind::Unary { op: UnaryOp::RefMut, .. }))
+        {
+            let about_mut = [Some(CHANGED_TEMPORARY), Some("not-mutable"), Some("read-only-borrow")];
+            self.diagnostics.pop_if(|last| last.span == span && about_mut.contains(&last.code));
+        }
         let found = self.wrong_type(expected, &actual, value, span, wanted);
         self.report(found);
         Type::Error

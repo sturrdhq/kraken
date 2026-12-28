@@ -1118,13 +1118,6 @@ fn main() {
 //>   = help: `user` can be changed here, but isn't yours to give away, so give a copy of it:
 //>               take((*user).copy())
 //>
-//> error: cannot take `&mut` of a temporary value
-//>  --> main.kr:8:10
-//>   |
-//> 8 |     take(&mut User(name: "ben", age: 2))
-//>   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-//>   = help: write `let mut value = User(name: "ben", age: 2)` first, and then `&mut value`
-//>
 //> error: type mismatch: expected `User`, found `&mut User`
 //>  --> main.kr:8:10
 //>   |
