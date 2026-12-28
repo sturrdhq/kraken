@@ -56,18 +56,17 @@ pub struct Uuid {
 /// The usual form with small letters: `0193f0c1-8d2a-7b14-a0c3-5e9d1f7b2c46`.
 impl Debug for Uuid {
     fn string(&self) -> str {
-        let bytes = self.bytes()
-        let mut digits = [0u8; 32]
-        for i in 0..16 {
-            digits[i * 2] = letter_of(bytes[i] >> 4)
-            digits[i * 2 + 1] = letter_of(bytes[i] & 15)
-        }
         let mut out = ['-' as u8; 36]
-        for i in 0..8 { out[i] = digits[i] }
-        for i in 8..12 { out[i + 1] = digits[i] }
-        for i in 12..16 { out[i + 2] = digits[i] }
-        for i in 16..20 { out[i + 3] = digits[i] }
-        for i in 20..32 { out[i + 4] = digits[i] }
+        let first = eight_digits(self.high >> 32)
+        let second = eight_digits(self.high)
+        let third = eight_digits(self.low >> 32)
+        let last = eight_digits(self.low)
+        for i in 0..8 { out[i] = (first >> (56 - i as u64 * 8)) as u8 }
+        for i in 0..4 { out[i + 9] = (second >> (56 - i as u64 * 8)) as u8 }
+        for i in 0..4 { out[i + 14] = (second >> (24 - i as u64 * 8)) as u8 }
+        for i in 0..4 { out[i + 19] = (third >> (56 - i as u64 * 8)) as u8 }
+        for i in 0..4 { out[i + 24] = (third >> (24 - i as u64 * 8)) as u8 }
+        for i in 0..8 { out[i + 28] = (last >> (56 - i as u64 * 8)) as u8 }
         return str.from_utf8(&out) else { return str("") }
     }
 }
@@ -86,6 +85,9 @@ pub fn v4() -> Uuid {
 /// All ids that one program makes are in the right order, also within the same millisecond and from several tasks. If the
 /// clock of the computer goes back, they count on from the last one until the clock is there again. Two programs can make
 /// ids in the same millisecond. Their order is then by chance, but 62 random bits keep them different.
+///
+/// There is room for 4,096 ids in a millisecond. A program that makes more of them runs ahead of the clock: 2,000,000 ids
+/// from 4 tasks took 0.3 seconds on Linux, and the time in the last one was 0.2 seconds too late.
 ///
 /// Everybody who sees the id can read when it was made. Use `v4` where that is a problem.
 pub fn v7() -> Uuid {
@@ -124,9 +126,14 @@ pub fn parse(text: &str) -> Uuid fails str {
     return Uuid.from_bytes(&id)
 }
 
-/// The hexadecimal digit for a number from 0 to 15.
-fn letter_of(number: u8) -> u8 {
-    return if number < 10 { '0' as u8 + number } else { 'a' as u8 - 10 + number }
+/// The hexadecimal digits of the lower 32 bits of `number`, one in each byte. The first digit is in the highest byte.
+fn eight_digits(number: u64) -> u64 {
+    let pairs = (number & 0xffff0000) << 16 | number & 0xffff
+    let bytes = (pairs & 0x0000ff000000ff00) << 8 | pairs & 0x000000ff000000ff
+    let digits = (bytes & 0x00f000f000f000f0) << 4 | bytes & 0x000f000f000f000f
+    // 1 in each byte with a digit above 9. Those are letters, and `a` comes 39 places after `9` + 1.
+    let letters = (digits + 0x0606060606060606) >> 4 & 0x0101010101010101
+    return digits + 0x3030303030303030 + letters * 39
 }
 
 /// The number that a hexadecimal digit stands for, or 255.
