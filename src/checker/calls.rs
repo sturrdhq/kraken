@@ -2543,6 +2543,12 @@ impl<'a> FnChecker<'a> {
         {
             return text;
         }
+        if by_trait.is_none()
+            && types.is_none()
+            && let Some(result) = self.check_equals_by_limit(object, &recv, args, span, method)
+        {
+            return result;
+        }
         if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
             self.use_function(owner, method, &by_trait);
         }

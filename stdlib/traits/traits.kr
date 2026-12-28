@@ -20,6 +20,18 @@ pub trait From[X] {
     fn from(error: X) -> Self
 }
 
+// What `==` does with two values of a type. Without an `impl`, `==` compares every field. `!=`, `contains` and
+// `index_of` use it too.
+//
+//     impl Equatable for User {
+//         fn equals(&self, other: &User) -> bool { return self.id == other.id }
+//     }
+//
+// In generic code, `[T: Equatable]` takes every type that `==` can compare, also without an `impl`.
+pub trait Equatable {
+    fn equals(&self, other: &Self) -> bool
+}
+
 // Only the library can use the rest, and only in a `string`. A collection shows its items with these one after the other,
 // so the text of a large one never is in memory as a whole. The compiler knows them, so their code never runs.
 

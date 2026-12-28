@@ -976,6 +976,12 @@ impl FnSig {
         Self::built_in("string", [("self", Type::make_ref(false, ty.clone()))], Type::Str)
     }
 
+    /// The `equals` of a type that has none itself, with the parameters `names`.
+    pub fn equals_of(ty: &Type, names: &[&str]) -> Self {
+        let params = names.iter().map(|name| (*name, Type::make_ref(false, ty.clone())));
+        Self::built_in(EQUALS, params, Type::Bool)
+    }
+
     /// Something built in that is called like a declared function. A method has a first parameter `self`.
     fn built_in<'n>(name: &str, params: impl IntoIterator<Item = (&'n str, Type)>, return_type: Type) -> Self {
         let params = params.into_iter().map(|(name, ty)| (name.to_string(), ty, Span::default()));
@@ -1845,6 +1851,11 @@ pub const DEBUG: &str = "std/traits::Debug";
 /// The name of its only function.
 pub const STRING: &str = "string";
 
+/// The trait of the language that says what `==` does. Every type has it that can be compared, also without an `impl`.
+pub const EQUATABLE: &str = "std/traits::Equatable";
+/// The name of its only function. A type can also have it without the `impl`.
+pub const EQUALS: &str = "equals";
+
 /// The trait of the language for `try`: `impl From[ParseError] for AppError` makes an `AppError` out of a `ParseError`.
 pub const FROM: &str = "std/traits::From";
 /// The name of its only function.
@@ -1941,6 +1952,8 @@ pub struct Compared {
     pub has_function: bool,
     /// A struct of C with fields that the program doesn't know, or a union.
     pub unknown: Option<String>,
+    /// The type parameters with values in it.
+    pub params: BTreeSet<String>,
 }
 
 /// What a value does with its pointers when it closes itself.
@@ -3376,6 +3389,9 @@ impl TypeRegistry {
     fn add_compared(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut Compared) {
         match ty {
             Type::Fn(_) => found.has_function = true,
+            Type::Struct(name) if self.stand_ins.contains(name) => {
+                found.params.insert(name.clone());
+            }
             Type::Struct(name) if self.has_unknown_parts(name) => found.unknown = Some(name.clone()),
             Type::Struct(name) | Type::Enum(name) if self.has_equals(name) => {
                 found.by_equals.insert(name.clone());
@@ -3437,9 +3453,11 @@ impl TypeRegistry {
         }
     }
 
-    /// True if the type `name` has its own `equals`, which is what `==` uses for it.
+    /// True if the type `name` has its own `equals`, which is what `==` uses for it. `impl Equatable for Pair[T: Shape]`
+    /// is only for those pairs.
     pub fn has_equals(&self, name: &str) -> bool {
         self.own_equals.contains(self.declared_name(name))
+            && self.impl_of(name, EQUATABLE).is_none_or(|i| !matches!(self.fits_impl(name, i, &[]), HasTrait::No { .. }))
     }
 
     /// True if comparing two values of type `ty` can call an `equals`.
@@ -3740,7 +3758,10 @@ impl TypeRegistry {
                     false => no(),
                 };
             }
-            Type::Ref { .. } | Type::StrView => return no(),
+            // `==` has compared the addresses of two pointers since before there was this trait.
+            Type::Ref { .. } => return no(),
+            _ if of_trait == EQUATABLE => return self.is_equatable(ty, here),
+            Type::StrView => return no(),
             _ if [CODABLE, ENCODABLE, DECODABLE].contains(&of_trait) => {
                 return crate::checker::is_codable(self, ty, of_trait, here);
             }
@@ -3750,6 +3771,23 @@ impl TypeRegistry {
             Some((owner, i)) => self.fits_impl(owner, i, here),
             None => no(),
         }
+    }
+
+    /// Whether `==` can compare two values of type `ty`.
+    fn is_equatable(&self, ty: &Type, here: &[Limit]) -> HasTrait {
+        let compared = self.compared(ty);
+        if compared.has_function || compared.unknown.is_some() {
+            return HasTrait::No { inner: ty.clone(), needs: EQUATABLE.to_string() };
+        }
+        let mut all = HasTrait::Yes;
+        for param in compared.params {
+            match self.has_trait(&Type::Struct(param), EQUATABLE, here) {
+                HasTrait::Yes => {}
+                HasTrait::Open => all = HasTrait::Open,
+                no => return no,
+            }
+        }
+        all
     }
 
     /// Whether the types in the brackets of `owner` have what its `impl` needs.

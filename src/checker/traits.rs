@@ -11,7 +11,7 @@ use super::own_names::Used;
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, name_now, without_impls};
-use crate::types::{CODABLE, DEBUG, FROM, FROM_FN, HasTrait, ImplDef, Limit, STRING, TraitDef, TraitFn, version_name};
+use crate::types::{CODABLE, DEBUG, EQUALS, EQUATABLE, FROM, FROM_FN, HasTrait, ImplDef, Limit, STRING, TraitDef, TraitFn, version_name};
 use std::sync::Arc;
 
 /// What a limit is, for something else after the `:`.
@@ -232,6 +232,11 @@ impl<'p> ProgramChecker<'p> {
             let found = Diagnostic::error(format!("`{owner}` already has the trait `Debug`"), i.head())
                 .with_code("built-in-impl")
                 .with_help("only a struct or an enum can say itself how its values are shown");
+            self.report(found);
+            self.traits.lost.extend(names);
+            return;
+        }
+        if let Some(found) = wrong_equatable(of_trait, &owner, i) {
             self.report(found);
             self.traits.lost.extend(names);
             return;
@@ -483,7 +488,9 @@ impl<'p> ProgramChecker<'p> {
 
     fn check_impl(&mut self, i: &ImplDecl, t: &TraitDecl, owner: &str) -> Vec<Diagnostic> {
         let of_trait = &t.name.name;
-        let Some(def) = self.registry.impl_of(owner, of_trait).cloned() else {
+        // `declare_fn` has compared every `equals` with the one that `==` needs.
+        let known = self.registry.impl_of(owner, of_trait).filter(|_| of_trait != EQUATABLE);
+        let Some(def) = known.cloned() else {
             return Vec::new();
         };
         let mut all = Vec::new();
@@ -979,6 +986,9 @@ impl<'a> FnChecker<'a> {
             let value = if ty == Type::StrView { &Type::Str } else { ty.behind_pointers() };
             return self.check_user_fn_call(&FnSig::string_of(value), None, args, span);
         }
+        if self.compares_by_language(of_trait, &ty) {
+            return self.check_two_equal(&ty, None, args, span);
+        }
         let Some((owner, stored)) = self.owner_with_trait(&ty, of_trait, name, first.span) else {
             self.check_args(args);
             return ExprInfo::error();
@@ -1023,9 +1033,13 @@ impl<'a> FnChecker<'a> {
             self.report(Diagnostic::error(message, member.span).with_code("cannot-infer").with_help(help));
             return ExprInfo::error();
         };
-        if self.has_string_of_language(of_trait, first) {
+        let by_language = match () {
+            _ if self.has_string_of_language(of_trait, first) => Some("write a function that gives `f\"{x}\"` and use that one"),
+            _ if self.compares_by_language(of_trait, first) => Some("write a function that gives `*a == *b` and use that one"),
+            _ => None,
+        };
+        if let Some(help) = by_language {
             let message = format!("`{}` has no function of its own for this", first.behind_pointers());
-            let help = "write a function that gives `f\"{x}\"` and use that one";
             self.report(Diagnostic::error(message, member.span).with_code("no-such-member").with_help(help));
             return ExprInfo::error();
         }
@@ -1091,6 +1105,51 @@ impl<'a> FnChecker<'a> {
         Some(ExprInfo::primitive(Type::Str))
     }
 
+    /// True if the trait is `Equatable` and the type has it without an `equals`: then `==` compares every field.
+    fn compares_by_language(&self, of_trait: &str, ty: &Type) -> bool {
+        let value = ty.behind_pointers();
+        of_trait == EQUATABLE
+            && !TypeRegistry::named(value).is_some_and(|name| self.registry.has_equals(name) || self.registry.stand_ins.contains(name))
+            && self.registry.has_trait(value, EQUATABLE, self.limits) == HasTrait::Yes
+    }
+
+    /// Checks `a.equals(b)` in a version of generic code for a type without an `equals`. The limit `T: Equatable` has
+    /// decided what it means, and here that is `*a == *b`. None for every other call.
+    pub(super) fn check_equals_by_limit(
+        &mut self,
+        object: &Expr,
+        recv: &ExprInfo,
+        args: &'a [CallArg],
+        span: Span,
+        name: &Ident,
+    ) -> Option<ExprInfo> {
+        let of_trait = self.registry.by_limit.get(&name.span).filter(|_| name.name == EQUALS)?;
+        if !self.compares_by_language(of_trait, &recv.ty) {
+            return None;
+        }
+        if let Some(place) = &recv.place {
+            self.check_place_not_locked(place, false, "use", object.span);
+        }
+        Some(self.check_two_equal(&recv.ty, Some(&recv.ty), args, span))
+    }
+
+    /// Checks the arguments of `a.equals(b)` or `Equatable.equals(a, b)` for two values that `==` compares by itself.
+    /// `ty` is the type of the first one, and `recv` is the same for a method.
+    fn check_two_equal(&mut self, ty: &Type, recv: Option<&Type>, args: &'a [CallArg], span: Span) -> ExprInfo {
+        let names = if recv.is_some() { &["other"][..] } else { &["self", "other"] };
+        let sig = FnSig::equals_of(ty.behind_pointers(), names);
+        let mut pointers: Vec<usize> = recv.iter().map(|ty| pointers_of(ty)).collect();
+        for arg in args {
+            let (ty, _) = self.type_of(&arg.value);
+            pointers.push(pointers_of(&ty));
+        }
+        for owner in self.registry.compared(ty.behind_pointers()).by_equals {
+            self.use_by_itself(&owner, EQUALS, span);
+        }
+        self.findings.compared.insert(span, pointers);
+        self.check_user_fn_call(&sig, None, args, span)
+    }
+
     /// The function `member` of a trait, if it takes `self`. Reports anything else.
     fn function_of_values(&mut self, of_trait: &str, member: &Ident) -> Option<&'a TraitFn> {
         let (def, name) = (&self.registry.traits[of_trait], &member.name);
@@ -1147,6 +1206,33 @@ impl<'a> FnChecker<'a> {
         if let Some(of_trait) = &found.of_limit {
             self.findings.by_limit.insert(found.name.span, (owner.to_string(), of_trait.clone()));
         }
+    }
+}
+
+/// The error for an `impl Equatable` that can't be the rule for `==`.
+fn wrong_equatable(of_trait: &str, owner: &str, i: &ImplDecl) -> Option<Diagnostic> {
+    if of_trait != EQUATABLE {
+        return None;
+    }
+    if is_builtin_type(owner) {
+        let found = Diagnostic::error(format!("`{owner}` already has the trait `Equatable`"), i.head())
+            .with_code("built-in-impl")
+            .with_help("only a struct or an enum can say itself when two of its values are equal");
+        return Some(found);
+    }
+    (module_of(owner) != i.module).then(|| {
+        Diagnostic::error(format!("`impl {of_trait} for {owner}` has to be in the module of `{owner}`"), i.head())
+            .with_code("impl-elsewhere")
+            .with_note("otherwise two modules could each give one type another rule for `==`")
+            .with_help(format!("write it next to the type `{}`", short(owner)))
+    })
+}
+
+/// How many pointers are in front of a value.
+fn pointers_of(ty: &Type) -> usize {
+    match ty {
+        Type::Ref { inner, .. } => 1 + pointers_of(inner),
+        _ => 0,
     }
 }
 

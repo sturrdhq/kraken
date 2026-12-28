@@ -192,6 +192,9 @@ pub(super) struct Findings {
     pub(super) without_a_call: HashMap<String, Span>,
     /// The calls of `string` for a type without an `impl Debug`. They become `f"{value}"`.
     pub(super) shown: HashSet<Span>,
+    /// The calls of `equals` for a type without one, in a version. They become `==`. With how many pointers are in front
+    /// of each of the two values.
+    pub(super) compared: HashMap<Span, Vec<usize>>,
     /// The functions that the type has itself, in a version, although an `impl` gives it others with the same names.
     pub(super) own_names: Vec<OwnName>,
     /// JSON for types with private fields, in a version whose own module can't see them.
@@ -756,6 +759,24 @@ impl Rewrite for Findings {
                 });
                 expr.kind =
                     ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
+            }
+            ExprKind::Call { callee, args } if self.compared.contains_key(&span) => {
+                // `a.equals(b)` or `Equatable.equals(a, b)`
+                let nothing = || Expr { kind: ExprKind::Literal(Literal::None), span };
+                let first = match &mut callee.kind {
+                    ExprKind::Field { object, .. } if args.len() == 1 => Some(std::mem::replace(&mut **object, nothing())),
+                    _ => None,
+                };
+                let both = first.into_iter().chain(args.drain(..).map(|arg| arg.value));
+                let mut both = both.zip(&self.compared[&span]).map(|(value, pointers)| {
+                    (0..*pointers).fold(Box::new(value), |expr, n| {
+                        let span = expr.span.shown().hidden(n + 1);
+                        Box::new(Expr { kind: ExprKind::Unary { op: UnaryOp::Deref, expr }, span })
+                    })
+                });
+                if let (Some(left), Some(right)) = (both.next(), both.next()) {
+                    expr.kind = ExprKind::Binary { left, op: BinaryOp::Eq, right };
+                }
             }
             ExprKind::Closure(closure) => {
                 if let Some(along) = self.taken.get(&span) {
@@ -1623,7 +1644,7 @@ impl<'p> ProgramChecker<'p> {
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
-                } else if !findings.shown.is_empty() || !findings.taken.is_empty() {
+                } else if !(findings.shown.is_empty() && findings.compared.is_empty() && findings.taken.is_empty()) {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
