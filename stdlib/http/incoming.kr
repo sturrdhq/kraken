@@ -11,7 +11,9 @@
 /// If the connection ends too early, that is an error. There is one exception: with `http`, an answer without a length and
 /// without chunks is over when the connection ends, so nobody can know if that was too early. With `https`, it's an error.
 pub struct Incoming {
+    /// The number, such as 200.
     pub status: int
+    /// The headers that the server has sent.
     pub headers: Headers
     /// Where it comes from, after all redirects.
     pub address: str
