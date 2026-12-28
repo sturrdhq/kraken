@@ -210,6 +210,18 @@ KR_UNUSED static int kr_net_find_now(const char* host, int flags, struct addrinf
     }
 }
 
+typedef struct KrNumber {
+    const char* host;
+    struct addrinfo** out;
+    int err;
+} KrNumber;
+
+/* An address such as 127.0.0.1 needs no search. */
+KR_UNUSED static void kr_net_find_number(void* number) {
+    KrNumber* n = (KrNumber*)number;
+    n->err = kr_net_find_now(n->host, AI_NUMERICHOST, n->out);
+}
+
 KR_UNUSED static void kr_lookup_release(KrLookup* l) {
     if (atomic_fetch_sub(&l->users, 1) != 1) return;
     if (l->found != NULL) freeaddrinfo(l->found);
@@ -244,8 +256,10 @@ KR_UNUSED static int kr_net_find(KrStrView host, int64_t limit, struct addrinfo*
     if (host.len == 0) return KR_ERR_NO_ADDRESS;
     int err = kr_sys_name(host, &name);
     if (err != 0) return err;
-    /* An address such as 127.0.0.1 needs no search. */
-    err = kr_net_find_now((const char*)name.ptr, AI_NUMERICHOST, out);
+    /* The system uses 4 KB of the stack for this. It never waits here. */
+    KrNumber number = {(const char*)name.ptr, out, 0};
+    kr_task_call_below(kr_net_find_number, &number);
+    err = number.err;
     if (err != KR_ERR_NO_ADDRESS || (limit == KR_TIME_NEVER && kr_task_here() == NULL)) {
         if (err != 0) err = kr_net_find_now((const char*)name.ptr, 0, out);
         kr_str_drop(&name);

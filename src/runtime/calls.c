@@ -277,6 +277,14 @@ static void kr_calls_finish(KrCallList* l) {
     kr_calls_write(l);
 }
 
+/* The stack in use ends at `high`, or 0 if that isn't known. While a task does something on the stack of its worker, the
+ * functions that led there are on its own stack, from `above_low` to `above_high`. */
+typedef struct KrCallStacks {
+    uintptr_t high;
+    uintptr_t above_low;
+    uintptr_t above_high;
+} KrCallStacks;
+
 #if defined(__APPLE__)
 
 /* On macOS, each function that calls another one keeps two addresses at the start of its part of the stack: that of
@@ -285,27 +293,33 @@ static bool kr_calls_can_read(uintptr_t frame, uintptr_t stack_end) {
     return frame > 0 && frame % sizeof(void*) == 0 && (stack_end == 0 || frame + 2u * sizeof(void*) <= stack_end);
 }
 
-static void kr_calls_walk(KrCallList* l, uintptr_t frame, uintptr_t stack_end) {
+static void kr_calls_walk(KrCallList* l, uintptr_t frame, const KrCallStacks* stacks) {
     /* A handler for signals has a stack of its own. */
-    if (frame > stack_end) stack_end = 0;
+    uintptr_t stack_end = frame > stacks->high ? 0 : stacks->high;
+    bool is_above = false;
     while (kr_calls_can_read(frame, stack_end)) {
         const uintptr_t* saved = (const uintptr_t*)frame;
         if (saved[1] == 0) break;
         (void)kr_calls_at(l, saved[1], true);
-        if (saved[0] <= frame) break;
+        if (!is_above && saved[0] >= stacks->above_low && saved[0] < stacks->above_high) {
+            is_above = true;
+            stack_end = stacks->above_high;
+        } else if (saved[0] <= frame) {
+            break;
+        }
         frame = saved[0];
     }
 }
 
-KR_LISTS void kr_calls_list(bool has_place, uintptr_t stack_end) {
+KR_LISTS void kr_calls_list(bool has_place, KrCallStacks stacks) {
     KrCallList l;
     if (!kr_calls_begin(&l, has_place)) return;
-    kr_calls_walk(&l, (uintptr_t)__builtin_frame_address(0), stack_end);
+    kr_calls_walk(&l, (uintptr_t)__builtin_frame_address(0), &stacks);
     kr_calls_finish(&l);
 }
 
 /* The stack is full, and `context` says where. */
-KR_LISTS void kr_calls_list_overflow(const void* context, uintptr_t stack_end) {
+KR_LISTS void kr_calls_list_overflow(const void* context, KrCallStacks stacks) {
     KrCallList l;
     if (!kr_calls_begin(&l, false)) return;
     const ucontext_t* c = (const ucontext_t*)context;
@@ -323,13 +337,13 @@ KR_LISTS void kr_calls_list_overflow(const void* context, uintptr_t stack_end) {
     bool is_start = far != KR_HAS_CALLED;
 #else
     uintptr_t sp = (uintptr_t)c->uc_mcontext->__ss.__rsp;
-    bool is_start = far <= 1u && kr_calls_can_read(sp, stack_end);
+    bool is_start = far <= 1u && kr_calls_can_read(sp, stacks.high);
     uintptr_t back = is_start ? ((const uintptr_t*)sp)[far] : 0;
 #endif
-    if (is_start && kr_calls_can_read(frame, stack_end) && ((const uintptr_t*)frame)[1] != back) {
+    if (is_start && kr_calls_can_read(frame, stacks.high) && ((const uintptr_t*)frame)[1] != back) {
         (void)kr_calls_at(&l, back, true);
     }
-    kr_calls_walk(&l, frame, stack_end);
+    kr_calls_walk(&l, frame, &stacks);
     kr_calls_finish(&l);
 }
 
@@ -345,8 +359,8 @@ static _Unwind_Reason_Code kr_calls_step(struct _Unwind_Context* at, void* list)
 }
 #endif
 
-KR_LISTS void kr_calls_list(bool has_place, uintptr_t stack_end) {
-    (void)stack_end;
+KR_LISTS void kr_calls_list(bool has_place, KrCallStacks stacks) {
+    (void)stacks;
     KrCallList l;
     if (!kr_calls_begin(&l, has_place)) return;
 #if defined(KR_CLEANS_UP)
@@ -365,7 +379,7 @@ KR_LISTS void kr_calls_list(bool has_place, uintptr_t stack_end) {
 }
 
 /* Both ways above also lead from the handler of a signal to the function that ran out of stack. */
-KR_LISTS void kr_calls_list_overflow(const void* context, uintptr_t stack_end) {
+KR_LISTS void kr_calls_list_overflow(const void* context, KrCallStacks stacks) {
 #if !defined(KR_CLEANS_UP)
     /* `backtrace` can load a library, and that needs memory. If the stack ended inside of `malloc`, it would wait
      * for itself. So this shows nothing if the stack ended outside of the program. */
@@ -382,7 +396,7 @@ KR_LISTS void kr_calls_list_overflow(const void* context, uintptr_t stack_end) {
     if (pc < (uintptr_t)__executable_start || pc >= (uintptr_t)__etext) return;
 #endif
     (void)context;
-    kr_calls_list(false, stack_end);
+    kr_calls_list(false, stacks);
 }
 
 #endif

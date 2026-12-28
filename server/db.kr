@@ -308,7 +308,7 @@ test "keeps exactly so many snippets, also with many visitors at once" {
     let done = sync.channel[int](8)
     // Two tasks for each visitor, and more visitors than there is room for.
     for i in 0..8 {
-        sync.spawn3(save_many, store.clone_handle(), i / 2 * 30, done.sender.clone_handle())
+        sync.spawn3(save_many, store.share(), i / 2 * 30, done.sender.share())
     }
     let mut count = 0
     for _ in 0..8 { count += done.receiver.recv() else 0 }

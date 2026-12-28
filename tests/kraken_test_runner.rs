@@ -513,7 +513,7 @@ test "in a field" {
 
 test "closes all" {
     let seen = sync.mutex(0)
-    let handle = seen.clone_handle()
+    let handle = seen.share()
     let _ = sync.catch_panic(|| {
         let a = Loud(name: "a", seen: handle)
         let xs = [1]

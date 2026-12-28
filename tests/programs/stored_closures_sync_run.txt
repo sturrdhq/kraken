@@ -119,7 +119,7 @@ fn main() {
     let routes = sync.shared(Routes(all: [|by| f"{title} {by}", |by| str(by)]))
     let mut tasks: [sync.Task[str]] = []
     for i in 0..4 {
-        let own = routes.clone_handle()
+        let own = routes.share()
         tasks.push(sync.spawn(|| (own.get().all[(i % 2) as usize])("x")))
     }
     for t in sync.wait_each(tasks) { print(t) }

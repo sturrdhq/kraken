@@ -82,9 +82,9 @@ fn the_last_receiver_goes() {
     let out = sync.channel[Loud](1)
     let said = sync.channel[str](1)
     let _ = out.sender.send(loud(""))
-    sync.spawn2(waits_to_send, out.sender.clone_handle(), said.sender.clone_handle())
+    sync.spawn2(waits_to_send, out.sender.share(), said.sender.share())
     sync.sleep_ms(50)
-    let other = out.receiver.clone_handle()
+    let other = out.receiver.share()
     out.receiver.close()
     print("one receiver is left")
     other.close()
@@ -101,7 +101,7 @@ fn the_last_receiver_goes() {
 
 fn a_sender_inside_its_own_channel() {
     let knots = sync.channel[Knot](4)
-    let _ = knots.sender.send(Knot(name: str("a"), own: knots.sender.clone_handle()))
+    let _ = knots.sender.send(Knot(name: str("a"), own: knots.sender.share()))
     let _ = knots.sender.send(Knot(name: str("b"), own: none))
     knots.sender.close()
     // Both are still in there, and one of them has a sender.
@@ -153,13 +153,8 @@ fn many_senders_and_receivers() {
     let done = sync.channel[bool](1)
     let total = sync.mutex(0)
     for i in 0..3 {
-        sync.spawn3(
-            add_up,
-            numbers.receiver.clone_handle(),
-            total.clone_handle(),
-            done.sender.clone_handle(),
-        )
-        sync.spawn_os2(count_up, numbers.sender.clone_handle(), i * 1000)
+        sync.spawn3(add_up, numbers.receiver.share(), total.share(), done.sender.share())
+        sync.spawn_os2(count_up, numbers.sender.share(), i * 1000)
     }
     numbers.receiver.close()
     numbers.sender.close()

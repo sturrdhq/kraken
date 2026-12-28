@@ -1508,21 +1508,30 @@ KR_UNUSED static enum ssl_verify_result_t kr_tls_ask_system(SSL* ssl, uint8_t* a
 
 /* ---- Starting ---- */
 
+typedef struct KrTlsHandshake {
+    KrTls* t;
+    KrTlsTry now;
+} KrTlsHandshake;
+
+KR_UNUSED static void kr_tls_handshake_once(void* handshake) {
+    KrTlsHandshake* h = (KrTlsHandshake*)handshake;
+    if (kr_tls_start(h->t, &h->now)) kr_tls_end(h->t, &h->now, SSL_do_handshake(h->t->ssl));
+}
+
 KR_UNUSED static int kr_tls_handshake(KrTls* t, int64_t limit) {
-    KrTlsTry now = {0};
+    KrTlsHandshake h = {.t = t};
     for (;;) {
-        if (kr_tls_start(t, &now)) kr_tls_end(t, &now, SSL_do_handshake(t->ssl));
-        /* It needs 20 KB of the stack, and the connection can be open for hours. */
-        kr_task_shrink();
-        if (now.err == 0 && now.what == KR_SSL_ERROR_NONE) return 0;
+        /* It needs up to 30 KB of the stack, and the connection can be open for hours. */
+        kr_task_call_below(kr_tls_handshake_once, &h);
+        if (h.now.err == 0 && h.now.what == KR_SSL_ERROR_NONE) return 0;
 #if defined(__APPLE__) && defined(KR_TLS_SYSTEM)
-        if (now.err == 0 && now.what == KR_SSL_ERROR_WANT_CERTIFICATE_VERIFY) {
+        if (h.now.err == 0 && h.now.what == KR_SSL_ERROR_WANT_CERTIFICATE_VERIFY) {
             int err = kr_tls_check(t, limit);
             if (err != 0) return err;
             continue;
         }
 #endif
-        int err = kr_tls_wait(t, &now, limit);
+        int err = kr_tls_wait(t, &h.now, limit);
         if (err != 0) return err;
     }
 }

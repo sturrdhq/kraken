@@ -151,18 +151,18 @@ fn give_back(conn: Connection, to: Sender[Woken], reason: WakeReason) {
 fn it_has_the_first_bytes() fails str {
     let mut ends = try connect("")
     let back = sync.channel[Woken](1)
-    ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    ends.conn.park_with(5000, back.sender.share(), give_back)
     try ends.other.write_str("abcde", 5000)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason, next(&mut woken.conn, 2), woken.conn.wait(0))
     let mut second = woken.conn.share()
     print(next(&mut second, 1), next(&mut woken.conn, 1), second.wait(0))
-    woken.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    woken.conn.park_with(5000, back.sender.share(), give_back)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason, next(&mut woken.conn, 100), woken.conn.wait(0), second.wait(0))
 
     try ends.other.shutdown_write()
-    woken.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    woken.conn.park_with(5000, back.sender.share(), give_back)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason, next(&mut woken.conn, 100), next(&mut woken.conn, 100))
 }
@@ -180,7 +180,7 @@ fn after_leaving(parks: bool) -> str fails str {
         return f"{next(&mut ends.conn, 100)}, {next(&mut ends.conn, 100)}"
     }
     let back = sync.channel[Woken](1)
-    ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    ends.conn.park_with(5000, back.sender.share(), give_back)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason)
     return f"{next(&mut woken.conn, 100)}, {next(&mut woken.conn, 100)}"
@@ -199,13 +199,13 @@ fn it_never_wakes_for_nothing() fails str {
     let mut wrong = 0
     for _ in 0..200 {
         let mut ends = try connect("")
-        ends.conn.park_with(-1, back.sender.clone_handle(), give_back)
+        ends.conn.park_with(-1, back.sender.share(), give_back)
         try ends.other.write_str("one", 5000)
         let mut woken = back.receiver.recv() else { fail str("nothing came back") }
         if next(&mut woken.conn, 100) != "one" { wrong += 1 }
         try ends.other.write_str("two", 5000)
         if next(&mut woken.conn, 100) != "two" { wrong += 1 }
-        woken.conn.park_with(2, back.sender.clone_handle(), give_back)
+        woken.conn.park_with(2, back.sender.share(), give_back)
         let woken = back.receiver.recv() else { fail str("nothing came back") }
         if woken.reason != WakeReason.TimedOut { wrong += 1 }
     }
@@ -223,7 +223,7 @@ fn less_means_that_nothing_is_left() fails str {
         try ends.other.write_all(block[0..size], 5000)
         // On macOS, the bytes can come in several parts.
         sync.sleep_ms(20)
-        ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
+        ends.conn.park_with(5000, back.sender.share(), give_back)
         let mut woken = back.receiver.recv() else { fail str("nothing came back") }
         let mut got: usize = 0
         let mut asks_for: usize = 4096
@@ -245,7 +245,7 @@ fn it_keeps_an_error_after_a_full_read() fails str {
     try ends.other.write_all(&[120u8; 16384], 5000)
     sync.sleep_ms(20)
     let back = sync.channel[Woken](1)
-    ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    ends.conn.park_with(5000, back.sender.share(), give_back)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
     try woken.conn.write_str("never read", 5000)
     try ends.other.wait(5000)
@@ -264,7 +264,7 @@ fn two_can_read_at_once() fails str {
         let mut ends = try connect("")
         let mut reader = ends.conn.share()
         let has_limit = i % 2 == 0
-        ends.conn.park_with(has_limit ? 5 : -1, back.sender.clone_handle(), give_back)
+        ends.conn.park_with(has_limit ? 5 : -1, back.sender.share(), give_back)
         try ends.other.write_str("one", 5000)
         let mut data: [u8] = []
         let mut early: Woken? = none
@@ -296,10 +296,10 @@ fn it_waits_until_it_can_write() fails str {
         sync.sleep_ms(100)
     }
     let back = sync.channel[Woken](1)
-    ends.conn.park_writing_with(20, back.sender.clone_handle(), give_back)
+    ends.conn.park_writing_with(20, back.sender.share(), give_back)
     let woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason)
-    woken.conn.park_writing_with(5000, back.sender.clone_handle(), give_back)
+    woken.conn.park_writing_with(5000, back.sender.share(), give_back)
     let mut data: [u8] = []
     while data.len() < sent {
         if (try ends.other.read(&mut data, 1000000, 5000)) == 0 { break }
@@ -346,7 +346,7 @@ fn without_files() fails str {
     print(open.len() > 5, conn.wait(60000), conn.wait(60000), conn.wait(-1))
     // Here the handler runs too, because it can have something to clean up.
     let back = sync.channel[Woken](1)
-    parked.park_with(-1, back.sender.clone_handle(), give_back)
+    parked.park_with(-1, back.sender.share(), give_back)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason, woken.conn.wait(-1), woken.conn.wait(0), next(&mut woken.conn, 100))
     open = []

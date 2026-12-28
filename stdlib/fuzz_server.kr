@@ -78,7 +78,7 @@ fn crash(app: &App, request: &Request) -> Response {
     let mut response = Response.text(Status.Ok, &f"{request.raw_query} {request.body.len()}")
     let numbers = [1, 2, 3]
     let texts = [request.raw_path.copy(), str("something")]
-    let visits = app.visits.clone_handle()
+    let visits = app.visits.share()
     let count = request.body.len()
     when request.param("how") else "" {
         "index" { print(numbers[count + 3]) }
@@ -109,7 +109,7 @@ fn crash_inside(visits: &mut int) {
 
 fn deep(app: &App, request: &Request, level: usize) {
     let text = f"{request.raw_path} {level}"
-    let visits = app.visits.clone_handle()
+    let visits = app.visits.share()
     if level > 0 { deep(app, request, level - 1) }
     print(text[0..text.len() + 1 + level], visits.with_lock(add_one))
 }

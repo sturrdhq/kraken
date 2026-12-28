@@ -114,7 +114,7 @@ fn send_shared_NAME(it: TYPE, shared: Shared[TYPE], jobs: Sender[TYPE]) {
 fn all_NAME() {
     let shared = sync.shared(first_NAME())
     look_NAME("shared", shared.get())
-    let handle = shared.clone_handle()
+    let handle = shared.share()
     let it = handle.get()
     look_NAME("handle", it)
 
@@ -130,15 +130,15 @@ fn all_NAME() {
     look_NAME("swap", &swapped)
 
     let jobs: Channel[TYPE] = sync.channel(8)
-    sync.spawn1(send_both_NAME, jobs.sender.clone_handle())
+    sync.spawn1(send_both_NAME, jobs.sender.share())
     let a = jobs.receiver.recv() else { return }
     look_NAME("recv", &a)
     let b = jobs.receiver.recv_timeout(60000) else { return }
     look_NAME("recv_timeout", &b)
-    sync.spawn2(send_NAME, second_NAME(), jobs.sender.clone_handle())
+    sync.spawn2(send_NAME, second_NAME(), jobs.sender.share())
     let c = jobs.receiver.recv() else { return }
     look_NAME("spawn2", &c)
-    sync.spawn3(send_shared_NAME, first_NAME(), shared.clone_handle(), jobs.sender.clone_handle())
+    sync.spawn3(send_shared_NAME, first_NAME(), shared.share(), jobs.sender.share())
     let d = jobs.receiver.recv() else { return }
     look_NAME("spawn3", &d)
     jobs.sender.try_send(first_NAME()) else { return }

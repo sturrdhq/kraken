@@ -1270,7 +1270,7 @@ fn main() {
     let shared = sync.shared(site)
     let out = sync.channel[str](1)
     for i in 0usize..4 {
-        sync.spawn3(visitor, shared.clone_handle(), out.sender.clone_handle(), i)
+        sync.spawn3(visitor, shared.share(), out.sender.share(), i)
         // The task closes the rest after it sends.
         assert(sync.wait_all(60000))
         print(out.receiver.recv() else str("closed"))
