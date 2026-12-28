@@ -21,7 +21,7 @@ Kraken is at version 0.5. The [changelog](changelog.md) says what is new. The la
 ## Not there yet
 
 - A place to search for [libraries](libraries.md) of other people.
-- Structs of C [without a pointer](ref-c-structs.md#not-there-yet).
+- Some parts of C, such as [a function in a field of a struct](ref-c-structs.md#not-there-yet).
 - `select`, to wait for several channels at once.
 - Windows.
 
