@@ -719,8 +719,10 @@ struct CGenerator<'a> {
     in_pieces: HashSet<&'a str>,
     /// The locals of this function that hold such a struct.
     on_the_way: HashSet<LocalId>,
-    /// The locals of this function that are only made to give them to a C function.
-    given_away: HashSet<LocalId>,
+    /// The arguments in this function that C can get itself, see `structs_given_away`.
+    given_away: HashSet<(BlockId, usize, LocalId)>,
+    /// The instruction that is written out now.
+    here: (BlockId, usize),
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
     active_exit_bb: Option<BlockId>,
     /// Active struct-element register promotion for the block currently being emitted.
@@ -902,6 +904,7 @@ impl<'a> CGenerator<'a> {
             in_pieces: HashSet::new(),
             on_the_way: HashSet::new(),
             given_away: HashSet::new(),
+            here: (0, 0),
             active_exit_bb: None,
             active_struct_promo: None,
             active_scalar_promos: HashMap::new(),
@@ -7015,42 +7018,55 @@ impl<'a> CGenerator<'a> {
             .collect()
     }
 
-    /// The locals that only one instruction reads, in the same block behind the one that writes them.
-    fn structs_given_away(&self, f: &IrFunction) -> HashSet<LocalId> {
-        let mut found = HashSet::new();
-        let mut open: HashMap<LocalId, bool> = HashMap::new();
-        for block in &f.blocks {
-            for inst in &block.insts {
-                let IrInst::Call { callee: IrCallee::Function(name), args, .. } = inst else { continue };
-                if self.registry.calls_itself(name) {
-                    let ids = args.iter().filter(|id| self.goes_by_address(&f.locals[**id].ty));
-                    ids.for_each(|id| _ = open.insert(*id, false));
-                }
+    /// The arguments that a C function on ARM can get itself, and not a copy. It may change them, so nothing can read their
+    /// values afterwards: either this call is all that ever reads the local, as in `draw(turn(ball))`, or the next
+    /// instruction with the local writes all of it, as in `ball = turn(ball)`. Each has the place of the call with it.
+    fn structs_given_away(&self, f: &IrFunction) -> HashSet<(BlockId, usize, LocalId)> {
+        let given: HashSet<LocalId> = f.given().collect();
+        let by_address = |inst: &IrInst| -> Vec<LocalId> {
+            let IrInst::Call { callee: IrCallee::Function(name), args, .. } = inst else { return Vec::new() };
+            let is_possible = |arg: &LocalId| {
+                self.goes_by_address(&f.locals[*arg].ty)
+                    && args.iter().filter(|other| *other == arg).count() == 1
+                    && !given.contains(arg)
+                    && !self.addr_taken.contains(arg)
+            };
+            if !self.registry.calls_itself(name) {
+                return Vec::new();
             }
-        }
-        if open.is_empty() {
+            args.iter().copied().filter(is_possible).collect()
+        };
+        let insts = f.blocks.iter().flat_map(|block| &block.insts);
+        let wanted: HashSet<LocalId> = insts.flat_map(by_address).collect();
+        let mut found = HashSet::new();
+        if wanted.is_empty() {
             return found;
         }
         let (mut writes, mut reads) = (HashMap::new(), HashMap::new());
         for block in &f.blocks {
             for inst in &block.insts {
-                visit_inst_reads(inst, &mut |id| {
-                    *reads.entry(id).or_insert(0) += 1;
-                    if open.get(&id) == Some(&true) && matches!(inst, IrInst::Call { .. }) {
-                        found.insert(id);
-                    }
-                });
-                visit_inst_defs(inst, &mut |id| {
-                    *writes.entry(id).or_insert(0) += 1;
-                    open.entry(id).and_modify(|is_written| *is_written = true);
-                });
+                visit_inst_reads(inst, &mut |id| *reads.entry(id).or_insert(0) += 1);
+                visit_inst_defs(inst, &mut |id| *writes.entry(id).or_insert(0) += 1);
             }
             visit_term_reads(&block.term, &mut |id| *reads.entry(id).or_insert(0) += 1);
-            open.values_mut().for_each(|is_written| *is_written = false);
         }
-        found.retain(|id| {
-            writes.get(id) == Some(&1) && reads.get(id) == Some(&1) && !f.given().any(|given| given == *id)
-        });
+        let is_only_for_this = |id: &LocalId| writes.get(id) == Some(&1) && reads.get(id) == Some(&1);
+        for block in &f.blocks {
+            let mut written = HashSet::new();
+            for (at, inst) in block.insts.iter().enumerate() {
+                let all = by_address(inst).into_iter().filter(|id| is_only_for_this(id) && written.contains(id));
+                found.extend(all.map(|id| (block.id, at, id)));
+                visit_inst_defs(inst, &mut |id| _ = written.insert(id));
+            }
+            // From the end to the start: the locals that are written before anything reads them.
+            written.clear();
+            for (at, inst) in block.insts.iter().enumerate().rev() {
+                visit_inst_defs(inst, &mut |id| _ = written.insert(id));
+                let all = by_address(inst).into_iter().filter(|id| written.contains(id));
+                found.extend(all.map(|id| (block.id, at, id)));
+                visit_inst_reads(inst, &mut |id| _ = written.remove(&id));
+            }
+        }
         found
     }
 
@@ -8170,6 +8186,7 @@ impl<'a> CGenerator<'a> {
                 }
                 None => {}
             }
+            self.here = (bb.id, idx);
             // Update intra-block integer constant tracking before emitting/folding.
             let is_folded = bb_foldable.is_some_and(|s| s.contains(&idx));
             if is_folded {
@@ -9668,15 +9685,28 @@ impl<'a> CGenerator<'a> {
                     _ => None,
                 };
                 let itself = in_c.is_some_and(|sig| self.registry.calls_itself(&sig.name));
-                let mut by_address =
-                    args.iter().filter(|arg| itself && self.goes_by_address(self.local_type(**arg))).peekable();
-                let in_place = by_address.peek().is_some() && by_address.all(|arg| self.given_away.contains(arg));
-                let value = |a: &LocalId| match is_c {
-                    true if in_place && self.given_away.contains(a) => format!("&v{a}"),
+                let (block, at_inst) = self.here;
+                let is_given = |arg: &LocalId| self.given_away.contains(&(block, at_inst, *arg));
+                let in_place = itself && args.iter().any(is_given);
+                let mut copies = String::new();
+                let value = |(k, a): (usize, &LocalId)| match is_c {
+                    true if in_place && is_given(a) => format!("&v{a}"),
+                    // All of them go by their address then, so the others need a copy.
+                    true if in_place && self.goes_by_address(self.local_type(*a)) => {
+                        let value = self.c_argument(*a, itself);
+                        writeln!(
+                            copies,
+                            "    {} own{block}_{at_inst}_{k} = {value};",
+                            self.c_type(self.local_type(*a))
+                        )
+                        .unwrap();
+                        format!("&own{block}_{at_inst}_{k}")
+                    }
                     true => self.c_argument(*a, itself),
                     false => self.val_expr(*a),
                 };
-                let mut parts: Vec<String> = args.iter().map(value).collect();
+                let mut parts: Vec<String> = args.iter().enumerate().map(value).collect();
+                self.out.push_str(&copies);
                 let into = dst.filter(|dst| {
                     let gives = |name| RESULT_BY_ADDRESS && self.registry.gives_in_memory(name);
                     callee.function().is_some_and(gives) && !self.declared_later.contains(dst)

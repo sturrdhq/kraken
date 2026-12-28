@@ -29,6 +29,7 @@ int64_t with_text(const char *text, big b, int64_t *out);
 void nothing(big b);
 big kept(void);
 big mix(const big *p, big b);
+big blend(big a, big b);
 
 // These only through the small function.
 #ifdef __APPLE__

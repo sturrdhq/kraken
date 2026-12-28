@@ -24,6 +24,7 @@ extern "C" from "calls.h" {
     fn nothing(b: big)
     fn kept() -> big
     fn mix(p: *big, b: big) -> big
+    fn blend(a: big, b: big) -> big
     fn div(a: i32, b: i32) -> div_t
 
     fn labelled(b: big) -> i64
@@ -143,12 +144,46 @@ fn straight() {
         }
     }
     print(from.a, from.c, to.a, to.c, last_step(last_step(from.copy())).c, from.c)
+    let goal = make(3)
+    for i in 0..4 {
+        from.b = i
+        from = blend(from, goal)
+        to = blend(goal, to)
+        from = blend(from, from)
+    }
+    print(from.a, from.b, from.c, to.a, to.b, to.c, sum_of(&goal))
+}
+
+/// The same without a pointer to `a` anywhere, because that alone keeps the old value safe.
+fn old_values() {
+    let mut a = make(1)
+    let mut t = 0i64
+    for i in 0..3 {
+        let b = step(a)
+        t = t * 10 + a.a
+        a = b
+        let c = step(a)
+        a = c.copy()
+        t = t * 10 + c.a - a.a
+        let d = step(a)
+        let old = sum(a)
+        a = d
+        t = t * 10 + old + a.c
+        let mut e = blend(a, make(i))
+        e.b = a.c
+        a = e
+        let f = step(a)
+        if i == 1 { t += a.b }
+        a = f
+    }
+    print(a.a, a.b, a.c, t)
 }
 
 fn main() {
     copies()
     loops()
     straight()
+    old_values()
     let p = turn(point(x: 1.5, y: 2.0), 3.0)
     let q = scale(quad(x: 1.0, y: 2.0, z: 3.0, w: 4.0), 0.5)
     let f = flip(flip(flags(on: false, n: -3i8)))

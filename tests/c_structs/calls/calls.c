@@ -17,6 +17,12 @@ static big last;
 big kept(void) { last.a++; return last; }
 // Writes a part of the result before it reads `p`.
 big mix(const big *p, big b) { big all = {b.a + 1, 0, 0}; __asm__ volatile("" : : "r"(&all) : "memory"); all.b = p->a; all.c = p->a + p->c; return all; }
+big blend(big a, big b) {
+    big all = {a.a + b.c, a.b, a.c + b.a};
+    a = b = (big){-1, -1, -1};
+    __asm__ volatile("" : : "r"(&a), "r"(&b) : "memory");
+    return all;
+}
 
 int64_t labelled(big b) { return b.a + 10; }
 extern inline int64_t inlined(big b);
