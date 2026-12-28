@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+## 0.6.0
+
+Structs and enums can be keys of maps, an error can be ignored or handled on the spot, letters and bytes are easier to compare, and errors say why and show the line to write. Large values, small tasks, sorting and encryption are faster. A few programs need a small change: the first part says which.
+
 ### Changes that break programs
 
 **A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
