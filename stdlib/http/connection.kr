@@ -290,15 +290,14 @@ struct Leaving {
     // Gets the response, this, the request and whether that came with HTTP/1.0. Returns the response with this in it
     // again, or what the visitor gets instead.
     check: fn(Response, Leaving, &Request, bool) -> Response
-    leave: fn(Leaver, fn(Connection))
-    run: fn(Connection)
+    leave: fn(Leaver)
 
     fn after_upgrade(run: fn(Connection)) -> Leaving {
-        return Leaving(check: check_upgrade, leave: hand_over, run: run)
+        return Leaving(check: check_upgrade, leave: |visitor| hand_over(visitor, run))
     }
 
     fn for_stream(run: fn(Connection)) -> Leaving {
-        return Leaving(check: check_stream, leave: hand_over, run: run)
+        return Leaving(check: check_stream, leave: |visitor| hand_over(visitor, run))
     }
 }
 
@@ -385,7 +384,7 @@ fn check_stream(
     return response
 }
 
-fn end_after_start(visitor: Leaver, _run: fn(Connection)) {
+fn end_after_start(visitor: Leaver) {
     let mut stream = visitor.stream
     stream.write_all(&visitor.start, visitor.config.write_timeout_ms) else _ { return }
     stream.shutdown_write() else _ { return }
