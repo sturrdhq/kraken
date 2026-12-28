@@ -1,5 +1,6 @@
 // Calls to servers in the same program. Each one sends exactly the bytes that a test wants, also wrong ones.
 import { Call, to_bytes } from "http"
+import "std/clock"
 import "std/compress"
 import "std/net"
 import "std/sync"
@@ -153,6 +154,9 @@ fn wrong_calls() fails str {
     show("no name", &Call.get("https://a.b/users").part(""), &server)
     show("two bodies", &Call.post("https://a.b/").form("a", "b").body("text/plain", []), &server)
     show("password", &Call.get("https://ada:pw@a.b/"), &server)
+    show("password with a slash", &Call.get("https://ada:p/w@a.b/"), &server)
+    show("password with a mark", &Call.get("https://ada:p?w@a.b/"), &server)
+    show("password with a hash", &Call.get("https://ada:p#w@a.b/"), &server)
     show("user", &Call.get("https://a.b/").basic("a:b", "c"), &server)
     // Ends the server, which still waits for its one call.
     show("nothing comes back", &Call.get(&server.address("/")), &server)
@@ -270,6 +274,43 @@ fn slow(listener: net.TcpListener) {
     while (stream.read(&mut bytes, 4096, 20000) else 0) > 0 {}
 }
 
+/// Never stops sending, in chunks of 1 byte.
+fn endless(listener: net.TcpListener) {
+    let mut stream = listener.accept(20000) else _ { return }
+    stream.write_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 1000) else _ {
+        return
+    }
+    let mut chunks = str("")
+    for _ in 0..100000 { chunks.push_str("1\r\na\r\n") }
+    while true { stream.write_str(&chunks, 1000) else _ { return } }
+}
+
+fn limits() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let call = Call.get(&f"http://127.0.0.1:{listener.port()}/")
+    sync.spawn1(endless, listener)
+    let start = clock.monotonic_ns()
+    let answer = call.timeout_ms(300).max_bytes(100000000000).send() else err {
+        let ms = (clock.monotonic_ns() - start) / 1000000
+        let text = f"{err}"
+        print("endless:", text.contains("took longer than 300 ms"), ms >= 290 && ms < 5000)
+        try largest()
+        return
+    }
+    print("endless:", answer.body.len())
+}
+
+/// The largest number means no limit.
+fn largest() fails str {
+    let server = try Script.with("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+    let call = Call.get(&server.address("/")).timeout_ms(9223372036854775807)
+    show(
+        "largest limit",
+        &call.max_bytes(18446744073709551615).redirects(9223372036854775807),
+        &server,
+    )
+}
+
 fn time_and_json() fails str {
     let listener = try net.TcpListener.bind("127.0.0.1", 0)
     let port = listener.port()
@@ -293,7 +334,7 @@ fn time_and_json() fails str {
 /// Answers each connection with the address that it asks for.
 fn echo(listener: net.TcpListener, server: TlsServer) {
     while true {
-        let stream = listener.accept(300) else _ { return }
+        let stream = listener.accept(20000) else _ { return }
         sync.spawn2(echo_one, stream, server.clone_handle())
     }
 }
@@ -345,7 +386,16 @@ fn encrypted() fails str {
 }
 
 fn main() {
-    for part in [what_is_sent, wrong_calls, answers, redirects, packed, time_and_json, encrypted] {
+    for part in [
+        what_is_sent,
+        wrong_calls,
+        answers,
+        redirects,
+        packed,
+        limits,
+        time_and_json,
+        encrypted,
+    ] {
         part() else err {
             print("failed:", err)
             return
@@ -404,6 +454,9 @@ fn main() {
 //> no name: error: a part of the path is empty
 //> two bodies: error: a call can only have one body
 //> password: error: an address can't have a name or a password before the host. Use `basic(user, password)`
+//> password with a slash: error: the host has a wrong character or a wrong port
+//> password with a mark: error: the host has a wrong character or a wrong port
+//> password with a hash: error: the host has a wrong character or a wrong port
 //> user: error: the name for `basic` can't have a `:` in it
 //> nothing comes back: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came
 //> length: 201 from http://127.0.0.1:PORT/x?key=1, 3 bytes `abc`
@@ -458,6 +511,8 @@ fn main() {
 //> as it is: true gzip
 //> too large when unpacked: error: the answer of 127.0.0.1:PORT is larger than 4 KB. `max_bytes` changes the limit
 //> damaged: error: the answer of 127.0.0.1:PORT can't be used: it can't be unpacked: The packed data is damaged
+//> endless: true true
+//> largest limit: 200 from http://127.0.0.1:PORT/, 2 bytes `hi`
 //> slow: error: 127.0.0.1:PORT took longer than 200 ms. `timeout_ms` changes the limit
 //> 0: Item(name: "ada", size: 7)
 //> 1: the answer isn't the expected JSON: size: expected a number, found "" (line 1, column 20) false
