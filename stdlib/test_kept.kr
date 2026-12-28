@@ -178,10 +178,12 @@ fn serve(accepted: Accepted, number: int, server: Server) {
                 }
             },
         )
-        if what == "/more-later" {
+        if what.starts_with("/more-later") {
             sync.sleep_ms(30)
             line.write(&secret)
             server.rests.update(|n| *n += 1)
+            // `net.stop()` ends the read, and then the connection is closed, but not this.
+            if what == "/more-later-and-waits" { sync.sleep_ms(1500) }
         }
         let ends = what == "/says-close" || what == "/closes" || what == "/half" && count > 1
         if ends { return }
@@ -385,6 +387,20 @@ fn which_call(server: &Server) -> str fails str {
     return str(text.split(", ")[1])
 }
 
+/// After `net.stop()`, waiting ends at once. It still has to find what has arrived. The servers that wait for a visitor
+/// end too.
+fn after_the_stop() fails str {
+    let server = try Server.start(false)
+    show("a rest", &Call.get(&server.address("more-later-and-waits")))
+    wait_until(&server.rests, 1)
+    try net.stop()
+    let answer = Call.get(&server.address("ok")).send() else _ {
+        print("nothing of another call: true")
+        return
+    }
+    print("nothing of another call:", answer.text() != "secret")
+}
+
 fn main() {
     for part in [
         after_a_while,
@@ -394,14 +410,13 @@ fn main() {
         for_whom,
         how_many,
         behind_others,
+        after_the_stop,
     ] {
         part() else err {
             print("failed:", err)
             return
         }
     }
-    // The servers that still wait for a visitor end now.
-    net.stop() else _ { return }
     print("all have ended:", sync.wait_all(5000))
 }
 
@@ -495,4 +510,6 @@ fn main() {
 //> 105 at once, up to number 105
 //> behind others: 200 `connection 1, call 1`
 //> too old there: 200 `connection 2, call 1`
+//> a rest: 200 `connection 1, call 1`
+//> nothing of another call: true
 //> all have ended: true

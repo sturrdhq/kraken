@@ -452,8 +452,6 @@ enum Wire {
 
     /// Whether the connection is still open, and nothing has arrived that nobody has asked for.
     fn is_quiet(&self) -> bool {
-        // Then waiting ends at once, and says nothing about the connection.
-        if net.stopping() { return false }
         when self {
             Plain(stream) { stream.wait(0) else _ { return true } }
             Safe(stream) { stream.wait(0) else _ { return true } }
