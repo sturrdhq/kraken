@@ -172,14 +172,15 @@ fn after_leaving(parks: bool) -> str fails str {
     let mut ends = try connect("")
     try ends.conn.write_str("never read", 5000)
     try ends.other.wait(5000)
+    ends.other.close_now(0)
+    // macOS first reports the end and then the error. With only one of them, the answers can be others.
+    sync.sleep_ms(20)
     if !parks {
-        ends.other.close_now(0)
         print(ends.conn.wait(5000))
         return f"{next(&mut ends.conn, 100)}, {next(&mut ends.conn, 100)}"
     }
     let back = sync.channel[Woken](1)
     ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
-    ends.other.close_now(0)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason)
     return f"{next(&mut woken.conn, 100)}, {next(&mut woken.conn, 100)}"
