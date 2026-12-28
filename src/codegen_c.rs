@@ -996,6 +996,14 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/exec::")
     }
 
+    fn emit_net_runtime(&mut self) {
+        // A function of the library is only in the program if something calls it.
+        if self.module.functions.iter().any(|f| f.name == "std/net::stopping_ms") {
+            self.out.push_str("#define KR_STOP_TIME 1\n");
+        }
+        self.out.push_str(KRAKEN_NET_H);
+    }
+
     fn uses_std_net(&self) -> bool {
         self.uses_std_module("std/net::")
     }
@@ -1251,7 +1259,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_WRITER_H);
             }
             if uses_net {
-                self.out.push_str(KRAKEN_NET_H);
+                self.emit_net_runtime();
             }
             if uses_tls {
                 if self.asks_system {
@@ -1456,7 +1464,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(KRAKEN_WRITER_H);
         }
         if uses_net {
-            self.out.push_str(KRAKEN_NET_H);
+            self.emit_net_runtime();
         }
         if uses_tls {
             if self.asks_system {
@@ -12447,6 +12455,9 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;"
             ),
             "std/net::stopping" => "    return kr_net_stopping();".to_string(),
+            "std/net::stopping_ms" => {
+                format!("    int64_t _ms = kr_net_stopping_ms();\n    return {};", self.number_or_none(&ret_ty, "_ms >= 0", "_ms"))
+            }
             "std/net::unconfirmed_bytes" => format!("    return kr_net_unconfirmed((int)v{});", p(0)),
 
             // ---- std/tls ----
@@ -17679,6 +17690,25 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
                 s.spawn(move || part.iter().for_each(try_all));
             }
         });
+    }
+
+    /// Only a program that asks how long ago the stop was has the code that writes it down.
+    #[test]
+    fn the_time_of_the_stop_is_only_there_if_needed() {
+        let c_of = |body: &str, in_parts: bool| {
+            let src = format!("--- main.kr\nimport \"std/net\"\nfn main() {{\n {body}\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            let module = ir::lower(&program, &registry);
+            if !in_parts {
+                return emit_c(&module, &registry);
+            }
+            emit_c_sharded(&module, &registry, false, false, "", "").std_main_shard.expect("has std/net")
+        };
+        for in_parts in [false, true] {
+            assert!(!c_of("print(net.stopping())", in_parts).contains("#define KR_STOP_TIME 1"));
+            assert!(c_of("print(net.stopping_ms())", in_parts).contains("#define KR_STOP_TIME 1"));
+        }
     }
 
     /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
