@@ -82,6 +82,29 @@ test "a slow download stays for 10 seconds while others come again and again" {
     assert(waiting.entries[RINGS].size == 0)
 }
 
+test "others of one size who come evenly and stay don't push out a slow download" {
+    for pace_ms in [5, 20, 50] {
+        // Linux reports it in steps of 66,000 bytes, so these are about 20, 12 and 7 KB a second.
+        for step_ms in [3300, 5500, 9900] {
+            let mut waiting = Waiting.new(20_000_000)
+            assert(comes(&mut waiting, 8_000_000, 0, 0).place == RINGS)
+            let mut came = 0
+            let mut next_step = step_ms
+            for i in 1..60_000 / pace_ms {
+                let now_ms = i * pace_ms
+                if now_ms >= next_step {
+                    reads(&mut waiting, RINGS, 8_000_000, Moment.Later, next_step)
+                    next_step += step_ms
+                }
+                if comes(&mut waiting, 241_000, now_ms, now_ms).place != 0 { came += 1 }
+                assert(waiting.entries[RINGS].size == 8_000_000)
+            }
+            // Each of the 49 places gets free after 2 seconds.
+            assert(came > 1000)
+        }
+    }
+}
+
 test "somebody who needs the most alone loses their place after 2 seconds" {
     let mut waiting = Waiting.new(20_000_000)
     assert(comes(&mut waiting, 12_000_000, 0, 0).place != 0)

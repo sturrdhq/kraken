@@ -4279,7 +4279,7 @@ def who_loses_first(kraken, folder):
     with open(os.path.join(HERE, "waiting_tests.txt")) as tests, open(path, "a") as code:
         code.write(tests.read())
     code, text, err = run([kraken, "test", path])
-    return None if code == 0 and "15 passed, 0 failed" in text + err else text + err
+    return None if code == 0 and "16 passed, 0 failed" in text + err else text + err
 
 
 def build(kraken, path, out, flags):

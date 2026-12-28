@@ -56,9 +56,11 @@ enum Storage {
 /// Those others are new again and again, and they never read. So the loads are in groups by their size, and for a new
 /// one, those who have been silent for 2 seconds only lose something if they need at least as much memory together as the
 /// new ones. These are the ones in the group of the new load that have come in the last 2 seconds and have never read,
-/// and what is missing for the new load itself. If a silent one has lost something for a new one, that part of the new one
-/// doesn't count, because otherwise each visitor of a rush would make it harder for the next. Silent ones in the group of
-/// the new load can always lose something, and so can those in all groups who have been silent for 10 seconds.
+/// and what is missing for the new load itself. If silent ones in other groups have lost something for a new one, that part
+/// of the new one doesn't count, because otherwise each visitor of a rush would make it harder for the next. What silent
+/// ones in the same group have lost does count. Otherwise those who come all the time and never read would soon count as
+/// nothing, and a slow download would be the next to go. Silent ones in the group of the new load can always lose
+/// something, and so can those in all groups who have been silent for 10 seconds.
 ///
 /// Those who have been silent for 10 seconds go first, then those who have never read, and then the others. In each
 /// step, it begins with the group that needs the most, and there with the longest silent one.
@@ -84,19 +86,19 @@ struct Waiting {
         return Waiting(most: most, bytes: 0, entries: starts, rings: rings, free: 0)
     }
 
-    /// Drops silent ones until there is room for so many bytes. Returns whether there is. If it isn't enough with all who
-    /// can lose something, nobody loses anything.
+    /// Drops silent ones until there is room for so many bytes. Returns how much those in other groups have lost for it, or
+    /// `none` if there is no room. If it isn't enough with all who can lose something, nobody loses anything.
     ///
     /// All others wait for the lock meanwhile. But each silent one makes room for at least `SMALL_BYTES`, so this never asks
     /// more of them than fit into `size`, and those who have read are asked only once in 2 seconds.
-    fn make_room(&mut self, size: usize, now: int, dropped: &mut [Load]) -> bool {
-        if self.has_room(size) { return true }
+    fn make_room(&mut self, size: usize, now: int, dropped: &mut [Load]) -> usize? {
+        if self.has_room(size) { return 0 }
         let short = now - SILENT_MS * 1000000
         let long = now - LONG_SILENT_MS * 1000000
         let mut silent = self.mark_silent(short)
         // All others stay.
         let stays = self.bytes - silent
-        if stays > 0 && stays + size > self.most { return false }
+        if stays > 0 && stays + size > self.most { return none }
         let own = group_of(size)
         let over = self.bytes + size - self.most
         let new = self.rings[own + GROUPS].new + (size < over ? size : over)
@@ -130,14 +132,17 @@ struct Waiting {
                 }
             }
         }
-        if bytes > 0 && bytes + size > self.most { return false }
+        if bytes > 0 && bytes + size > self.most { return none }
+        let mut from_others: usize = 0
         for place in found {
             // Its task can have taken it back since then.
             let load = self.load_of(place) else { continue }
             dropped.push(load)
+            if self.entries[place].ring % GROUPS != own { from_others += self.entries[place].size }
             self.take_out(place)
         }
-        return self.has_room(size)
+        if !self.has_room(size) { return none }
+        return from_others
     }
 
     /// Moves the marks behind those who have shown no progress after `since`, and returns what all silent ones need. After
@@ -270,7 +275,7 @@ struct Ring {
     bytes: usize
     // What the silent ones need. They are those in front of the mark.
     silent: usize
-    // What the others need, without what silent ones have lost for them.
+    // What the others need, without what silent ones in other groups have lost for them.
     new: usize
     // The first one that wasn't silent at the last look, or the start of the ring if there is nobody.
     mark: usize
@@ -292,7 +297,7 @@ struct Entry {
     reads: bool
     // Whether it is in front of the mark of its ring.
     is_silent: bool
-    // What silent ones have lost for it.
+    // What silent ones in other groups have lost for it.
     freed: usize
     // By the size at the last progress. If the load has grown a little since then, it still counts here.
     ring: usize
@@ -448,12 +453,11 @@ struct Entered {
 
 fn enter(waiting: &mut Waiting, new: New) -> Entered {
     let mut dropped: [Load] = []
-    let bytes = waiting.bytes
-    if !waiting.make_room(new.size, new.now, &mut dropped) {
+    let from_others = waiting.make_room(new.size, new.now, &mut dropped) else {
         return Entered(place: 0, dropped: dropped)
     }
     let mut place = waiting.free
-    let entry = Entry.new(new.load, bytes - waiting.bytes, 0)
+    let entry = Entry.new(new.load, from_others, 0)
     if place == 0 {
         place = waiting.entries.len()
         waiting.entries.push(entry)
@@ -475,7 +479,7 @@ fn put_back(waiting: &mut Waiting, change: Change) -> Entered {
     if change.size > size {
         // What it had doesn't count twice.
         waiting.set_size(place, 0)
-        if !waiting.make_room(change.size, change.now, &mut dropped) {
+        if waiting.make_room(change.size, change.now, &mut dropped).is_none() {
             return Entered(place: 0, dropped: dropped)
         }
     }
