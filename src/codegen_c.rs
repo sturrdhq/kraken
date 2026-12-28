@@ -19,6 +19,7 @@ use crate::c_code::CParts;
 use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
+use crate::closure_versions::names_in;
 use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
@@ -28,6 +29,7 @@ use crate::ir::{
     Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
+use crate::names::module_of;
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
@@ -852,7 +854,10 @@ impl<'a> CGenerator<'a> {
         for e in &module.enums {
             enums_by_name.insert(e.name.clone(), e);
         }
-        let waits_in_c = match crashes::starts_tasks(module, registry) {
+        let tls = crashes::tls_that_runs(module, registry);
+        let has_tls = crashes::has_tls(module, registry, &tls);
+        let starts_tasks = crashes::starts_tasks(module, registry, has_tls);
+        let waits_in_c = match starts_tasks {
             true => crashes::called_by_c_that_wait(module, registry),
             false => HashMap::new(),
         };
@@ -868,8 +873,8 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
-            has_tls: crashes::has_tls(module, registry),
-            asks_system: crashes::asks_system(module),
+            has_tls,
+            asks_system: crashes::asks_system(&tls),
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
@@ -899,7 +904,7 @@ impl<'a> CGenerator<'a> {
             fn_const_exprs: HashMap::new(),
             fn_const_ints: HashMap::new(),
             active_drop_actions: HashMap::new(),
-            crashes: crashes::starts_tasks(module, registry).then(|| Crashes::new(module, registry, check_overflow)),
+            crashes: starts_tasks.then(|| Crashes::new(module, registry, check_overflow)),
             only_show: RefCell::default(),
             reaches_c: ReachesC::new(module, registry),
             addr_taken: HashSet::new(),
@@ -3084,7 +3089,7 @@ impl<'a> CGenerator<'a> {
         }
 
         let mut changes: Vec<(ListOp, Type)> = Vec::new();
-        for inst in self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+        for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
             if let IrInst::ListChange { op, elem_ty, .. } = inst {
                 let op = if *op == ListOp::Clear { ListOp::Truncate } else { *op };
                 if !changes.iter().any(|(o, ty)| *o == op && ty == elem_ty) {
@@ -3108,7 +3113,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(TEXT_NEXT);
         }
 
-        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let has_lines_next =
             insts.any(|inst| matches!(inst, IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. }));
         if has_lines_next || self.list_set.contains(&Type::StrView) {
@@ -8085,7 +8090,7 @@ impl<'a> CGenerator<'a> {
                                 return svar.clone();
                             }
                         }
-                        let idx_expr = self.val_expr(*index);
+                        let idx_expr = self.position(*index, *bounds_elided);
                         let hoisted = match base.as_ref() {
                             IrPlace::Local(lid) => self.hoisted_bufs.get(lid).filter(|hb| {
                                 !hb.is_str
@@ -8100,7 +8105,7 @@ impl<'a> CGenerator<'a> {
                         };
                         if let Some(hb) = hoisted {
                             if *bounds_elided {
-                                return format!("{}[(size_t){idx_expr}]", hb.ptr_name);
+                                return format!("{}[{idx_expr}]", hb.ptr_name);
                             }
                             let m = self.mangle(elem_ty);
                             let fn_name = if mutable {
@@ -8109,16 +8114,16 @@ impl<'a> CGenerator<'a> {
                                 format!("kr_ptr_{m}_idx_const")
                             };
                             return format!(
-                                "(*{fn_name}({}, {}, (size_t){idx_expr}, {}))",
+                                "(*{fn_name}({}, {}, {idx_expr}, {}))",
                                 hb.ptr_name, hb.len_name, self.at(*at)
                             );
                         }
                         if let Some(view) = self.view_of(base, *auto_deref_count, mutable) {
                             return match bounds_elided {
-                                true => format!("{view}.data[(size_t){idx_expr}]"),
+                                true => format!("{view}.data[{idx_expr}]"),
                                 false => {
                                     let (m, at) = (self.mangle(elem_ty), self.at(*at));
-                                    format!("(*kr_view_{m}_at({view}, (size_t){idx_expr}, {at}))")
+                                    format!("(*kr_view_{m}_at({view}, {idx_expr}, {at}))")
                                 }
                             };
                         }
@@ -8130,7 +8135,7 @@ impl<'a> CGenerator<'a> {
                             format!("({stars}({b}))")
                         };
                         if *bounds_elided {
-                            format!("({container_expr}).data[(size_t){idx_expr}]")
+                            format!("({container_expr}).data[{idx_expr}]")
                         } else {
                             let m = self.mangle(elem_ty);
                             let fn_name = if mutable {
@@ -8138,11 +8143,11 @@ impl<'a> CGenerator<'a> {
                             } else {
                                 format!("kr_list_{m}_idx_const")
                             };
-                            format!("(*{fn_name}(&({container_expr}), (size_t){idx_expr}, {}))", self.at(*at))
+                            format!("(*{fn_name}(&({container_expr}), {idx_expr}, {}))", self.at(*at))
                         }
                     }
                     Type::Array(_, len) => {
-                        let idx_expr = self.val_expr(*index);
+                        let idx_expr = self.position(*index, *bounds_elided);
                         let b = self.emit_place(base, mutable);
                         let container_expr = if *auto_deref_count == 0 {
                             b
@@ -8151,7 +8156,7 @@ impl<'a> CGenerator<'a> {
                             format!("({stars}({b}))")
                         };
                         if *bounds_elided && *len > 0 {
-                            format!("({container_expr}).data[(size_t){idx_expr}]")
+                            format!("({container_expr}).data[{idx_expr}]")
                         } else {
                             let m = self.mangle(container_ty);
                             let fn_name = if mutable {
@@ -8159,7 +8164,7 @@ impl<'a> CGenerator<'a> {
                             } else {
                                 format!("kr_arr_{m}_idx_const")
                             };
-                            format!("(*{fn_name}(&({container_expr}), (size_t){idx_expr}, {}))", self.at(*at))
+                            format!("(*{fn_name}(&({container_expr}), {idx_expr}, {}))", self.at(*at))
                         }
                     }
                     Type::Map(k, v) => {
@@ -8188,10 +8193,19 @@ impl<'a> CGenerator<'a> {
                             let stars = "*".repeat(*auto_deref_count);
                             format!("({stars}({b}))")
                         };
-                        format!("({container_expr}).data[(size_t)v{index}]")
+                        format!("({container_expr}).data[{}]", self.position(*index, false))
                     }
                 }
             }
+        }
+    }
+
+    /// The place `index` in a list, an array or a text, as a `size_t`. A number that is too large for it becomes the
+    /// largest one, where nothing can be. With `is_inside`, a check before said that it is a place in there.
+    fn position(&self, index: LocalId, is_inside: bool) -> String {
+        match self.local_type(index) {
+            ty if is_wide(ty) && !is_inside => emit_index_to_size_t(ty, index),
+            _ => format!("(size_t){}", self.val_expr(index)),
         }
     }
 
@@ -8764,11 +8778,11 @@ impl<'a> CGenerator<'a> {
                 is_ref,
             } => {
                 let m = self.mangle(elem_ty);
-                let ie = self.val_expr(*index);
+                let ie = self.position(*index, false);
                 if let Some(hb) = self.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
                     writeln!(
                         self.out,
-                        "    v{dst} = kr_ptr_{m}_get({}, {}, (size_t){ie});",
+                        "    v{dst} = kr_ptr_{m}_get({}, {}, {ie});",
                         hb.ptr_name, hb.len_name
                     )
                     .unwrap();
@@ -8776,7 +8790,7 @@ impl<'a> CGenerator<'a> {
                     let lp = self.list_pointer(*list, *is_ref);
                     writeln!(
                         self.out,
-                        "    v{dst} = kr_list_{m}_get({lp}, (size_t){ie});"
+                        "    v{dst} = kr_list_{m}_get({lp}, {ie});"
                     )
                     .unwrap();
                 }
@@ -8897,10 +8911,10 @@ impl<'a> CGenerator<'a> {
                 len,
             } => {
                 let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
-                let ie = self.val_expr(*index);
+                let ie = self.position(*index, false);
                 writeln!(
                     self.out,
-                    "    v{dst} = kr_arr_{m}_get(v{arr_ptr}, (size_t){ie});"
+                    "    v{dst} = kr_arr_{m}_get(v{arr_ptr}, {ie});"
                 )
                 .unwrap();
             }
@@ -9071,7 +9085,10 @@ impl<'a> CGenerator<'a> {
                 let kind = if separator.is_some() { "split" } else { "lines" };
                 let separator = separator.map_or(String::new(), |separator| format!(", v{separator}"));
                 let call = match index {
-                    Some(index) => format!("kr_{kind}_at(v{text}{separator}, (size_t)v{index}, {})", self.at(*at)),
+                    Some(index) => {
+                        let index = emit_index_to_size_t(self.local_type(*index), *index);
+                        format!("kr_{kind}_at(v{text}{separator}, {index}, {})", self.at(*at))
+                    }
                     None => format!("kr_{kind}_len(v{text}{separator})"),
                 };
                 writeln!(self.out, "    v{dst} = {call};").unwrap();
@@ -9130,12 +9147,7 @@ impl<'a> CGenerator<'a> {
                 index,
                 bounds_elided,
             } => {
-                let idx_ty = &f.locals[*index].ty;
-                let idx_expr = if matches!(idx_ty, Type::Int(IntType::I128 | IntType::U128)) {
-                    emit_index_to_size_t(idx_ty, *index)
-                } else {
-                    format!("(size_t){}", self.val_expr(*index))
-                };
+                let idx_expr = self.position(*index, *bounds_elided);
                 if let Some(hb) = self.hoisted_bufs.get(s).filter(|hb| hb.is_str && hb.is_ref == *is_ref) {
                     if *bounds_elided {
                         writeln!(
@@ -10004,9 +10016,7 @@ impl<'a> CGenerator<'a> {
             if is_there(&second) {
                 writeln!(self.out, "    {}(v, to, prints);", c_fn_name(&second)).unwrap();
             } else if is_there(&key) {
-                writeln!(self.out, "    KrStr text = {}(v);", c_fn_name(&key)).unwrap();
-                writeln!(self.out, "    kr_show_str(to, kr_str_as_view(&text), prints);\n    kr_str_drop(&text);")
-                    .unwrap();
+                writeln!(self.out, "    kr_show_own(to, {}(v), prints);", c_fn_name(&key)).unwrap();
             } else {
                 // The program never shows a value of this type, so the function was never written out.
                 writeln!(self.out, "    (void)v; (void)to; (void)prints; kr_fatal(\"`{key}` is missing\");").unwrap();
@@ -10456,6 +10466,13 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
     }
 
+    /// Whether nobody but the library uses this function. `std/http` goes on after a panic in the function of a visitor,
+    /// but that is a mistake in the function all the same.
+    fn is_only_for_library(&self, f: &IrFunction) -> bool {
+        let users: Vec<_> = self.all_functions().filter(|user| names_in(user).any(|name| f.name == name)).collect();
+        !users.is_empty() && users.iter().all(|user| module_of(outermost(&user.name)).starts_with("std/"))
+    }
+
     /// Writes a function that does `call` and gives its result, or `none` if there was a panic in it. Without a result, it
     /// gives `false` for that. `fields` are the parameters that the call finds in `_c`. `own` closes what this function owns
     /// itself. `calls` has the call without a result, and the one that puts it into `_c->result`.
@@ -10464,13 +10481,18 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         let ret_ct = self.c_type(&ret_ty);
         let types: Vec<String> = fields.iter().map(|(name, id)| format!("{} {name};", self.c_type(&f.locals[*id].ty))).collect();
         let types = types.join(" ");
+        // Without this, a test couldn't have a panic on purpose.
+        let expected = match self.test_mode && !self.is_only_for_library(f) {
+            true => "    kr_crash_is_expected();\n",
+            false => "",
+        };
         let Type::Optional(result) = &ret_ty else {
             let values: Vec<String> = fields.iter().map(|(_, id)| format!("v{id}")).collect();
             writeln!(
                 self.out,
                 "typedef struct {{ {types} }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+{expected}    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
     {call}
 }}
 {sig} {{
@@ -10506,7 +10528,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             self.out,
             "typedef struct {{ {types} {result_ct} result; }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+{expected}    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
     {put}
 }}
 {sig} {{
@@ -10779,8 +10801,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
         // A program can add functions of its own to a type of the library. Those are in another module.
         let is_tls = crate::names::module_of(template) == "std/tls";
-        if is_tls && !self.has_tls {
-            // See `crashes::has_tls`. If it is ever wrong, the program must not go on with a value that means nothing.
+        if is_tls && (!self.has_tls || !self.asks_system && crashes::ASK_SYSTEM.contains(&template)) {
+            // Nothing calls it, see `crashes::tls_that_runs`. If that is ever wrong, the program must not go on with a value
+            // that means nothing.
             let body = "kr_fatal(\"std/tls was left out of this program, which is a mistake in Kraken\");";
             writeln!(self.out, "{} {{ {body} }}\n", self.fn_sig_string(f)).unwrap();
             return true;
@@ -12584,6 +12607,14 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     }
 }
 
+/// The function that a closure is in: `main` for `closure 1 in closure 2 in main`.
+fn outermost(mut name: &str) -> &str {
+    while let Some((_, rest)) = name.split_once(" in ").filter(|_| name.starts_with("closure ")) {
+        name = rest;
+    }
+    name
+}
+
 /// Writes a name such as `Stack[i64]` with only letters, digits and `_`. Different names always give
 /// different results, because every `_` starts a pair that stands for one character.
 fn escape(name: &str) -> String {
@@ -13164,6 +13195,18 @@ KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {
     kr_text_add(to, s);
 }
 
+/* Shows the text that a value made of itself. `f"{value}"` is this text, so it takes it over, and only makes a copy if that
+ * needs less memory. A copy has room for the text and for no more, but for at least 16 bytes. */
+KR_UNUSED static inline void kr_show_own(KrStr* to, KrStr text, bool prints) {
+    size_t copy = text.len < 16u ? 16u : text.len;
+    if (!prints && to->ptr == NULL && text.len > 0 && text.cap <= copy) {
+        *to = text;
+        return;
+    }
+    kr_show_str(to, kr_str_as_view(&text), prints);
+    kr_str_drop(&text);
+}
+
 /* What stands in the text for a character that can't be there as it is, or NULL. */
 KR_UNUSED static inline const char* kr_show_escape(uint32_t c, char quote) {
     if (KR_LIKELY(c > '\\' || (c >= ' ' && c != '\\' && c != (uint8_t)quote))) return NULL;
@@ -13443,6 +13486,11 @@ fn emit_zero_const_init(ty: &Type) -> String {
         Type::Array(inner, _) => format!("{{ {{ {} }} }}", emit_zero_const_init(inner)),
         _ => "0".into(),
     }
+}
+
+/// Numbers that may not fit into a `size_t`.
+fn is_wide(ty: &Type) -> bool {
+    matches!(ty, Type::Int(IntType::I128 | IntType::U128))
 }
 
 fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
@@ -16011,11 +16059,17 @@ pub fn visit_term_reads(term: &IrTerm, on_read: &mut impl FnMut(LocalId)) {
     }
 }
 
-fn place_uses_scalar_index_only(place: &IrPlace, target: LocalId) -> bool {
+/// True if `index` can be written as an expression where a place in a list is needed. The code for a wide number has it
+/// more than once.
+fn is_position(f: &IrFunction, index: LocalId) -> bool {
+    !is_wide(&f.locals[index].ty)
+}
+
+fn place_uses_scalar_index_only(f: &IrFunction, place: &IrPlace, target: LocalId) -> bool {
     match place {
         IrPlace::Local(id) | IrPlace::Deref(id) => *id != target,
         IrPlace::Const(_) => true,
-        IrPlace::Field { base, .. } => place_uses_scalar_index_only(base, target),
+        IrPlace::Field { base, .. } => place_uses_scalar_index_only(f, base, target),
         IrPlace::Index {
             base,
             index,
@@ -16023,8 +16077,11 @@ fn place_uses_scalar_index_only(place: &IrPlace, target: LocalId) -> bool {
             ..
         } => {
             let idx_ok = *index != target
-                || matches!(container_ty, Type::List(_) | Type::Array(..) | Type::Map(..));
-            idx_ok && place_uses_scalar_index_only(base, target)
+                || match container_ty {
+                    Type::List(_) | Type::Array(..) => is_position(f, *index),
+                    _ => matches!(container_ty, Type::Map(..)),
+                };
+            idx_ok && place_uses_scalar_index_only(f, base, target)
         }
     }
 }
@@ -16053,16 +16110,14 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
         }
         IrInst::Cast { val, .. } => *val == target,
         IrInst::LoadPlace { place, .. } | IrInst::AddrOf { place, .. } => {
-            place_uses_scalar_index_only(place, target)
+            place_uses_scalar_index_only(f, place, target)
         }
         IrInst::StorePlace { place, val } => {
-            (*val == target || place_uses_scalar_index_only(place, target))
-                && place_uses_scalar_index_only(place, target)
+            (*val == target || place_uses_scalar_index_only(f, place, target))
+                && place_uses_scalar_index_only(f, place, target)
         }
         IrInst::StrByte { s, index, .. } => {
-            *s != target
-                && *index == target
-                && !matches!(f.locals[*index].ty, Type::Int(IntType::I128 | IntType::U128))
+            *s != target && *index == target && is_position(f, *index)
         }
         IrInst::MakeStruct { fields, .. } | IrInst::MakeEnum { fields, .. } => {
             fields.contains(&target)
@@ -16071,19 +16126,19 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
         IrInst::MakeOk { val, .. } => *val == Some(target),
         IrInst::MakeErr { err, .. } => *err == target,
         IrInst::ListPush { list, val, .. } => {
-            *val == target && place_uses_scalar_index_only(list, target)
+            *val == target && place_uses_scalar_index_only(f, list, target)
         }
-        IrInst::ListGet { list, index, .. } => *list != target && *index == target,
+        IrInst::ListGet { list, index, .. } => *list != target && *index == target && is_position(f, *index),
         IrInst::ArrayInit { elems, .. } => elems.contains(&target),
-        IrInst::ArrayGet { arr_ptr, index, .. } => *arr_ptr != target && *index == target,
+        IrInst::ArrayGet { arr_ptr, index, .. } => *arr_ptr != target && *index == target && is_position(f, *index),
         IrInst::MapSet { map, key, val, .. } | IrInst::MapGetOrInsert { map, key, val, .. } => {
-            (*key == target || *val == target) && place_uses_scalar_index_only(map, target)
+            (*key == target || *val == target) && place_uses_scalar_index_only(f, map, target)
         }
         IrInst::MapGet { map, key, .. } | IrInst::MapContains { map, key, .. } => {
             *map != target && *key == target
         }
         IrInst::MapRemove { map, key, .. } => {
-            *key == target && place_uses_scalar_index_only(map, target)
+            *key == target && place_uses_scalar_index_only(f, map, target)
         }
         IrInst::Call { callee, args, .. } => {
             !matches!(callee, IrCallee::Text(_) | IrCallee::List { .. })
@@ -16988,6 +17043,37 @@ fn main() {
         });
     }
 
+    /// The functions of the runtime that the C code has with `fn main()`, but not if the same lines are in a `test`.
+    fn missing_in_a_test(src: &str) -> Vec<String> {
+        let functions = |src: &str, in_test: bool, in_parts: bool| -> HashSet<String> {
+            let prog = parser::parse(&lexer::lex(src).unwrap()).unwrap();
+            let reg = checker::check(&prog).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            let mut module = if in_test { ir::lower_tests(&prog, &reg) } else { ir::lower(&prog, &reg) };
+            crate::closures_here::keep_here(&mut module, &reg);
+            crate::closure_versions::write_out(&mut module);
+            let code = if in_parts {
+                let c = emit_c_sharded(&module, &reg, false, in_test, "", "");
+                [c.shared_header, c.helpers_shard, c.std_main_shard.unwrap_or_default()].concat()
+            } else {
+                emit_program(&module, &reg, false, in_test).0
+            };
+            let starts = code.lines().filter(|line| line.ends_with('{') && line.starts_with(|c: char| c.is_alphabetic()));
+            let words = starts.flat_map(|line| line.split_inclusive('(').filter_map(|part| part.strip_suffix('(')));
+            let names = words.filter_map(|part| part.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next());
+            // `kr_fn_main` and its loops, sorts and closures have another name in a test.
+            names.filter(|name| name.starts_with("kr_") && !name.contains("main")).map(str::to_string).collect()
+        };
+        let test = src.replacen("fn main() {", "test \"main\" {", 1);
+        if test == src {
+            return Vec::new();
+        }
+        let missing = |in_parts: bool| {
+            let there = functions(&test, true, in_parts);
+            functions(src, false, in_parts).into_iter().filter(|name| !there.contains(name)).collect::<Vec<_>>()
+        };
+        [missing(false), missing(true)].concat()
+    }
+
     fn run_programs(file: &str, at_least: usize) {
         let all = checker::tests::programs(file);
         assert!(all.len() > at_least);
@@ -16996,6 +17082,7 @@ fn main() {
                 s.spawn(move || {
                     for (name, src, want) in part {
                         assert_eq!(run_stdout(src).trim_end(), want, "{name}:\n{src}");
+                        assert_eq!(missing_in_a_test(src), Vec::<String>::new(), "{name}");
                     }
                 });
             }

@@ -1015,6 +1015,8 @@ pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 /// The message of the panic is still written. Everything that the function owned is closed, and then the program goes on
 /// after this call. In the end, its exit code is 1. A panic while a `Mutex` is locked still ends the program,
 /// because the value in it can be half changed.
+///
+/// In a `test`, a panic on purpose doesn't make the test fail: `assert(!sync.catch_panic(|| check(-1)))`.
 pub fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R? {
     return none
 }

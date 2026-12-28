@@ -1274,6 +1274,7 @@ fn many_tasks_share_a_few_threads() {
         "limits",
         "os_threads",
         "memory",
+        "shrinks",
         "parked",
         "running",
         "turns",

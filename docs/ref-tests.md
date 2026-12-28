@@ -52,4 +52,29 @@ test "a wrong port is an error" {
 }
 ```
 
+## Test a panic
+
+To test that a function panics, catch the panic with [`sync.catch_panic`](std-sync.md#catch_panic). It gives `none` after a panic:
+
+```kraken
+import "std/sync"
+
+fn half(n: int) -> int {
+    assert(n % 2 == 0, "only for even numbers")
+    return n / 2
+}
+
+test "an odd number panics" {
+    assert(sync.catch_panic(|| half(3)).is_none())
+}
+```
+
+For a function without a result, it gives `false` after a panic: `assert(!sync.catch_panic(|| check(-1)))`.
+
+You only see the message of the caught panic if the test fails for another reason. These panics still make the test fail:
+
+- one in a [task](concurrency.md), if the task doesn't catch it itself
+- one while a [`Mutex`](std-sync.md#mutex) is locked
+- one in a function of a running [web server](std-http.md), although the server answers with `500` and goes on
+
 [Testing](testing.md) in the guide has more, such as testing a web server and a database.

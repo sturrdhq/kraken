@@ -520,3 +520,41 @@ fn main() {
 //> Outer(inner: inline 2, all: [nested 3, nested 4])
 //> 60 Outer(inner: inline 2, all: [nested 3, nested 4]) kept 2 3 6
 //> 1
+
+=== a_text_that_is_taken_over
+--- main.kr
+// `f"{value}"` is the text that `string` made: one that fits, one with room that nobody needs, and one with room only.
+struct Made { n: usize, room: usize }
+
+impl Debug for Made {
+    fn string(&self) -> str {
+        let mut out = str("")
+        out.reserve(self.room)
+        for i in 0..self.n { out.push_str(f"{i % 10}") }
+        return out
+    }
+}
+
+struct Pair { a: Made, b: Made? }
+
+fn main() {
+    for n in [0usize, 1, 15, 16, 17, 40] {
+        for room in [0usize, 1, 16, 20, 21, 50, 1000] {
+            let made = Made(n: n, room: room)
+            let mut alone = f"{made}"
+            let wrong = alone.len() != n || alone != made.string()
+            alone.push_str("!")
+            let mut added = str("")
+            added.push_str(f"{made}{made}")
+            let all = f"{made}, {added} {Pair(a: Made(n: n, room: room), b: none)}"
+            if wrong || alone != f"{made}!" || added.len() != 2 * n || all.len() != 4 * n + 21 {
+                print(n, room, alone, added, all)
+            }
+        }
+    }
+    let one = Made(n: 3, room: 100)
+    let mut texts: [str] = []
+    for _ in 0..3 { texts.push(f"{one}") }
+    print(texts, f"{Pair(a: Made(n: 0, room: 9), b: one)}")
+}
+//> ["012", "012", "012"] Pair(a: , b: 012)

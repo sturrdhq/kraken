@@ -7760,36 +7760,22 @@ fn expr_exits(expr: &Expr, ends: &[Span]) -> bool {
     }
 }
 
-/// Looks for a `break` that belongs to the loop around this block.
-fn has_break(block: &Block) -> bool {
-    fn in_expr(expr: &Expr) -> bool {
-        match &expr.kind {
-            ExprKind::Block(block) => has_break(block),
-            ExprKind::Let { value, .. } => in_expr(value),
-            ExprKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                in_expr(cond)
-                    || has_break(then_branch)
-                    || match else_branch.as_deref() {
-                        Some(ElseBranch::If(nested)) => in_expr(nested),
-                        Some(ElseBranch::Block(block)) => has_break(block),
-                        None => false,
-                    }
-            }
-            ExprKind::When { arms, .. } => arms.iter().any(|arm| has_break(&arm.body)),
-            ExprKind::ElseBlock { block, .. } => has_break(block),
-            _ => false,
+/// Whether a `break` in this block, which is the body of a loop, ends that loop. It can be deep in an expression, as in
+/// `all.push(next() else { break })`. One in the list of an inner `for` counts too, because that is before the inner loop.
+fn has_break(body: &Block) -> bool {
+    let mut others: Vec<Span> = Vec::new();
+    let mut found = false;
+    in_block(body, &mut |node| match node {
+        Node::Stmt(stmt) => match &stmt.kind {
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => others.push(body.span),
+            StmtKind::Break => found |= !others.iter().any(|other| other.start <= stmt.span.start && stmt.span.end <= other.end),
+            _ => {}
+        },
+        Node::Expr(expr) => {
+            if let ExprKind::Closure(closure) = &expr.kind { others.push(closure.body.span) }
         }
-    }
-    block.stmts.iter().any(|stmt| match &stmt.kind {
-        StmtKind::Break => true,
-        StmtKind::Expr { expr, .. } => in_expr(expr),
-        StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => in_expr(value),
-        _ => false,
-    })
+    });
+    found
 }
 
 fn ends_with_value(block: &Block) -> bool {
@@ -8491,7 +8477,8 @@ pub(crate) mod tests {
     #[test]
     fn code_after_exit_never_runs() {
         let main = Path::new("/nowhere/main.kr");
-        let start = "import \"std/os\"\nimport { exit as stop } from \"std/os\"\n\nfn unused() { stop(1) }\nfn exit(n: int) { print(n) }\n\n";
+        let start = "import \"std/os\"\nimport { exit as stop } from \"std/os\"\n\nfn unused() { stop(1) }\nfn exit(n: int) { print(n) }\n\n\
+                     struct P { x: int }\nfn p(n: int) -> int? { return n }\nfn some(n: int) -> [int] { return [n] }\nfn run(f: fn()) { f() }\n\n";
         for (body, never_runs) in [
             ("os.exit(1)", ""),
             ("stop(1)", ""),
@@ -8528,13 +8515,58 @@ pub(crate) mod tests {
                 "while true { if let a = (o else { break }); a == 3 { m = 2 } }\nreturn m",
                 "",
             ),
+            // A `break` can be in every kind of statement and expression.
+            ("while true { break }\nprint(2)", ""),
+            ("while true { let _a = o else { break } }\nprint(2)", ""),
+            ("while true { m = o else { break } }\nprint(2)", ""),
+            ("while true { xs[o else { break }] = 1 }\nprint(2)", ""),
+            ("while true { xs[0] = o else { break } }\nprint(2)", ""),
+            ("while true { return o else { break } }\nprint(2)", ""),
+            ("while true { for i in 0..(o else { break }) { print(i) } }\nprint(2)", ""),
+            ("while true { for i in some(o else { break }) { print(i) } }\nprint(2)", ""),
+            ("while true { print(f\"{o else { break }}\") }\nprint(2)", ""),
+            ("while true { print([1, o else { break }]) }\nprint(2)", ""),
+            ("while true { print([o else { break }; 3]) }\nprint(2)", ""),
+            ("while true { print([1: o else { break }]) }\nprint(2)", ""),
+            ("while true { print([(o else { break }): 1]) }\nprint(2)", ""),
+            ("while true { print(-(o else { break })) }\nprint(2)", ""),
+            ("while true { print(1 + (o else { break })) }\nprint(2)", ""),
+            ("while true { print((o else { break }) + 1) }\nprint(2)", ""),
+            ("while true { print((o else { break }) as u8) }\nprint(2)", ""),
+            ("while true { print(xs[(o else { break })..]) }\nprint(2)", ""),
+            ("while true { print(xs[..(o else { break })]) }\nprint(2)", ""),
+            ("while true { print(xs[o else { break }]) }\nprint(2)", ""),
+            ("while true { print((o else { break }) == 1 ? 2 : 3) }\nprint(2)", ""),
+            ("while true { print(c ? (o else { break }) : 3) }\nprint(2)", ""),
+            ("while true { print(c ? 3 : (o else { break })) }\nprint(2)", ""),
+            ("while true { if (o else { break }) == 1 { print(3) } }\nprint(2)", ""),
+            ("while true { if c { break } }\nprint(2)", ""),
+            ("while true { if c { print(3) } else { break } }\nprint(2)", ""),
+            ("while true { if c { print(3) } else if n == 1 { break } }\nprint(2)", ""),
+            ("while true { if let a = p(o else { break }) { print(a) } }\nprint(2)", ""),
+            ("while true { when o else { break } { 1 { print(3) } _ {} } }\nprint(2)", ""),
+            ("while true { when n { 1 { break } _ {} } }\nprint(2)", ""),
+            ("while true { xs.push(o else { break }) }\nprint(2)", ""),
+            ("while true { print(some(o else { break })[0]) }\nprint(2)", ""),
+            ("while true { print(some(o else { break }).len()) }\nprint(2)", ""),
+            ("while true { print(P(x: o else { break }).x) }\nprint(2)", ""),
+            ("while true { print(p(o else { break }) else 3) }\nprint(2)", ""),
+            ("while true { print(o else (o else { break })) }\nprint(2)", ""),
+            ("while true { print(p(o else { break }) else { return 3 }) }\nprint(2)", ""),
+            ("while true { let _a = { print(3)\n(o else { break }) } }\nprint(2)", ""),
+            // One that ends another loop.
+            ("while true { while c { break } }\nprint(2)", "print(2)"),
+            ("while true { for i in xs { if i == 1 { break } } }\nprint(2)", "print(2)"),
+            ("while true { for i in xs { print(o else { break }, i) } }\nprint(2)", "print(2)"),
+            ("while true { run(|| { while true { break } }) }\nprint(2)", "print(2)"),
+            ("while true { while c { break }\nif c { break } }\nprint(2)", ""),
             ("let stop = 2\nprint(stop)", ""),
             ("os.eprint(\"a\")\nprint(2)", ""),
             // Another function with the same name.
             ("exit(1)\nprint(2)", ""),
         ] {
             let src = format!(
-                "{start}fn f(n: int, o: int?, c: bool) -> int {{\nlet mut m = 1\n{body}\n}}\n\nfn main() {{ unused(); print(f(1, none, true)) }}\n"
+                "{start}fn f(n: int, o: int?, c: bool) -> int {{\nlet mut m = 1\nlet mut xs = [1, 2]\n{body}\n}}\n\nfn main() {{ unused(); print(f(1, none, true)) }}\n"
             );
             let mut unsaved = modules::Unsaved::new();
             unsaved.insert(main.to_path_buf(), src.clone());
