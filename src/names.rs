@@ -1901,7 +1901,11 @@ mod tests {
         // Somebody can still open the files of the library themselves, and change what needs nothing private.
         for (module, needs_private) in [("http", true), ("traits", false), ("collections", false)] {
             let mistakes = |more: &str| {
-                let files = stdlib::files(module).map(|(file, src)| format!("--- {module}/{file}\n{src}{more}"));
+                // `std/http` needs `path`, and finds it next to itself.
+                let needed = ["path"].into_iter().filter(|_| module == "http");
+                let files = [module].into_iter().chain(needed).flat_map(|module| {
+                    stdlib::files(module).map(move |(file, src)| format!("--- {module}/{file}\n{src}{more}"))
+                });
                 // `project_in` takes the end of the line before each `---` away.
                 let project = project_in(&(main(module) + &files.collect::<Vec<_>>().join("\n")));
                 let errors: Vec<String> = project.errors().map(|e| e.message.clone()).collect();
