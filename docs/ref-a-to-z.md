@@ -122,7 +122,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Codable`](std-json.md#codable) | `std/json` · How a type becomes JSON, where the names or some of the fields are different from the struct. |
 | [`Codable.fields`](std-json.md#codablefields) | `std/json` · What is different, by the name of the field. |
 | [`Connection`](std-http.md#connection) | `std/http` · A connection that has left HTTP, such as for WebSockets. |
-| [`Connection.close_now`](std-http.md#connectionclose_now) | `std/http` · Closes the connection now, and waits up to `timeout_ms` until the other side has got everything. |
+| [`Connection.clone_handle`](std-http.md#connectionclone_handle) | `std/http` · Returns another handle for the same connection, so that one task can read while others write. |
+| [`Connection.close_now`](std-http.md#connectionclose_now) | `std/http` · Gives back this handle now. |
 | [`Connection.new`](std-http.md#connectionnew) | `std/http` · `input` is what somebody has already read from `stream`, but not used. |
 | [`Connection.park`](std-http.md#connectionpark) | `std/http` · Does the same as `park_with` without a `state`. |
 | [`Connection.park_with`](std-http.md#connectionpark_with) | `std/http` · Lets the connection wait without a task until there is something to read. |
@@ -130,12 +131,13 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Connection.peer_ip`](std-http.md#connectionpeer_ip) | `std/http` · The address of the other side, such as `127.0.0.1`. |
 | [`Connection.peer_port`](std-http.md#connectionpeer_port) | `std/http` · The port of the other side. |
 | [`Connection.read`](std-http.md#connectionread) | `std/http` · Adds the next bytes to the end of `buf`, at most `max`, and returns how many. |
+| [`Connection.shutdown`](std-http.md#connectionshutdown) | `std/http` · Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. |
 | [`Connection.shutdown_write`](std-http.md#connectionshutdown_write) | `std/http` · Says that no more will be written. |
 | [`Connection.wait`](std-http.md#connectionwait) | `std/http` · Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended. |
 | [`Connection.write_all`](std-http.md#connectionwrite_all) | `std/http` · Writes all of `data` within `timeout_ms` (negative for no limit). |
-| [`Connection.write_parts`](std-http.md#connectionwrite_parts) | `std/http` · See `net.TcpStream.write_parts`. |
-| [`Connection.write_some`](std-http.md#connectionwrite_some) | `std/http` · See `net.TcpStream.write_some`. |
-| [`Connection.write_str`](std-http.md#connectionwrite_str) | `std/http` · Writes all of `text` within `timeout_ms` (negative for no limit). |
+| [`Connection.write_parts`](std-http.md#connectionwrite_parts) | `std/http` · Writes `first` and then `rest`. |
+| [`Connection.write_some`](std-http.md#connectionwrite_some) | `std/http` · Writes as much of both as there is room for, and never waits. |
+| [`Connection.write_str`](std-http.md#connectionwrite_str) | `std/http` · Writes all of `text` within `timeout_ms`. |
 | [`const`](ref-variables.md#const) | A constant is a value that the compiler works out while it builds the program. |
 | [`constant_time_eq`](std-crypto.md#constant_time_eq) | `std/crypto` · Compares two byte slices in constant time with respect to their contents. |
 | [`constant_time_eq`](std-hash.md#constant_time_eq) | `std/hash` · Returns whether the bytes are the same. |
@@ -787,10 +789,13 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TcpListener.close_now`](std-net.md#tcplistenerclose_now) | `std/net` · Closes the listening socket immediately (safe to call more than once). |
 | [`TcpListener.port`](std-net.md#tcplistenerport) | `std/net` · Returns the local port this listener is bound to (useful after binding port `0`). |
 | [`TcpStream`](std-net.md#tcpstream) | `std/net` · A connected TCP stream. |
+| [`TcpStream.close`](std-net.md#tcpstreamclose) | `std/net` · Releases this handle (also runs automatically at end of scope). |
+| [`TcpStream.close_now`](std-net.md#tcpstreamclose_now) | `std/net` · Releases this handle immediately (safe to call more than once). |
 | [`TcpStream.connect`](std-net.md#tcpstreamconnect) | `std/net` · Connects to `host` and `port` within `timeout_ms` (negative for no limit). |
 | [`TcpStream.park`](std-net.md#tcpstreampark) | `std/net` · Parks an idle connection without holding a task stack while waiting. |
 | [`TcpStream.park_with`](std-net.md#tcpstreampark_with) | `std/net` · Parks an idle connection with one extra owned value `state` (which cannot contain borrows). |
 | [`TcpStream.read`](std-net.md#tcpstreamread) | `std/net` · Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. |
+| [`TcpStream.shutdown`](std-net.md#tcpstreamshutdown) | `std/net` · Ends the connection at once for all handles and in both directions. |
 | [`TcpStream.shutdown_write`](std-net.md#tcpstreamshutdown_write) | `std/net` · Half-closes the write side of the TCP connection (reading still works). |
 | [`TcpStream.wait`](std-net.md#tcpstreamwait) | `std/net` · Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives, or graceful shutdown is requested via `stop()` / `stop_on_signals()`. |
 | [`TcpStream.write_all`](std-net.md#tcpstreamwrite_all) | `std/net` · Writes all bytes of `data` within `timeout_ms`. |
@@ -816,8 +821,10 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TlsStream.park_with`](std-tls.md#tlsstreampark_with) | `std/tls` · Parks an idle TLS connection with one extra owned value `state` (which cannot contain borrows). |
 | [`TlsStream.protocol`](std-tls.md#tlsstreamprotocol) | `std/tls` · Returns the ALPN protocol negotiated during the handshake, or `""` if none was chosen. |
 | [`TlsStream.read`](std-tls.md#tlsstreamread) | `std/tls` · Reads up to `max` decrypted bytes into `buf`, waiting up to `timeout_ms` (negative for no limit). |
+| [`TlsStream.shutdown`](std-tls.md#tlsstreamshutdown) | `std/tls` · Ends the connection at once for all handles and in both directions, without a `close_notify`. |
 | [`TlsStream.shutdown_write`](std-tls.md#tlsstreamshutdown_write) | `std/tls` · Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent. |
 | [`TlsStream.upgrade`](std-tls.md#tlsstreamupgrade) | `std/tls` · Upgrades an already-open `TcpStream` to client TLS (for protocols such as PostgreSQL or SMTP STARTTLS). |
+| [`TlsStream.wait`](std-tls.md#tlsstreamwait) | `std/tls` · Waits up to `timeout_ms` (negative for no limit) until `read` has something to give, or the other side has ended the connection. |
 | [`TlsStream.write_all`](std-tls.md#tlsstreamwrite_all) | `std/tls` · Encrypts and writes all bytes of `data` within `timeout_ms` (negative for no limit). |
 | [`TlsStream.write_parts`](std-tls.md#tlsstreamwrite_parts) | `std/tls` · Encrypts and sends `first` and then `rest`. |
 | [`TlsStream.write_some`](std-tls.md#tlsstreamwrite_some) | `std/tls` · Encrypts and sends as much of `first` and then of `rest` as there is room for right now, and never waits. |

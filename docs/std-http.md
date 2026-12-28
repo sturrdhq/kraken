@@ -399,7 +399,7 @@ fn echo(conn: Connection) {
 ```
 
 A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
-needs less than 1 KB for each. The connection closes when it goes out of scope.
+needs less than 1 KB for each. The connection closes when its last handle goes out of scope.
 
 ### Connection.new
 
@@ -436,7 +436,7 @@ Waits up to `timeout_ms` (negative for no limit) until there is something to rea
 - `Ready`: something is there, or the other side has ended the connection. Then `read` returns `0`.
 - `TimedOut`: nothing has arrived in that time.
 - `Stopped`: the program should stop, and nothing is there to read. This is the moment to say goodbye.
-- `Closed`: `close_now` has closed this connection, or the system can't wait for it.
+- `Closed`: this handle has been given back with `close_now`, or the system can't wait for it.
 
 ### Connection.read
 
@@ -453,7 +453,12 @@ them (negative for no limit). `0` is the end of the connection.
 fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str
 ```
 
-Writes all of `data` within `timeout_ms` (negative for no limit).
+Writes all of `data` within `timeout_ms` (negative for no limit). If another handle is writing, this first waits
+for its end, and the time only starts then. So it can take much longer than `timeout_ms`, and `shutdown` ends
+both.
+
+After an error, also when the time is over, part of `data` may have been sent. So if there are several handles,
+none of them can write any more.
 
 ### Connection.write_str
 
@@ -461,7 +466,7 @@ Writes all of `data` within `timeout_ms` (negative for no limit).
 fn write_str(&mut self, text: &str, timeout_ms: int) fails str
 ```
 
-Writes all of `text` within `timeout_ms` (negative for no limit).
+Writes all of `text` within `timeout_ms`. See `write_all`.
 
 ### Connection.write_parts
 
@@ -469,7 +474,8 @@ Writes all of `text` within `timeout_ms` (negative for no limit).
 fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str
 ```
 
-See `net.TcpStream.write_parts`.
+Writes `first` and then `rest`. The time starts again after every `part` bytes. See `write_all` and
+`net.TcpStream.write_parts`.
 
 ### Connection.write_some
 
@@ -477,7 +483,8 @@ See `net.TcpStream.write_parts`.
 fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str
 ```
 
-See `net.TcpStream.write_some`.
+Writes as much of both as there is room for, and never waits. While another handle writes, it fails with
+`Another handle is writing`, and the connection is still good. See `net.TcpStream.write_some`.
 
 ### Connection.shutdown_write
 
@@ -486,7 +493,32 @@ fn shutdown_write(&mut self, _timeout_ms: int) fails str
 ```
 
 Says that no more will be written. Reading still works. `timeout_ms` is for an encrypted connection, which
-has to send something for that.
+has to send something for that. If another handle is writing, this first waits for its end, which can take
+longer than `timeout_ms`.
+
+### Connection.clone_handle
+
+```api
+fn clone_handle(&self) -> Connection
+```
+
+Returns another handle for the same connection, so that one task can read while others write. Two that write at
+once wait for each other. The connection stays open until the last handle is gone.
+
+Only one of them should read, because whoever reads first gets the next bytes, also those that arrived early.
+
+### Connection.shutdown
+
+```api
+fn shutdown(&self)
+```
+
+Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. Whoever
+waits on it wakes up with `Ready`, as if the other side had left: `read` returns `0` or fails, on Linux after the
+bytes that were already there. Writing fails.
+
+What was written before can get lost: if the other side sends anything after this, Linux resets the connection.
+For a clean end, use `shutdown_write`.
 
 ### Connection.close_now
 
@@ -494,7 +526,8 @@ has to send something for that.
 fn close_now(&mut self, timeout_ms: int)
 ```
 
-Closes the connection now, and waits up to `timeout_ms` until the other side has got everything.
+Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
+the other side has got everything.
 
 ### Connection.park
 
