@@ -58,7 +58,10 @@ fn safe_from(bytes: &[u8], start: usize) -> usize {
         let mut found = 0u8
         // `<` and `>` differ in one bit, and `"` and `&` too.
         for b in bytes[i..i + 64] {
-            found |= (b | 2u8 == 62u8) as u8 | (b & 251u8 == 34u8) as u8 | (b == 39u8) as u8 | (b == 0u8) as u8
+            found |= (b | 2u8 == 62u8) as u8 |
+                (b & 251u8 == 34u8) as u8 |
+                (b == 39u8) as u8 |
+                (b == 0u8) as u8
         }
         if found != 0 { break }
         i += 64
@@ -70,11 +73,15 @@ fn safe_from(bytes: &[u8], start: usize) -> usize {
 /// it can be wrong.
 fn marks_escaped(x: u64) -> u64 {
     let found = zeros((x | 0x0202020202020202u64) ^ 0x3e3e3e3e3e3e3e3eu64) |
-        zeros((x & 0xfbfbfbfbfbfbfbfbu64) ^ 0x2222222222222222u64) | zeros(x ^ 0x2727272727272727u64) | zeros(x)
+        zeros((x & 0xfbfbfbfbfbfbfbfbu64) ^ 0x2222222222222222u64) |
+        zeros(x ^ 0x2727272727272727u64) |
+        zeros(x)
     return found & 0x8080808080808080u64
 }
 
-fn zeros(x: u64) -> u64 { return x.wrapping_sub(0x0101010101010101u64) & (x ^ 0xffffffffffffffffu64) }
+fn zeros(x: u64) -> u64 {
+    return x.wrapping_sub(0x0101010101010101u64) & (x ^ 0xffffffffffffffffu64)
+}
 
 /// Writes Markdown text where only `\*` and `&copy;` have a meaning, such as the title of a link.
 fn add_simple(out: &mut str, text: &str) {
