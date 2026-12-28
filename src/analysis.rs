@@ -4740,8 +4740,12 @@ impl Walker {
                 "this call can fail, and nothing handles the error",
                 expr.span,
             );
+            // `str.from_utf8` can only fail if it takes over a list.
+            let took_bytes = matches!(&expr.kind, ExprKind::Call { callee, .. }
+                if matches!(&callee.kind, ExprKind::Field { field, .. } if self.taken_over.contains(&field.span.start)));
             self.help(match can_pass_on {
                 true => format!("{handle}, or put `try` before the call to pass it on"),
+                false if took_bytes => format!("{handle}, or borrow the list with `&` to get a `str?`"),
                 false => handle,
             });
         }
@@ -9968,6 +9972,28 @@ fn nested[T](h: &T) -> int {
         let found = lints.iter().find(|l| l.severity == Severity::Error);
         let help = found.and_then(|l| l.help.as_deref());
         assert_eq!(help, Some("did you mean `count`?"), "{found:?}");
+    }
+
+    #[test]
+    fn the_help_for_a_forgotten_error_names_the_other_form() {
+        const HANDLE: &str = "add `else err { ... }` to handle the ";
+        for (body, want) in [
+            ("let t = str.from_utf8(b)\n    print(t)", "`[u8]`, or borrow the list with `&` to get a `str?`"),
+            ("print(str.from_utf8(b).len())", "`[u8]`, or borrow the list with `&` to get a `str?`"),
+            ("print(open(b))", "`str`"),
+        ] {
+            let src = format!("fn open(b: [u8]) -> int fails str {{ fail str(\"no\") }}\nfn main() {{\n    let b = [97u8]\n    {body}\n}}\n");
+            let program = parser::parse(&lexer::lex(&src).expect(body)).expect(body);
+            let lints = Analysis::new(&program).lints;
+            let found = lints.iter().find(|l| l.rule == "unhandled-error").expect(body);
+            assert_eq!(found.help.as_deref(), Some(&*format!("{HANDLE}{want}")), "{body}");
+        }
+        let src = "fn text(b: [u8]) -> str fails [u8] {\n    let t = str.from_utf8(b)\n    return str(\"a\")\n}\n";
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        let lints = Analysis::new(&program).lints;
+        let found = lints.iter().find(|l| l.rule == "unhandled-error").expect("the error");
+        let want = format!("{HANDLE}`[u8]`, or put `try` before the call to pass it on");
+        assert_eq!(found.help.as_deref(), Some(&*want));
     }
 
     #[test]

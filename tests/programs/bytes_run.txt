@@ -92,6 +92,12 @@ fn main() {
     let mut room = read(3, [])
     room.truncate(6)
     print(str.from_utf8(room) else "bad")
+    let mut reserved: [u8] = []
+    reserved.reserve(1000)
+    reserved.extend("short".bytes())
+    let mut short = str.from_utf8(reserved) else "bad"
+    short.push_str(" and longer")
+    print(short)
     let mut nothing = read(100, [])
     nothing.clear()
     let mut from_nothing = str.from_utf8(nothing) else "bad"
@@ -123,6 +129,7 @@ fn main() {
 //> 1190008 true
 //> 1190001 bytes, the last one is 200
 //> héllo
+//> short and longer
 //> x hi
 //> héllo héllo €
 

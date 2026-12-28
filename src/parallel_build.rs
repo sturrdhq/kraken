@@ -1573,7 +1573,8 @@ KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
     return kr_str_from_view(kr_str_as_view(&s));
 }
 KR_UNUSED static KrStr kr_str_fit(KrStr s) {
-    if (s.cap > s.len) {
+    size_t spare = s.cap - s.len;
+    if (spare > 0 && (s.cap <= 512 || spare >= 1024 || spare > s.len)) {
         s.ptr = (uint8_t*)kr_xrealloc(s.ptr, s.cap, s.len);
         s.cap = s.len;
     }
