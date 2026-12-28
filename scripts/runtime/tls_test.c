@@ -1890,11 +1890,9 @@ static void* hand_connects(void* arg) {
     return NULL;
 }
 
-/* Returns the end of our server. */
-static KrTls* hand_start(Hand* h, int version) {
-    int fd;
+/* Returns the end of our server, which is `fd`. The other one is in `h`. */
+static KrTls* hand_start_with(Hand* h, int version, int fd) {
     KrTls* t;
-    pair(&fd, &h->fd);
     h->settings = SSL_CTX_new(TLS_client_method());
     CHECK(SSL_CTX_set_max_proto_version(h->settings, (uint16_t)version) == 1, "version");
     h->ssl = SSL_new(h->settings);
@@ -1905,6 +1903,19 @@ static KrTls* hand_start(Hand* h, int version) {
     /* From now on it does not send anything itself. */
     SSL_set0_wbio(h->ssl, BIO_new(BIO_s_mem()));
     return t;
+}
+
+static KrTls* hand_start(Hand* h, int version) {
+    int fd;
+    pair(&fd, &h->fd);
+    return hand_start_with(h, version, fd);
+}
+
+/* For a test that needs a connection without any more room, see `gap_closes`. */
+static KrTls* hand_start_local(Hand* h) {
+    int fd;
+    CHECK(gap_ends(&fd, &h->fd) && kr_net_prepare(fd, AF_UNIX) == 0, "a connection inside of this computer");
+    return hand_start_with(h, TLS1_3_VERSION, fd);
 }
 
 /* The message that AWS-LC would send. */
@@ -2059,7 +2070,9 @@ static void sleeps(const char* what) {
 /* For `late_reports`: bytes that arrive while somebody waits. */
 static struct {
     int fd;
+    int to; /* where they arrive */
     KrStr bytes;
+    int64_t limit;
     _Atomic int64_t came; /* when, or 0 */
 } later;
 
@@ -2067,7 +2080,7 @@ static void sends_later(void* args) {
     (void)args;
     kr_task_sleep_ms(20);
     CHECK(write(later.fd, later.bytes.ptr, later.bytes.len) == (ssize_t)later.bytes.len, "send");
-    atomic_store(&later.came, kr_time_timer_ns());
+    atomic_store(&later.came, is_there_by(later.to, later.limit));
 }
 
 /* The system reports what arrives later than the limit: here it never does. What was there in time counts all the same. */
@@ -2095,9 +2108,10 @@ static void late_reports_in_task(void* args) {
 #endif
     for (int how = 0; how < 3;) {
         later.fd = h.fd;
+        later.to = t->fd;
         later.bytes = hand_message(&h, lit("late"));
         atomic_store(&later.came, 0);
-        int64_t limit = kr_time_timer_ns() + 100000000;
+        later.limit = kr_time_timer_ns() + 100000000;
         kr_poll_event(t->fd, KR_POLL_IN, 5, NULL); /* so that it looks before it waits */
         kr_spawn(sends_later, NULL, 0);
         woken.got.len = 0;
@@ -2113,7 +2127,7 @@ static void late_reports_in_task(void* args) {
         }
         while (atomic_load(&later.came) == 0) kr_task_sleep_ms(1);
         /* On a busy computer it can really come too late. Then this tries again. */
-        CHECK(err == 0 || (err == ETIMEDOUT && atomic_load(&later.came) > limit), "it was in time");
+        CHECK(err == 0 || (err == ETIMEDOUT && atomic_load(&later.came) > later.limit), "it was in time");
         if (err != 0 || how == 0) {
             woken.got.len = 0;
             IS(kr_tls_wait_to_read(t, 100), 0, "it is there");
@@ -2154,7 +2168,8 @@ static void gap_in_task(void* args) {
     static const size_t lens[] = {1000, 100000, sizeof(data)};
     for (int how = 0; how < 9;) {
         Hand h;
-        KrTls* t = hand_start(&h, TLS1_3_VERSION);
+        gap.reads = how < 6;
+        KrTls* t = gap.reads ? hand_start(&h, TLS1_3_VERSION) : hand_start_local(&h);
         /* There has to be room for everything. */
         int most = 4 * (int)sizeof(data);
         CHECK(setsockopt(t->fd, SOL_SOCKET, SO_SNDBUF, &most, sizeof(most)) == 0, "room");
@@ -2162,7 +2177,6 @@ static void gap_in_task(void* args) {
         size_t len = lens[how % 3];
         if (len > gap.full / 2) len = gap.full / 2;
         gap.from = h.fd;
-        gap.reads = how < 6;
         size_t part = how / 3 == 1 ? 65536 : SIZE_MAX;
         gap_starts(t->fd, 100);
         int err = kr_tls_write_parts(t, (KrStrView){data, len}, (KrStrView){NULL, 0}, part, 100);
@@ -2196,13 +2210,16 @@ static void now_in_task(void* args) {
             if (again == 1) kr_poll_event(t->fd, KR_POLL_IN, 5, NULL); /* as if something had come */
         }
         if (full == 1) {
+            kr_tls_close(&t);
+            hand_end(&h);
+            t = hand_start_local(&h);
             gap_closes(t->fd);
             now_starts();
             IS(kr_tls_write(t, lit("no room"), 0), ETIMEDOUT, "no room");
             now_ends("write", 1);
             kr_tls_close(&t);
             hand_end(&h);
-            t = hand_start(&h, TLS1_3_VERSION);
+            t = hand_start_local(&h);
             gap_closes(t->fd);
         }
         now_starts();

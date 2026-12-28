@@ -3736,7 +3736,7 @@ static void late_comes(void) {
     } else {
         CHECK(send(late.from, "x", 1, 0) == 1, "send");
     }
-    atomic_store(&late.came, kr_time_timer_ns());
+    atomic_store(&late.came, is_there_by(late.fd, late.limit));
 }
 
 /* The thread stops until the limit is over, and just before that it comes. */
@@ -3848,24 +3848,22 @@ static void late_in_task(void* args) {
     }
 }
 
+static void local_pair(int* a, int* b) {
+    CHECK(gap_ends(a, b), "socketpair");
+    CHECK(kr_net_prepare(*a, AF_UNIX) == 0 && kr_net_prepare(*b, AF_UNIX) == 0, "prepare");
+}
+
 /* Room that came before the limit counts, for one part and for everything. */
 static void gap_in_task(void* args) {
     (void)args;
     static const uint8_t data[1000];
     for (int how = 0; how < 6;) {
         int fd;
-        if (how % 2 == 0) {
-            pair(&fd, &gap.from);
-        } else {
-            int two[2];
-            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, two) == 0, "socketpair");
-            for (int i = 0; i < 2; i++) CHECK(kr_net_prepare(two[i], AF_UNIX) == 0, "prepare");
-            fd = two[0];
-            gap.from = two[1];
-        }
-        gap_closes(fd);
         gap.reads = how < 4;
-        size_t part = how / 2 == 1 ? 65536 : SIZE_MAX;
+        if (how < 2) pair(&fd, &gap.from);
+        else local_pair(&fd, &gap.from);
+        gap_closes(fd);
+        size_t part = how % 2 == 1 ? 65536 : SIZE_MAX;
         gap_starts(fd, LATE_MS);
         errno = kr_net_write_parts(fd, (KrStrView){data, sizeof(data)}, (KrStrView){NULL, 0}, part, LATE_MS);
         bool again;
@@ -3910,6 +3908,9 @@ static void now_in_task(void* args) {
             CHECK(kr_net_udp_recv_from(own, 100, 0, false, &got, &from) == ETIMEDOUT, "no message");
             now_ends("udp", 1);
         }
+        kr_net_close(&a);
+        kr_net_close(&b);
+        local_pair(&a, &b);
         gap_closes(b);
         now_starts();
         CHECK(kr_net_write(b, lit("x"), 0) == ETIMEDOUT, "no room");

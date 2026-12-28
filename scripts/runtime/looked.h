@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* The next time that somebody looks at this connection and finds nothing, `look_then` runs before they know it, as if
@@ -47,6 +48,17 @@ static int counted_poll(struct pollfd* p, nfds_t n, int ms) {
 }
 #define poll(p, n, ms) counted_poll(p, n, ms)
 
+/* The same clock as `kr_time_timer_ns`, which comes later. */
+static int64_t looked_ns(void) {
+#if defined(__APPLE__)
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+#endif
+}
+
 /* For a program that is asked with a limit of 0. The first look begins after the limit, so it is the last one too. `poll`
  * alone can take a quarter of a millisecond on macOS. */
 static void now_starts(void) {
@@ -61,6 +73,18 @@ static void now_ends(const char* what, int most) {
     exit(1);
 }
 
+/* What somebody sends is still on its way for a moment, on a busy computer for longer. This waits until it is there, or
+ * until `limit`, and returns when that was. */
+static int64_t is_there_by(int fd, int64_t limit) {
+    struct pollfd p = {fd, POLLIN, 0};
+    int64_t now = looked_ns();
+    while (now <= limit && (poll)(&p, 1, 0) == 0) {
+        usleep(100);
+        now = looked_ns();
+    }
+    return now;
+}
+
 /* For a write that finds no room. Then the other side reads everything, and the thread stops until the limit is over. */
 static struct {
     int from;      /* where the other side reads */
@@ -70,22 +94,35 @@ static struct {
     int64_t came;  /* when there was room */
 } gap;
 
-static int64_t gap_now(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
-}
-
-/* Sends until there is really no more room. The system itself still moves on a little. */
+/* Sends until there is no more room, not even for one byte. The system itself still moves on a little. Over TCP, macOS can
+ * take a few more bytes much later, although nobody reads. So whoever needs that there is none takes two ends from
+ * `gap_ends`. */
 static void gap_closes(int fd) {
     static const char some[65536];
+    size_t size = sizeof(some);
     gap.full = 0;
     for (int calm = 0; calm < 20;) {
-        ssize_t n = send(fd, some, calm == 0 ? sizeof(some) : 1000, 0);
-        if (n > 0) gap.full += (size_t)n;
-        calm = n > 0 ? 0 : calm + 1;
-        if (n < 0) usleep(1000);
+        ssize_t n = send(fd, some, size, 0);
+        if (n > 0) {
+            gap.full += (size_t)n;
+            if (calm > 0) size = sizeof(some);
+            calm = 0;
+        } else if (size > 1) {
+            size = size > 1000 ? 1000 : 1;
+        } else {
+            calm++;
+            usleep(1000);
+        }
     }
+}
+
+/* Two ends of a connection inside of this computer. False if the system has none. */
+static bool gap_ends(int* a, int* b) {
+    int two[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, two) != 0) return false;
+    *a = two[0];
+    *b = two[1];
+    return true;
 }
 
 static void gap_comes(void) {
@@ -95,13 +132,13 @@ static void gap_comes(void) {
         if (n > 0) rest -= (size_t)n;
         else usleep(100); /* the rest is still on its way */
     }
-    gap.came = gap_now();
-    while (gap_now() < gap.limit + 50000000) usleep(5000);
+    gap.came = looked_ns();
+    while (looked_ns() < gap.limit + 50000000) usleep(5000);
 }
 
 /* The next write to `fd` finds no room. `ms` is its limit. */
 static void gap_starts(int fd, int64_t ms) {
-    gap.limit = gap_now() + ms * 1000000;
+    gap.limit = looked_ns() + ms * 1000000;
     look_then = gap_comes;
     atomic_store(&look_at, fd);
 }

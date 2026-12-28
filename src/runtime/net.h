@@ -1543,8 +1543,11 @@ KR_UNUSED static int kr_net_udp_recv_from(int fd, size_t most, int64_t timeout_m
             else *out = kr_str_from_view(kr_str_as_view(&got));
             break;
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) err = timeout_ms == 0 ? ETIMEDOUT : kr_net_again(fd, POLLIN, limit, stops, seen);
-        else if (errno != EINTR) err = errno;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            err = timeout_ms == 0 ? ETIMEDOUT : kr_net_again(fd, POLLIN, limit, stops, seen);
+        } else if (errno != EINTR) {
+            err = errno;
+        }
     }
     kr_str_drop(&got);
     return err;
