@@ -73,6 +73,7 @@ fn two(parser: &mut Parser) -> bool {
 
 ### Repaired
 
+- **A method that puts something into a variant without fields**, called directly on it as in `Light.Red.turn()`, never freed it: memory stayed until the end of the program, and a file or connection in it stayed open. Now it is freed or closed at the end of the statement, as in Rust.
 - **A memory error with a `&mut str` as the key of a map** is refused now: in `m[key].push(change(key))` and `m[key][change(key)]`, the map looked for the key after the call, and read freed memory if the call had changed the text. This was possible since 0.2.0 at least. Now `m[key]` follows the same rule as `m[*key]`: the key can't change in the same statement. So `m[key] += change(key)` is refused too. Write `let n = change(key)` before it.
 - **A loop from a negative number has the type of its end**: with `c: i8`, `x` in `for x in -100..c` is an `i8`, as with a variable at the start. Before, it was an `int`.
 - `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
