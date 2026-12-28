@@ -2938,9 +2938,11 @@ static void handles_readers(void) {
     kr_net_close(&a);
     CHECK(kr_net_readers(other) == 0, "nobody can read");
     CHECK(kr_net_write(other, lit("x"), 1000) == 0, "it can still write");
+    CHECK(kr_net_wait(b, 20000) == 0, "it arrives");
     expect(b, "x");
     kr_net_reads_again(other);
     kr_net_close(&other);
+    CHECK(kr_net_wait(b, 20000) == 0, "the end arrives");
     expect(b, "");
     CHECK(kr_net_reads_no_more(other) == -1, "a closed one");
     kr_net_reads_again(other);
