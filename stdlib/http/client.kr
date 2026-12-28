@@ -343,11 +343,14 @@ pub struct Call {
 
     /// Reads until the answer is complete.
     fn receive(&self, wire: &mut Wire, reader: &mut AnswerReader, ends_at: int) fails BadAnswer {
+        let mut has_read = false
         while true {
             // A read without any time left still gets what is there. So a server that never stops sending could go on
             // for as long as it likes.
             let left = left_ms(ends_at)
-            if left == 0 { fail BadAnswer.Broken(str("it took too long")) }
+            // Sending can use up all the time, and the server can still have said why. So the first read always happens.
+            if left == 0 && has_read { fail BadAnswer.Broken(str("it took too long")) }
+            has_read = true
             let straight = reader.straight()
             let into = straight > 0 ? &mut reader.body : &mut reader.input
             let size = wire.read(into, straight > 0 ? straight : 65536, left) else err {
