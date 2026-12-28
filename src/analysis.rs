@@ -5858,8 +5858,29 @@ impl Walker {
                     let found = if self.is_reading { &mut self.text_reads } else { &mut self.text_copies };
                     found.push(expr.span);
                 }
+                self.expect_behind(text, ty);
             }
+            ExprKind::Unary { op: UnaryOp::RefMut, expr: made } => self.expect_behind(made, ty),
             ExprKind::Cast { expr: letter, ty: to } if !self.decides_param => self.check_letter_cast(expr, letter, to, ty),
+            _ => {}
+        }
+    }
+
+    /// Like `expect` for `made` in `&made`, where the pointer should have the type `ty`. A place such as `&user.name`
+    /// already has a type, as in `types::pointee_expected`.
+    fn expect_behind(&mut self, made: &Expr, ty: &Ty) {
+        let is_place = matches!(
+            made.kind,
+            ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let ty = match ty {
+            Ty::Opt(inner) => inner,
+            other => other,
+        };
+        match ty {
+            _ if is_place => {}
+            Ty::Ref { inner, .. } => self.expect(made, inner),
+            Ty::Unknown => self.expect(made, ty),
             _ => {}
         }
     }
@@ -9715,6 +9736,7 @@ pub(crate) mod tests {
             ("generics", GENERICS),
             ("expected types", EXPECTED),
             ("open", OPEN),
+            ("behind a `&`", BEHIND_A_POINTER),
         ] {
             all.push((name.to_string(), src.to_string()));
         }
@@ -11185,6 +11207,27 @@ fn nested[T](h: &T) -> int {
             ]
         );
     }
+
+    /// A key made in a call, behind a `&`: its texts are `str` there, because the map has such keys.
+    const BEHIND_A_POINTER: &str = r#"struct Pair[A, B] { a: A, b: B }
+
+struct Counter[K] {
+    count: [K: int]
+
+    fn of(&self, key: &K) -> int { return self.count.get(*key).copy() else 0 }
+}
+
+fn look(pair: &Pair[str, u8], maybe: (&Pair[u8, i8])?) { print(pair.a, pair.b, maybe == none) }
+
+fn main() {
+    let names: Counter[Pair[str, int]] = Counter(count: [Pair(a: "even", b: 0): 1])
+    print(names.of(&Pair(a: "odd", b: 0)), names.of(&Pair(a: "even", b: 0)))
+    look(&Pair(a: "a", b: 1), &Pair(a: 1, b: 2))
+    let known = Pair(a: "x", b: 1)
+    let own: Counter[Pair[&str, int]] = Counter(count: [known.copy(): 2])
+    print(own.of(&known), own.of(&Pair(a: "x", b: 1)))
+}
+"#;
 
     /// Generic calls in every place where the type of the result can be expected.
     pub(crate) const EXPECTED: &str = r#"struct Box[T] {
