@@ -873,6 +873,9 @@ KR_UNUSED static KrTls* kr_tls_share(KrTls* t) {
 
 /* The last owner is gone. */
 KR_UNUSED static void kr_tls_free(KrTls* t) {
+    /* If something is still unread, `close` alone only sends a reset, and only once. A Mac ignores that if it has not yet
+     * confirmed what we sent before it. Then it would wait for us until its own limit. This is sent until it arrives. */
+    if (t->fd >= 0) shutdown(t->fd, SHUT_WR);
     kr_net_close(&t->fd);
     kr_tls_enter();
     SSL_free(t->ssl);

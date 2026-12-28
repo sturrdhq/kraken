@@ -16,6 +16,7 @@ Only two security repairs. Nothing else is different from 0.4.1.
 
 - **Security, for servers with `TlsServer`:** if a visitor said goodbye before TLS had started, the server used a whole processor core for them until the time limit of `accept`. So a few visitors could slow down a server. It was the same for a client whose server did that. Now the connection ends at once, with `The connection was cut off before its end`.
 - **Security, for `std/crypto`:** `chacha20_poly1305_open` on x86-64, and `ed25519_sign` and `ed25519_public_key` everywhere, did slightly different steps for different secrets. Somebody who can measure the time very exactly could have learned something about a tag or a key. Now the steps are the same for every secret, and a test keeps it so. Signing takes up to 10 % longer on Linux and about 3 % on a Mac.
+- If a TLS connection fails, a Mac at the other end always hears that it is closed. Before, it could go on waiting until its own time limit.
 
 ## 0.4.1
 
