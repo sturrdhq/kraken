@@ -540,6 +540,11 @@ struct Last {
     pub auto fn close(self) { print("last", self.of) }
 }
 
+struct Text {
+    of: &str
+    pub auto fn close(self) { print("last", [self.of]) }
+}
+
 enum Way { One(Last), Two(int, Last), No }
 
 struct Pack[T] { n: int, what: T }
@@ -556,6 +561,7 @@ fn check(n: int) { assert(n != 0, "stop") }
         ("in_array", "let last: [Last; 1] = [Last(of: &words)]"),
         ("in_map", "let last = [1: Last(of: &words)]"),
         ("in_generic", "let last = Pack(n: 1, what: [Pack(n: 2, what: Way.One(Last(of: &words)))])"),
+        ("in_text", "let mut text = str(\"first\"); text.push_str(&f\" word {n}\"); let last = Text(of: &text)"),
         ("in_a_loop", "for _ in 0..1 { let last = Last(of: &words); check(n - 1); print(last.of) }"),
     ];
     // What the list holds closes something itself.
@@ -571,7 +577,7 @@ fn check(n: int) { assert(n != 0, "stop") }
         for (name, last) in reads {
             src += &format!(
                 "fn {name}(n: int) {{\n{values}    let mut words: [str] = []\n    words.push(f\"first word {{n}}\")\n    \
-                 words.push(f\"second word {{n}}\")\n    {last}\n    check(n - 1)\n{used}}}\n"
+                 {last}\n    check(n - 1)\n{used}}}\n"
             );
         }
         for (name, ty, item) in holds {
@@ -585,7 +591,7 @@ fn check(n: int) { assert(n != 0, "stop") }
         let calls: String = names.map(|name| format!("    print(\"{name}\", catch_panic(|| {name}(1)))\n")).collect();
         format!("{src}fn main() {{\n{calls}}}\n")
     };
-    let read = reads.map(|(name, _)| format!("last [\"first word 1\", \"second word 1\"]\n{name} false\n")).concat();
+    let read = reads.map(|(name, _)| format!("last [\"first word 1\"]\n{name} false\n")).concat();
     let held = holds.map(|(name, ..)| format!("closed end\nclosed inside\nclosed first\n{name} false\n")).concat();
     for mode in ["--debug", "--release"] {
         for many in [1, 24] {
