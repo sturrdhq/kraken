@@ -12,6 +12,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
 - Programs can call web services: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
 - A connection stays open for the next call to the same server, so most calls don't have to open one. There is nothing to set up for that.
+- An answer can be read in pieces, while it arrives: `call.open()` gives an `http.Incoming` with `read`, `next_line`, `next_event` for services that send events, and `save` for a file. It needs the same small amount of memory for any size.
 - `Trust.is_same(&other)` in `std/tls` says whether two handles belong to the same list of certificates.
 - **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
 - A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
