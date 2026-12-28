@@ -1,0 +1,1554 @@
+// A function stores a pointer that goes through a `&mut` in some other value, each with the error after `//>`. That value has to stay
+// as it is for as long as the pointer is used. The safe twins are in view_locks_run.txt.
+// Only the first error counts. In some of them, the last line has one too.
+=== two lists, change the data
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [&mut [int]]]) -> &[&mut [int]] from h { return &*h[0] }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut mid = [&mut far]
+    let mut o = [&mut mid]
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    *o[0][0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `o` while it is borrowed
+
+=== two lists, pop the inner list
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [&mut [int]]]) -> &[&mut [int]] from h { return &*h[0] }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut mid = [&mut far]
+    let mut o = [&mut mid]
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    let gone = o[0].pop()
+    print(m[0])
+}
+//> cannot pop from `o` while it is borrowed
+
+=== two lists, push on the inner list
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [&mut [int]]]) -> &[&mut [int]] from h { return &*h[0] }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut mid = [&mut far]
+    let mut o = [&mut mid]
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    o[0].push(&mut far2)
+    print(m[0])
+}
+//> cannot push into `o` while it is borrowed
+
+=== two lists, `&` written out, change
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [&mut [int]]]) -> &[&mut [int]] from h { return &*h[0] }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut mid = [&mut far]
+    let mut o = [&mut mid]
+    if true {
+        let mut x = X(a: &mut m, b: &*o[0])
+        take(&mut x)
+    }
+    *o[0][0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `o` while it is borrowed
+
+=== struct on the way, change
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+struct In { l: [&mut [int]], n: int }
+
+struct Out { i: &mut In, n: int }
+
+fn conv(h: &mut Out) -> &[&mut [int]] from h { return &h.i.l }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut i = In(l: [&mut far], n: 1)
+    let mut o = Out(i: &mut i, n: 2)
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    *o.i.l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `o.i` while it is borrowed
+
+=== struct on the way, new list
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+struct In { l: [&mut [int]], n: int }
+
+struct Out { i: &mut In, n: int }
+
+fn conv(h: &mut Out) -> &[&mut [int]] from h { return &h.i.l }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut i = In(l: [&mut far], n: 1)
+    let mut o = Out(i: &mut i, n: 2)
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    o.i.l = [&mut far2]
+    print(m[0])
+}
+//> cannot mutate `o.i` while it is borrowed
+
+=== text through a `&mut` field, change
+struct Out { words: [&str] }
+
+struct More { text: str }
+
+struct Parser { out: &mut Out, more: &mut More }
+
+struct Last { src: &str, out: &mut Out }
+
+fn last(p: &mut Parser) -> Last from p { return Last(src: &p.more.text, out: &mut *p.out) }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut more = More(text: str("a text that is long enough"))
+    let mut p = Parser(out: &mut out, more: &mut more)
+    if true {
+        let mut q = last(&mut p)
+        word(&mut q)
+    }
+    p.more.text = str("another text that is long enough")
+    print(out.words[0])
+}
+//> cannot mutate `p.more` while it is borrowed
+
+=== list through a `&mut` field, change
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Parser { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn last(p: &mut Parser) -> Last from p { return Last(src: &p.more.text, out: &mut *p.out) }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut p = Parser(out: &mut out, more: &mut more)
+    if true {
+        let mut q = last(&mut p)
+        word(&mut q)
+    }
+    p.more.text = [7, 8, 9]
+    print(out.words[0])
+}
+//> cannot mutate `p.more` while it is borrowed
+
+=== list through a `&mut` field, clear
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Parser { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn last(p: &mut Parser) -> Last from p { return Last(src: &p.more.text, out: &mut *p.out) }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut p = Parser(out: &mut out, more: &mut more)
+    if true {
+        let mut q = last(&mut p)
+        word(&mut q)
+    }
+    p.more.text.clear()
+    print(out.words[0])
+}
+//> cannot clear `p.more` while it is borrowed
+
+=== held list of `&mut`, change the list
+struct Parser { src: &[&mut [int]], out: &mut [&[int]], pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.push(&*q.src[0])
+    q.pos += 1
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut l = [&mut far]
+    let mut out: [&[int]] = []
+    let mut p = Parser(src: &l, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    *l[0] = [7, 8, 9]
+    print(out[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== held list of `&mut`, pop
+struct Parser { src: &[&mut [int]], out: &mut [&[int]], pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.push(&*q.src[0])
+    q.pos += 1
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut l = [&mut far]
+    let mut out: [&[int]] = []
+    let mut p = Parser(src: &l, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    let gone = l.pop()
+    print(out[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== generic, two lists, change
+struct X[T] { a: &mut [&[int]], b: &[T] }
+
+fn conv[T](h: &mut [&mut [T]]) -> &[T] from h { return &*h[0] }
+
+fn take(x: &mut X[&mut [int]]) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut mid = [&mut far]
+    let mut o = [&mut mid]
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    *o[0][0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `o` while it is borrowed
+
+=== generic, two lists, pop
+struct X[T] { a: &mut [&[int]], b: &[T] }
+
+fn conv[T](h: &mut [&mut [T]]) -> &[T] from h { return &*h[0] }
+
+fn take(x: &mut X[&mut [int]]) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut mid = [&mut far]
+    let mut o = [&mut mid]
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    let gone = o[0].pop()
+    print(m[0])
+}
+//> cannot pop from `o` while it is borrowed
+
+=== trait, change
+trait Has { fn part(&self) -> &[int] from self }
+
+struct One { l: &mut [int] }
+
+impl Has for One {
+    fn part(&self) -> &[int] from self { return &*self.l }
+}
+
+struct X[T] { a: &mut [&[int]], b: &T }
+
+fn conv(h: &mut One) -> &One from h { return h }
+
+fn take[T: Has](x: &mut X[T]) { x.a.push(x.b.part()) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut o = One(l: &mut far)
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    *o.l = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `o.l` while it is borrowed
+
+=== trait, clear
+trait Has { fn part(&self) -> &[int] from self }
+
+struct One { l: &mut [int] }
+
+impl Has for One {
+    fn part(&self) -> &[int] from self { return &*self.l }
+}
+
+struct X[T] { a: &mut [&[int]], b: &T }
+
+fn conv(h: &mut One) -> &One from h { return h }
+
+fn take[T: Has](x: &mut X[T]) { x.a.push(x.b.part()) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut o = One(l: &mut far)
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    o.l.clear()
+    print(m[0])
+}
+//> cannot clear `o.l` while it is borrowed
+
+=== three lists, change
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [&mut [&mut [int]]]]) -> &[&mut [int]] from h { return &*h[0][0] }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l1 = [&mut far]
+    let mut l2 = [&mut l1]
+    let mut l3 = [&mut l2]
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut l3))
+        take(&mut x)
+    }
+    *l3[0][0][0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l3` while it is borrowed
+
+=== other `&mut`, same type, change
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { out: &mut Out, pos: int }
+
+struct Last { src: &[int], out: &mut Out }
+
+struct Any[T] { src: &[int], out: &mut T }
+
+fn last(p: &mut Parser, o: &mut Out) -> Last from p, o { return Last(src: &p.out.old[0], out: o) }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn main() {
+    let mut out = Out(words: [], old: [[1, 2, 3]])
+    let mut out2 = Out(words: [], old: [[1, 2, 3]])
+    let mut p = Parser(out: &mut out, pos: 0)
+    if true {
+        let mut q = last(&mut p, &mut out2)
+        word(&mut q)
+    }
+    p.out.old[0] = [7, 8, 9]
+    print(out2.words[0])
+}
+//> cannot mutate `p.out` while it is borrowed
+
+=== other `&mut`, same type, clear
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { out: &mut Out, pos: int }
+
+struct Last { src: &[int], out: &mut Out }
+
+struct Any[T] { src: &[int], out: &mut T }
+
+fn last(p: &mut Parser, o: &mut Out) -> Last from p, o { return Last(src: &p.out.old[0], out: o) }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn main() {
+    let mut out = Out(words: [], old: [[1, 2, 3]])
+    let mut out2 = Out(words: [], old: [[1, 2, 3]])
+    let mut p = Parser(out: &mut out, pos: 0)
+    if true {
+        let mut q = last(&mut p, &mut out2)
+        word(&mut q)
+    }
+    p.out.old.clear()
+    print(out2.words[0])
+}
+//> cannot clear `p.out` while it is borrowed
+
+=== other `&mut`, generic, change
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { out: &mut Out, pos: int }
+
+struct Last { src: &[int], out: &mut Out }
+
+struct Any[T] { src: &[int], out: &mut T }
+
+fn last[T](p: &mut Parser, o: &mut T) -> Any[T] from p, o { return Any(src: &p.out.old[0], out: o) }
+
+fn word(q: &mut Any[Out]) { q.out.words.push(q.src) }
+
+fn main() {
+    let mut out = Out(words: [], old: [[1, 2, 3]])
+    let mut out2 = Out(words: [], old: [[1, 2, 3]])
+    let mut p = Parser(out: &mut out, pos: 0)
+    if true {
+        let mut q = last(&mut p, &mut out2)
+        word(&mut q)
+    }
+    p.out.old[0] = [7, 8, 9]
+    print(out2.words[0])
+}
+//> cannot mutate `p.out` while it is borrowed
+
+=== other `&mut`, generic, clear
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { out: &mut Out, pos: int }
+
+struct Last { src: &[int], out: &mut Out }
+
+struct Any[T] { src: &[int], out: &mut T }
+
+fn last[T](p: &mut Parser, o: &mut T) -> Any[T] from p, o { return Any(src: &p.out.old[0], out: o) }
+
+fn word(q: &mut Any[Out]) { q.out.words.push(q.src) }
+
+fn main() {
+    let mut out = Out(words: [], old: [[1, 2, 3]])
+    let mut out2 = Out(words: [], old: [[1, 2, 3]])
+    let mut p = Parser(out: &mut out, pos: 0)
+    if true {
+        let mut q = last(&mut p, &mut out2)
+        word(&mut q)
+    }
+    p.out.old.clear()
+    print(out2.words[0])
+}
+//> cannot clear `p.out` while it is borrowed
+
+=== `&mut` that may be missing, change
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { out: &mut Out, pos: int }
+
+struct Last { src: &[int], out: (&mut Out)? }
+
+struct Two { a: Last, to: &mut [&[int]] }
+
+fn last(p: &mut Parser) -> Last from p { return Last(src: &p.out.old[0], out: none) }
+
+fn word(q: &mut Two) { q.to.push(q.a.src) }
+
+fn main() {
+    let mut out = Out(words: [], old: [[1, 2, 3]])
+    let mut m: [&[int]] = []
+    let mut p = Parser(out: &mut out, pos: 0)
+    if true {
+        let mut q = Two(a: last(&mut p), to: &mut m)
+        word(&mut q)
+    }
+    p.out.old[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `p.out` while it is borrowed
+
+=== `&mut` that may be missing, clear
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { out: &mut Out, pos: int }
+
+struct Last { src: &[int], out: (&mut Out)? }
+
+struct Two { a: Last, to: &mut [&[int]] }
+
+fn last(p: &mut Parser) -> Last from p { return Last(src: &p.out.old[0], out: none) }
+
+fn word(q: &mut Two) { q.to.push(q.a.src) }
+
+fn main() {
+    let mut out = Out(words: [], old: [[1, 2, 3]])
+    let mut m: [&[int]] = []
+    let mut p = Parser(out: &mut out, pos: 0)
+    if true {
+        let mut q = Two(a: last(&mut p), to: &mut m)
+        word(&mut q)
+    }
+    p.out.old.clear()
+    print(m[0])
+}
+//> cannot clear `p.out` while it is borrowed
+
+=== function value, change
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let f = conv
+        let mut x = X(a: &mut m, b: f(&mut l))
+        take(&mut x)
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== function value, pop
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let f = conv
+        let mut x = X(a: &mut m, b: f(&mut l))
+        take(&mut x)
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== both through one item, written out, two items, call, change
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = Last(src: &l[0].more.text, out: &mut *l[1].out)
+        word(&mut q)
+    }
+    l[0].more.text = [7, 8, 9]
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot borrow `l` more than once in the same call when one borrow is `&mut`
+
+=== both through one item, written out, two items, call, pop
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = Last(src: &l[0].more.text, out: &mut *l[1].out)
+        word(&mut q)
+    }
+    let gone = l.pop()
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot borrow `l` more than once in the same call when one borrow is `&mut`
+
+=== both through one item, written out, two items, list, change
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = [Last(src: &l[0].more.text, out: &mut *l[1].out)]
+        many(&mut q)
+    }
+    l[0].more.text = [7, 8, 9]
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot borrow `l` more than once in the same call when one borrow is `&mut`
+
+=== both through one item, from one item, call, change
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn last(b: &mut Both) -> Last from b { return Last(src: &b.more.text, out: &mut *b.out) }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = last(&mut l[0])
+        word(&mut q)
+    }
+    l[0].more.text = [7, 8, 9]
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot mutate `l` while it is borrowed
+
+=== both through one item, from one item, call, pop
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn last(b: &mut Both) -> Last from b { return Last(src: &b.more.text, out: &mut *b.out) }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = last(&mut l[0])
+        word(&mut q)
+    }
+    let gone = l.pop()
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot pop from `l` while it is borrowed
+
+=== both through one item, from one item, list, change
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn last(b: &mut Both) -> Last from b { return Last(src: &b.more.text, out: &mut *b.out) }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = [last(&mut l[0])]
+        many(&mut q)
+    }
+    l[0].more.text = [7, 8, 9]
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot mutate `l` while it is borrowed
+
+=== both through one item, from one item, written out, call, change
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = {
+            let b = &mut l[0]
+            Last(src: &b.more.text, out: &mut *b.out)
+        }
+        word(&mut q)
+    }
+    l[0].more.text = [7, 8, 9]
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot mutate `l` while it is borrowed
+
+=== both through one item, from one item, written out, call, pop
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = {
+            let b = &mut l[0]
+            Last(src: &b.more.text, out: &mut *b.out)
+        }
+        word(&mut q)
+    }
+    let gone = l.pop()
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot pop from `l` while it is borrowed
+
+=== both through one item, item in a variable, call, change
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn last(b: &mut Both) -> Last from b { return Last(src: &b.more.text, out: &mut *b.out) }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = {
+            let b = &mut l[0]
+            last(b)
+        }
+        word(&mut q)
+    }
+    l[0].more.text = [7, 8, 9]
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot mutate `l` while it is borrowed
+
+=== both through one item, item in a variable, call, pop
+struct Out { words: [&[int]] }
+
+struct More { text: [int] }
+
+struct Both { out: &mut Out, more: &mut More }
+
+struct Last { src: &[int], out: &mut Out }
+
+fn word(q: &mut Last) { q.out.words.push(q.src) }
+
+fn many(q: &mut [Last]) { for x in q { x.out.words.push(x.src) } }
+
+fn last(b: &mut Both) -> Last from b { return Last(src: &b.more.text, out: &mut *b.out) }
+
+fn main() {
+    let mut out = Out(words: [])
+    let mut out2 = Out(words: [])
+    let mut more = More(text: [1, 2, 3])
+    let mut more2 = More(text: [1, 2, 3])
+    let n = 1
+    let mut l = [Both(out: &mut out, more: &mut more), Both(out: &mut out2, more: &mut more2)]
+    if true {
+        let mut q = {
+            let b = &mut l[0]
+            last(b)
+        }
+        word(&mut q)
+    }
+    let gone = l.pop()
+    if out.words.len() > 0 { print(out.words[0]) }
+}
+//> cannot pop from `l` while it is borrowed
+
+=== closure given away, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| { m.push(&*v[0]) })
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== closure given away, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| { m.push(&*v[0]) })
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== closure makes the pair, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| {
+            let mut x = Pair(a: &mut m, b: v)
+            take(&mut x)
+        })
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== closure makes the pair, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| {
+            let mut x = Pair(a: &mut m, b: v)
+            take(&mut x)
+        })
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== closure with the pair, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut m, b: conv(&mut l))
+        run(|| { take(&mut x) })
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== closure with the pair, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut m, b: conv(&mut l))
+        run(|| { take(&mut x) })
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== closure calls conv, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        run(|| {
+            let mut x = Pair(a: &mut m, b: conv(&mut l))
+            take(&mut x)
+        })
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutably borrow `l` while it is borrowed
+
+=== closure calls conv, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        run(|| {
+            let mut x = Pair(a: &mut m, b: conv(&mut l))
+            take(&mut x)
+        })
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot mutably borrow `l` while it is borrowed
+
+=== closure inside a closure, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| { run(|| { m.push(&*v[0]) }) })
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== closure inside a closure, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| { run(|| { m.push(&*v[0]) }) })
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== closure gives the view, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        let w = view(|| v)
+        m.push(&*w[0])
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== closure gives the view, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        let w = view(|| v)
+        m.push(&*w[0])
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== closure gives what is behind, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        m.push(part(|| &*v[0]))
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== closure gives what is behind, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        m.push(part(|| &*v[0]))
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== closure gives it, made inside, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true { m.push(part(|| &*conv(&mut l)[0])) }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== closure gives it, made inside, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true { m.push(part(|| &*conv(&mut l)[0])) }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== result of a function that calls it, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        let mut x = Pair(a: &mut m, b: view(|| v))
+        take(&mut x)
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== result of a function that calls it, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        let mut x = Pair(a: &mut m, b: view(|| v))
+        take(&mut x)
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed
+
+=== a function that calls it, conv inside, change
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut m, b: view_mut(|| conv(&mut l)))
+        take(&mut x)
+    }
+    *l[0] = [7, 8, 9]
+    print(m[0])
+}
+//> cannot mutate `l` while it is borrowed
+
+=== a function that calls it, conv inside, pop
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut m, b: view_mut(|| conv(&mut l)))
+        take(&mut x)
+    }
+    let gone = l.pop()
+    print(m[0])
+}
+//> cannot pop from `l` while it is borrowed

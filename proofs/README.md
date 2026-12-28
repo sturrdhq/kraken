@@ -410,6 +410,9 @@ Some programs have structs with two pointers into one value, and a function that
 the value points into itself, or a list points into it. These programs then change what the pointer leads to, and read it.
 The struct is made from a `&mut`, from an item of a list or a map, or by another function. It is passed on as it is, behind a
 `&mut`, or in a list, a map or a `T?`. One of its pointers can also go through a `&mut` field of the value.
+In some of them, the struct has a `&` to a list with a `&mut` in it, and the function stores a `&` to what that `&mut` leads to.
+Then the list has to stay as it is, also if a function made that `&` from a `&mut`. The compiler once forgot this. Such a value is never
+an item of a list here: the proven checker refuses to give a function an item with a list of `&mut` in it, although that is safe.
 
 In more than half of the programs, statements have other statements in them. A value, an argument, an index or a condition is a
 `{ }`, an `if`, or the right side of `&&`, `||` or `else`. It changes data or pointers on the way, makes values that

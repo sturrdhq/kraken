@@ -1,0 +1,841 @@
+// Pointers that go through a `&mut` in some other value, or only pass through a struct that holds them, each with what it prints after
+// `//>`. The wrong twins are in view_locks_refused.txt.
+=== two lists, only read
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [&mut [int]]]) -> &[&mut [int]] from h { return &*h[0] }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut mid = [&mut far]
+    let mut o = [&mut mid]
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    print(o.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== struct on the way, read
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+struct In { l: [&mut [int]], n: int }
+
+struct Out { i: &mut In, n: int }
+
+fn conv(h: &mut Out) -> &[&mut [int]] from h { return &h.i.l }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut i = In(l: [&mut far], n: 1)
+    let mut o = Out(i: &mut i, n: 2)
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    print(o.i.n)
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== twin text, use p again
+struct Out { words: [&str] }
+
+struct Parser { src: &str, out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: str = str("a text that is long enough")
+    let mut out = Out(words: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    word(&mut p)
+    print(p.out.words.len())
+}
+//> 2
+
+=== twin text, change p.pos
+struct Out { words: [&str] }
+
+struct Parser { src: &str, out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: str = str("a text that is long enough")
+    let mut out = Out(words: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    p.pos = 5
+    print(p.out.words.len())
+}
+//> 1
+
+=== twin text, a second sub
+struct Out { words: [&str] }
+
+struct Parser { src: &str, out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: str = str("a text that is long enough")
+    let mut out = Out(words: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    print(p.out.words.len())
+}
+//> 2
+
+=== twin list, use p again
+struct Out { words: [&[int]] }
+
+struct Parser { src: &[int], out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: [int] = [1, 2, 3]
+    let mut out = Out(words: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    word(&mut p)
+    print(p.out.words.len())
+}
+//> 2
+
+=== twin list, change p.pos
+struct Out { words: [&[int]] }
+
+struct Parser { src: &[int], out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: [int] = [1, 2, 3]
+    let mut out = Out(words: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    p.pos = 5
+    print(p.out.words.len())
+}
+//> 1
+
+=== twin list, a second sub
+struct Out { words: [&[int]] }
+
+struct Parser { src: &[int], out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: [int] = [1, 2, 3]
+    let mut out = Out(words: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    print(p.out.words.len())
+}
+//> 2
+
+=== twin text, Out has texts of its own, use p again
+struct Out { words: [&str], old: [str] }
+
+struct Parser { src: &str, out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: str = str("a text that is long enough")
+    let mut out = Out(words: [], old: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    word(&mut p)
+    print(p.out.words.len())
+}
+//> 2
+
+=== twin text, Out has texts of its own, change p.pos
+struct Out { words: [&str], old: [str] }
+
+struct Parser { src: &str, out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: str = str("a text that is long enough")
+    let mut out = Out(words: [], old: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    p.pos = 5
+    print(p.out.words.len())
+}
+//> 1
+
+=== twin text, Out has texts of its own, a second sub
+struct Out { words: [&str], old: [str] }
+
+struct Parser { src: &str, out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: str = str("a text that is long enough")
+    let mut out = Out(words: [], old: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    print(p.out.words.len())
+}
+//> 2
+
+=== twin list, Out has lists of its own, use p again
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { src: &[int], out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: [int] = [1, 2, 3]
+    let mut out = Out(words: [], old: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    word(&mut p)
+    print(p.out.words.len())
+}
+//> 2
+
+=== twin list, Out has lists of its own, change p.pos
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { src: &[int], out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: [int] = [1, 2, 3]
+    let mut out = Out(words: [], old: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    p.pos = 5
+    print(p.out.words.len())
+}
+//> 1
+
+=== twin list, Out has lists of its own, a second sub
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { src: &[int], out: &mut Out, pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.words.push(q.src)
+    q.pos += 1
+}
+
+fn main() {
+    let s: [int] = [1, 2, 3]
+    let mut out = Out(words: [], old: [])
+    let mut p = Parser(src: &s, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    print(p.out.words.len())
+}
+//> 2
+
+=== held list of `&mut`, use p again
+struct Parser { src: &[&mut [int]], out: &mut [&[int]], pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.push(&*q.src[0])
+    q.pos += 1
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut l = [&mut far]
+    let mut out: [&[int]] = []
+    let mut p = Parser(src: &l, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    word(&mut p)
+    print(p.out.len())
+}
+//> 2
+
+=== held list of `&mut`, change p.pos
+struct Parser { src: &[&mut [int]], out: &mut [&[int]], pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.push(&*q.src[0])
+    q.pos += 1
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut l = [&mut far]
+    let mut out: [&[int]] = []
+    let mut p = Parser(src: &l, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    p.pos = 5
+    print(p.out.len())
+}
+//> 1
+
+=== held list of `&mut`, read the list
+struct Parser { src: &[&mut [int]], out: &mut [&[int]], pos: int }
+
+fn sub(p: &mut Parser) -> Parser from p { return Parser(src: p.src, out: &mut *p.out, pos: p.pos) }
+
+fn word(q: &mut Parser) {
+    q.out.push(&*q.src[0])
+    q.pos += 1
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut l = [&mut far]
+    let mut out: [&[int]] = []
+    let mut p = Parser(src: &l, out: &mut out, pos: 0)
+    if true {
+        let mut q = sub(&mut p)
+        word(&mut q)
+    }
+    print(l.len())
+    print(out[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== generic, two lists, read
+struct X[T] { a: &mut [&[int]], b: &[T] }
+
+fn conv[T](h: &mut [&mut [T]]) -> &[T] from h { return &*h[0] }
+
+fn take(x: &mut X[&mut [int]]) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut mid = [&mut far]
+    let mut o = [&mut mid]
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    print(o.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== trait, read
+trait Has { fn part(&self) -> &[int] from self }
+
+struct One { l: &mut [int] }
+
+impl Has for One {
+    fn part(&self) -> &[int] from self { return &*self.l }
+}
+
+struct X[T] { a: &mut [&[int]], b: &T }
+
+fn conv(h: &mut One) -> &One from h { return h }
+
+fn take[T: Has](x: &mut X[T]) { x.a.push(x.b.part()) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut o = One(l: &mut far)
+    if true {
+        let mut x = X(a: &mut m, b: conv(&mut o))
+        take(&mut x)
+    }
+    print(o.l.len())
+    print(m[0])
+}
+//> 3
+//> [1, 2, 3]
+
+=== `&mut` that may be missing, read
+struct Out { words: [&[int]], old: [[int]] }
+
+struct Parser { out: &mut Out, pos: int }
+
+struct Last { src: &[int], out: (&mut Out)? }
+
+struct Two { a: Last, to: &mut [&[int]] }
+
+fn last(p: &mut Parser) -> Last from p { return Last(src: &p.out.old[0], out: none) }
+
+fn word(q: &mut Two) { q.to.push(q.a.src) }
+
+fn main() {
+    let mut out = Out(words: [], old: [[1, 2, 3]])
+    let mut m: [&[int]] = []
+    let mut p = Parser(out: &mut out, pos: 0)
+    if true {
+        let mut q = Two(a: last(&mut p), to: &mut m)
+        word(&mut q)
+    }
+    print(p.pos)
+    print(m[0])
+}
+//> 0
+//> [1, 2, 3]
+
+=== function value, read
+struct X { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut X) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far2 = [4, 5, 6]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let f = conv
+        let mut x = X(a: &mut m, b: f(&mut l))
+        take(&mut x)
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== closure given away, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| { m.push(&*v[0]) })
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== closure makes the pair, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| {
+            let mut x = Pair(a: &mut m, b: v)
+            take(&mut x)
+        })
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== closure with the pair, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut m, b: conv(&mut l))
+        run(|| { take(&mut x) })
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== closure inside a closure, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        run(|| { run(|| { m.push(&*v[0]) }) })
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== closure gives the view, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        let w = view(|| v)
+        m.push(&*w[0])
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== closure gives what is behind, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        m.push(part(|| &*v[0]))
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== closure gives it, made inside, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true { m.push(part(|| &*conv(&mut l)[0])) }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== result of a function that calls it, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let v = conv(&mut l)
+        let mut x = Pair(a: &mut m, b: view(|| v))
+        take(&mut x)
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== a function that calls it, conv inside, read
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn give(f: &fn(&mut [&[int]]), m: &mut [&[int]]) { f(m) }
+
+fn view(f: &fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn view_mut(f: &mut fn() -> &[&mut [int]]) -> &[&mut [int]] { return f() }
+
+fn part(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut m, b: view_mut(|| conv(&mut l)))
+        take(&mut x)
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
