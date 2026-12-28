@@ -1,7 +1,9 @@
 // Answers that are read while the server still writes them, and files.
 import "http"
 import { Call, Event } from "http"
+import "std/exec"
 import "std/fs"
+import { FileKind } from "std/fs"
 import "std/net"
 import "std/sync"
 import { Receiver, Sender } from "std/sync"
@@ -350,6 +352,24 @@ fn permissions() fails str {
     try fs.remove_all(&folder)
 }
 
+/// A pipe or a device never becomes a file. Nobody listens at this address, so the errors also show that nothing is sent.
+fn not_files() fails str {
+    let folder = try fs.make_temp_dir()
+    let pipe = f"{folder}/pipe"
+    print("made a pipe:", (try exec.run("mkfifo", &[pipe.copy()], 10000)).code)
+    try fs.symlink("pipe", &f"{folder}/link")
+    let call = Call.get("http://127.0.0.1:1/")
+    for name in ["pipe", "link", "."] {
+        print(f"{name}:", result_of(&call, &f"{folder}/{name}").split(&folder).join("FOLDER"))
+    }
+    print(
+        "  still a pipe:",
+        (try fs.metadata(&pipe)).kind == FileKind.Other,
+        try fs.list_dir(&folder),
+    )
+    try fs.remove_all(&folder)
+}
+
 /// What a server sends for an event comes out as the same event.
 fn as_text() {
     let event = Event(name: str("a\nb"), data: str("1\n2\r\n3\r\r4\n"), id: str("7\r\ndata: x"))
@@ -358,7 +378,7 @@ fn as_text() {
 
 fn main() {
     as_text()
-    for part in [events, time, lines, straight, large_errors, files, permissions] {
+    for part in [events, time, lines, straight, large_errors, files, permissions, not_files] {
         part() else err {
             print("failed:", err)
             return
@@ -458,4 +478,9 @@ fn main() {
 //>   still a link: fresh ["newer\n"]
 //> through a link to nothing: can't write `FOLDER/lost`: No such file or directory
 //>   still a link: nobody 5
+//> made a pipe: 0
+//> pipe: can't write `FOLDER/pipe`: it isn't a normal file
+//> link: can't write `FOLDER/link`: it isn't a normal file
+//> .: can't write `FOLDER/.`: Is a directory
+//>   still a pipe: true ["link", "pipe"]
 //> all have ended: true

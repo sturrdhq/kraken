@@ -13,11 +13,13 @@ const MOST_SAVED: usize = 1000000000
 /// you can read. So there is never half a file with this name. It can have 1 GB, and `max_bytes` changes that.
 ///
 /// A file that is there already gets the new content and keeps its permissions. If `path` is a link, that is the file it
-/// points to.
+/// points to. What isn't a file, such as `/dev/null`, is an error.
 pub fn save(call: &Call, path: &str) fails CallError {
+    // Before the call, so that nothing is sent if there is no place for the answer.
+    let mut place = Target.find(path) else err { fail CallError.NotSaved(str(path), err) }
     let mut incoming = try call.open()
     incoming.most = call.has_most ? call.most : MOST_SAVED
-    let place = Target.find(path) else err { fail CallError.NotSaved(str(path), err) }
+    place.start() else err { fail CallError.NotSaved(str(path), err) }
     write_to(&mut incoming, &place.part, path) else err {
         fs.remove(&place.part) else _ { fail err }
         fail err
@@ -34,25 +36,36 @@ struct Target {
     file: str
     // The file next to it, until everything is there.
     part: str
-    // The permissions that `file` gets.
-    mode: u32
+    // The permissions of a file that is there already.
+    mode: u32?
 
-    /// Makes the file `part`.
+    /// This only looks.
     fn find(path: &str) -> Target fails str {
         let mut file = str(path)
-        let mut old: u32? = none
+        let mut mode: u32? = none
         if is_there(path) {
             file = try fs.real_path(path)
-            old = (try fs.metadata(&file)).mode & 0o777
+            let info = try fs.metadata(&file)
+            when info.kind {
+                File {}
+                Dir { fail str("Is a directory") }
+                // Such as `/dev/null`. A file with this name in its place would break other programs.
+                _ { fail str("it isn't a normal file") }
+            }
+            mode = info.mode & 0o777
         }
         let part = f"{file}.{random.int(0, 1000000000)}.part"
-        let mode = old else try usual_mode(&part)
-        try make_private(&part)
         return Target(file: file, part: part, mode: mode)
     }
 
+    /// Makes the file `part`.
+    fn start(&mut self) fails str {
+        if self.mode == none { self.mode = try usual_mode(&self.part) }
+        try make_private(&self.part)
+    }
+
     fn finish(&self) fails str {
-        try fs.chmod(&self.part, self.mode)
+        if let mode = self.mode { try fs.chmod(&self.part, mode) }
         try fs.rename(&self.part, &self.file)
     }
 }
