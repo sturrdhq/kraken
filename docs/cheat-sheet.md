@@ -2,6 +2,23 @@
 
 The language on one page. Every part links to its details.
 
+## Different from Rust and Go
+
+| Not like this | But like this | Why |
+| :--- | :--- | :--- |
+| `User { name: "Ada" }` | `User(name: "Ada")` | A value is made like a [call](ref-structs.md). `Shape.Circle(r: 2.0)` too |
+| `load()?`, `if err != nil` | `let n = load() else err { print(err); return }` | The block after `else` has to [leave](ref-errors.md#else). `load() else 0` gives another value, and `try load()` passes the error on |
+| `jobs.remove(0).name` | `let job = jobs.remove(0) else { return }` | `remove`, `pop` and `get` give a [`T?`](ref-optionals.md), because there may be nothing |
+| `name else "" == "Ada"` | `(name else "") == "Ada"` | `else` takes everything to its right |
+| `greet(name)` | `greet(&name)` | `&` [lends](ref-borrowing.md) a `str`. Text in quotes doesn't need it |
+| `i < xs.len()` | `i < xs.len() as int` | A length is a `usize`, and types of numbers [don't mix](ref-conversions.md). A limit can be one from the start: `const MOST: usize = 8` |
+| `text.chars()`, `text.split_whitespace()` | `for c in text { }`, `text.split(" ")` | Two spaces in a row give an empty part. Use [text](ref-text.md) and not bytes, unless the input can be broken |
+| `b == '0'`, `b == b'0'` | `b == '0' as u8` | A byte is a number, and `'0'` is a [`char`](ref-bool-and-char.md#char) |
+| `*b`, `&data[1..4]` | `for b in data[1..4] { sum += b as int }` | A loop gives the numbers themselves, and a [part](ref-list-parts.md) is borrowed already |
+| `"\{"` | `f"{{{name}}}"` | `{{` and `}}` are brackets in [formatted text](ref-formatted-text.md) |
+
+JSON, a web server, HTTPS and SQLite are in the [library](std-overview.md), so you don't need packages for them. More differences: [For Rust, Go and C++ Developers](for-rust-go-cpp-devs.md).
+
 ## Basics
 
 | Write | Meaning | More |
