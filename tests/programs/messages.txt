@@ -941,6 +941,27 @@ fn main() {
 //>   |           ---- called here
 //>   = note: in `less[User]` (`T` is `User`)
 
+=== generic code with a closure that gives nothing and can't fail
+fn run[R, E](f: fn() -> R fails E) -> R fails E {
+    let _ = f() + 1
+    return try f()
+}
+fn main() {
+    run(|| print("a"))
+}
+//> error: `run` only works with a function that gives a value and can fail
+//>  --> main.kr:6:5
+//>   |
+//> 2 |     let _ = f() + 1
+//>   |             --- it needs that here
+//> ...
+//> 6 |     run(|| print("a"))
+//>   |     ^^^
+//>   |     |
+//>   |     this one gives nothing and can't fail
+//>   |     called here
+//>   = note: in `run[void]` (`E` is nothing, `R` is nothing)
+
 === one mistake at two places in generic code
 fn both[T](a: &T, b: &T) -> bool { return *a < *b || *b < *a }
 struct User { age: int }
@@ -986,10 +1007,10 @@ fn main() {
 //>  7 |     collections.sort(&mut b)
 //>    |     ^^^^^^^^^^^^^^^^ here too
 //>    |
-//>   ::: <std>/collections/sort.kr:16:23
+//>   ::: <std>/collections/sort.kr:13:25
 //>    |
-//> 16 |     while i < end && !(values[i] < values[i - 1]) { i += 1 }
-//>    |                       --------------------------- needed here
+//> 13 |     while run < len && !(values[run] < values[run - 1]) { run += 1 }
+//>    |                         ------------------------------- needed here
 //>    = note: in `std/collections.sort[User]` (`T` is `User`)
 //>    = help: `sort_by` takes a function that says which of two comes first
 
@@ -1035,9 +1056,9 @@ fn main() {
 //> 14 |     let x9 = is_sorted(&a)
 //>    |              ^^^^^^^^^ here too
 //>    |
-//>   ::: <std>/collections/sort.kr:70:50
+//>   ::: <std>/collections/sort.kr:58:50
 //>    |
-//> 70 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//> 58 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
 //>    |                                                  ------- needed here
 //>    = note: 2 more calls lead to this as well
 //>    = note: in `std/collections.goes_before[User]` (`T` is `User`)
@@ -2367,10 +2388,10 @@ fn main() {
 //> 11 |     twice(&mut a)
 //>    |     ^^^^^ here too
 //>    |
-//>   ::: <std>/collections/sort.kr:16:23
+//>   ::: <std>/collections/sort.kr:13:25
 //>    |
-//> 16 |     while i < end && !(values[i] < values[i - 1]) { i += 1 }
-//>    |                       --------------------------- needed here
+//> 13 |     while run < len && !(values[run] < values[run - 1]) { run += 1 }
+//>    |                         ------------------------------- needed here
 //>    = note: in `std/collections.sort[User]` (`T` is `User`)
 //>    = help: `sort_by` takes a function that says which of two comes first
 
@@ -2403,9 +2424,9 @@ fn main() { print(is_sorted(&[true, false])) }
 //>  2 | fn main() { print(is_sorted(&[true, false])) }
 //>    |                   ^^^^^^^^^ called here
 //>    |
-//>   ::: <std>/collections/sort.kr:70:50
+//>   ::: <std>/collections/sort.kr:58:50
 //>    |
-//> 70 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//> 58 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
 //>    |                                                  ------- needed here
 //>    = note: in `std/collections.goes_before[bool]` (`T` is `bool`)
 //>    = help: only numbers, `char` and text have an order
