@@ -8,19 +8,27 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- `kraken reach` shows C code also for a module that uses the `pub` functions, structs or constants of C from another module. In 0.4.0, the C code is missing for such a module. Libraries can't use C, so none could hide something this way.
-- The editor shows it at once when a library can reach more than `kraken.lock` says. Before, only `kraken add` and a build did.
-- `kraken reach` also shows a `test` that uses nothing but a built-in function such as `read_file`. And there is a note when a folder in `examples/` or `tests/` has the name of the library.
-- The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
-- A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it. Its first build takes seconds less, too.
-- The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
-- Changing a list directly in a `test` block works, with `clear`, `append`, `extend`, `insert`, `remove`, `truncate` and `reverse`, and so does a loop over `lines()`. Before, `kraken test` stopped with a message of clang such as `call to undeclared function 'kr_list_i64_truncate'`, if no function of the program did the same.
+## 0.4.1
+
+### Also new
+
 - A test can have a panic on purpose: if `sync.catch_panic` in the test catches it, the test doesn't fail any more, as in `assert(!sync.catch_panic(|| check(-1)))`. A panic that nobody catches still fails the test, also in a task or in the function of a visitor of `std/http`. The exit code of a program is still not 0 after any panic.
+- The editor shows it at once when a library can reach more than `kraken.lock` says. Before, only `kraken add` and a build did.
+
+### Smaller and faster
+
 - `f"{value}"` is faster for a type with its own `string`: it takes the text that `string` made, and only copies it if it has room to spare. For a `Uuid`, that is 17 instead of 20 ns on Linux.
-- **Linter and editor**: code after a `while true` is no longer "this code can never run" if the `break` is inside an expression, as in `all.push(next() else { break })`.
+- A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it. Its first build takes seconds less, too.
+
 ### Repaired
 
 - A place of the type `u128` or `i128` that doesn't fit into 64 bits is no longer taken for another one: with `n` as 2^64, `list[n]` read and changed the first item and `list.get(n)` gave it. Now `list[n]` stops the program, and `list.get(n)` gives `none`. It was the same with arrays, `text.lines()[n]` and `text.split(..)[n]`.
+- Changing a list directly in a `test` block works, with `clear`, `append`, `extend`, `insert`, `remove`, `truncate` and `reverse`, and so does a loop over `lines()`. Before, `kraken test` stopped with a message of clang such as `call to undeclared function 'kr_list_i64_truncate'`, if no function of the program did the same.
+- **Linter and editor**: code after a `while true` is no longer "this code can never run" if the `break` is inside an expression, as in `all.push(next() else { break })`.
+- `kraken reach` shows C code also for a module that uses the `pub` functions, structs or constants of C from another module. In 0.4.0, the C code is missing for such a module. Libraries can't use C, so none could hide something this way.
+- `kraken reach` also shows a `test` that uses nothing but a built-in function such as `read_file`. And there is a note when a folder in `examples/` or `tests/` has the name of the library.
+- The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
+- The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
 
 ## 0.4.0
 
