@@ -21,6 +21,7 @@
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -729,13 +730,32 @@ KR_UNUSED static ssize_t kr_net_read_local(int fd, uint8_t* part, size_t most) {
 
 static _Alignas(16) uint8_t kr_net_parts[KR_THREADS_MOST][KR_NET_PART + KR_NET_FILES];
 
+/* One read asks for no more than this. If it gives less than it was asked for, nothing is left. */
+KR_UNUSED static size_t kr_net_part_of(size_t most) {
+    size_t part = KR_NET_PART < KR_SYS_MOST ? KR_NET_PART : KR_SYS_MOST;
+    return most < part ? most : part;
+}
+
+/* A read has given all it was asked for, and `most` more bytes are wanted. This makes room for those that have
+ * already arrived, so that the next read can put them there itself. The other side can't make the list larger by
+ * only saying that a lot will come. One more byte lets that read see that nothing is left. */
+KR_UNUSED KR_NOINLINE static void kr_net_make_room(int fd, KrStr* to, size_t len, size_t most) {
+    int arrived = 0;
+    if (ioctl(fd, FIONREAD, &arrived) != 0 || arrived <= 0) return;
+    kr_text_reserve(to, len + ((size_t)arrived < most ? (size_t)arrived + 1u : most));
+}
+
 KR_UNUSED static ssize_t kr_net_take_with(int fd, KrStr* to, size_t most, uint8_t* part) {
+    size_t want = kr_net_part_of(most);
 #if defined(__linux__)
-    ssize_t n = kr_sys_read(fd, part, most);
+    ssize_t n = kr_sys_read(fd, part, want);
 #else
-    ssize_t n = kr_poll_is_local(fd) ? kr_net_read_local(fd, part, most) : kr_sys_read(fd, part, most);
+    ssize_t n = kr_poll_is_local(fd) ? kr_net_read_local(fd, part, want) : kr_sys_read(fd, part, want);
 #endif
-    if (n > 0 && to != NULL) kr_text_add(to, (KrStrView){part, (size_t)n});
+    if (n > 0 && to != NULL) {
+        if ((size_t)n == want && want < most) kr_net_make_room(fd, to, want, most - want);
+        kr_text_add(to, (KrStrView){part, (size_t)n});
+    }
     return n;
 }
 
@@ -745,8 +765,8 @@ KR_UNUSED KR_NOINLINE static ssize_t kr_net_take_alone(int fd, KrStr* to, size_t
     return kr_net_take_with(fd, to, most, part);
 }
 
-/* Like `read`, but adds it to `to`. If that is NULL, it forgets what it reads. `most` is at
- * most KR_NET_PART. */
+/* Like `read`, but adds it to `to`. If that is NULL, it forgets what it reads. It takes at most `kr_net_part_of(most)`
+ * bytes. */
 KR_UNUSED static ssize_t kr_net_take(int fd, KrStr* to, size_t most) {
     KrWorker* w = kr_worker_here();
     if (w == NULL) return kr_net_take_alone(fd, to, most);
@@ -757,23 +777,38 @@ KR_UNUSED static ssize_t kr_net_take(int fd, KrStr* to, size_t most) {
     return n;
 }
 
+/* The same without a copy, if `to` has enough room. `asked` is how many bytes it has asked for. */
+KR_UNUSED static ssize_t kr_net_take_into(int fd, KrStr* to, size_t most, size_t* asked) {
+    size_t room = to->cap - to->len;
+    *asked = kr_net_part_of(most);
+    /* Only `kr_net_take` takes care of files that come with the bytes. */
+    if (KR_LIKELY(room < *asked) || (KR_NET_FILES != 0 && kr_poll_is_local(fd))) return kr_net_take(fd, to, most);
+    if (room > KR_SYS_MOST) room = KR_SYS_MOST;
+    if (room > most) room = most;
+    *asked = room;
+    ssize_t n = kr_sys_read(fd, to->ptr + to->len, room);
+    if (n <= 0) return n;
+    to->len += (size_t)n;
+    if ((size_t)n == room && room < most) kr_net_make_room(fd, to, 0, most - room);
+    return n;
+}
+
 /* Adds what has arrived to `to`, at most `most` bytes. It waits for the first byte,
  * but not for more. `got` is 0 when the other side sends nothing more. */
 KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout_ms, size_t* got) {
     int64_t limit = kr_time_limit(timeout_ms);
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
-    size_t room = KR_NET_PART < KR_SYS_MOST ? KR_NET_PART : KR_SYS_MOST;
-    if (most > room) most = room;
     bool waited = false;
     bool last = false;
     for (;;) {
         KrNetSeen seen = kr_net_seen(fd, false);
         bool tries = waited || !kr_poll_is_empty(seen.state[0]);
         if (tries) {
-            ssize_t n = kr_net_take(fd, to, most);
+            size_t asked;
+            ssize_t n = kr_net_take_into(fd, to, most, &asked);
             if (n >= 0) {
-                if (n > 0 && (size_t)n < most) kr_poll_has_read(fd, seen.state[0], (size_t)n);
+                if (n > 0 && (size_t)n < asked) kr_poll_has_read(fd, seen.state[0], (size_t)n);
                 *got = (size_t)n;
                 return 0;
             }
@@ -796,15 +831,14 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
 /* The same without waiting. `got` is -1 if nothing is there. The error of `kr_net_read` for that looks like the one of a
  * connection that has broken down. */
 KR_UNUSED static int kr_net_read_now(int fd, KrStr* to, size_t most, int64_t* got) {
-    size_t room = KR_NET_PART < KR_SYS_MOST ? KR_NET_PART : KR_SYS_MOST;
-    if (most > room) most = room;
     KrNetSeen seen = kr_net_seen(fd, false);
+    size_t asked;
     ssize_t n;
-    do n = kr_net_take(fd, to, most);
+    do n = kr_net_take_into(fd, to, most, &asked);
     while (n < 0 && errno == EINTR);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return errno;
     if (n < 0) kr_poll_has_read(fd, seen.state[0], SIZE_MAX);
-    else if (n > 0 && (size_t)n < most) kr_poll_has_read(fd, seen.state[0], (size_t)n);
+    else if (n > 0 && (size_t)n < asked) kr_poll_has_read(fd, seen.state[0], (size_t)n);
     *got = n;
     return 0;
 }

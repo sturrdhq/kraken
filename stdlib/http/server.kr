@@ -507,7 +507,7 @@ const LAST_MS: int = 1000
 /// How long the server waits at the end in any case. The task that took new visitors and the connections without
 /// a request need a moment too.
 const ENDING_MS: int = 100
-// How much is read at once. If all of this was there, the next piece can be twice as large, so that a large body needs
+// How much is read at once. After each read that gave at least this much, the next one can take more, so that a large body needs
 // fewer calls to the system.
 const READ_BYTES: usize = 16384
 const MOST_READ_BYTES: usize = 262144
@@ -1009,6 +1009,6 @@ fn read_request(
             fail refused(Status.RequestTimeout, "the request took too long to arrive")
         }
         if size == 0 { return Found.Left }
-        if size == most && most < MOST_READ_BYTES { most *= 2 }
+        if size >= READ_BYTES && most < MOST_READ_BYTES { most *= 2 }
     }
 }
