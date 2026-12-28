@@ -31,7 +31,7 @@ class Program:
         # What the program tries most. deep: three to five pointers in a row, few steps, and each function hands on what it gets. turns: a function takes a struct out of a list and turns
         # the `&mut` in it into a `&`. loose: most `&` are written as `&mut`, and most steps give a struct with room for a `&mut`. nested: a struct in a struct, with the same names.
         # tree: a struct with a list of itself, and a function that moves a pointer of its caller further down.
-        self.style = r.choices(['', 'deep', 'turns', 'loose', 'nested', 'tree'], [5, 3, 3, 3, 2, 2])[0]; self.deep, self.turns, self.loose, self.nested, self.tree = (self.style == x for x in ('deep', 'turns', 'loose', 'nested', 'tree')); self.branches = r.random() < 0.3
+        self.style = r.choices(['', 'deep', 'turns', 'loose', 'nested', 'tree'], [5, 3, 3, 3, 2, 2])[0]; self.deep, self.turns, self.loose, self.nested, self.tree = (self.style == x for x in ('deep', 'turns', 'loose', 'nested', 'tree')); self.branches = r.random() < 0.3; self.jumps = r.random() < 0.35
         self.lists, self.changes = 9, {}   # each list has a number of its own as its items, so the output says which one is read
 
     def data(self): self.lists += 1; return f'[{self.lists}, {self.lists}]'
@@ -153,6 +153,29 @@ class Program:
         if how == 'when': return f'when 1 < 2 {{ true {{ {here} }}\n        false {{ {other} }} }}'
         return f'if 2 < 1 {{ {other} }} else {{ {here} }}' if how == 'else' else f'if 1 < 2 {{ {here} }} else {{ {other} }}'
 
+    def around(self, lines, jumps, other=()):
+        """The statements in a loop that is left out of a branch, after one round. `jumps`: what can stand at their end, or '' if they end with a `return`. Sometimes a second branch jumps
+        too. It never runs, and it can do `other` before."""
+        r = self.r; n = self.new('n'); jump = r.choice(jumps); loop = r.choice(['for', 'for', 'for', 'over', 'while', 'while', 'true']); before = [f'let mut {n} = 0 - 1'] if loop in ('while', 'true') else []
+        if loop == 'true' and jump == 'continue': jump = 'break'
+        run = [*lines, jump] if jump else [*lines]; second = lambda: [f'if {n} == 7 {{', *other, r.choice(['break', 'break', 'continue']), '}'] if r.random() < 0.3 else []
+        if r.random() < 0.3: run = ['if 1 < 2 {', *run, '}']
+        how = r.choice(['if', 'if', 'if', 'else', 'when', 'itself', 'let else'] if run[-1] != '}' else ['if', 'if', 'else', 'when', 'itself'])
+        if how in ('itself', 'let else') and jump == 'continue': how = 'if'   # else they run twice
+        if how == 'if': run = [*second(), f'if {n} == 0 {{', *run, '}', *second()]
+        if how == 'else': run = [*second(), f'if {n} == 1 {{', '} else {', *run, '}', *second()]
+        if how == 'when': run = [*second(), f'when {n} {{', '0 {', *run, '}', '_ { }', '}', *second()]
+        if how == 'let else': before.append(f'let o{n}: int? = none'); run = [*second(), f'let g{n} = o{n} else {{', *run, '}', f'if g{n} == 7 {{', 'break', '}']
+        head = {'for': [f'for {n} in 0..2 {{'], 'over': [f'for {n} in [0, 1] {{'], 'while': [f'while {n} < 1 {{', f'{n} += 1'], 'true': ['while true {', f'{n} += 1']}[loop]; all_ = [*before, *head, *run, '}']
+        return [f'for m{n} in 0..2 {{', *all_, 'break', '}'] if r.random() < 0.12 else all_
+
+    def one_line(self, lines):
+        """The statements as the body of a function, in one line if that is possible."""
+        if any('\n' in l or l.startswith('when') for l in lines): return '\n'.join(lines)
+        out = ''
+        for l in lines: out += ('' if not out else ' ' if out.endswith('{') or l.startswith('}') else '; ') + l
+        return out
+
     def taken(self, cur, own=0.3, whole=False):
         """What a function gets out of `cur`: all of it, or a pointer to a part of it."""
         if self.loose and self.r.random() < 0.5:   # a pointer to something that has a `&mut` is handed on as it is
@@ -195,9 +218,10 @@ class Program:
         r = self.r; k = self.new(''); trees = [(e, t) for e, t, _ in self.places(*cur) if t[0] == 'tree' and t[1] > 1]
         if not trees: raise No()
         e, t = r.choice(trees); less = r.randint(1, t[1] - 1); to = ('ref', ('tree', t[1] - less, t[2])); T, way = self.text(t), '.p1[0]' * less; f = f's{k}_{self.i}'; new = lambda x: f'&{x}{way}' if r.random() < 0.5 else f'&(*{x}){way}'
+        go = lambda *ls: self.one_line(self.around(ls, ['break', 'break', 'return', 'continue'])) if self.jumps else '; '.join(ls)
         if r.random() < 0.5:
-            self.fns.append(r.choice([f'fn {f}(x: &mut &{T}) {{ *x = {new("(*x)")} }}', f'fn {f}(x: &mut &{T}) {{ let y = *x; *x = {new("y")} }}'])); self.body += [f'let mut c{k} = &{bare(e)}', f'{f}(&mut c{k})']; return f'c{k}', to, 'own'
-        P = ('st', (('ref', t), ('ref', t))); at = r.choice(['p0', 'p1']); self.fns.append(f'fn {f}(t: &mut {self.text(P)}) {{ t.{at} = {new("t.p0")} }}')
+            self.fns.append(f'fn {f}(x: &mut &{T}) {{ ' + r.choice([lambda: go(f'*x = {new("(*x)")}'), lambda: go('let y = *x', f'*x = {new("y")}')])() + ' }'); self.body += [f'let mut c{k} = &{bare(e)}', f'{f}(&mut c{k})']; return f'c{k}', to, 'own'
+        P = ('st', (('ref', t), ('ref', t))); at = r.choice(['p0', 'p1']); self.fns.append(f'fn {f}(t: &mut {self.text(P)}) {{ ' + go(f't.{at} = {new("t.p0")}') + ' }')
         self.body += [f'let mut c{k} = {self.text(P)}(p0: &{bare(e)}, p1: &{bare(e)})', f'{f}(&mut c{k})']; return f'c{k}.{at}', to, 'own'
 
     def turn(self, cur, kept=None):
@@ -236,7 +260,7 @@ class Program:
         r = self.r; y = R if last or r.random() < 0.25 else r.choice([self.pointer(1), self.holder(1), self.near(cur), self.near(cur), self.near(cur), ('st', (R, r.choice([F, F, E, self.pointer(1)])))]); k = self.new('')
         if self.loose and not last and r.random() < 0.6: y = ('st', tuple(r.sample([self.near(cur), F], 2)))
         if self.nested and not last and r.random() < 0.6: y = r.choice([('ref', t) for _, t, _ in self.places(*cur) if t[0] in ('st', 'list')] or [y])
-        how = r.choice(['inline', 'gives', 'gives', 'function value', 'closure gives', 'closure', 'field', 'field', 'field', 'far', 'far', 'far by value', 'two', 'closure stores', 'method', 'inline store'] if not kept else ['two', 'far', 'far by value', 'far by value']) if not (self.loose or self.nested) or r.random() < 0.4 else 'far by value' if self.nested and not last else 'far'
+        how = 'jump' if self.jumps and not kept and r.random() < 0.4 else r.choice(['inline', 'gives', 'gives', 'function value', 'closure gives', 'closure', 'field', 'field', 'field', 'far', 'far', 'far by value', 'two', 'closure stores', 'method', 'inline store'] if not kept else ['two', 'far', 'far by value', 'far by value']) if not (self.loose or self.nested) or r.random() < 0.4 else 'far by value' if self.nested and not last else 'far'
         spares = []
         def spare(t):
             v = f'm{len(spares)}'; spares.append((v, t)); return v if t == R else v
@@ -265,13 +289,19 @@ class Program:
         def kept_from(): return ' from ' + ', '.join(v for v, _ in spares) if spares else ''
         def args(): return ''.join(f', {self.outer(t)}' for _, t in spares)
         if how == 'inline': e = self.made(y, list(self.places(*cur)), self.outer); self.body.append(f'let mut v{k} = {e}'); return (f'v{k}', y, 'own')
+        if how == 'jump':   # a variable, a list or a field gets it in a loop, through variables of the loop's own
+            a, given = self.taken(cur); q = f'j{k}'; first, _ = self.want(y, [], self.outer); into = r.choice(['variable', 'variable', 'list', 'field']); Y = self.text(y); t = f't{k}'
+            e = self.made(y, list(self.places(q, a, 'own')), self.outer); lines = [f'let mut {q}: {self.text(a)} = {given}'] + ([f'let mut i{k}{"" if y[0] in ("ref", "mut") else ": " + Y} = {e}'] if r.random() < 0.6 else []); e = f'i{k}' if len(lines) == 2 else e; P = ('st', (y, N))
+            start, at, put = {'variable': (f'let mut {t}: {Y} = {first}', t, lambda x: f'{t} = {x}'), 'list': (f'let mut {t}: [{Y}] = []', f'{t}[0]', lambda x: f'{t}.push({x})'), 'field': (f'let mut {t} = {self.text(P)}(p0: {first}, p1: 1)', f'{t}.p0', lambda x: f'{t}.p0 = {x}')}[into]
+            (self.top if r.random() < 0.3 else self.body).append(start); self.body.append('\n'.join(self.around([*lines, put(e)], ['break', 'break', 'break', 'continue'], [put(self.want(y, [], self.outer)[0])] if r.random() < 0.6 else []))); return at, y, 'own'
         a, given = self.taken(cur, whole=kept)
         if r.random() < (0.6 if self.deep else 0.3):   # the pointer travels in something of its own
             around = r.choice(['st', 'st', 'st', 'list', 'map', 'opt', 'enum']); inner, a = a, ('st', (a,)) if around == 'st' else (around, a)
             given = {'st': f'{self.text(a)}(p0: {given})', 'list': f'[{given}]', 'map': f'[1: {given}]', 'opt': given, 'enum': f'{self.text(a)}.Yes(v: {given})'}[around]
-        A, Y = self.text(a), self.text(y); f = f's{k}_{self.i}'
+        A, Y = self.text(a), self.text(y); f = f's{k}_{self.i}'; loops = self.jumps and how != 'closure' and r.random() < 0.5
+        def stored(e): body = wrap[0](e, ''); return self.one_line(self.around([body], ['break', 'break', 'return', 'continue'])) if loops else body
         if how in ('gives', 'function value', 'closure gives', 'closure'):
-            e = through(inside('x', a)); back = f'\n    return {self.want(y, [], spare)[0]}' if '%' in wrap[0]('%', '')[1:] else ''; body = wrap[0](f'return {e}', back)
+            e = through(inside('x', a)); back = f'\n    return {self.want(y, [], spare)[0]}' if loops or '%' in wrap[0]('%', '')[1:] else ''; body = self.one_line(self.around([wrap[0](f'return {e}', '')], [''])) + back if loops else wrap[0](f'return {e}', back)
             if how == 'closure gives': self.fns.append(f'fn {f}(g: &mut fn() -> {A}{params()}) -> {Y} {{ let {"mut " * (a[0] not in ("ref", "mut"))}x = g(); {body} }}'); use = f'{f}(|| {given}{args()})'
             elif how == 'closure' and not spares and not back: self.body.append(f'let f{k} = |x: {A}| {e}'); use = f'f{k}({given})'
             else:
@@ -284,15 +314,15 @@ class Program:
         if how == 'inline store': where.append(f'let mut {target}: {Y} = {first}'); self.body.append(f'{target} = {self.made(y, list(self.places(*cur)), self.outer)}'); return (target, y, 'own')
         if how in ('field', 'method'):
             p = ('st', (y, a)); P = self.text(p); mode = 'mut'
-            e = through(inside('t.p1', a, 'mut')); self.fns.append(f'fn {f}(t: &mut {P}{kept_from()}{params()}) {{ {wrap[0](f"t.p0 = {e}", "")} }}')
+            e = through(inside('t.p1', a, 'mut')); self.fns.append(f'fn {f}(t: &mut {P}{kept_from()}{params()}) {{ {stored(f"t.p0 = {e}")} }}')
             self.body += [f'let mut {target} = {P}(p0: {first}, p1: {given})', f'{f}(&mut {target}{args()})']; return (target, p, 'own') if r.random() < 0.6 else (f'{target}.p0', y, 'own')
         is_list = kept or r.random() < 0.5; into = ('mut', ('list', y) if is_list else y); I = self.text(into)
         if not kept: where.append(f'let mut {target}: {self.text(into[1])} = {f"[{first}]" if is_list and r.random() < 0.3 else "[]" if is_list else first}')
         at = (f'{target}[{target}.len() - 1]' if is_list else target, y, 'own'); put = (lambda w, e: f'{w}.push({e})') if is_list else (lambda w, e: f'*{w} = {e}')
         if how == 'closure stores': e = self.made(y, list(self.places(*cur)), self.outer); self.body.append('call(|| ' + (put(target, e) if is_list else f'{target} = {e}') + ')'); return at
-        if how == 'two': e = through(inside('x', a)); self.fns.append(f'fn {f}(a: {I} from {", ".join(["x"] + [v for v, _ in spares])}, x: {A}{params()}) {{ {wrap[0](put("a", e), "")} }}'); do = [f'{f}({to}, {given}{args()})']; self.body += [] if kept else do; return do if kept else at
+        if how == 'two': e = through(inside('x', a)); self.fns.append(f'fn {f}(a: {I} from {", ".join(["x"] + [v for v, _ in spares])}, x: {A}{params()}) {{ {stored(put("a", e))} }}'); do = [f'{f}({to}, {given}{args()})']; self.body += [] if kept else do; return do if kept else at
         p = ('st', (into, a)); P = self.text(p); by_value = how == 'far by value'
-        e = through(inside('t.p1', a, 'own' if by_value else 'mut')); self.fns.append(f'fn {f}(t: {"" if by_value else "&mut "}{P}{"" if by_value else kept_from()}{params()}) {{ {wrap[0](put("t.p0", e), "")} }}')
+        e = through(inside('t.p1', a, 'own' if by_value else 'mut')); self.fns.append(f'fn {f}(t: {"" if by_value else "&mut "}{P}{"" if by_value else kept_from()}{params()}) {{ {stored(put("t.p0", e))} }}')
         lit = f'{P}(p0: {to}, p1: {given})'
         do = [f'{f}({lit}{args()})'] if by_value else [f'let mut u{k} = {lit}', f'{f}(&mut u{k}{args()})']; self.body += [] if kept else do; return do if kept else at
 
@@ -337,11 +367,18 @@ class Program:
         values = {l.split(' = ')[1] for l in self.body if re.match(r'let f\d+ = \w+$', l)}; self.fns = [f if f.split('(')[0][3:] in values else generic(r, f) for f in self.fns]; TYPES = [f'struct {n} {{ p0: {self.text(s[1])}, p1: [{n}] }}' if s[0] == 'tree' else f'enum {n} {{ No, Yes(v: {self.text(s[1])}) }}' if s[0] == 'enum' else f'struct {n} {{ {", ".join(f"p{k}: {self.text(f)}" for k, f in enumerate(s[1]))} }}' for s, n in list(self.structs.items())]
         if kind in ('stores', 'gives'): self.other = 'other'
         if kind == 'gives': push = lambda x: f'return {x}'
+        cut, loop = None, None
+        if self.jumps and r.random() < 0.6:
+            cut = r.choice([0, 0, 0, r.randint(0, len(self.body))]); seed = r.random(); n = self.n
+            def loop(lines):   # the same loop each time the program is written
+                self.r, self.n = random.Random(seed), n; out = self.around(lines, [''] if kind == 'gives' else ['break', 'break', 'break', 'continue'] + ['return'] * 2 * (kind in ('stores', 'closure'))); self.r, self.n = r, max(n, self.n); return out + ['return other'] * (kind == 'gives')
         head = f'fn go_{self.i}() {{'; kept, end = 'let mut kept: [&[int]] = []', 'print(kept[0])'
         def whole(change, keep=True):
-            steps = ['if true {', *('    ' + b for b in self.body), *('    ' + l for l in (last if last and keep else [push(cur[0] if keep else self.other)])), '}']; first, then = self.top[:made], self.top[made:]
+            steps = [*self.body, *(last if last and keep else [push(cur[0] if keep else self.other)])]
+            if loop: steps = [*steps[:cut], *loop(steps[cut:])]
+            steps = ['if true {', *('    ' + b for b in steps), '}']; first, then = self.top[:made], self.top[made:]
             # The change is after the call. The caller only goes by the `from`, so there it doesn't name the data, and the function itself has to be refused.
-            if kind in ('stores', 'gives'): steps = steps[1:-1]
+            if kind in ('stores', 'gives') or loop and not cut and change != [SHORT]: steps = steps[1:-1]
             named = 'other' if change else 'root, other'
             if change == [SHORT]:
                 block = {'closure': ('call(|| {', '})')}.get(kind, ('if true {', '}')); got = f'in_{self.i}(&mut root, &other)'; made_in = [*first, *then, *steps[1:-1]]
@@ -351,7 +388,7 @@ class Program:
                 if kind == 'stores': fns.insert(0, [f'fn in_{self.i}(kept: &mut [&[int]] from {named}, root: &mut {T}, other: &[int]) {{', *then, *steps])
                 if kind == 'gives': fns.insert(0, [f'fn in_{self.i}(root: &mut {T}, other: &[int]) -> &[int] from {named} {{', *then, *steps])
             elif kind == '': fns = [[head, *['let other = [9, 9]'] * short, *first, *then, kept, *steps, *change, end]]
-            elif kind == 'closure': fns = [[head, *['let other = [9, 9]'] * short, *first, *then, kept, 'call(|| {', *steps[1:-1], '})', *change, end]]
+            elif kind == 'closure': fns = [[head, *['let other = [9, 9]'] * short, *first, *then, kept, 'call(|| {', *(steps if loop and not cut else steps[1:-1]), '})', *change, end]]
             elif kind in ('parameter', 'value'):
                 if kind == 'parameter': top, given = [f'fn in_{self.i}(root: &mut {T}) {{'], '&mut root'
                 else: top, given = [f'fn in_{self.i}(given: {T}) {{', 'let mut root = given'], 'root'
@@ -385,7 +422,8 @@ def accepted(K, D_, name, all_):
             if len(left) == 1: return {}, why, {next(iter(left)): f'THE COMPILER STOPS at {f}: {wrong or dict(found)}'[:400].replace('\n', ' ')}
             # It stops at one of them. The others are checked without it.
             ids = list(left); a, b = (accepted(K, D_, f'{name}_{k}', {i: left[i] for i in half}) for k, half in enumerate((ids[:len(ids) // 2], ids[len(ids) // 2:])))
-            return {**a[0], **b[0]}, {**why, **a[1], **b[1]}, {**a[2], **b[2]}
+            # If it stops at neither half, it only stops at several programs together. All of them are checked then, but the crash has to show.
+            return {**a[0], **b[0]}, {**why, **a[1], **b[1]}, {**a[2], **b[2]} or {name: f'THE COMPILER STOPS at {f}, but not at one half of it: {wrong or dict(found)}'[:400].replace('\n', ' ')}
         for i in found:
             if i in left: left.pop(i); why[i] = found[i][0]
     return left, why, {}
@@ -415,7 +453,7 @@ def one(K, D_, seed):
     if OLD:
         old, _, _ = accepted(OLD, D_, f'{seed}_old', quiet); lost = {i: quiet[i] for i in old if i in why}; n['lost'] += len(lost); n['new'] += sum(i not in old for i in safe)
         for i, t in lost.items(): f, _ = d.all_of(D_, f'{seed}_lost_{i}', {i: t}); bad.append(f'{seed} LOST {f}: {why[i]}')
-    wrong, _, stops = accepted(K, D_, f'{seed}_wrong', changed); n['tested'] += len(changed) - len(stops); stopped_at(stops)
+    wrong, _, stops = accepted(K, D_, f'{seed}_wrong', changed); n['tested'] += len(changed.keys() - stops.keys()); stopped_at(stops)
     for i in wrong:
         f, _ = d.all_of(D_, f'{seed}_wrong_{i}', {i: changed[i]}); out, stopped = build_and_run(K, f)
         bad.append(f'{seed} ACCEPTED a wrong program, {f}: {stopped[:70] or "no memory error, output " + out[:40]!r}'); n['holes'] += 1
