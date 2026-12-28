@@ -784,6 +784,7 @@ static void limits_order(void) {
     KrLimits* l = kr_limits_of(NULL);
     uint32_t x = 7;
     int64_t far = kr_time_limit(3600000);
+    int64_t last = 0;
     for (int step = 0; step < 6000; step++) {
         x = x * 1103515245u + 12345u;
         KrWait* w = &waits[(x >> 16) % WAITS];
@@ -791,13 +792,17 @@ static void limits_order(void) {
         bool adds = step < 3000 || (step < 5000 && (x >> 8) % 2u == 0);
         if (w->slot != 0) {
             kr_limits_remove(w);
+            last = w->limit;
             CHECK(w->slot == 0, "it is gone");
         } else if (adds) {
             w->limit = far + (int64_t)((x >> 4) % 1000u);
             kr_limits_add(w);
         }
         if (step == 5999) {
-            for (int i = 0; i < WAITS; i++) kr_limits_remove(&waits[i]);
+            for (int i = 0; i < WAITS; i++) {
+                if (waits[i].slot != 0) last = waits[i].limit;
+                kr_limits_remove(&waits[i]);
+            }
         }
         int64_t first = KR_TIME_NEVER;
         size_t n = 0;
@@ -809,9 +814,9 @@ static void limits_order(void) {
             if (at.limit < first) first = at.limit;
             n++;
         }
-        CHECK(l->len == n, "the length");
-        if (n > 0) CHECK(atomic_load(&l->first) == first, "the first one is known");
-        else CHECK(l->room <= KR_LIMITS_KEPT || first != atomic_load(&l->first), "a large one will be freed");
+        /* A large one that is empty gives its memory back later. */
+        if (n == 0 && l->room > KR_LIMITS_KEPT) first = last + KR_LIMITS_EMPTY_NS;
+        CHECK(l->len == n && atomic_load(&l->first) == first, "the first one is known");
         for (size_t i = 2; i <= n; i++) CHECK(l->heap[i].limit >= l->heap[i / 2].limit, "in order");
         kr_sys_unlock(&l->lock);
     }
@@ -868,53 +873,38 @@ static size_t limits_room(size_t most) {
     return room;
 }
 
-/* So many limits come into one list, and go when the watcher sleeps. */
-static void limits_fill(size_t n) {
-    static KrWait waits[KR_LIMITS_KEPT];
-    for (size_t i = 0; i < n; i++) {
-        waits[i].limit = kr_time_limit(600000);
-        kr_limits_add(&waits[i]);
-    }
-    /* With a poll that is open, it never sleeps for long. */
-    int64_t start = kr_time_timer_ns();
-    while (kr_time_left(atomic_load(&kr_tasks.watcher_until)) < 500000000000 && ms_since(start) < 200) {
-        kr_time_sleep_ms(1);
-    }
-    for (size_t i = 0; i < n; i++) kr_limits_remove(&waits[i]);
-}
-
 /* Many tasks wait at the same time, and later none. Then the lists give their memory back, but not while
  * they get empty and full again all the time. */
 static void limits_memory(void) {
     size_t before = 0;
-    int64_t empties = 0;
     for (int round = 0; round < 6; round++) {
         spread_start();
         size_t room = limits_room(KR_LIMITS_KEPT);
         CHECK(room >= SPREAD, "they had to grow for this");
-        /* On a very busy computer, a list can be empty for that long here. */
-        if (round > 0 && ms_since(empties) < KR_LIMITS_EMPTY_MS) CHECK(room >= before, "nothing was freed");
+        /* Their limits were 10 minutes. */
+        CHECK(room >= before, "nothing was freed");
         before = room;
-        empties = kr_time_timer_ns();
         spread_end();
     }
-    /* All of them had 10 minutes, but the watcher comes much sooner. */
+    /* Now each list has a few with a short limit. */
+    const int n = 3000;
+    int64_t start = kr_time_timer_ns();
+    int ms = 5;
+    for (int i = 0; i < n; i++) kr_spawn(sleeps, &ms, sizeof(ms));
     while (limits_room(KR_LIMITS_KEPT) > 0) {
-        CHECK(ms_since(empties) < STUCK_MS, "they are freed");
+        CHECK(ms_since(start) < STUCK_MS, "they are freed");
         kr_time_sleep_ms(1);
     }
-    CHECK(ms_since(empties) >= KR_LIMITS_EMPTY_MS, "but not at once");
-    while (kr_limits_first() != KR_TIME_NEVER) kr_time_sleep_ms(1);
+    CHECK(ms_since(start) >= 1000, "but not at once");
+    all_end(n);
     /* A small list keeps its memory, and nobody comes by for it. */
-    KrLimits* l = kr_limits_of(NULL);
-    limits_fill(KR_LIMITS_KEPT - 1);
-    CHECK(l->room == KR_LIMITS_KEPT && kr_limits_first() == KR_TIME_NEVER, "it stays");
-    /* One more, and nobody else wakes up the watcher. */
-    limits_fill(KR_LIMITS_KEPT);
-    CHECK(kr_time_left(kr_limits_first()) <= (int64_t)KR_LIMITS_EMPTY_MS * 1000000, "it goes");
-    for (int64_t start = kr_time_timer_ns(); limits_room(KR_LIMITS_KEPT) > 0; kr_time_sleep_ms(1)) {
-        CHECK(ms_since(start) < STUCK_MS, "the watcher has to come");
+    static KrWait few[KR_LIMITS_KEPT - 1];
+    for (size_t i = 0; i < KR_LIMITS_KEPT - 1; i++) {
+        few[i].limit = kr_time_limit(600000);
+        kr_limits_add(&few[i]);
     }
+    for (size_t i = 0; i < KR_LIMITS_KEPT - 1; i++) kr_limits_remove(&few[i]);
+    CHECK(kr_limits_of(NULL)->room == KR_LIMITS_KEPT && kr_limits_first() == KR_TIME_NEVER, "it stays");
     spread_start();
     spread_end();
 }
