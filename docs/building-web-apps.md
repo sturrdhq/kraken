@@ -103,6 +103,8 @@ fn main() fails str {
 
 To keep the notes, open a file such as `notes.db` instead of `:memory:`.
 
+A page that [sends its answer bit by bit](std-http.md#send-an-answer-bit-by-bit), or uses a WebSocket, needs `App` for longer than the request. There, start the server with `ServerWith.new(sync.shared(App(db: db)))`.
+
 ## Pages
 
 A [template](std-template.md) keeps the HTML in one place. Text that comes from a visitor goes in with `text`, which makes it safe:
