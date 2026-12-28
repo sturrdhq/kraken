@@ -1492,7 +1492,12 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
         return true;
     }
     if (kr_watcher_has_to_look()) kr_watcher_ask();
-    if (stay && kr_poll_is_open() && p->pollers < (atomic_load(&p->poll_calm) ? 2u : 1u)) {
+#if !defined(KR_LEVELS)
+#define KR_LEVELS 0
+#endif
+    bool calm = atomic_load(&p->poll_calm);
+    bool helps = KR_LEVELS == 0 || (KR_LEVELS == 1 && calm) || atomic_load(&p->awake) < atomic_load(&p->allowed);
+    if (stay && helps && kr_poll_is_open() && p->pollers < (calm ? 2u : 1u)) {
         kr_worker_poll(w);
         return true;
     }
