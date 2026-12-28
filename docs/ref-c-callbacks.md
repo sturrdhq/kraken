@@ -387,13 +387,82 @@ fn main() {
 | :--- | :--- |
 | a number, `bool` or `enum` | The type from the [table](ref-c.md#types) |
 | `const int *`, `int *` | `&i32` to read it, `&mut i32` to change it. It ends with the call |
-| a pointer to something of C | `*mut sqlite3`, `*u8` |
+| a pointer to a struct or a union | [`&Event`, `&mut Event`](#structs-and-unions) |
+| any other pointer of C | `*mut sqlite3`, `*u8` |
 | a pointer that can be null | with a `?`: `&i32?` |
 
 Two things are a [panic](ref-panics.md):
 
 - C gives null for a type without a `?`.
-- C gives the same address for two parameters, and one of them is a `&mut`.
+- C gives the same address for two parameters, and one of them is a `&mut`. That also counts for a struct and one of its own fields.
+
+### Structs and unions
+
+Many C libraries show each event to a function of yours. Declare the [struct](ref-c-structs.md) or the [union](ref-c-structs.md#unions) with its fields, and take it with a `&mut` or a `&`:
+
+```kraken project
+// file: kraken.toml
+[package]
+name = "events"
+version = "0.1.0"
+
+[c]
+sources = ["c/events.c"]
+include = ["c"]
+
+// file: c/events.h
+#include <stdbool.h>
+
+enum { KEY = 1, CLICK = 2 };
+
+typedef struct { int type; int key; } KeyEvent;
+typedef struct { int type; float x, y; } ClickEvent;
+typedef union { int type; KeyEvent key; ClickEvent click; } Event;
+
+// Shows each event to `filter` first, which can change it. Returns the last key.
+int run_events(void (*filter)(void *data, Event *event), void *data);
+
+// file: c/events.c
+#include "events.h"
+
+int run_events(void (*filter)(void *data, Event *event), void *data) {
+    Event key = {.key = {KEY, 'a'}};
+    Event click = {.click = {CLICK, 10, 20.5}};
+    filter(data, &key);
+    filter(data, &click);
+    return key.key.key;
+}
+
+// file: src/main.kr
+extern "C" from "events.h" {
+    const KEY: i32
+    const CLICK: i32
+    struct KeyEvent { key: i32, .. }
+    struct ClickEvent { x: f32, y: f32, .. }
+    union Event { type: i32, key: KeyEvent, click: ClickEvent }
+    fn run_events(filter: &mut fn(filter.data, &mut Event), filter.data) -> i32
+}
+
+fn main() {
+    let mut clicks: [ClickEvent] = []
+    let key = run_events(|event| {
+        when event.type {
+            KEY { event.key.key = 'b' as i32 }
+            CLICK { clicks.push(event.click.copy()) }
+            _ {}
+        }
+    })
+    print("key", key, "clicks", clicks.len(), clicks[0].x, clicks[0].y)
+}
+//> key 98 clicks 1 10 20.5
+```
+
+- **It is the one of C itself.** Nothing is copied. What the function changes through a `&mut` is changed in C too, such as the key here.
+- **With a `&`** the function can only read it. For a `const Event *`, `&` is the only one that is allowed.
+- **It ends with the call.** To keep something, copy it: `event.click.copy()`, or all of it with `(*event).copy()`.
+- **A struct without fields,** such as `struct sqlite3`, stays a C pointer: `*mut sqlite3`.
+
+The same works for a function of the C library, such as `qsort` with a list of structs: `compare: &fn(&div_t, &div_t) -> i32`.
 
 ## Panics and errors
 
@@ -431,5 +500,6 @@ A function for `signal` or `sigaction` is an error, because almost nothing is al
 
 ## Not there yet
 
+- A struct itself, without a pointer, as a parameter or as the result: `fn(div_t)`. Write a small C function that gives a pointer to it.
 - A function in a [struct of C](ref-c-structs.md), and one that C gives back. Write a small C function for it.
 - A `?` after a function with a `&`. Leave out the `&`: `(fn(i32))?`. But with `.data` and no `.free`, each call then keeps its closure for good, because Kraken can't know when C is done with it. So only do that for a few calls, or write a small C function.
