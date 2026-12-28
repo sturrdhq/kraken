@@ -13,6 +13,11 @@ struct App {
 }
 
 /// Three parts, and there is time between them.
+fn value_of(count: &Mutex[int]) -> int {
+    let value: int = count.with_lock(|count| *count)
+    return value
+}
+
 fn parts(app: &App, _request: &Request) -> Response {
     let runs = app.runs.clone_handle()
     return Response.stream("text/plain", |conn| {
@@ -105,9 +110,9 @@ fn it_ends_with_the_connection(port: u16) fails str {
 }
 
 fn a_head_gets_only_the_start(port: u16, app: &App) fails str {
-    let before = app.runs.with_lock(|count| *count)
+    let before = value_of(&app.runs)
     print(try all_of(port, "HEAD /parts HTTP/1.1\r\nhost: a\r\n\r\n"))
-    print(app.runs.with_lock(|count| *count) == before)
+    print(value_of(&app.runs) == before)
 }
 
 fn a_wrong_page_gets_500(port: u16) fails str {
