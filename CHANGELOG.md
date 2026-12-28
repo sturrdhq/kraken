@@ -10,6 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - The compiler no longer crashes on a closure in a function with a mistake in its declaration, or with a name that is taken. It shows the mistake.
 - After "cannot store a borrow of `x` into `x` itself", the mistakes in other functions are shown too. Some of them were left out until that one was repaired.
+
 ### Faster
 
 - **The first build of a program with 60 functions or more is shorter**: Kraken only compiles the copies, comparisons and drops of types that the program needs, and the program's files no longer wait until SQLite and the runtime are compiled.
