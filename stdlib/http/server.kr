@@ -16,22 +16,27 @@ pub struct ServerConfig {
     // long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response.
     pub write_timeout_ms: int
     // How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose
-    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for at
-    // least 2 seconds. It begins with the size that needs the most memory together, for example many large responses,
-    // and there with the longest time without progress. Less than 64 KB isn't progress. If nobody is that
-    // silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to
-    // wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a
-    // very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory
-    // only once.
+    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress. 2 seconds
+    // are enough for that if theirs has about the size of the new one, or if all who are that silent need at least as much
+    // memory as the new ones of its size. For all others it takes 10 seconds. Those who have never read go before those
+    // who have. It begins with the size that needs the most memory together, for example many large responses, and there
+    // with the longest time without progress. Less than 64 KB isn't progress. If nobody can lose something, a new request
+    // becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to wait ends in the middle then.
+    //
+    // The system reports only in steps how much has arrived. So those who read less than about 20 KB a second, or 45 KB
+    // on a Mac, can look silent for 10 seconds, and with less than about 100 KB a second for 2 seconds. Somebody who
+    // fills the memory on purpose with several sizes can still cut off such a slow download. What `Response.shared_file`
+    // sends can't be lost like that and doesn't count, because it is in memory only once.
     pub max_waiting_bytes: usize
     // How much time the visitors who are being served still have when the server has to stop. It is always at
     // least 100 ms.
     pub shutdown_timeout_ms: int
     // How many requests can come over one connection. 0 is for any number.
     pub max_requests_per_conn: int
-    // How many connections can be taken over at once, see `Response.take_over`. The next visitor who wants that gets a
-    // 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of
-    // tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page.
+    // How many connections can be taken over at once, see `Response.take_over` and `stream`. The next visitor gets a
+    // 503, and that connection ends. 0 is for none. The ones that wait without a task count too. Each one with a task
+    // also counts for the limit of tasks, which is 16384 on many Linux computers. If they took all of them, nobody
+    // would get a normal page.
     pub max_taken_connections: int
     // Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end.
     pub handle_signals: bool
@@ -466,6 +471,9 @@ struct Reading[A] {
     // look after this proves nothing. A busy Mac sometimes takes up to 1 MB once more after 5 seconds, and then the
     // time starts again.
     moves_until: int
+    // By then, the system of somebody who reads nothing has taken most of that. The list for all answers together counts
+    // from the first look after this what arrives.
+    looks_at: int
     is_moving: bool
 }
 
@@ -478,8 +486,8 @@ enum Next {
     // A large answer has its ticket already.
     // `silent_since` is there if the visitor hasn't read anything since then.
     RestOfAnswer(unsent: Unsent, ticket: Ticket?, silent_since: int?)
-    // `leave` does the rest, beginning with `start`.
-    Leave(leave: fn(Leaver), start: [u8])
+    // `leaving` does the rest, beginning with `start`.
+    Leave(leaving: Leaving, start: [u8])
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -627,7 +635,16 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             half.reader.input = half.reader.input.copy()
             let site = half.visitor.site.get()
             let load = Load(reader: half.reader, unsent: none)
-            let place = keep(&site.waiting, load, half.ticket, false, none, now) else {
+            let place = keep(
+                &site.waiting,
+                load,
+                none,
+                Moment.Later,
+                half.ticket,
+                false,
+                none,
+                now,
+            ) else {
                 refuse(stream, &site.config)
                 return
             }
@@ -645,6 +662,8 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             let place = keep(
                 waiting,
                 load,
+                stream.sending(),
+                Moment.First,
                 ticket,
                 silent_since.is_none(),
                 silent_since,
@@ -656,13 +675,15 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 ends_at: now + limit_ms * 1000000,
                 from: from,
                 shown: from,
+                looks_at: now + moving_ms / 4 * 1000000,
                 moves_until: now + moving_ms * 1000000,
                 is_moving: true,
             )
-            stream.park_writing_with(moving_ms, reading, go_on_with_answer[A]) else _ { return }
+            stream.park_writing_with(moving_ms / 4, reading, go_on_with_answer[A]) else _ { return }
         }
-        Leave(leave, start) {
-            // A panic in it ends only this task, and that closes the connection.
+        Leave(leaving, start) {
+            // A panic in what comes then ends only its task, and that closes the connection.
+            let leave = leaving.leave
             leave(leaver(stream, half, start))
         }
         End {
@@ -728,17 +749,22 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         if moved { reading.shown = sent }
         let waiting = &reading.visitor.site.get().waiting
         let load = Load(reader: reader, unsent: unsent)
-        reading.place = keep(waiting, load, ticket, moved, none, now) else { return }
+        let is_moving = reading.is_moving && now < reading.moves_until
+        let is_first = now < reading.looks_at
+        let moment = is_first ? Moment.First : is_moving ? Moment.Early : Moment.Later
+        let place = keep(waiting, load, stream.sending(), moment, ticket, moved, none, now)
+        reading.place = place else { return }
         if reading.is_moving {
             reading.from = sent
-            reading.is_moving = now < reading.moves_until
+            reading.is_moving = is_moving
         } else if sent - reading.from >= PART_BYTES {
             reading.from = sent
             reading.ends_at = now + limit_ms * 1000000
         }
         if now >= reading.ends_at { return }
-        // Linux only reports when there is much room. So this also looks at the end of both times.
-        let until = reading.is_moving ? reading.moves_until : reading.ends_at
+        // Linux only reports when there is much room. So this also looks at the end of each time.
+        let later = reading.is_moving ? reading.moves_until : reading.ends_at
+        let until = is_first ? reading.looks_at : later
         stream.park_writing_with(ms_until(until, now), reading, go_on_with_answer[A]) else _ {
             return
         }
@@ -843,7 +869,7 @@ fn answer_all[A](
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
         let mut start = response.start(keep_open, date.text_for(&response, config))
-        if let leaving = response.then.take() { return Next.Leave(leaving.leave, start) }
+        if let leaving = response.then.take() { return Next.Leave(leaving, start) }
         let mut ticket: Ticket? = none
         if !is_head && response.is_large() {
             // All that `keep` counts later. With less, an answer could end in the middle.

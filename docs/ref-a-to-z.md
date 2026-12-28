@@ -581,6 +581,12 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`read_stdin_bytes_max`](std-os.md#read_stdin_bytes_max) | `std/os` · Reads all remaining standard input as raw bytes, up to `max` bytes. |
 | [`read_stdin_max`](std-os.md#read_stdin_max) | `std/os` · Reads all remaining standard input as UTF-8 text, up to `max` bytes. |
 | [`read_text`](std-c.md#read_text) | `std/c` · Copies a text that C made. |
+| [`read_u16_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`read_u16_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`read_u32_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u32_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`read_u64_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`read_u64_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`real_path`](std-fs.md#real_path) | `std/fs` · Returns the canonical absolute path of `path`, resolving symbolic links. |
 | [`Receiver`](std-sync.md#receiver) | `std/sync` · The end of a channel that values come out of. |
 | [`Receiver.clone_handle`](std-sync.md#receiverclone_handle) | `std/sync` · Returns another receiver for the same channel, for another task. |
@@ -602,6 +608,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.remove`](ref-all-methods.md#remove) |  |
 | [`remove`](std-fs.md#remove) | `std/fs` · Deletes the file or empty directory at `path`. |
 | [`remove_all`](std-fs.md#remove_all) | `std/fs` · Deletes a file, symbolic link, or directory and all of its contents. |
+| [`.remove_range`](ref-lists.md#remove_range) | Removes the items from start to just before end, and moves the ones after them down. |
 | [`rename`](std-fs.md#rename) | `std/fs` · Moves or renames `from` to `to`. |
 | [`render`](std-markdown.md#render) | `std/markdown` · Makes HTML from Markdown, as CommonMark describes it: headings, paragraphs, bold and italic text, code, links, images, lists, quotes and lines. |
 | [`.replace`](ref-text.md#replace) | New text with every from replaced by to. |
@@ -633,6 +640,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Response.redirect`](std-http.md#responseredirect) | `std/http` · Sends the browser to another address. |
 | [`Response.set_cookie`](std-http.md#responseset_cookie) | `std/http` · Gives a cookie to the browser. |
 | [`Response.shared_file`](std-http.md#responseshared_file) | `std/http` · Like `file`, but all responses use the same bytes, and `file` needs a copy for each. |
+| [`Response.stream`](std-http.md#responsestream) | `std/http` · Sends an answer bit by bit, such as news for a browser that come when they happen. |
 | [`Response.take_over`](std-http.md#responsetake_over) | `std/http` · Leaves HTTP, such as for a WebSocket: the server says that both sides speak `protocol` from now on, and then `run` gets the connection. |
 | [`Response.text`](std-http.md#responsetext) | `std/http` · A response with plain text. |
 | [`Response.to_bytes`](std-http.md#responseto_bytes) | `std/http` · Returns the bytes to send as the answer to `request`. |
@@ -662,6 +670,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Sender.send`](std-sync.md#sendersend) | `std/sync` · Sends `val`, waiting while there is no room. |
 | [`Sender.send_timeout`](std-sync.md#sendersend_timeout) | `std/sync` · Sends `val`, waiting up to `timeout_ms` for room (negative for no limit). |
 | [`Sender.try_send`](std-sync.md#sendertry_send) | `std/sync` · Sends `val` if there is room now. |
+| [`Sending`](std-net.md#sending) | `std/net` · What a connection still has to send, from `TcpStream.sending`. |
+| [`Sending.unconfirmed`](std-net.md#sendingunconfirmed) | `std/net` · How many bytes the other side hasn't confirmed yet, or `none` if the system can't tell. |
 | [`serve`](std-http.md#serve) | `std/http` · Answers all requests with one function, until the program is asked to stop. |
 | [`serve_with`](std-http.md#serve_with) | `std/http` · Does the same as `serve` with another configuration. |
 | [`Server`](std-http.md#server) | `std/http` · A server with a function for each kind of page. |
@@ -819,12 +829,15 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TcpListener.close_now`](std-net.md#tcplistenerclose_now) | `std/net` · Closes the listening socket immediately (safe to call more than once). |
 | [`TcpListener.port`](std-net.md#tcplistenerport) | `std/net` · Returns the local port this listener is bound to (useful after binding port `0`). |
 | [`TcpStream`](std-net.md#tcpstream) | `std/net` · A connected TCP stream. |
+| [`TcpStream.clone_handle`](std-net.md#tcpstreamclone_handle) | `std/net` · Returns another handle to the same TCP connection so one task can read while others write. |
 | [`TcpStream.close`](std-net.md#tcpstreamclose) | `std/net` · Releases this handle (also runs automatically at end of scope). |
 | [`TcpStream.close_now`](std-net.md#tcpstreamclose_now) | `std/net` · Releases this handle immediately (safe to call more than once). |
 | [`TcpStream.connect`](std-net.md#tcpstreamconnect) | `std/net` · Connects to `host` and `port` within `timeout_ms` (negative for no limit). |
 | [`TcpStream.park`](std-net.md#tcpstreampark) | `std/net` · Parks an idle connection without holding a task stack while waiting. |
 | [`TcpStream.park_with`](std-net.md#tcpstreampark_with) | `std/net` · Parks an idle connection with one extra owned value `state` (which cannot contain borrows). |
+| [`TcpStream.park_writing_with`](std-net.md#tcpstreampark_writing_with) | `std/net` · Parks a connection until there is room to write, without holding a task stack while waiting. |
 | [`TcpStream.read`](std-net.md#tcpstreamread) | `std/net` · Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. |
+| [`TcpStream.sending`](std-net.md#tcpstreamsending) | `std/net` · Tells how much of what was sent hasn't arrived yet, also later, while the stream is parked. |
 | [`TcpStream.shutdown`](std-net.md#tcpstreamshutdown) | `std/net` · Ends the connection at once for all handles and in both directions. |
 | [`TcpStream.shutdown_write`](std-net.md#tcpstreamshutdown_write) | `std/net` · Half-closes the write side of the TCP connection (reading still works). |
 | [`TcpStream.wait`](std-net.md#tcpstreamwait) | `std/net` · Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives, or graceful shutdown is requested via `stop()` / `stop_on_signals()`. |
@@ -843,12 +856,14 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TlsServer.new`](std-tls.md#tlsservernew) | `std/tls` · Creates a TLS server from one or more certificates and an optional ALPN `protocol` (such as `"http/1.1"`, or `""` to skip ALPN). |
 | [`TlsServer.set_certs`](std-tls.md#tlsserverset_certs) | `std/tls` · Replaces all certificates atomically (for example, during certificate renewal). |
 | [`TlsStream`](std-tls.md#tlsstream) | `std/tls` · An encrypted TLS 1.2 or 1.3 connection over TCP. |
+| [`TlsStream.clone_handle`](std-tls.md#tlsstreamclone_handle) | `std/tls` · Returns another handle to the same TLS connection so one task can read while another writes. |
 | [`TlsStream.close`](std-tls.md#tlsstreamclose) | `std/tls` · Releases this handle (also runs automatically at end of scope). |
 | [`TlsStream.close_now`](std-tls.md#tlsstreamclose_now) | `std/tls` · Releases this handle immediately (safe to call more than once). |
 | [`TlsStream.connect`](std-tls.md#tlsstreamconnect) | `std/tls` · Connects to `host` and `port` over TCP and completes a client TLS handshake using `Trust.system()`. |
 | [`TlsStream.connect_with`](std-tls.md#tlsstreamconnect_with) | `std/tls` · Connects to `host` and `port` over TCP and completes a client TLS handshake using `trust` and optional ALPN `protocol` (such as `"http/1.1"`, or `""` for none). |
 | [`TlsStream.park`](std-tls.md#tlsstreampark) | `std/tls` · Parks an idle TLS connection without holding a task stack while waiting. |
 | [`TlsStream.park_with`](std-tls.md#tlsstreampark_with) | `std/tls` · Parks an idle TLS connection with one extra owned value `state` (which cannot contain borrows). |
+| [`TlsStream.park_writing_with`](std-tls.md#tlsstreampark_writing_with) | `std/tls` · Parks a connection until there is room to write, without holding a task stack while waiting. |
 | [`TlsStream.protocol`](std-tls.md#tlsstreamprotocol) | `std/tls` · Returns the ALPN protocol negotiated during the handshake, or `""` if none was chosen. |
 | [`TlsStream.read`](std-tls.md#tlsstreamread) | `std/tls` · Reads up to `max` decrypted bytes into `buf`, waiting up to `timeout_ms` (negative for no limit). |
 | [`TlsStream.shutdown`](std-tls.md#tlsstreamshutdown) | `std/tls` · Ends the connection at once for all handles and in both directions, without a `close_notify`. |
@@ -918,6 +933,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`UnixListener.close`](std-net.md#unixlistenerclose) | `std/net` · Closes the listening socket (also runs automatically at end of scope). |
 | [`UnixListener.close_now`](std-net.md#unixlistenerclose_now) | `std/net` · Closes the listening socket immediately (safe to call more than once). |
 | [`UnixStream`](std-net.md#unixstream) | `std/net` · A connected Unix domain stream socket. |
+| [`UnixStream.close`](std-net.md#unixstreamclose) | `std/net` · Closes the connection and frees its resources (also runs automatically at end of scope). |
+| [`UnixStream.close_now`](std-net.md#unixstreamclose_now) | `std/net` · Drains and closes the connection immediately, waiting up to `timeout_ms`. |
 | [`UnixStream.connect`](std-net.md#unixstreamconnect) | `std/net` · Connects to the Unix socket at `path` within `timeout_ms` (negative for no limit). |
 | [`UnixStream.park`](std-net.md#unixstreampark) | `std/net` · Parks an idle connection without holding a task stack while waiting. |
 | [`UnixStream.park_with`](std-net.md#unixstreampark_with) | `std/net` · Parks an idle connection with one extra owned value `state` (which cannot contain borrows). |
@@ -958,6 +975,12 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.wrapping_add`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
 | [`write_bytes`](std-fs.md#write_bytes) | `std/fs` · Creates or replaces the file at `path` with raw `data` bytes. |
 | [`write_file`](std-fs.md#write_file) | `std/fs` · Creates or replaces the file at `path` with `text`. |
+| [`write_u16_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`write_u16_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`write_u32_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u32_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`write_u64_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`write_u64_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 
 ## X
 

@@ -1920,7 +1920,8 @@ impl<'a> FnChecker<'a> {
                 let makes_it = !f.has_self && f.return_type == Type::Struct(name.to_string());
                 (makes_it && !self.registry.is_private(user, name, member, true)).then_some(member)
             };
-            let maker = self.registry.functions.values().filter_map(maker).min();
+            // The others, such as `Response.error`, are often for special values.
+            let maker = self.registry.functions.values().filter_map(maker).min_by_key(|member| (*member != "new", *member));
             let message = format!("cannot construct `{name}` here because field `{field}` is private");
             let found = Diagnostic::error(message, span)
                 .with_code("private-field-in-constructor")

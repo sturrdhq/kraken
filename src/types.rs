@@ -742,6 +742,7 @@ pub enum ListOp {
     /// Adds a copy of each item of a `&[T]`.
     Extend,
     Truncate,
+    RemoveRange,
     Clear,
     Reverse,
 }
@@ -754,6 +755,7 @@ impl ListOp {
             "append" => Self::Append,
             "extend" => Self::Extend,
             "truncate" => Self::Truncate,
+            "remove_range" => Self::RemoveRange,
             "clear" => Self::Clear,
             "reverse" => Self::Reverse,
             _ => return None,
@@ -767,6 +769,7 @@ impl ListOp {
             Self::Append => "append",
             Self::Extend => "extend",
             Self::Truncate => "truncate",
+            Self::RemoveRange => "remove_range",
             Self::Clear => "clear",
             Self::Reverse => "reverse",
         }
@@ -782,6 +785,7 @@ impl ListOp {
             Self::Append => vec![("list", Some(list()))],
             Self::Extend => vec![("items", Some(Type::make_ref(false, list())))],
             Self::Truncate => vec![("len", None)],
+            Self::RemoveRange => vec![("start", None), ("end", None)],
             Self::Clear | Self::Reverse => Vec::new(),
         }
     }

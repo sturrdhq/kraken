@@ -115,7 +115,8 @@ fn by_runtime(module: &str, item: &str) -> Option<Kind> {
 /// Functions that reach more than their type. A `Response` has a place for a function that gets the connection of a
 /// visitor, and only these put one there. So they count, and a `Response` alone doesn't, or every library that makes a page
 /// would reach the network. They have no `self`, so the type is always written in front of them.
-const BY_FUNCTION: [(&str, Kind); 1] = [("std/http::Response.take_over", Kind::Network)];
+const BY_FUNCTION: [(&str, Kind); 2] =
+    [("std/http::Response.take_over", Kind::Network), ("std/http::Response.stream", Kind::Network)];
 
 /// The full name of `function` of the type `ty`, if it is one of those. `is_any` says that `ty` is a type parameter, which
 /// can stand for each of their types.
@@ -479,6 +480,11 @@ mod tests {
                  impl Red for Response { fn a(&self) -> Response { return Self.take_over(\"x\", |conn| {}) } }",
                 "the network: std/http 3:58",
             ),
+            (
+                "import { Response } from \"std/http\"\nfn a() -> Response { return Response.stream(\"text/plain\", |conn| {}) }",
+                "the network: std/http 2:29",
+            ),
+            ("import \"std/http\"\nfn a() { let _ = http.Response.stream }", "the network: std/http 2:18"),
             // `T` can stand for `Response`, and nothing else has to say so in this library.
             ("fn a[T](x: T) -> T { return T.take_over(\"x\", |conn| {}) }", "the network: std/http 1:29"),
             ("fn a[T](x: T) { let f = T.take_over }", "the network: std/http 1:25"),
