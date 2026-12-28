@@ -4,8 +4,8 @@ and LeakSanitizer, and fails if one of them leaks or breaks a memory rule.
 
     scripts/leak_check.py target/release/kraken
 
-LeakSanitizer needs Linux. The programs are tests/programs/methods_run.txt,
-examples/*.kr, and random ones from tests/fuzz/tools.
+LeakSanitizer needs Linux. The programs are tests/programs/methods_run.txt and
+empty_variants_run.txt, examples/*.kr, and random ones from tests/fuzz/tools.
 """
 import glob
 import os
@@ -95,7 +95,8 @@ def main():
         programs = {}
         for path in sorted(glob.glob(os.path.join(REPO, "examples", "*.kr"))):
             programs["example_" + os.path.basename(path)[:-3]] = open(path).read()
-        sources = {"run": os.path.join(REPO, "tests", "programs", "methods_run.txt")}
+        kept = {"run": "methods_run.txt", "empty": "empty_variants_run.txt"}
+        sources = {prefix: os.path.join(REPO, "tests", "programs", file) for prefix, file in kept.items()}
         for tool in ("loopfuzz", "recfuzz"):
             sources[tool] = os.path.join(tmp, tool + ".txt")
             script = os.path.join(REPO, "tests", "fuzz", "tools", tool + ".py")
