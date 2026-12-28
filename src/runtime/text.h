@@ -591,12 +591,12 @@ KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced_fast(KrStr* b, KrStrVi
                     at = b->ptr + len;
                 }
             }
-            /* The pieces are copied with 16 bytes too, so near the end they come from here. */
-            uint8_t near[48];
+            /* The pieces are copied with 16 bytes too, so near the end they come from here. Only what belongs to this block
+             * counts, the next one is written over the rest. */
+            uint8_t near[32];
             const uint8_t* p = y;
             if (left < 32u) {
                 memcpy(near, &bytes, 16);
-                if (left > 16u) memcpy(near + left - 16u, end - 16, 16);
                 p = near;
             }
             size_t done = 0;
