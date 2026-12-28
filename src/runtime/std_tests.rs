@@ -2199,7 +2199,7 @@ fn the_tls_library_works() {
 fn encrypted_connections_work() {
     let dir = &TempDir::new("tls");
     let mut all = vec!["talks", "refuses", "limits", "pieces", "task_pieces"];
-    all.extend(["many", "system", "texts"]);
+    all.extend(["many", "system", "texts", "alerts"]);
     all.extend(["serve_talks", "serve_hosts", "serve_alpn", "serve_certs"]);
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
     all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside"]);
@@ -2232,6 +2232,7 @@ fn encrypted_connections_work() {
             "serve_stops",
             "park_starts",
             "shared_ends",
+            "alerts",
         ],
     );
 }
