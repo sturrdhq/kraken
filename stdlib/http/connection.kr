@@ -37,7 +37,9 @@ pub struct Connection {
     }
 
     fn with_place(stream: net.TcpStream, input: [u8], place: Shared[TakenPlace]?) -> Connection {
-        let early = input.is_empty() ? none : Mutex.new(Early(data: input, given: 0, failed: none))
+        let early = input.is_empty() ?
+            none :
+            Mutex.new(Early(data: input, given: 0, is_part: false, failed: none))
         return Connection(
             stream: stream,
             common: Common(early: early, place: place),
@@ -78,7 +80,20 @@ pub struct Connection {
         if let early = &self.common.early {
             let failed: str? = early.with_lock(|bytes| bytes.failed.take())
             if let err = failed { fail err }
-            let size: usize = early.with_lock(|bytes| bytes.give(buf, max))
+            let mut is_part = false
+            let size: usize = early.with_lock(|bytes| {
+                is_part = bytes.is_part
+                return bytes.give(buf, max)
+            })
+            // Who gets less than `max` can think that nothing more is there. So if the first read was full, this goes on.
+            if is_part && size > 0 && size < max {
+                let more = read_now(&mut self.stream, buf, max - size) else err {
+                    early.update(|bytes| bytes.failed = err)
+                    return size
+                }
+                self.common.early = none
+                return more > 0 ? size + more as usize : size
+            }
             if !self.has_early() { self.common.early = none }
             if size > 0 { return size }
         }
@@ -271,6 +286,8 @@ struct Early {
     data: [u8]
     // How much of it `read` has given already.
     given: usize
+    // The first read took as much as it could, so more can have arrived.
+    is_part: bool
     // What the first read after waiting said. The system says it only once.
     failed: str?
 
@@ -340,9 +357,11 @@ fn wake_to_read[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason)
 fn first_bytes(stream: &mut net.TcpStream) -> Early? {
     let mut data: [u8] = []
     let size = read_now(stream, &mut data, FIRST_BYTES) else err {
-        return Early(data: data, given: 0, failed: err)
+        return Early(data: data, given: 0, is_part: false, failed: err)
     }
-    return size < 0 ? none : Early(data: data, given: 0, failed: none)
+    if size < 0 { return none }
+    let is_part = data.len() == FIRST_BYTES
+    return Early(data: data, given: 0, is_part: is_part, failed: none)
 }
 
 /// What a page wants to do with the connection instead of the next request. The server only calls these two functions. So
