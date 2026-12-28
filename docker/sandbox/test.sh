@@ -759,11 +759,65 @@ C
 chown "$uid:$uid" "$job" "$job/main"
 wanted=$((wanted + 1))
 measure many_spinning
-if [ "$most" = 17 ] && [ "$cpu" -ge 1000 ] && [ "$cpu" -le 4500 ]; then
+# The sandbox looks at least every 50 ms, so 6 processors can go 300 ms past the limit.
+if [ "$most" = 17 ] && [ "$cpu" -ge 1000 ] && [ "$cpu" -le 3500 ]; then
     echo "ok      many_spinning: $most threads had $cpu ms of processor time together, and the limit is 3000"
 else
     echo "FAILED  many_spinning: $most threads, $cpu ms, $(head -c 300 /tmp/many_spinning.out)"
 fi >"$results/many_spinning"
+
+# Linux counts the time for RLIMIT_CPU only at each tick of its clock. This program sleeps at each tick, so
+# only the exact clock of the parent can stop it. The first thread of the program ends at once. In the
+# second round the others end too, after 20 ticks, and start new ones.
+for mode in stay end; do
+    new_job "between_ticks_$mode" </dev/null
+    rounds=0
+    [ $mode = stay ] || rounds=20
+    clang -x c -O1 -w -DROUNDS=$rounds -o "$job/main" - -lpthread <<'C'
+#include <pthread.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+long tick, phase;
+long ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return t.tv_sec * 1000000000l + t.tv_nsec; }
+void* work(void* arg) {
+    for (int i = 0; ROUNDS == 0 || i < ROUNDS; i++) {
+        long next = phase + ((ns(CLOCK_MONOTONIC) - phase) / tick + 1) * tick;
+        while (ns(CLOCK_MONOTONIC) < next - tick / 8) {}
+        next += tick / 8;
+        struct timespec until = {next / 1000000000, next % 1000000000};
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, 0);
+    }
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    while (pthread_create(&t, &a, work, 0) != 0) {}
+    return arg;
+}
+int main(void) {
+    struct timespec r;
+    clock_getres(CLOCK_MONOTONIC_COARSE, &r);
+    tick = r.tv_nsec;
+    /* The coarse clock only moves at a tick. */
+    long before = ns(CLOCK_MONOTONIC_COARSE);
+    while (ns(CLOCK_MONOTONIC_COARSE) == before) {}
+    phase = ns(CLOCK_MONOTONIC);
+    pthread_t t;
+    for (int i = 0; i < 16; i++) pthread_create(&t, 0, work, 0);
+    /* Only this thread. `pthread_exit` needs a library that a job can't read. */
+    syscall(SYS_exit, 0);
+}
+C
+    chown "$uid:$uid" "$job" "$job/main"
+    wanted=$((wanted + 1))
+    measure "between_ticks_$mode"
+    if [ "$most" -ge 16 ] && [ "$cpu" -ge 1000 ] && [ "$cpu" -le 3500 ]; then
+        echo "ok      between_ticks_$mode: $most threads that sleep at each tick had $cpu ms of processor time together, and the limit is 3000"
+    else
+        echo "FAILED  between_ticks_$mode: $most threads, $cpu ms, $(head -c 300 "/tmp/between_ticks_$mode.out")"
+    fi >"$results/between_ticks_$mode"
+done
 
 # ---- a program that starts itself again ----
 # Linux ends a job when its sandbox is killed, but not if a thread has called `execve`. And `execve`

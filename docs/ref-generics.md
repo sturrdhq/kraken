@@ -99,7 +99,7 @@ error: cannot compare `Point` and `Point` with `>`
 
 The generic code is also checked by itself, even if nothing uses it.
 
-There is no trait for `<` or `+`, so a function that needs them has no limit. `==` works with and without one.
+There is no trait for `<` or `+`, so a function that needs them has no limit. `==` works with and without one. If `T` is the key of a map, the limit is [`Hashable`](ref-traits.md#hashable).
 
 ## Pointers in generic code
 

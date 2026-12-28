@@ -58,7 +58,7 @@
 
 typedef struct Limits {
     int seconds;      /* real time */
-    rlim_t cpu;       /* seconds of processor time, for each process */
+    rlim_t cpu;       /* seconds of processor time, for each process, see `look` */
     rlim_t memory;    /* address space, for each process */
     rlim_t processes; /* processes and threads of this user, 0 for no limit */
     rlim_t file_size;
@@ -485,15 +485,47 @@ static void kill_user(uid_t uid) {
     if (kill(-1, SIGKILL) != 0 && errno != ESRCH) parent_fail("could not stop the job");
 }
 
+typedef struct Watch {
+    pid_t pid;
+    bool ended;       /* `waitpid` had the program, so `clock` is gone */
+    clockid_t clock;  /* the processor time of the program */
+    int64_t cpu;      /* its limit, in ms */
+    int64_t deadline; /* from now_ms */
+    int processors;
+} Watch;
+
+/* Kills the program if its processor time is used up. Returns the ms until the next look, 0 at the deadline.
+ *
+ * RLIMIT_CPU is not enough. Linux only counts a thread there if it runs at the moment of a tick.
+ * On a busy server many threads run between two ticks, and a program can also sleep at each tick.
+ * This clock is exact. It has the time of all threads of the program, also of those that ended.
+ * The processes that a compiler starts are not in it. They have RLIMIT_CPU and the deadline. */
+static int look(const Watch* w) {
+    int64_t wait = w->deadline - now_ms();
+    if (wait <= 0) return 0;
+    if (wait > 50) wait = 50;
+    if (w->ended) return (int)wait;
+    struct timespec used;
+    int64_t left = 0;
+    if (clock_gettime(w->clock, &used) == 0) {
+        left = w->cpu - ((int64_t)used.tv_sec * 1000 + used.tv_nsec / 1000000);
+    }
+    if (left <= 0) kill(w->pid, SIGKILL);
+    /* On all processors together, a program can use up the rest in this time. */
+    left /= w->processors;
+    if (left < 5) left = 5;
+    return (int)(left < wait ? left : wait);
+}
+
 /* Passes output on, but never waits past the deadline for a slow reader. */
-static bool pass_on(int fd, const char* data, size_t len, int64_t deadline) {
+static bool pass_on(int fd, const char* data, size_t len, const Watch* watch) {
     while (len > 0) {
-        int64_t left = deadline - now_ms();
         struct pollfd p = {fd, POLLOUT, 0};
-        if (left <= 0) return false;
-        int ready = poll(&p, 1, (int)left);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready <= 0) return false;
+        int wait = look(watch);
+        if (wait == 0) return false;
+        int ready = poll(&p, 1, wait);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) return false;
         ssize_t n = write(fd, data, len < 512 ? len : 512);
         if (n < 0 && errno != EINTR) return false;
         if (n > 0) {
@@ -574,23 +606,31 @@ int main(int argc, char** argv) {
         return 125;
     }
 
+    long processors = sysconf(_SC_NPROCESSORS_ONLN);
+    Watch watch = {pid, false, 0, (int64_t)l->cpu * 1000, deadline, processors > 0 ? (int)processors : 1};
+    int no_clock = clock_getcpuclockid(pid, &watch.clock);
+    if (no_clock != 0) {
+        kill_user((uid_t)uid);
+        errno = no_clock;
+        parent_fail("no clock for the processor time");
+    }
+
     struct pollfd from[2] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
     size_t output = 0;
     int stopped = 0, code = 0;
-    bool ended = false;
     while (stopped == 0 && (from[0].fd >= 0 || from[1].fd >= 0)) {
         /* The pipes can stay open after the program ends, if it left something
          * running. So also look at the program itself. */
-        if (!ended && waitpid(pid, &code, WNOHANG) == pid) {
-            ended = true;
+        if (!watch.ended && waitpid(pid, &code, WNOHANG) == pid) {
+            watch.ended = true;
             kill_user((uid_t)uid);
         }
-        int64_t left = deadline - now_ms();
-        if (left <= 0) {
+        int wait = look(&watch);
+        if (wait == 0) {
             stopped = 124;
             break;
         }
-        int ready = poll(from, 2, left < 50 ? (int)left : 50);
+        int ready = poll(from, 2, wait);
         if (ready < 0 && errno != EINTR) {
             int problem_code = errno;
             kill_user((uid_t)uid);
@@ -609,24 +649,24 @@ int main(int argc, char** argv) {
             size_t room = l->output - output;
             size_t take = (size_t)got < room ? (size_t)got : room;
             output += take;
-            if (!pass_on(i + 1, buf, take, deadline)) stopped = 124;
+            if (!pass_on(i + 1, buf, take, &watch)) stopped = 124;
             else if (take < (size_t)got) stopped = 123;
             if (stopped != 0) break;
         }
     }
     /* A program can close its output and keep running. */
-    while (!ended && stopped == 0) {
-        if (waitpid(pid, &code, WNOHANG) == pid) ended = true;
-        else if (now_ms() >= deadline) stopped = 124;
+    while (!watch.ended && stopped == 0) {
+        if (waitpid(pid, &code, WNOHANG) == pid) watch.ended = true;
+        else if (look(&watch) == 0) stopped = 124;
         else poll(NULL, 0, 5);
     }
-    if (!ended) kill(pid, SIGKILL);
+    if (!watch.ended) kill(pid, SIGKILL);
     kill_user((uid_t)uid);
     for (;;) {
         int s;
         pid_t p = waitpid(-1, &s, 0);
         if (p < 0 && errno == ECHILD) break;
-        if (p == pid && !ended) code = s;
+        if (p == pid && !watch.ended) code = s;
     }
 
     const char* doing = STAGES[stage].doing;

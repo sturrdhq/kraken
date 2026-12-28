@@ -25,6 +25,7 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 3. **The sandbox** (`docker/sandbox/sandbox.c`) assumes that step 1 has failed and the program does what it wants:
    - Each job has a Linux user of its own, and everything of that user is killed at the end.
    - **Files:** Landlock. The program can read itself, `libc` and `libm`, and write nothing. The compiler can read `/usr`, and write only in the folder of the job.
+   - The server deletes this folder afterwards. It never follows a link in it. The rules above also refuse to make one.
    - **System calls:** seccomp has a list of what is allowed. There is no network, no new process, and `execve` works once. So `http.get`, `std/net`, `std/tls` and `std/exec` only give an error.
    - **Threads:** up to 63, only in the form that `pthread_create` uses. Tasks need them.
    - **Limits:** 5 seconds, 3 seconds of processor time, 384 MB and 256 KB of output for the program. 10 seconds and 1 GB for the compiler.
