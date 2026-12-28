@@ -2896,6 +2896,9 @@ fn all() -> int fails str {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
         // The programs of the tests use nearly everything, so each one gets more to remove.
@@ -3090,6 +3093,9 @@ fn use_all(l: L) {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
@@ -3245,6 +3251,9 @@ fn use_all(l: L) {
         for body in [
             // The position moves byte by byte, so it can be inside a character.
             "for i in 0..t.len() { print(t[i..i + 1]) }",
+            "for i in 0..t.len() { print(t[i..=i]) }",
+            "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..=i + 1]) } }",
+            "for i in 0..t.len() { if t.bytes()[i..=i].len() == 1 { print(t[i..=i + 1]) } }",
             "for i in 0..t.len() { print(t[i..i + \":\".len()]) }",
             "for i in 1..t.len() { print(t[i - 1..i], i) }",
             "for i in 0..t.len() / 2 { print(t[i * 2..i * 2 + 2]) }",
@@ -3304,6 +3313,9 @@ fn use_all(l: L) {
             // Something looked at the character first.
             "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { if (t.byte(i + 1) else 0) == 58 { print(t[i..i + 2]) } }",
+            "for i in 0..t.len() { if t.bytes()[i] < 128 { print(t[i..=i]) } }",
+            "for i in 0..t.len() { print(t.bytes()[i..=i + 1].len(), t[i..=i + 1]) }",
+            "for i in 0..t.len() { if at(&t, i) == \":\" { print(t[0..=i]) } }",
             "for i in 0..t.len() { if t.bytes()[i] < 128 { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { if t.bytes()[i + 1] == 58 { print(t[i..i + 2]) } }",
             "for i in 0..t.len() { let c = t.bytes().get(i) else { return }; print(c, t[i..i + 1]) }",
@@ -3444,6 +3456,16 @@ fn use_all(l: L) {
                 "print(t[i..i + 1]\n            .trim())",
                 "print((t.slice(i, i + 1) else \"\")\n            .trim())",
                 "write `(t.slice(i, i + 1) else \"\")`, which gives `\"\"` there",
+            ),
+            (
+                "print(t[i..=i], 1)",
+                "print(t.slice(i, i + 1) else \"\", 1)",
+                "write `t.slice(i, i + 1) else \"\"`, which gives `\"\"` there",
+            ),
+            (
+                "print(t[i..=i + 1], 1)",
+                "print(t.slice(i, i + 1 + 1) else \"\", 1)",
+                "write `t.slice(i, i + 1 + 1) else \"\"`, which gives `\"\"` there",
             ),
             (
                 "print(t[i..i + 1], 1)",
@@ -3671,6 +3693,25 @@ fn use_all(l: L) {
                 .iter()
                 .all(|l| l.help.as_deref() != Some("did you mean `out`?"))
         );
+    }
+
+    #[test]
+    fn a_letter_needs_no_cast_to_a_u8() {
+        let count = |src: &str| lints(src).iter().filter(|l| l.rule == "letter-cast").count();
+        let programs = checker::tests::programs(include_str!("../tests/programs/letters_run.txt"));
+        let of = |name: &str| programs.iter().find(|(n, ..)| *n == name).map(|(_, src, _)| count(src));
+        assert_eq!((of("casts_that_can_go"), of("casts_that_have_to_stay")), (Some(26), Some(3)));
+        let main = |body: &str| format!("fn main() {{\n    let b = 1u8\n    {body}\n}}\n");
+        for (before, after) in [
+            ("print(b == 'a' as u8)", "print(b == 'a')"),
+            ("print('\\n' as u8 == b)", "print('\\n' == b)"),
+            ("let c: u8 = 'a' /* c */ as u8\n    print(c)", "let c: u8 = 'a' /* c */\n    print(c)"),
+        ] {
+            assert_eq!(fixed(&main(before), "letter-cast"), main(after));
+        }
+        for body in ["print('a' as u8)", "let c: u8 = 'é' as u8\n    print(c)", "print(b as int == 'a' as int)"] {
+            assert_eq!(count(&main(body)), 0, "{body}");
+        }
     }
 
     #[test]

@@ -6,8 +6,8 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
-    NumberOp, REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, has_unknown_ty, is_view,
+    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, LetterOp, ListOp,
+    MAX_ARRAY_BYTES, NumberOp, REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, bytes_view, has_unknown_ty, is_bytes, is_view,
     item_expected, pointee_expected,
 };
 
@@ -46,7 +46,6 @@ pub(crate) mod tests;
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
 use decls::wrong_map_key;
-pub(crate) use exprs::duplicate_arm;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
@@ -61,8 +60,9 @@ pub(crate) use traits::is_name_of;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
-    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
-    is_built_in_member, listed, or_in_docs, or_similar, short, takes_no_self, takes_self,
+    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_compare, how_to_fit,
+    in_module_of, is_built_in_member, letter_too_large, listed, one_letter, one_letter_text, or_in_docs, or_similar,
+    short, takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -1399,6 +1399,11 @@ fn is_untyped_numeric_literal(expr: &Expr) -> bool {
     }
 }
 
+/// True for a number without a type, and for a letter such as `'a'`, which can also be a `u8`: `'a' <= b`.
+fn takes_other_type(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Literal(Literal::Char(_))) || is_untyped_numeric_literal(expr)
+}
+
 /// True if the type of the index `expr` has to be worked out from its parts: it has branches, as in
 /// `xs[yes ? 0 : n]`, or a number before something else, as in `xs[1 + n]`.
 pub fn index_has_parts(expr: &Expr) -> bool {
@@ -1425,7 +1430,7 @@ fn numbers_of<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) -> bool {
         return numbers_of(then_expr, out) && numbers_of(else_expr, out);
     }
     out.push(expr);
-    is_untyped_numeric_literal(expr)
+    takes_other_type(expr)
 }
 
 /// `dst` is as it was left by one of two ways to get here, and `src` as it was left by the other.

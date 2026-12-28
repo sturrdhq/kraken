@@ -2112,7 +2112,7 @@ impl<'a> FnChecker<'a> {
             for (arg, (fname, fty, _)) in args.iter().zip(&def.fields) {
                 let mut info = self.check_expr(&arg.value, Some(fty));
                 self.needs_value(&mut info, &arg.value);
-                self.check_assignable_type(fty, &mut info, arg.value.span);
+                self.check_value_type(fty, &mut info, &arg.value);
                 self.consume_value(&info, arg.value.span);
                 self.hold_argument(&info);
                 max_depth = max_depth.max(info.value_depth);
@@ -2133,7 +2133,7 @@ impl<'a> FnChecker<'a> {
                 if let Some((_, fty, _)) = def.fields.iter().find(|(n, _, _)| n == fname) {
                     let mut info = self.check_expr(&arg.value, Some(fty));
                     self.needs_value(&mut info, &arg.value);
-                    self.check_assignable_type(fty, &mut info, arg.value.span);
+                    self.check_value_type(fty, &mut info, &arg.value);
                     self.consume_value(&info, arg.value.span);
                     self.hold_argument(&info);
                     max_depth = max_depth.max(info.value_depth);
@@ -2212,7 +2212,7 @@ impl<'a> FnChecker<'a> {
             }
             let mut info = self.check_expr(&arg.value, Some(fty));
             self.needs_value(&mut info, &arg.value);
-            self.check_assignable_type(fty, &mut info, arg.value.span);
+            self.check_value_type(fty, &mut info, &arg.value);
             self.consume_value(&info, arg.value.span);
             self.hold_argument(&info);
             max_depth = max_depth.max(info.value_depth);
@@ -2429,9 +2429,10 @@ impl<'a> FnChecker<'a> {
     }
 
     /// `fixed[1..9]` of a `[T; 3]` can never work.
-    pub(super) fn check_const_range_end(&mut self, end: &Expr, len: usize) {
+    /// Checks one end of `xs[a..b]`. With `with_last`, as in `xs[a..=b]`, there has to be an item `b`.
+    pub(super) fn check_const_range_end(&mut self, end: &Expr, with_last: bool, len: usize) {
         if let ExprKind::Literal(Literal::Int { value, .. }) = end.kind
-            && value > len as u128
+            && (value > len as u128 || with_last && value == len as u128)
         {
             self.mistake("out-of-range", format!("{value} is past the end of a fixed array of length {len}"), end.span);
         }
@@ -2681,6 +2682,16 @@ impl<'a> FnChecker<'a> {
         {
             return self.check_user_fn_call(&op.sig(), Some((object, recv)), args, span);
         }
+        if is_bytes(recv.ty.behind_pointers())
+            && let Some(op) = TextOp::of_bytes(&method.name)
+            && (!op.can_take_item() || self.is_several_bytes(args))
+        {
+            if op.can_take_item() {
+                // The IR has to know which of the two methods it is.
+                self.findings.expr_types.insert(args[0].value.span, bytes_view());
+            }
+            return self.check_user_fn_call(&op.sig_of_bytes(), Some((object, recv)), args, span);
+        }
 
         let (base_ty, deref_place) = self.auto_deref_place(&recv, object.span);
         let can_mutate_recv = deref_place
@@ -2710,6 +2721,16 @@ impl<'a> FnChecker<'a> {
         {
             let len = if let Type::Array(_, len) = &base_ty { Some(*len) } else { None };
             return self.check_number_op(op, method, (object, &recv, len), deref_place.as_ref(), args, span);
+        }
+
+        if LetterOp::is_for(&base_ty) && LetterOp::method(&method.name).is_some() {
+            if !args.is_empty() {
+                self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
+            }
+            if let Some(p) = &deref_place {
+                self.check_place_not_locked(p, false, "use", object.span);
+            }
+            return ExprInfo::primitive(Type::Bool);
         }
 
         match base_ty {
@@ -2955,7 +2976,7 @@ impl<'a> FnChecker<'a> {
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut item = self.check_expr(&args[0].value, Some(&elem_ty));
                     self.needs_value(&mut item, &args[0].value);
-                    self.check_assignable_type(&elem_ty, &mut item, args[0].value.span);
+                    self.check_value_type(&elem_ty, &mut item, &args[0].value);
                     self.consume_value(&item, args[0].value.span);
                     self.unlock_to(lock_start);
 
@@ -3261,6 +3282,17 @@ impl<'a> FnChecker<'a> {
         if diverges { ExprInfo::never() } else { ExprInfo::primitive(ty.clone()) }
     }
 
+    /// Whether `bytes.contains(..)` is about several bytes, as in `bytes.contains("GET")`, and not about one of them.
+    fn is_several_bytes(&mut self, args: &'a [CallArg]) -> bool {
+        let [CallArg { value, .. }] = args else { return false };
+        if let ExprKind::Literal(lit) = &value.kind {
+            return matches!(lit, Literal::Str(_));
+        }
+        // The numbers in `bytes.contains(&[0xFF, 0xD8])` only become bytes when the argument is checked.
+        let (ty, _) = self.type_of(value);
+        matches!(ty.behind_pointers(), Type::List(_) | Type::Array(..)) || ty.behind_pointers().is_text()
+    }
+
     /// Checks `[T].contains(value)` and `[T; N].contains(value)`.
     /// Does not consume the argument; accepts `T` or `&T` (and `&str` / `str` for `[str]` / `[&str]`).
     #[allow(clippy::too_many_arguments)]
@@ -3326,7 +3358,7 @@ impl<'a> FnChecker<'a> {
                 || vi.ty == *elem_ty
                 || matches!(&vi.ty, Type::Ref { inner, .. } if **inner == *elem_ty);
             if !ok {
-                self.check_assignable_type(elem_ty, &mut vi, args[0].value.span);
+                self.check_value_type(elem_ty, &mut vi, &args[0].value);
             }
         }
         self.unlock_to(lock_start);

@@ -1,0 +1,391 @@
+// Letters such as `'a'` where a `u8` is needed. The lines after `//>` are what each program prints.
+=== where_a_u8_is_needed
+const COMMA: u8 = ','
+const MARKS: [u8; 3] = ['+', '-', '*']
+
+struct Token {
+    kind: u8
+    at: usize
+    sep: u8
+}
+
+fn first(text: &str) -> u8? {
+    if text.len() == 0 { return none }
+    return text.bytes()[0]
+}
+
+fn or_dash(b: u8?) -> u8 { return b else '-' }
+
+fn name(b: u8) -> &str {
+    when b {
+        '+' | '-' { return "sign" }
+        '0' { return "zero" }
+        COMMA { return "comma" }
+        _ { return "other" }
+    }
+}
+
+fn mark(b: u8, with: u8) -> bool { return b == with }
+
+fn same[T](a: T, b: T) -> bool { return a == b }
+
+fn letter() -> u8 { return 'L' }
+
+fn number(bytes: &[u8]) -> int {
+    let mut n = 0
+    for b in bytes {
+        if b < '0' || '9' < b { return -1 }
+        n = n * 10 + (b - '0') as int
+    }
+    return n
+}
+
+fn digits(number: int) -> [u8] {
+    let mut n = number
+    let mut out: [u8] = []
+    while n > 0 {
+        out.push('0' + (n % 10) as u8)
+        n /= 10
+    }
+    out.push('\n')
+    return out
+}
+
+fn main() {
+    print(number("4096".bytes()), number("40x6".bytes()), digits(4096))
+    let sep: u8 = ','
+    let list: [u8] = ['a', 'b', '\t', '\\', '\'']
+    let array: [u8; 2] = ['x', 'y']
+    print(sep, list, array, MARKS, COMMA)
+    print(list.contains('b'), list.index_of('b'), list.contains('c'))
+    print(name('+'), name('0'), name(','), name('q'))
+    print(mark('!', '!'), mark('?', with: '?'), mark('a', '!'))
+    let b = list[0]
+    print(b == 'a', 'a' == b, b != 'a', 'a' < b, b >= 'a', b + 1 == 'a' + 1)
+    print(same(b, 'a'), same('a', b), same('a', 'b'))
+    print(b == (sep == ',' ? 'a' : 'b'), (sep == ',' ? 'a' : 'b') == b)
+    let c = 'a'
+    print(c, c as u32, c == 'a', 'a' == c, 'é' == c, 'a' as u8, 'a' as int)
+    print(first("abc") else 'z', first("") else 'z', or_dash(none), letter())
+    let t = Token(kind: '(', at: 1, sep: ';')
+    print(t.kind, t.at, t.sep, t.kind == '(')
+    let mut counts: [u8: int] = ['a': 1, 'b': 2]
+    counts['c'] = 3
+    print(counts['a'], counts.get('c'), counts.contains('d'))
+    let mut m = b
+    m = 'q'
+    m += 'a' - 'A'
+    print(m, m ^ ' ', m & '\u{7f}')
+    let o: u8? = 'o'
+    print(o, o.is_some())
+    let text = "a,b;c"
+    let mut parts = 0
+    for x in text.bytes() { if x == ',' || x == ';' { parts += 1 } }
+    print(parts)
+    let f = |x: u8| x == 'k'
+    print(f('k'), f('l'))
+    let best = list.filter(|x| x > 'a').len()
+    print(best)
+    let same_letters = [b == 'a' ? 'j' : 'n', 'k']
+    print(same_letters)
+}
+//> 4096 -1 [54, 57, 48, 52, 10]
+//> 44 [97, 98, 9, 92, 39] [120, 121] [43, 45, 42] 44
+//> true 1 false
+//> sign zero comma other
+//> true true false
+//> true true false false true true
+//> true true false
+//> true true
+//> a 97 true true false 97 97
+//> 97 122 45 76
+//> 40 1 59 true
+//> 1 3 false
+//> 145 177 17
+//> 111 true
+//> 2
+//> true false
+//> 1
+//> ['j', 'k']
+=== in_enums_errors_and_lists
+enum Shape { Round(mark: u8), Other }
+
+fn is_a[T](x: T) -> bool { return x == 'a' }
+
+fn load(ok: bool) -> u8 fails u8 {
+    if !ok { fail 'e' }
+    return 'r'
+}
+
+fn both(ok: bool) -> u8? fails u8 {
+    if !ok { return none }
+    return 'b'
+}
+
+fn put(out: &mut [u8], b: u8) { out.push(b) }
+
+fn at(xs: &[u8], i: usize) -> u8 { return i < xs.len() ? xs[i] : '\0' }
+
+fn main() {
+    let a: u8? = 1 > 0 ? 'a' : none
+    let b: [u8?] = ['a', none]
+    let c: [u8; 4] = [' '; 4]
+    let d: [[u8]] = [['a'], ['b', 'c'], []]
+    print(a, b, c, d)
+    print(is_a(97u8), is_a('a'), is_a('b'))
+    print(
+        load(true) else '?',
+        load(false) else '?',
+        load(false) else err { err == 'e' ? 'E' : err },
+    )
+    print((both(false) else err { err }) else 'n')
+    let s = Shape.Round('o')
+    when s {
+        Round(mark) { print(mark, mark == 'o') }
+        Other {}
+    }
+    let mut out: [u8] = []
+    put(&mut out, 'x')
+    out.push('y')
+    out.insert(0, 'w')
+    out[1] = 'X'
+    out.append(['1', '2'])
+    print(out, at(&out, 9), out.index_of('2'), out[0] == 'w' && 'X' == out[1])
+    let p = &out[0]
+    print(*p == 'w', 'w' == *p)
+    let mut n = 0
+    for x in 'a'..'e' as u8 { n += x as int }
+    print(n)
+    when out[0] {
+        97 | 'b' { print("ab") }
+        'w' { print("w") }
+        _ {}
+    }
+    let kind = when out[2] {
+        'y' { 'Y' }
+        _ { '_' }
+    }
+    print(kind)
+    let low: u8 = when out[2] {
+        'y' { 'Y' }
+        _ { '_' }
+    }
+    print(low)
+    let x: u8 = if n > 3 { 'g' } else { 'l' }
+    let y: u8 = { 'q' }
+    print(x, y, x.max('h'), x.min('h'), ('a' as u8).max(x))
+    let v = [x, 'z']
+    print(v, v.contains('z'), v == ['g', 'z'], &v == &['g', 'z'])
+}
+//> 97 [97, none] [32, 32, 32, 32] [[97], [98, 99], []]
+//> true true false
+//> 114 63 69
+//> 110
+//> 111 true
+//> [119, 88, 121, 49, 50] 0 4 true
+//> true true
+//> 394
+//> w
+//> Y
+//> 89
+//> 103 113 104 103 103
+//> [103, 122] true true true
+=== casts_that_can_go
+struct Token { kind: u8 }
+
+fn load(ok: bool) -> u8 fails u8 {
+    if !ok { fail 'e' as u8 }
+    return 'r' as u8
+}
+
+fn number(bytes: &[u8]) -> int {
+    let mut n = 0
+    for b in bytes {
+        if b < '0' as u8 || '9' as u8 < b { return -1 }
+        n = n * 10 + (b - '0' as u8) as int
+    }
+    return n
+}
+
+fn main() {
+    let sep: u8 = ',' as u8
+    let maybe: u8? = ',' as u8
+    let list: [u8] = ['a' as u8, 'b' as u8]
+    let mut out: [u8] = []
+    out.push('0' as u8 + 3)
+    out.push('q' as u8)
+    out[0] = 'w' as u8
+    let t = Token(kind: ('k' as u8))
+    let b = list[0]
+    print(
+        sep,
+        maybe,
+        list,
+        out,
+        t.kind,
+        b == ('a' as u8),
+        b != 'c' as u8 && b > ' ' as u8,
+        'a' as u8 + b,
+    )
+    print(
+        list.contains('b' as u8),
+        list.index_of('b' as u8),
+        load(true) else '?' as u8,
+        number("42".bytes()),
+    )
+    let next = [b, 'x' as u8]
+    let low = b == 'a' as u8 ? b : 'l' as u8
+    let sum = 'a' as u8 + (b - 'a' as u8)
+    print(next, low, sum, b.max('z' as u8))
+}
+//> 44 44 [97, 98] [119, 113] 107 true true 194
+//> true 1 114 42
+//> [97, 120] 97 97 122
+=== casts_that_have_to_stay
+struct Stack[T] { items: [T] }
+
+fn show[T](x: T) { print(x) }
+
+fn same[T](a: T, b: T) -> bool { return a == b }
+
+fn listed[T](x: T) -> [T] { return [x] }
+
+fn main() {
+    let a = 'a' as u8
+    let list = ['a' as u8, 1]
+    let b = 'a' as u8 + 1
+    print('a' as u8, a, list, b, 'a' as u8 + 'b' as u8, 'a' as u8 == 97)
+    show('a' as u8)
+    show(['a' as u8, 2])
+    print(same('a' as u8, 'b' as u8), listed('a' as u8))
+    let s = Stack(items: ['a' as u8])
+    print(s.items)
+    let x = a > 3 ? 'a' as u8 : a
+    let e: u8 = 'é' as u8
+    let c = 'c'
+    let d: u8 = c as u8
+    let n: int = 'a' as int
+    let f = |_k: int| 'a' as u8
+    print(x, e, d, n, f(2), 'a' as int, 'a' as u32, f"{'a' as u8}", 'a' as u8 as int)
+    let m = ['a' as u8: 1]
+    print(m)
+    when 'a' as u8 {
+        'a' { print("a") }
+        _ {}
+    }
+    for i in 'a' as u8..'c' as u8 { print(i) }
+    let mut o: u8? = none
+    if a > 3 { o = 'a' as u8 }
+    print(o)
+}
+//> 97 97 [97, 1] 98 195 true
+//> 97
+//> [97, 2]
+//> false [97]
+//> [97]
+//> 97 233 99 97 97 97 97 97 97
+//> {97: 1}
+//> a
+//> 97
+//> 98
+//> 97
+=== constants
+const A: u8 = 'a'
+const NEXT: u8 = 'a' + 1
+const DIGITS: u8 = '9' - '0' + 1
+const SAME: bool = 'a' == A
+const LOW: bool = A <= 'z' && 'a' <= A
+const HEX: [u8; 6] = ['a', 'b', 'c', 'd', 'e', 'f']
+const PAIRS: [[u8; 2]; 2] = [['\r', '\n'], ['"', '\'']]
+const LETTER: char = 'a'
+const ZEROS: [u8; 3] = ['0'; 3]
+
+fn main() {
+    print(A, NEXT, DIGITS, SAME, LOW, HEX, PAIRS, LETTER, ZEROS)
+    let b = NEXT
+    when b {
+        A { print("a") }
+        NEXT { print("next") }
+        _ {}
+    }
+}
+//> 97 98 10 true true [97, 98, 99, 100, 101, 102] [[13, 10], [34, 39]] a [48, 48, 48]
+//> next
+=== what kind of letter
+struct Word { first: char, bytes: [u8] }
+
+fn kinds(c: char) -> str { return f"{c.is_digit()} {c.is_letter()} {c.is_space()}" }
+
+fn of_byte(b: &u8) -> str { return f"{b.is_digit()} {b.is_letter()} {b.is_space()}" }
+
+fn only_letters(text: &str) -> bool {
+    for c in text { if !c.is_letter() { return false } }
+    return true
+}
+
+fn main() {
+    for c in "7zÉ中_\u{a0}\u{2003}\t٣" { print(kinds(c)) }
+    for b in "0Zz@[`{/: \u{b}é".bytes() { print(b, of_byte(&b)) }
+    let word = Word(first: 'ß', bytes: "a1".bytes().copy())
+    print(word.first.is_letter(), word.bytes[1].is_digit(), (word.bytes[0] - 32).is_letter())
+    // A word can have signs that aren't letters.
+    for w in ["Straße", "भारत", "पानी", "हिन्दी", "नमस्ते", "ที่", "தமிழ்", "e\u{301}"] {
+        print(only_letters(w))
+    }
+}
+//> true false false
+//> false true false
+//> false true false
+//> false true false
+//> false false false
+//> false false true
+//> false false true
+//> false false true
+//> false false false
+//> 48 true false false
+//> 90 false true false
+//> 122 false true false
+//> 64 false false false
+//> 91 false false false
+//> 96 false false false
+//> 123 false false false
+//> 47 false false false
+//> 58 false false false
+//> 32 false false true
+//> 11 false false true
+//> 195 false false false
+//> 169 false false false
+//> true true true
+//> true
+//> true
+//> true
+//> false
+//> false
+//> false
+//> false
+//> false
+=== a method of the program wins
+trait Kind {
+    fn is_letter(self) -> str
+
+    fn is_space(&self) -> int { return 5 }
+}
+
+impl Kind for char {
+    fn is_letter(self) -> str { return "mine" }
+}
+
+impl Kind for u8 {
+    fn is_letter(self) -> str { return "also mine" }
+}
+
+fn ask[T: Kind](x: T) -> str { return f"{x.is_space()} {x.is_letter()}" }
+
+fn main() {
+    let c = 'a'
+    let b: u8 = 'b'
+    print(c.is_letter(), b.is_letter(), c.is_space(), c.is_digit())
+    print(ask(c), ask(b))
+}
+//> mine also mine 5 false
+//> 5 mine 5 also mine

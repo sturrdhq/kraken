@@ -395,6 +395,33 @@ fn arms_with_several_values_and_pointers_to_optionals_are_checked() {
 }
 
 #[test]
+fn letters_where_they_do_not_fit_are_refused() {
+    let all = programs(include_str!("../../tests/programs/letters_refused.txt"));
+    assert!(all.len() > 27);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
+fn bytes_and_text_that_do_not_fit_are_refused() {
+    let all = programs(include_str!("../../tests/programs/bytes_text_refused.txt"));
+    assert!(all.len() > 31);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
+fn ranges_that_cannot_be_right_are_refused() {
+    let all = programs(include_str!("../../tests/programs/ranges_refused.txt"));
+    assert!(all.len() > 34);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
 fn blocks_after_else_that_go_on_are_checked() {
     let all = programs(include_str!("../../tests/programs/else_refused.txt"));
     assert!(all.len() > 39);
@@ -3511,8 +3538,10 @@ fn an_impl_never_takes_a_built_in_name() {
         };
         // `max` is a constant of `int` and also a method of its values, `inf` is only a constant.
         let of_type = crate::types::built_in_members(ty);
-        let methods = wording::built_in_methods(&of_values).filter(|name| *name != "copy").map(str::to_string);
-        let methods: HashSet<String> = methods.collect();
+        // The methods of a letter are the exception, see `method_by_trait`. The programs in letters_run.txt have own ones.
+        let gives_way = |name: &str| crate::types::LetterOp::method(name).is_some();
+        let methods = wording::built_in_methods(&of_values).filter(|name| *name != "copy" && !gives_way(name));
+        let methods: HashSet<String> = methods.map(str::to_string).collect();
         for name in of_type.iter().chain(&methods).collect::<HashSet<_>>() {
             names += 1;
             // There is no `x()`, so the messages have the type of each value.

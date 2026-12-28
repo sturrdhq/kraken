@@ -473,7 +473,7 @@ module.exports = grammar({
       ),
 
     range: ($) =>
-      prec.left(PREC.range, seq(field("start", $._expression), "..", field("end", $._expression))),
+      prec.left(PREC.range, seq(field("start", $._expression), choice("..", "..="), field("end", $._expression))),
 
     cast: ($) =>
       prec(PREC.cast, seq(field("value", $._expression), "as", field("type", $._plain_type))),
@@ -568,7 +568,7 @@ module.exports = grammar({
         PREC.range,
         choice(
           seq(field("start", $._expression), ".."),
-          seq("..", field("end", $._expression)),
+          seq(choice("..", "..="), field("end", $._expression)),
           "..",
         ),
       ),
@@ -605,8 +605,14 @@ module.exports = grammar({
 
     // --- patterns ---
 
-    _pattern: ($) =>
+    _pattern: ($) => choice($._pattern_value, $.range_pattern),
+
+    _pattern_value: ($) =>
       choice($.variant_pattern, $.negative_number, $.number, $.string, $.character, $.boolean, $.none),
+
+    // `'0'..='9'`, or `200..300` without its end.
+    range_pattern: ($) =>
+      seq(field("start", $._pattern_value), choice("..", "..="), field("end", $._pattern_value)),
 
     negative_number: ($) => seq("-", $.number),
 

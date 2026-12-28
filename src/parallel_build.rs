@@ -1461,8 +1461,21 @@ KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t s
     }
     return o.val;
 }
+/* White space as `trim` takes it away: what Unicode calls White_Space. */
+KR_UNUSED static inline bool kr_is_space(uint32_t c) {
+    if (c < 0x80u) return (c == ' ') | (c - '\t' < 5u);
+    return c == 0x85u || c == 0xA0u || c == 0x1680u || c - 0x2000u <= 0xAu || c == 0x2028u || c == 0x2029u
+        || c == 0x202Fu || c == 0x205Fu || c == 0x3000u;
+}
+
 KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
+}
+/* `trim` for bytes, where only the white space of ASCII counts. */
+KR_UNUSED static inline KrStrView kr_bytes_trim(KrStrView s) {
+    while (s.len > 0 && kr_is_ascii_space(s.ptr[0])) s.ptr++, s.len--;
+    while (s.len > 0 && kr_is_ascii_space(s.ptr[s.len - 1])) s.len--;
+    return s;
 }
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     size_t start = 0;

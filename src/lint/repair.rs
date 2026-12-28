@@ -1253,7 +1253,7 @@ mod tests {
             .collect()
     }
 
-    const ALL: [&str; 15] = [
+    const ALL: [&str; 18] = [
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/values_run.txt"),
@@ -1268,6 +1268,9 @@ mod tests {
         include_str!("../../tests/programs/patterns_run.txt"),
         include_str!("../../tests/programs/optional_run.txt"),
         include_str!("../../tests/programs/else_run.txt"),
+        include_str!("../../tests/programs/letters_run.txt"),
+        include_str!("../../tests/programs/ranges_run.txt"),
+        include_str!("../../tests/programs/bytes_text_run.txt"),
         include_str!("../../tests/programs/fields_run.txt"),
     ];
 

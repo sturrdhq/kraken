@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::arm_numbers;
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
 use crate::cache::{self, Needed};
@@ -24,9 +25,9 @@ use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
 use crate::cuts;
 use crate::ir::{
-    BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
+    BlockId, Case, FloatMathBinary, FloatMathUnary, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
-    Printed, SHOW, is_way_from_c,
+    Pred, Printed, SHOW, is_way_from_c,
 };
 use crate::kept_blocks::{Blocks, Kept, kept_blocks};
 use crate::kept_branches::kept_branches;
@@ -34,14 +35,14 @@ use crate::names::{module_of, outermost, without_modules};
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
-    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
+    KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
     KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
 };
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, NumberOp, RESULT_BY_ADDRESS,
-    TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer, is_shown_in_steps, is_view,
+    CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, RESULT_BY_ADDRESS,
+    TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
 /// How a value of a type lies in memory.
@@ -1049,6 +1050,12 @@ impl<'a> CGenerator<'a> {
         self.out.push_str(CALLED_BY_C);
     }
 
+    /// Whether the program calls `is_letter()` for a `char`. Only then it gets the table of all letters.
+    fn asks_for_letters(&self) -> bool {
+        let is_question = |i: &IrInst| matches!(i, IrInst::Is { pred: Pred::Char(LetterOp::Letter), .. });
+        self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).any(is_question)
+    }
+
     /// The part of the runtime for `std/random`, if the program has this module. `before` is what C has to know before it.
     fn emit_random_runtime(&mut self, before: &str, has_tasks: bool) {
         if !self.module.functions.iter().any(|f| f.name == RANDOM_STEP) {
@@ -1225,6 +1232,10 @@ impl<'a> CGenerator<'a> {
         }
         self.emit_kept_runtime(uses_sync);
         self.emit_random_runtime("#define KR_RANDOM_PARTS 1\n", uses_sync);
+        if self.asks_for_letters() {
+            self.out.push_str("#define KR_LETTERS_PARTS 1\n");
+            self.out.push_str(KRAKEN_LETTERS_H);
+        }
         self.out.push_str("\n/* Generated Types */\n");
         self.emit_forward_typedefs();
         self.emit_container_headers();
@@ -1326,6 +1337,10 @@ impl<'a> CGenerator<'a> {
         self.out
             .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
         self.emit_random_runtime("#define KR_RANDOM_HERE 1\n", false);
+        if self.asks_for_letters() {
+            self.out.push_str("#define KR_LETTERS const\n");
+            self.out.push_str(KRAKEN_LETTERS_TABLE_H);
+        }
         self.emit_consts();
         self.emit_sharded_non_inline_helper_defs();
         if !radix_sort_fns.is_empty() {
@@ -1455,7 +1470,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::SplitNext { .. }
             | IrInst::PartOf { separator: Some(_), .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => {
-                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8)
+                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8 | TextOp::TrimBytes | TextOp::AsText)
             }
             _ => false,
         };
@@ -1507,6 +1522,11 @@ impl<'a> CGenerator<'a> {
         }
         self.emit_kept_runtime(uses_sync);
         self.emit_random_runtime("", uses_sync);
+        if self.asks_for_letters() {
+            self.out.push_str("#define KR_LETTERS static const\n");
+            self.out.push_str(KRAKEN_LETTERS_TABLE_H);
+            self.out.push_str(KRAKEN_LETTERS_H);
+        }
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
         self.out.push_str(" * ============================================================================ */\n\n");
@@ -1566,13 +1586,13 @@ impl<'a> CGenerator<'a> {
             }
             for bb in &f.blocks {
                 for inst in &bb.insts {
-                    self.collect_inst_types(inst);
+                    self.collect_inst_types(f, inst);
                 }
             }
         }
     }
 
-    fn collect_inst_types(&mut self, inst: &IrInst) {
+    fn collect_inst_types(&mut self, f: &IrFunction, inst: &IrInst) {
         match inst {
             IrInst::MakeSome { opt_ty, .. }
             | IrInst::MakeNone { opt_ty, .. }
@@ -1633,12 +1653,13 @@ impl<'a> CGenerator<'a> {
                     self.maps_with_get_or_insert.push(map);
                 }
             }
-            IrInst::StrLines { .. } => {
+            IrInst::StrLines { dst, .. } if !has_bytes(&f.locals[*dst].ty) => {
                 self.register_type(&Type::List(Box::new(Type::StrView)));
             }
             IrInst::StrByte { .. } => {
                 self.register_type(&Type::Optional(Box::new(Type::Int(IntType::U8))));
             }
+            IrInst::Call { dst: Some(dst), callee: IrCallee::Text(_), .. } if has_bytes(&f.locals[*dst].ty) => {}
             IrInst::Call { callee: IrCallee::Text(op), .. } => self.register_type(&op.sig().result()),
             IrInst::StrSlice { .. } => {
                 self.register_type(&Type::Optional(Box::new(Type::StrView)));
@@ -3002,8 +3023,7 @@ impl<'a> CGenerator<'a> {
             if self.list_set.contains(&Type::StrView) {
                 writeln!(self.out, "extern KrList_strview kr_strview_lines(KrStrView s);").unwrap();
             }
-            let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-            if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+            if self.splits_text() {
                 writeln!(
                     self.out,
                     "extern KrList_strview kr_strview_split(KrStrView s, KrStrView separator);"
@@ -3091,7 +3111,7 @@ impl<'a> CGenerator<'a> {
         {
             match inst {
                 IrInst::TextNext { .. } => has_text_next = true,
-                IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. } => has_lines_next = true,
+                IrInst::StrLines { .. } | IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. } => has_lines_next = true,
                 IrInst::ListContains { elem_ty, .. } => {
                     if !list_contains.contains(elem_ty) {
                         list_contains.push(elem_ty.clone());
@@ -3127,6 +3147,16 @@ impl<'a> CGenerator<'a> {
         self.out.push('\n');
     }
 
+    /// Whether the program has a list of the parts of `text.split(",")`. The one for bytes is made where it is needed.
+    fn splits_text(&self) -> bool {
+        self.all_functions().any(|f| {
+            f.blocks.iter().flat_map(|b| &b.insts).any(|inst| match inst {
+                IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), .. } => !has_bytes(&f.locals[*dst].ty),
+                _ => false,
+            })
+        })
+    }
+
     /// The functions that count parts or find one, if the program needs them.
     fn emit_parts_helpers(&mut self) {
         let insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
@@ -3144,8 +3174,7 @@ impl<'a> CGenerator<'a> {
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
         }
-        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+        if self.splits_text() {
             self.out.push_str(TEXT_SPLIT_EXTERN);
         }
 
@@ -3230,7 +3259,7 @@ impl<'a> CGenerator<'a> {
 
         let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let has_lines_next =
-            insts.any(|inst| matches!(inst, IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. }));
+            insts.any(|inst| matches!(inst, IrInst::StrLines { .. } | IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. }));
         if has_lines_next || self.list_set.contains(&Type::StrView) {
             self.out.push_str(LINES_NEXT);
         }
@@ -3240,8 +3269,7 @@ impl<'a> CGenerator<'a> {
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
         }
-        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+        if self.splits_text() {
             self.out.push_str(TEXT_SPLIT);
         }
 
@@ -8918,6 +8946,13 @@ impl<'a> CGenerator<'a> {
         format!("kr_bytes_at({start}, {len}, {}, {idx}, {below}, \"{of}\", {})", op.bytes(), self.at(at))
     }
 
+    /// Puts the parts that `next` gives into the list `dst` of `&[u8]`.
+    fn list_of_bytes(&self, dst: LocalId, start: &str, next: &str) -> String {
+        let (item, ct) = (self.mangle(&bytes_view()), self.c_type(&bytes_view()));
+        let add = format!("kr_list_{item}_push(&v{dst}, ({ct}){{ part.ptr, part.len }});");
+        format!("{{ v{dst} = kr_list_{item}_new(); {start}; KrStrView part = {{NULL, 0}}; while ({next}) {add} }}")
+    }
+
     /// Calls a function of `runtime/text.h`. The ones that can fail give an optional here.
     fn emit_text_op(&mut self, dst: Option<LocalId>, op: TextOp, args: &[LocalId]) {
         let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
@@ -8927,6 +8962,10 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    {name}({args});").unwrap();
             return;
         };
+        if op == TextOp::AsText {
+            writeln!(self.out, "    v{dst} = (KrStrView){{ {args}.data, {args}.len }};").unwrap();
+            return;
+        }
         let opt = op.sig().return_type;
         // What is left if the second text is at the start or the end of the first one.
         let stripped = |fits: &str, start: &str| {
@@ -8945,7 +8984,12 @@ impl<'a> CGenerator<'a> {
             // C has no pointer after a null one.
             TextOp::StripPrefix => stripped("kr_text_starts_with", &format!("{1}.len ? {0}.ptr + {1}.len : {0}.ptr", parts[0], parts[1])),
             TextOp::StripSuffix => stripped("kr_text_ends_with", &format!("{}.ptr", parts[0])),
+            TextOp::Split if has_bytes(self.local_type(dst)) => {
+                self.list_of_bytes(dst, &format!("KrSplit parts = kr_text_split({args})"), "kr_split_next(&parts, &part)")
+            }
             TextOp::Split => format!("v{dst} = kr_strview_split({args});"),
+            TextOp::TrimBytes => format!("v{dst} = kr_bytes_trim({args});"),
+            TextOp::LinesOfBytes | TextOp::AsText => unreachable!("they are done elsewhere"),
             TextOp::Replace => format!("v{dst} = kr_text_replace({args});"),
             TextOp::ToLower => format!("v{dst} = kr_text_to_lower({args});"),
             TextOp::ToUpper => format!("v{dst} = kr_text_to_upper({args});"),
@@ -9821,7 +9865,12 @@ impl<'a> CGenerator<'a> {
                 is_ref,
             } => {
                 let vw = str_to_view_expr(*s, *is_owned, *is_ref);
-                writeln!(self.out, "    v{dst} = kr_strview_lines({vw});").unwrap();
+                if has_bytes(self.local_type(*dst)) {
+                    let list = self.list_of_bytes(*dst, "size_t pos = 0", &format!("kr_lines_next({vw}, &pos, &part)"));
+                    writeln!(self.out, "    {list}").unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst} = kr_strview_lines({vw});").unwrap();
+                }
             }
             IrInst::StrByte {
                 dst,
@@ -9923,11 +9972,18 @@ impl<'a> CGenerator<'a> {
                 };
                 writeln!(self.out, "    v{dst} = {expr};").unwrap();
             }
-            IrInst::FloatPred { dst, val, pred } => {
+            IrInst::Is { dst, val, pred } => {
                 let call = match pred {
-                    FloatPred::Nan => format!("(isnan(v{val}) != 0)"),
-                    FloatPred::Inf => format!("(isinf(v{val}) != 0)"),
-                    FloatPred::Finite => format!("(isfinite(v{val}) != 0)"),
+                    Pred::Nan => format!("(isnan(v{val}) != 0)"),
+                    Pred::Inf => format!("(isinf(v{val}) != 0)"),
+                    Pred::Finite => format!("(isfinite(v{val}) != 0)"),
+                    // `|` and one comparison each, so that clang can look at many of them at once.
+                    Pred::Byte(LetterOp::Digit) => format!("(uint8_t)(v{val} - 48u) < 10u"),
+                    Pred::Byte(LetterOp::Letter) => format!("(uint8_t)((v{val} | 32u) - 97u) < 26u"),
+                    Pred::Byte(LetterOp::Space) => format!("(v{val} == 32u) | ((uint8_t)(v{val} - 9u) < 5u)"),
+                    Pred::Char(LetterOp::Digit) => format!("v{val} - 48u < 10u"),
+                    Pred::Char(LetterOp::Letter) => format!("kr_is_letter(v{val})"),
+                    Pred::Char(LetterOp::Space) => format!("kr_is_space(v{val})"),
                 };
                 writeln!(self.out, "    v{dst} = {call};").unwrap();
             }
@@ -10928,8 +10984,37 @@ impl<'a> CGenerator<'a> {
     fn has_all_cases(&self, bb: &IrBlock) -> bool {
         let IrTerm::SwitchTag { cases, .. } = &bb.term else { return false };
         let Some(IrInst::EnumTag { enum_name, .. }) = bb.insts.last() else { return false };
-        let names: HashSet<i128> = cases.iter().map(|(case, _)| *case).collect();
+        let names: HashSet<i128> = cases.iter().map(|(case, _)| case.first).collect();
         self.enums_by_name.get(enum_name).is_some_and(|e| e.variants.len() == names.len())
+    }
+
+    /// Goes to the block of the first case that has `value`, if one has it. clang makes faster code of two comparisons than of `case 48 ... 57`: it can do them for
+    /// many items of a list at once.
+    fn emit_ranges(&mut self, value: &str, ty: &Type, cases: &[(Case, BlockId)]) {
+        let (smallest, largest) = arm_numbers::all_of(ty).expect("only whole numbers and letters have ranges");
+        let ends = [smallest, largest].map(|end| arm_numbers::as_number(end, ty));
+        let is_large = matches!(ty, Type::Int(IntType::I128 | IntType::U128));
+        writeln!(self.out, "    {{ const {} of = {value};", self.c_type(ty)).unwrap();
+        for group in cases.chunk_by(|(a, _), (b, _)| !is_large && a.first == a.last && b.first == b.last) {
+            if let [(case, bb)] = group {
+                let (lbl, first, last) = (self.target_label(*bb), case_number(case.first, ty), case_number(case.last, ty));
+                let is_in = match case {
+                    case if case.first == case.last => format!("of == {first}"),
+                    case if case.first == ends[0] => format!("of <= {last}"),
+                    case if case.last == ends[1] => format!("of >= {first}"),
+                    _ => format!("of >= {first} && of <= {last}"),
+                };
+                writeln!(self.out, "    if ({is_in}) goto {lbl};").unwrap();
+                continue;
+            }
+            writeln!(self.out, "    switch (of) {{").unwrap();
+            for (case, bb) in group {
+                let lbl = self.target_label(*bb);
+                writeln!(self.out, "        case {}: goto {lbl};", case_number(case.first, ty)).unwrap();
+            }
+            writeln!(self.out, "        default: break;\n    }}").unwrap();
+        }
+        writeln!(self.out, "    }}").unwrap();
     }
 
     fn emit_term(&mut self, f: &IrFunction, bb: &IrBlock, next_bb: Option<BlockId>) {
@@ -10991,7 +11076,7 @@ impl<'a> CGenerator<'a> {
                 {
                     // Only the largest case has no number of its own, so it is faster to ask for that one first.
                     let value = if *is_ref { format!("(*v{value})") } else { format!("v{value}") };
-                    let found = cases.iter().position(|(case, _)| *case == *large as i128);
+                    let found = cases.iter().position(|(case, _)| case.first == *large as i128);
                     let bb = found.map_or(*default_bb, |i| cases.remove(i).1);
                     let (number, lbl) = (place.number_of(&value), self.target_label(bb));
                     writeln!(self.out, "    if ({number} >= {count}u) goto {lbl};").unwrap();
@@ -11002,7 +11087,7 @@ impl<'a> CGenerator<'a> {
                 if *scr_ty == Type::Bool {
                     for (val, bb) in &cases {
                         let lbl = self.target_label(*bb);
-                        if *val != 0 {
+                        if val.first != 0 {
                             writeln!(self.out, "    if (v{scrutinee}) goto {lbl};").unwrap();
                         } else {
                             writeln!(self.out, "    if (!v{scrutinee}) goto {lbl};").unwrap();
@@ -11011,43 +11096,26 @@ impl<'a> CGenerator<'a> {
                     if !def_fall {
                         writeln!(self.out, "    goto {def_lbl};").unwrap();
                     }
+                } else if cases.iter().any(|(case, _)| case.first != case.last) {
+                    let (value, ty) = (self.val_expr(*scrutinee), scr_ty.clone());
+                    self.emit_ranges(&value, &ty, &cases);
+                    if !def_fall {
+                        writeln!(self.out, "    goto {def_lbl};").unwrap();
+                    }
                 } else if matches!(scr_ty, Type::Int(IntType::I128 | IntType::U128)) {
-                    for (val, bb) in &cases {
+                    for (case, bb) in &cases {
                         let lbl = self.target_label(*bb);
-                        let c = if *val < 0 {
-                            emit_int_const(val.unsigned_abs(), true, IntType::I128)
-                        } else if *scr_ty == Type::Int(IntType::U128) {
-                            emit_int_const(*val as u128, false, IntType::U128)
-                        } else {
-                            emit_int_const(*val as u128, false, IntType::I128)
-                        };
-                        writeln!(self.out, "    if (v{scrutinee} == {c}) goto {lbl};").unwrap();
+                        writeln!(self.out, "    if (v{scrutinee} == {}) goto {lbl};", case_number(case.first, scr_ty)).unwrap();
                     }
                     if !def_fall {
                         writeln!(self.out, "    goto {def_lbl};").unwrap();
                     }
                 } else {
-                    let is_unsigned = matches!(
-                        scr_ty,
-                        Type::Int(
-                            IntType::U8
-                                | IntType::U16
-                                | IntType::U32
-                                | IntType::U64
-                                | IntType::Usize
-                        ) | Type::Char
-                    );
                     let scr = self.val_expr(*scrutinee);
                     writeln!(self.out, "    switch ({scr}) {{").unwrap();
-                    for (val, bb) in &cases {
+                    for (case, bb) in &cases {
                         let lbl = self.target_label(*bb);
-                        if is_unsigned {
-                            writeln!(self.out, "        case {val}ULL: goto {lbl};").unwrap();
-                        } else if *val == i64::MIN as i128 {
-                            writeln!(self.out, "        case INT64_MIN: goto {lbl};").unwrap();
-                        } else {
-                            writeln!(self.out, "        case {val}LL: goto {lbl};").unwrap();
-                        }
+                        writeln!(self.out, "        case {}: goto {lbl};", case_number(case.first, scr_ty)).unwrap();
                     }
                     if self.has_all_cases(bb) {
                         writeln!(self.out, "        default: KR_NEVER;").unwrap();
@@ -14201,6 +14269,11 @@ fn parts_helper(of_lines: bool, counts: bool) -> String {
     )
 }
 
+/// Whether this is a list of `&[u8]`, such as the parts of `bytes.split(",")`.
+fn has_bytes(ty: &Type) -> bool {
+    matches!(ty, Type::List(item) if **item == bytes_view())
+}
+
 /// The parts point into `s`, never into `separator`.
 const TEXT_SPLIT: &str = "KR_UNUSED static KrList_strview kr_strview_split(KrStrView s, KrStrView separator) {
     KrList_strview out = kr_list_strview_new();
@@ -14530,6 +14603,18 @@ fn str_to_view_expr(id: LocalId, is_owned: bool, is_ref: bool) -> String {
         format!("(*v{id})")
     } else {
         format!("v{id}")
+    }
+}
+
+/// The number of a `Case` in C.
+fn case_number(number: i128, ty: &Type) -> String {
+    match ty {
+        Type::Int(IntType::U128) => emit_int_const(number as u128, false, IntType::U128),
+        Type::Int(IntType::I128) => emit_int_const(number.unsigned_abs(), number < 0, IntType::I128),
+        Type::Int(int) if int.is_signed() && number == i64::MIN as i128 => "INT64_MIN".to_string(),
+        Type::Int(int) if !int.is_signed() => format!("{number}ULL"),
+        Type::Char => format!("{number}ULL"),
+        _ => format!("{number}LL"),
     }
 }
 
@@ -15257,7 +15342,7 @@ fn classify_inst_for_hoist(
         | IrInst::Cast { dst, val, .. }
         | IrInst::MakeSome { dst, val, .. }
         | IrInst::ArrayRepeat { dst, val, .. }
-        | IrInst::FloatPred { dst, val, .. }
+        | IrInst::Is { dst, val, .. }
         | IrInst::FloatMathUnary { dst, val, .. }
         | IrInst::IntAbs { dst, val, .. } => {
             disq!(*dst);
@@ -15612,7 +15697,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ListSlice { dst, .. }
         | IrInst::ReadFile { dst, .. }
         | IrInst::CloneVal { dst, .. }
-        | IrInst::FloatPred { dst, .. }
+        | IrInst::Is { dst, .. }
         | IrInst::FloatMathUnary { dst, .. }
         | IrInst::FloatMathBinary { dst, .. }
         | IrInst::IntAbs { dst, .. }
@@ -16775,7 +16860,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         | IrInst::Cast { val, .. }
         | IrInst::MakeSome { val, .. }
         | IrInst::ArrayRepeat { val, .. }
-        | IrInst::FloatPred { val, .. }
+        | IrInst::Is { val, .. }
         | IrInst::FloatMathUnary { val, .. }
         | IrInst::IntAbs { val, .. } => on_read(*val),
         IrInst::Clamp { val, low, high, .. } => [val, low, high].into_iter().for_each(|id| on_read(*id)),
@@ -17630,6 +17715,21 @@ fn main() {
     #[test]
     fn pointers_to_optionals_run() {
         run_programs(include_str!("../tests/programs/optional_run.txt"), 12);
+    }
+
+    #[test]
+    fn letters_where_a_u8_is_needed_run() {
+        run_programs(include_str!("../tests/programs/letters_run.txt"), 5);
+    }
+
+    #[test]
+    fn ranges_in_arms_and_loops_run() {
+        run_programs(include_str!("../tests/programs/ranges_run.txt"), 6);
+    }
+
+    #[test]
+    fn bytes_do_what_text_can_do() {
+        run_programs(include_str!("../tests/programs/bytes_text_run.txt"), 4);
     }
 
     #[test]

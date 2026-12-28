@@ -71,6 +71,8 @@ pub enum On {
     SignedInt,
     UnsignedInt,
     Int,
+    /// A `char` or a `u8`.
+    Letter,
     /// The type `char` itself, as in `char.from(65)`.
     CharType,
     /// The type `str` itself, as in `str.from_utf8(bytes)`.
@@ -347,7 +349,8 @@ pub const METHODS: &[Method] = &[
         "contains",
         "contains(value: T) -> bool",
         false,
-        "True when the list holds this item. If the items are `str`, a `&str` works too.",
+        "True when the list holds this item. If the items are `str`, a `&str` works too. In a `[u8]`, it can also be \
+         several bytes: `contains(\"GET\")`.",
     ),
     method(
         On::List,
@@ -355,7 +358,7 @@ pub const METHODS: &[Method] = &[
         "index_of(value: T) -> usize?",
         false,
         "The position of the first item that is equal to this one, or `none`. If the items are `str`, a \
-         `&str` works too.",
+         `&str` works too. For `u8`, it can also be several bytes: `index_of(\"\\r\\n\")`.",
     ),
     method(
         On::TextList,
@@ -477,7 +480,8 @@ pub const METHODS: &[Method] = &[
         "contains",
         "contains(value: T) -> bool",
         false,
-        "True when the array holds this item. If the items are `str`, a `&str` works too.",
+        "True when the array holds this item. If the items are `str`, a `&str` works too. In a `[u8; N]`, it can also be \
+         several bytes: `contains(\"GET\")`.",
     ),
     method(
         On::Array,
@@ -485,7 +489,7 @@ pub const METHODS: &[Method] = &[
         "index_of(value: T) -> usize?",
         false,
         "The position of the first item that is equal to this one, or `none`. If the items are `str`, a \
-         `&str` works too.",
+         `&str` works too. For `u8`, it can also be several bytes: `index_of(\"\\r\\n\")`.",
     ),
     method(
         On::Array,
@@ -507,6 +511,41 @@ pub const METHODS: &[Method] = &[
         "swap(i: usize, j: usize)",
         true,
         "Swaps two items. Stops the program if either is out of range.",
+    ),
+    method(
+        On::Bytes,
+        "starts_with",
+        "starts_with(bytes: &[u8]) -> bool",
+        false,
+        "True if these bytes start with the other ones: `line.starts_with(\"GET\")`.",
+    ),
+    method(
+        On::Bytes,
+        "ends_with",
+        "ends_with(bytes: &[u8]) -> bool",
+        false,
+        "True if these bytes end with the other ones.",
+    ),
+    method(
+        On::Bytes,
+        "split",
+        "split(separator: &[u8]) -> [&[u8]]",
+        false,
+        "The parts between the separators, without copying them: `line.split(\",\")`.",
+    ),
+    method(
+        On::Bytes,
+        "trim",
+        "trim() -> &[u8]",
+        false,
+        "The bytes without the white space of ASCII at both ends: spaces, tabs and line ends.",
+    ),
+    method(
+        On::Bytes,
+        "lines",
+        "lines() -> [&[u8]]",
+        false,
+        "The bytes split into lines, without copying them.",
     ),
     method(
         On::Bytes,
@@ -754,6 +793,29 @@ pub const METHODS: &[Method] = &[
         "This number, or the end of the range that is closest to it. Panics if `low` is above `high`.",
     ),
     method(
+        On::Letter,
+        "is_digit",
+        "is_digit() -> bool",
+        false,
+        "True for 0 to 9.",
+    ),
+    method(
+        On::Letter,
+        "is_letter",
+        "is_letter() -> bool",
+        false,
+        "True for a letter of any language, such as `é` or `中`. For a `u8`, only a to z and A to Z are letters. \
+         It looks at one `char`, and words in some languages also have signs that aren't letters.",
+    ),
+    method(
+        On::Letter,
+        "is_space",
+        "is_space() -> bool",
+        false,
+        "True for a space, a tab, the end of a line and other white space, as `trim` takes it away. For a `u8`, only \
+         white space of ASCII counts.",
+    ),
+    method(
         On::SignedInt,
         "abs",
         "abs() -> Self",
@@ -891,9 +953,11 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
                 )
     );
     let is_bytes = is_bytes(ty.target());
+    let is_letter = matches!(ty.target(), Ty::Named(name) if name == "char" || name == "u8");
     let fits = move |m: &&Method| {
         Some(m.on) == on
             || (is_bytes && m.on == On::Bytes)
+            || (is_letter && m.on == On::Letter)
             || (is_text_list && m.on == On::TextList)
             || (is_value && m.on == On::Any)
             || (is_value && m.on == On::Value && on != Some(On::Optional))
@@ -906,6 +970,11 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
 /// True for `[u8]` and `[u8; N]`.
 fn is_bytes(ty: &Ty) -> bool {
     matches!(ty, Ty::List(item) | Ty::Array(item, _) if **item == Ty::named("u8"))
+}
+
+/// True for something that a search in bytes takes as several of them.
+fn is_text_or_list(ty: &Ty) -> bool {
+    matches!(ty.target(), Ty::List(_) | Ty::Array(..)) || matches!(ty.target(), Ty::Named(name) if name == "str")
 }
 
 /// What each type parameter stands for: `T` is `int`.
@@ -2616,6 +2685,8 @@ struct Walker {
     task_closures: Vec<Span>,
     /// True in `expect_to_read`.
     is_reading: bool,
+    /// Inside the argument of a parameter `x: T`, where the argument can be what decides the `T`.
+    decides_param: bool,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -4545,7 +4616,7 @@ impl Walker {
                 self.add_places(expr, found);
             }
             ExprKind::Field { object, .. } => self.add_places(object, found),
-            ExprKind::Range { start, end } => {
+            ExprKind::Range { start, end, .. } => {
                 start
                     .iter()
                     .chain(end)
@@ -4633,17 +4704,20 @@ impl Walker {
         };
         self.add_places(index, &mut places);
         let last = match &index.kind {
-            ExprKind::Range { end, .. } => end.as_ref().map(|end| split_number(end).1 - 1),
+            ExprKind::Range { end, with_last, .. } => {
+                end.as_ref().map(|end| split_number(end).1 - i128::from(!with_last))
+            }
             _ => Some(split_number(index).1),
         };
         self.positions.calls.push((places, last));
     }
 
-    /// Remembers `text[i..i + 1]` if nothing so far can know which character is at `i`.
+    /// Remembers `text[i..i + 1]` or `text[i..=i]` if nothing so far can know which character is at `i`.
     fn remember_slice(&mut self, span: Span, text: &Expr, index: &Expr) {
         let ExprKind::Range {
             start: Some(start),
             end: Some(end),
+            with_last,
         } = &index.kind
         else {
             return;
@@ -4658,6 +4732,8 @@ impl Walker {
             wanted.iter().any(has)
         };
         let ((base, _), (end_base, after)) = (split_number(start), split_number(end));
+        // `text[i..=i]` is `text[i..i + 1]`.
+        let after = after + i128::from(*with_last);
         let is_fixed = same_value(base, end_base);
         let can_look = |(call, last): &(Vec<Place>, Option<i128>)| {
             let is_too_short = last.is_some_and(|last| is_fixed && last < after - 1);
@@ -4666,6 +4742,17 @@ impl Walker {
         if given(&self.positions.checked, &texts) || self.positions.calls.iter().any(can_look) {
             return;
         }
+        // `.slice` leaves out its end.
+        let is_simple = matches!(
+            end.kind,
+            ExprKind::Ident(_) | ExprKind::Literal(_) | ExprKind::Field { .. } | ExprKind::Call { .. } | ExprKind::Index { .. }
+                | ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Sub, .. }
+        );
+        let (open, one_more) = match (with_last, is_simple) {
+            (false, _) => ("", ""),
+            (true, true) => ("", " + 1"),
+            (true, false) => ("(", ") + 1"),
+        };
         let is_param = |&(id, _): &Place| self.symbols[id].kind == Kind::Param;
         let param = self.place(text).filter(|place| place.1.is_empty());
         self.positions.slices.push(Slice {
@@ -4678,10 +4765,10 @@ impl Walker {
                     Span::new(text.span.end, start.span.start),
                     ".slice(".to_string(),
                 ),
-                (Span::new(start.span.end, end.span.start), ", ".to_string()),
+                (Span::new(start.span.end, end.span.start), format!(", {open}")),
                 (
                     Span::new(end.span.end, span.end),
-                    ") else \"\")".to_string(),
+                    format!("{one_more}) else \"\")"),
                 ),
             ],
         });
@@ -4720,7 +4807,7 @@ impl Walker {
             }
             ExprKind::When { arms, .. } => arms.iter().all(|arm| self.gives_ascii(&arm.body)),
             ExprKind::ElseBlock { expr, block, .. } => self.is_ascii(expr) && self.gives_ascii(block),
-            ExprKind::Range { start, end } => start.iter().chain(end).all(|e| self.is_ascii(e)),
+            ExprKind::Range { start, end, .. } => start.iter().chain(end).all(|e| self.is_ascii(e)),
             ExprKind::Index {
                 object: a,
                 index: b,
@@ -5159,7 +5246,7 @@ impl Walker {
                 self.type_expr(ty);
                 self.ty(ty)
             }
-            ExprKind::Range { start, end } => {
+            ExprKind::Range { start, end, .. } => {
                 let start = start.as_ref().map(|start| self.expr(start));
                 let end = end.as_ref().map(|end| match &start {
                     Some(start) => self.expr_like(end, start),
@@ -5471,8 +5558,25 @@ impl Walker {
                     found.push(expr.span);
                 }
             }
+            ExprKind::Cast { expr: letter, ty: to } if !self.decides_param => self.check_letter_cast(expr, letter, to, ty),
             _ => {}
         }
+    }
+
+    /// `b == 'a' as u8` is `b == 'a'`. `ty` is the type that is needed there.
+    fn check_letter_cast(&mut self, whole: &Expr, letter: &Expr, to: &TypeExpr, ty: &Ty) {
+        let byte = Ty::named("u8");
+        let is_needed = *ty == byte || *ty == Ty::opt(byte.clone());
+        if !is_needed || !is_letter(letter) || self.ty(to) != byte {
+            return;
+        }
+        if self.lints.iter().rev().any(|l| l.rule == "letter-cast" && l.span == whole.span) {
+            return;
+        }
+        self.warn("letter-cast", "a letter fits a `u8` without `as u8`", whole.span);
+        self.help("leave out the `as u8`");
+        let rest = Span::new(letter.span.end, whole.span.end);
+        self.fix("Leave out the `as u8`", true, vec![(rest, String::new())]);
     }
 
     /// Like `expect`, for a call that can have a `try` before it. Returns the type of the result if that says
@@ -5551,7 +5655,10 @@ impl Walker {
 
     fn expect_args(&mut self, values: &[CallArg], args: &[Arg], types: &Types) {
         for (value, arg) in values.iter().zip(args) {
-            self.expect(&value.value, &arg.written.fill(types));
+            let wanted = arg.written.fill(types);
+            let before = std::mem::replace(&mut self.decides_param, wanted != arg.written);
+            self.expect(&value.value, &wanted);
+            self.decides_param = before;
         }
     }
 
@@ -5631,10 +5738,19 @@ impl Walker {
             self.expr_like(right, &Ty::named("bool"))
         } else {
             let ty = self.expr(right);
-            if a.decides() {
+            if a.decides() && !is_letter(left) {
                 self.expect_to_read(right, &a);
             }
             ty
+        };
+        let a = match &left.kind {
+            // `'a' <= b`, where the letter is a `u8`.
+            ExprKind::Literal(_) if is_letter(left) && b == Ty::named("u8") => b.clone(),
+            ExprKind::Cast { expr: letter, ty } if is_letter(letter) && !is_letter_cast(right) => {
+                self.check_letter_cast(left, letter, ty, &b);
+                a
+            }
+            _ => a,
         };
         if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
             self.check_zero(right);
@@ -6800,9 +6916,13 @@ impl Walker {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("append", Ty::List(_)) => Some(target.clone()),
             ("extend", Ty::List(_)) => Some(Ty::reference(false, target.clone())),
+            ("contains" | "index_of", ty) if is_bytes(ty) && matches!(&actual[..], [(given, _)] if is_text_or_list(given)) => {
+                Some(bytes())
+            }
             ("contains" | "index_of", Ty::List(item) | Ty::Array(item, _)) => {
                 Some((**item).clone())
             }
+            ("split" | "starts_with" | "ends_with", ty) if is_bytes(ty) => Some(bytes()),
             ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap" | "slice", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
             ("remove" | "remove_range" | "truncate", Ty::List(_)) | ("reserve", _) => Some(Ty::named("usize")),
@@ -6864,7 +6984,9 @@ impl Walker {
                 Ty::opt(Ty::reference(false, Ty::List(item)))
             }
             ("slice" | "strip_prefix" | "strip_suffix", _) => Ty::opt(Ty::view()),
+            ("trim", ty) if is_bytes(&ty) => bytes(),
             ("trim", _) => Ty::view(),
+            ("lines" | "split", ty) if is_bytes(&ty) => Ty::List(Box::new(bytes())),
             ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
             ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
             ("byte", _) => Ty::opt(Ty::named("u8")),
@@ -6883,7 +7005,8 @@ impl Walker {
             ) => target.settled(),
             ("checked_add" | "checked_sub" | "checked_mul", target) => Ty::opt(target.settled()),
             ("is_empty" | "contains" | "starts_with" | "ends_with", _)
-            | ("is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite", _) => Ty::named("bool"),
+            | ("is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite", _)
+            | ("is_digit" | "is_letter" | "is_space", _) => Ty::named("bool"),
             _ => Ty::Unknown,
         }
     }
@@ -7172,6 +7295,11 @@ impl Walker {
     }
 
     fn pattern(&mut self, pattern: &Pattern, parent: Option<SymbolId>, ty: &Ty, body: Span) {
+        if let Pattern::Range { start, end, .. } = pattern {
+            self.pattern(start, parent, ty, body);
+            self.pattern(end, parent, ty, body);
+            return;
+        }
         let Pattern::Variant {
             module,
             qualifier,
@@ -7599,8 +7727,8 @@ fn method_of(
     let ty = ty.target();
     let children = match ty.parts().and_then(|(owner, _)| globals.get(owner)) {
         Some(&parent) => &symbols[parent].children,
-        // What the language gives to these types comes first.
-        None if methods_on(ty).any(|m| m.name == name) => return None,
+        // What the language gives to these types comes first, except for the methods of a letter.
+        None if methods_on(ty).any(|m| m.name == name && m.on != On::Letter) => return None,
         None => built_in.get(built_in_name(ty)?)?,
     };
     let methods = || children.iter().copied().filter(|&id| symbols[id].kind == Kind::Method);
@@ -7712,6 +7840,15 @@ fn literal_type(lit: &Literal) -> Ty {
         Literal::Bool(_) => Ty::named("bool"),
         Literal::None => Ty::None,
     }
+}
+
+/// True for a letter such as `'a'` that is one byte, so it can also be a `u8`.
+fn is_letter(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Literal(Literal::Char(c)) if c.is_ascii())
+}
+
+fn is_letter_cast(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Cast { expr, .. } if is_letter(expr))
 }
 
 fn is_comparison(op: BinaryOp) -> bool {
@@ -7942,8 +8079,11 @@ fn same_place(a: &Expr, b: &Expr) -> bool {
             };
             let same_index = match (&x.kind, &y.kind) {
                 (ExprKind::Literal(x), ExprKind::Literal(y)) => x == y,
-                (ExprKind::Range { start, end }, ExprKind::Range { start: a, end: b }) => {
-                    same_end(start, a) && same_end(end, b)
+                (
+                    ExprKind::Range { start, end, with_last },
+                    ExprKind::Range { start: a, end: b, with_last: last },
+                ) => {
+                    with_last == last && same_end(start, a) && same_end(end, b)
                 }
                 _ => same_place(x, y),
             };
@@ -8029,6 +8169,10 @@ fn pattern_label(pattern: &Pattern) -> String {
     match pattern {
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Variant { name, .. } => name.name.clone(),
+        Pattern::Range { start, end, with_last, .. } => {
+            let dots = if *with_last { "..=" } else { ".." };
+            format!("{}{dots}{}", pattern_label(start), pattern_label(end))
+        }
         Pattern::Literal { neg, lit, .. } => {
             let is_zero = match lit {
                 Literal::Int { value, .. } => *value == 0,
@@ -8423,6 +8567,7 @@ pub(crate) mod tests {
             let op = match m.on {
                 On::Text => TextOp::method(m.name),
                 On::CharType => TextOp::of_type("char"),
+                On::Bytes if NumberOp::method(m.name).is_none() => TextOp::of_bytes(m.name),
                 On::StrType if m.signature == FROM_OWN_BYTES.signature => Some(TextOp::TakeUtf8),
                 On::StrType => TextOp::of_type("str"),
                 _ => continue,
@@ -8433,7 +8578,7 @@ pub(crate) mod tests {
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
             };
-            let sig = op.sig();
+            let sig = if m.on == On::Bytes { op.sig_of_bytes() } else { op.sig() };
             let params = sig.params.iter().filter(|p| p.0 != "self");
             let params: Vec<String> = params.map(|p| format!("{}: {}", p.0, p.1)).collect();
             let result = sig.result().to_string();
@@ -8447,7 +8592,7 @@ pub(crate) mod tests {
             assert_eq!(m.changes, op.changes(), "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 18);
+        assert_eq!(found, 23);
     }
 
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
@@ -8497,10 +8642,10 @@ pub(crate) mod tests {
         let sig = FnSig::get_or_insert(key, value, [false; 2]);
         assert_eq!(inserts.signature, written("get_or_insert", sig));
         assert!(inserts.changes);
-        let on_bytes: Vec<_> = METHODS.iter().filter(|m| m.on == On::Bytes).collect();
-        assert_eq!(on_bytes.len(), 12);
-        for m in on_bytes {
-            let op = NumberOp::method(m.name).unwrap();
+        let on_bytes = METHODS.iter().filter(|m| m.on == On::Bytes);
+        let numbers: Vec<_> = on_bytes.filter_map(|m| Some((m, NumberOp::method(m.name)?))).collect();
+        assert_eq!(numbers.len(), 12);
+        for (m, op) in numbers {
             let number = op.number.as_str();
             let rest = if op.writes { format!(", number: {number})") } else { format!(") -> {number}") };
             assert_eq!(m.signature, format!("{}(at: usize{rest}", op.name()));
@@ -8568,6 +8713,9 @@ pub(crate) mod tests {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -8873,6 +9021,9 @@ pub(crate) mod tests {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
@@ -9626,6 +9777,9 @@ fn main() {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -10022,6 +10176,9 @@ fn main() {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),

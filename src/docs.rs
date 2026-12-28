@@ -873,6 +873,7 @@ fn parse_int(&self) -> int?
                 On::Float => &["float"],
                 On::Int | On::SignedInt | On::UnsignedInt => &["int"],
                 On::CharType => &["char"],
+                On::Letter => &["char", "u8"],
             };
             for owner in owners {
                 let asked = format!("{owner}.{}", method.name);
