@@ -582,7 +582,7 @@ typedef struct {
 /* It copies the bytes while it looks at them, and then goes through all that it has found there. To look again after each one would
  * take up to five times as long. Of 64 bytes with one or two of them it makes one number: with four, the processor would have to
  * guess which one has the mark, and that made a text with one in 200 bytes three times as slow. */
-KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced_fast(KrStr* b, KrStrView s, const uint8_t* from, const KrInstead* with) {
+KR_UTF8_CODE KR_NOINLINE static void kr_text_change_fast(KrStr* b, KrStrView s, const uint8_t* from, const KrInstead* with) {
     typedef uint64_t Both __attribute__((vector_size(16)));
     const size_t more = 24u; /* so many bytes can be written too much */
     KrBytes16 table = kr_utf8_load(from);
@@ -681,7 +681,7 @@ KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced_fast(KrStr* b, KrStrVi
 #endif
 
 /* The same for processors without the instruction. */
-KR_UNUSED static void kr_text_add_replaced_simple(KrStr* b, KrStrView s, const uint8_t* table, const KrInstead* with) {
+KR_UNUSED static void kr_text_change_simple(KrStr* b, KrStrView s, const uint8_t* table, const KrInstead* with) {
     for (size_t start = 0;;) {
         size_t i = kr_text_next_of_simple(s, start, table);
         kr_text_add(b, (KrStrView){s.ptr + start, i - start});
@@ -694,15 +694,15 @@ KR_UNUSED static void kr_text_add_replaced_simple(KrStr* b, KrStrView s, const u
 
 /* Adds a text with something else in place of a few bytes. They stand in `table` as for `kr_text_next_of`, and what comes instead
  * of them stands at the same places in `with`. */
-KR_UNUSED static void kr_text_add_replaced(KrStr* b, KrStrView s, const uint8_t* table, const KrInstead* with) {
+KR_UNUSED static void kr_text_change(KrStr* b, KrStrView s, const uint8_t* table, const KrInstead* with) {
     if (s.len == 0) return;
 #if defined(KR_UTF8_FAST)
     if (kr_utf8_can()) {
-        kr_text_add_replaced_fast(b, s, table, with);
+        kr_text_change_fast(b, s, table, with);
         return;
     }
 #endif
-    kr_text_add_replaced_simple(b, s, table, with);
+    kr_text_change_simple(b, s, table, with);
 }
 
 KR_UNUSED static const uint8_t kr_text_not_in_html[16] = {[2] = '"', [6] = '&', [7] = '\'', [12] = '<', [14] = '>'};
@@ -716,7 +716,7 @@ KR_UNUSED static const KrInstead kr_text_in_html[16] = {
 };
 
 /* Adds a text so that HTML shows it as it is. The same as `add_escaped` in stdlib/markdown/text.kr. */
-KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) { kr_text_add_replaced(b, s, kr_text_not_in_html, kr_text_in_html); }
+KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) { kr_text_change(b, s, kr_text_not_in_html, kr_text_in_html); }
 
 /* Adds a text with each `"` twice, for a value in quotes. The same as `add_doubled` in stdlib/csv/write.kr. */
 KR_UNUSED static void kr_text_add_doubled(KrStr* b, KrStrView s) {
