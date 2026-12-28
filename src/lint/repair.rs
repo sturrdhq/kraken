@@ -5,10 +5,11 @@ use super::Fix;
 use crate::analysis::{Analysis, Kind, Len, Symbol, SymbolId, Ty, methods_on};
 use crate::ast::{
     BinaryOp, Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, Import, ImportKind,
-    Item, Node, Program, StmtKind, TypeKind, UnaryOp, in_block, in_expr,
+    Item, Node, Program, StmtKind, TypeExpr, TypeKind, UnaryOp, in_block, in_expr,
 };
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
+use crate::types::HASHABLE;
 
 /// An error can have several answers, such as `try` and `else`. The best one is the first.
 pub struct Repair<'a> {
@@ -83,6 +84,12 @@ impl<'a> Repair<'a> {
     fn function_at(&self, at: Span) -> Option<&'a FnDecl> {
         let mut functions = self.program.items.iter().flat_map(Item::written_functions);
         functions.find(|f| has(f.span, at))
+    }
+
+    /// True for the `key` in an `impl Hashable`. A map only calls it with a `&`, and it can't fail.
+    fn is_key(&self, function: &FnDecl) -> bool {
+        let is_around = |item: &Item| matches!(item, Item::Impl(i) if has(i.span, function.span) && names_trait(&i.of_trait, HASHABLE));
+        self.program.items.iter().any(is_around)
     }
 
     fn token_after(&self, pos: usize) -> Option<&'a Token> {
@@ -498,7 +505,7 @@ impl<'a> Repair<'a> {
     /// also needs a `from`, which only the author can choose.
     fn declare_fails(&self, value: Span, error: &Ty) -> Option<(&'a str, (Span, String))> {
         let function = self.function_at(value).filter(|f| f.error_type.is_none())?;
-        if is_equals(function) || is_next(function) {
+        if is_equals(function) || is_next(function) || self.is_key(function) {
             return None;
         }
         let is_main = function.name.name == "main"
@@ -935,7 +942,7 @@ impl<'a> Repair<'a> {
         let function = self.function_at(at);
         self.is_behind(place, is_itself)?;
         if name == "self" {
-            let function = function.filter(|f| !is_equals(f))?;
+            let function = function.filter(|f| !is_equals(f) && !self.is_key(f))?;
             let mut header = self
                 .tokens
                 .iter()
@@ -1053,6 +1060,11 @@ fn mut_after(amp: &Token) -> Option<(Span, String)> {
     let is_amp = matches!(amp.kind, TokenKind::Amp | TokenKind::AmpAmp);
     let at = amp.span.start + 1;
     is_amp.then(|| (Span::new(at, at), "mut ".to_string()))
+}
+
+/// Whether a file writes the trait of the language with this name here.
+fn names_trait(written: &TypeExpr, name: &str) -> bool {
+    matches!(&written.kind, TypeKind::Named(own) if own == name)
 }
 
 /// True for the method that `==` calls. It only does that if both sides are a `&`, and it can't fail.

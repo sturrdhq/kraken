@@ -214,7 +214,7 @@ fn can_use_own(project: &Project, function: &Function) -> bool {
 
 /// A loop, `==` and the end of a block call these by themselves. The last one is what the compiler takes
 /// for `sync.catch_panic` with a function that has no result.
-const HIDDEN: [&str; 4] = ["next", "equals", "close", "catch_panic_only"];
+const HIDDEN: [&str; 5] = ["next", "equals", "key", "close", "catch_panic_only"];
 
 /// These are about a version of a generic function or type, such as `spawn1[&int]`. The compiler only
 /// reports them at the first place that needs the version. Without that place, another one has it.

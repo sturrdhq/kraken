@@ -2860,10 +2860,11 @@ impl Doc {
     /// The files to read for the calls of a function, or for the ones inside it.
     fn reach_of_calls(&self, id: SymbolId, incoming: bool) -> Reach {
         let symbol = &self.analysis.symbols[id];
-        // Loops and `==` can call a private function of another module.
+        // Loops, maps and `==` can call a private function of another module.
         let is_open = symbol.is_pub
             || symbol.is_next()
             || symbol.is_equals()
+            || symbol.is_for_maps
             || !symbol.stands_for.is_empty();
         if incoming && is_open {
             Reach::Program
@@ -3209,6 +3210,8 @@ impl Doc {
             format!("`auto fn {}` runs by itself", symbol.name)
         } else if symbol.is_equals() {
             "`==` uses it".to_string()
+        } else if symbol.is_for_maps {
+            "maps use it to find a key".to_string()
         } else if symbol.is_for_json {
             "JSON calls it".to_string()
         } else if symbol.is_c {

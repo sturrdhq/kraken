@@ -15,7 +15,7 @@ use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::names::name_before;
 use crate::span::Span;
-use crate::types::{NumberOp, built_in_members};
+use crate::types::{HASHABLE, NumberOp, built_in_members};
 
 pub type SymbolId = usize;
 
@@ -1705,6 +1705,8 @@ pub struct Symbol {
     pub is_auto: bool,
     /// True for the `encode` and `decode` that JSON calls because of an `impl`.
     pub is_for_json: bool,
+    /// True for the `key` that a map calls because of an `impl Hashable`.
+    pub is_for_maps: bool,
     /// Its name is from a C header.
     pub is_c: bool,
     /// A `union` of C.
@@ -2926,6 +2928,7 @@ impl Walker {
             is_pub: false,
             is_auto: false,
             is_for_json: false,
+            is_for_maps: false,
             is_c: false,
             is_union: false,
             of_trait: None,
@@ -3405,6 +3408,7 @@ impl Walker {
         }
         let ty = self.ty(&decl.ty);
         let owner = ty.fill(&types).to_string();
+        let is_for_maps = of_trait.is_some_and(|id| self.is_from(id, LANGUAGE_MODULE, HASHABLE));
         let mut written = Vec::new();
         for f in &decl.functions {
             let result = self.fn_result(f);
@@ -3421,6 +3425,7 @@ impl Walker {
             }
             let symbol = &mut self.symbols[id];
             symbol.is_pub = true;
+            symbol.is_for_maps = is_for_maps;
             symbol.of_trait = of_trait;
             symbol.ty = symbol.ty.fill(&types);
             symbol.value = symbol.value.fill(&types);
