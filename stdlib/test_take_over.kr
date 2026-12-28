@@ -13,7 +13,7 @@ import "std/net"
 import { WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Mutex } from "std/sync"
+import { Mutex, Sender } from "std/sync"
 
 /// What the pages share.
 struct App {
@@ -84,19 +84,22 @@ fn short(_app: &App, _request: &Request) -> Response {
 /// The parked handle only reads two bytes of a message. Another task has the second handle, and gets the rest.
 fn both(_app: &App, _request: &Request) -> Response {
     return Response.take_over("echo", |conn| {
-        let mut second: Connection = conn.clone_handle()
+        let conn: Connection = conn
+        let mut second = conn.clone_handle()
         let woken = sync.channel[bool](1)
-        conn.park_with(5000, woken.sender, |conn, woken, _reason| {
-            let mut conn: Connection = conn
-            let mut data: [u8] = []
-            conn.read(&mut data, 2, 0) else _ { return }
-            let _ = woken.send(true)
-        })
+        conn.park_with(5000, woken.sender, read_two)
         let _ = woken.receiver.recv_timeout(5000) else { return }
         let mut data: [u8] = []
         second.read(&mut data, 100, 5000) else _ { return }
         second.write_all(&data, 5000) else _ { return }
     })
+}
+
+fn read_two(conn: Connection, woken: Sender[bool], _reason: WakeReason) {
+    let mut conn = conn
+    let mut data: [u8] = []
+    conn.read(&mut data, 2, 0) else _ { return }
+    let _ = woken.send(true)
 }
 
 /// Keeps a second handle, although the function ends at once.
@@ -418,13 +421,14 @@ fn many_closed_with_few_tasks() fails str {
         let _other = try net.TcpStream.connect("127.0.0.1", listener.port(), 5000)
         let mut conn = Connection.new(try listener.accept(5000), [])
         conn.close_now(0)
-        let closed = closed.clone_handle()
-        sync.spawn(|| {
-            sync.sleep_ms(1)
-            conn.park_with(5000, closed, count_closed)
-        })
+        sync.spawn2(park_soon, conn, closed.clone_handle())
     }
     print(sync.wait_all(20000), value_of(&closed))
+}
+
+fn park_soon(conn: Connection, closed: Mutex[int]) {
+    sync.sleep_ms(1)
+    conn.park_with(5000, closed, count_closed)
 }
 
 fn count_closed(_conn: Connection, closed: Mutex[int], reason: WakeReason) {

@@ -2977,7 +2977,25 @@ error: `FILE` is a struct of C, so only a pointer to it can be used
 
 ### c-pointer-read
 
-Kraken can't look at what a C pointer points to.
+Kraken can't read through a C pointer. It can only copy what is there.
+
+```kraken error
+extern "C" from "time.h" {
+    struct tm { tm_year: i32, .. }
+    fn gmtime(seconds: *i64) -> *mut tm
+}
+
+fn main() { print(gmtime(&0).tm_year) }
+```
+
+```text
+error: `*mut tm` is a pointer of C, so the value has to be copied first
+  = help: write `c.read(p)` with the pointer itself, so without a `*`, and `import "std/c"`
+```
+
+**Fix:** Copy the value with [`c.read`](std-c.md#structs-and-numbers): `c.read(gmtime(&0)).tm_year`.
+
+If the struct is declared without its fields, there is another message:
 
 ```kraken error
 extern "C" from "stdio.h" {
@@ -2990,10 +3008,10 @@ fn main() { let file = *tmpfile() }
 
 ```text
 error: only C can read what `*mut FILE` points to
-  = help: pass it to a C function that gives the value
+  = help: write the fields that you need in the `extern` block, such as `struct FILE { .. }`, or pass it to a C function
 ```
 
-**Fix:** Pass the pointer to a C function that gives the value.
+**Fix:** Declare [the fields that you need](ref-c-structs.md#only-some-fields). If only C knows them, pass the pointer to a C function that gives the value.
 
 ### c-pointer-in-task
 

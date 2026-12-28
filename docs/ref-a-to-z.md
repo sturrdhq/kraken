@@ -265,6 +265,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`EnvVar`](std-os.md#envvar) | `std/os` · A single environment variable name and value. |
 | [`eprint`](std-os.md#eprint) | `std/os` · Writes `text` followed by a newline to standard error. |
 | [`equals`](ref-methods.md#equals) | == compares every field. |
+| [`errors`](std-os.md#errors) | `std/os` · Returns a writer for standard error that collects what it gets, see `output`. |
 | [`escape`](std-regex.md#escape) | `std/regex` · Returns a pattern that finds exactly this text, so characters such as `.` have no meaning in it. |
 | [`escape_html`](std-markdown.md#escape_html) | `std/markdown` · Writes text so that HTML shows it as it is. |
 | [`exists`](std-fs.md#exists) | `std/fs` · Returns `true` if `path` exists (following symbolic links). |
@@ -493,6 +494,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`ObjectOf`](std-json.md#objectof) | `std/json` · The same for a type that is an object in JSON. |
 | [`open`](std-fs.md#open) | `std/fs` · Opens the file at `path` to read it in pieces. |
 | [`Output`](std-exec.md#output) | `std/exec` · The captured result of running a child process. |
+| [`output`](std-os.md#output) | `std/os` · Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`. |
 
 ## P
 
@@ -784,6 +786,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`stop`](std-net.md#stop) | `std/net` · Signals all waiting `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections in this process to stop. |
 | [`stop_on_signals`](std-net.md#stop_on_signals) | `std/net` · Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections with a stop event. |
 | [`stopping`](std-net.md#stopping) | `std/net` · Returns `true` if a graceful stop has been requested. |
+| [`stopping_ms`](std-net.md#stopping_ms) | `std/net` · How many milliseconds ago a graceful stop was requested, or `none` as long as `stopping()` is `false`. |
 | [`str`](ref-text.md#str-and-str) | A function that only reads text should take a &str, because &name and "hi" both fit. |
 | [`str.from_utf8`](ref-text.md#strfrom_utf8) | Text from bytes, if they are valid UTF-8. |
 | [`stringify`](std-json.md#stringify) | `std/json` · Writes a value as JSON: a struct, a list, a map, text, a number, or a `Json`. |
@@ -983,6 +986,11 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.write_u32_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u64_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u64_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`Writer`](std-os.md#writer) | `std/os` · Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when the program ends, also through `exit` or a panic. |
+| [`Writer.close`](std-os.md#writerclose) | `std/os` · Writes what is collected (also runs automatically at end of scope). |
+| [`Writer.flush`](std-os.md#writerflush) | `std/os` · Writes what is collected now. |
+| [`Writer.write_all`](std-os.md#writerwrite_all) | `std/os` · Adds all bytes of `data`, which don't have to be text. |
+| [`Writer.write_str`](std-os.md#writerwrite_str) | `std/os` · Adds `text`. |
 
 ## X
 

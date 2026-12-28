@@ -6,6 +6,7 @@
  *   net_test parts        writing two texts at once, with a limit for each part
  *   net_test closing      ending connections, from both sides
  *   net_test stop         asking the program to stop
+ *   net_test stop_time    how long ago that was, for threads that hear of it at the same moment
  *   net_test echo         many connections at once, one task for each
  *   net_test interrupts   limits and echo again while signals keep coming in
  *   net_test many         many open connections on a few threads
@@ -31,6 +32,7 @@
  */
 #define KR_TASKS 1
 #define KR_TASKS_RUSH_NS 1000000 /* the checkers need long for each visitor, see `pollers` */
+#define KR_STOP_TIME 1
 #include "kraken_rt.h"
 #include "text.h"
 #include <stdatomic.h>
@@ -850,6 +852,74 @@ static void accepts_in_task(void* args) {
     int fd;
     memcpy(&fd, args, sizeof(fd));
     accept_forever(&fd);
+}
+
+enum { STOP_ROUNDS = 300, STOP_ASKS = 2, STOP_LOOKS = 3 };
+static pthread_mutex_t stop_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t stop_next = PTHREAD_COND_INITIALIZER;
+static int stop_round;
+static int stop_here;
+static int64_t stop_from;
+
+/* Waits until all threads are here. The last one prepares the next round. */
+static void stop_meet(void) {
+    pthread_mutex_lock(&stop_lock);
+    int round = stop_round;
+    if (++stop_here == STOP_ASKS + STOP_LOOKS) {
+        stop_here = 0;
+        stop_round++;
+        atomic_store(&kr_stop_asked, false);
+        atomic_store(&kr_stop_time, 0);
+        stop_from = kr_time_timer_ns();
+        pthread_cond_broadcast(&stop_next);
+    }
+    while (round == stop_round) pthread_cond_wait(&stop_next, &stop_lock);
+    pthread_mutex_unlock(&stop_lock);
+}
+
+static void* stop_asks(void* arg) {
+    (void)arg;
+    for (int i = 0; i < STOP_ROUNDS; i++) {
+        stop_meet();
+        kr_stop_on_signal(0);
+    }
+    stop_meet();
+    return NULL;
+}
+
+/* Whoever hears of the stop also finds its time, however soon that is. */
+static void* stop_looks(void* arg) {
+    (void)arg;
+    for (int i = 0; i < STOP_ROUNDS; i++) {
+        stop_meet();
+        while (!kr_net_stopping()) {}
+        int64_t time = atomic_load(&kr_stop_time);
+        int64_t ms = kr_net_stopping_ms();
+        CHECK(time >= stop_from && time <= kr_time_timer_ns(), "the time of this round");
+        CHECK(ms >= 0 && ms <= ms_since(stop_from), "so long ago");
+        CHECK(atomic_load(&kr_stop_time) == time, "it stays");
+    }
+    stop_meet();
+    return NULL;
+}
+
+static void stop_time(void) {
+    CHECK(kr_net_stopping_ms() == -1, "nobody has asked");
+    CHECK(kr_net_stop_on_signals() == 0, "signals");
+    CHECK(kr_net_stopping_ms() == -1, "still nobody");
+    int64_t from = kr_time_timer_ns();
+    raise(SIGTERM);
+    int64_t first = kr_net_stopping_ms();
+    CHECK(first >= 0 && first <= ms_since(from), "now");
+    kr_time_sleep_ms(50);
+    CHECK(kr_net_stop() == 0, "a second time");
+    int64_t later = kr_net_stopping_ms();
+    CHECK(later >= 50 && later <= ms_since(from), "the first time counts");
+    pthread_t threads[STOP_ASKS + STOP_LOOKS];
+    for (int i = 0; i < STOP_ASKS + STOP_LOOKS; i++) {
+        CHECK(pthread_create(&threads[i], NULL, i < STOP_ASKS ? stop_asks : stop_looks, NULL) == 0, "thread");
+    }
+    for (int i = 0; i < STOP_ASKS + STOP_LOOKS; i++) pthread_join(threads[i], NULL);
 }
 
 static void stop(void) {
@@ -4168,6 +4238,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "parts") == 0) parts();
     else if (strcmp(mode, "closing") == 0) closing();
     else if (strcmp(mode, "stop") == 0) stop();
+    else if (strcmp(mode, "stop_time") == 0) stop_time();
     else if (strcmp(mode, "echo") == 0) echo();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
     else if (strcmp(mode, "many") == 0) many();

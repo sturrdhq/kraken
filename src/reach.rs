@@ -100,7 +100,7 @@ fn by_runtime(module: &str, item: &str) -> Option<Kind> {
         // Any open database can attach other files.
         ("fs" | "sqlite", _) => Some(Kind::Files),
         // They only end the servers of this program.
-        ("net", "stop" | "stopping" | "stop_on_signals") => None,
+        ("net", "stop" | "stopping" | "stopping_ms" | "stop_on_signals") => None,
         ("net" | "tls", _) => Some(Kind::Network),
         ("exec", _) => Some(Kind::Programs),
         // They read any place in memory.
@@ -615,6 +615,7 @@ mod tests {
             "import \"std/json\"\nimport \"std/csv\"\nimport \"std/regex\"\nimport \"std/template\"\nfn a(j: &json.Json) {}",
             "import \"std/sqlite\"\nfn a() -> str { return sqlite.fts5_quote(\"x\") }",
             "import \"std/net\"\nfn a() -> bool { return net.stopping() }",
+            "import \"std/net\"\nfn a() -> int? { return net.stopping_ms() }",
             "import \"std/os\"\nfn a() { print(os.args().len(), os.pid(), os.cpu_count()) }",
             "import \"std/c\"\nfn a() -> bool { return c.text(\"x\").is_some() }",
         ];
@@ -716,17 +717,18 @@ mod tests {
     /// The other functions of the system that the runtime uses. They only work with something that is open already, or
     /// with memory, threads, time and errors.
     const HARMLESS: &str = "
-        __darwin_check_fd_set_overflow __errno_location __error __gcc_personality_v0 __isoc23_strtoll
+        __darwin_check_fd_set_overflow __errno_location __error __fpending __gcc_personality_v0 __isoc23_strtoll
         __isoc23_strtoull __memcpy_chk __memmove_chk __memset_chk __sched_cpucount __snprintf_chk __srget __stderrp
         __stdinp __stdoutp __swbuf _exit _longjmp _setjmp _tlv_atexit abort acos arc4random_buf asin
-        ASN1_STRING_get0_data ASN1_STRING_length atan atan2 atan2f BIO_clear_retry_flags BIO_free BIO_get_data
+        ASN1_STRING_get0_data ASN1_STRING_length atan atan2 atan2f atexit BIO_clear_retry_flags BIO_free BIO_get_data
         BIO_get_new_index BIO_meth_new BIO_meth_set_ctrl BIO_meth_set_read BIO_meth_set_write BIO_new BIO_new_mem_buf
         BIO_set_data BIO_set_init BIO_set_retry_read BIO_set_retry_write calloc cbrt CFArrayAppendValue
         CFArrayCreateMutable CFDataCreate CFErrorGetCode CFRelease CFStringCreateWithCString clearerr clock_gettime
         clock_gettime_nsec_np close closedir cos cosf cosh CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 d2i_X509 epoll_create1
         epoll_ctl epoll_wait ERR_clear_error ERR_get_error ERR_peek_last_error eventfd EVP_PKEY_free exit exp exp2
-        expf fclose fcntl ferror fflush fgetc flockfile fmod fprintf fread free freeaddrinfo fseek fstat ftell
-        funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getauxval getc_unlocked getcwd gethostname
+        expf fclose fcntl ferror fflush fgetc fileno flockfile fmod fprintf fread free freeaddrinfo fseek fstat ftell
+        ftrylockfile funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getauxval getc_unlocked getcwd
+        gethostname
         getpeername getpid getrandom getrlimit getsockname getsockopt htonl htons hypot hypotf in6addr_any inet_ntop
         inet_pton ioctl kCFTypeArrayCallBacks kevent kqueue log log10 log2 logf lseek mach_task_self_ mach_vm_remap
         madvise malloc memchr memcmp mmap mprotect munmap nanosleep nextafter ntohs OPENSSL_sk_num OPENSSL_sk_value
@@ -752,11 +754,12 @@ mod tests {
         SSL_get0_peer_certificates SSL_get_error SSL_get_rbio SSL_get_servername SSL_get_verify_result SSL_new
         SSL_peek SSL_set1_host SSL_set_accept_state SSL_set_alpn_protos SSL_set_bio SSL_set_connect_state
         SSL_set_SSL_CTX SSL_set_tlsext_host_name SSL_shutdown stderr stdin stdout strchr strcmp strerror_r strlen
-        strncmp strrchr strstr syscall sysconf sysctlbyname tan tanf tanh TLS_client_method TLS_server_method waitid waitpid
-        write X509_free X509_get_ext_d2i X509_get_issuer_name X509_get_subject_name X509_NAME_get0_der X509_STORE_add_cert
-        X509_STORE_CTX_free X509_STORE_CTX_get0_cert X509_STORE_CTX_get0_param X509_STORE_CTX_get0_untrusted
-        X509_STORE_CTX_get_error X509_STORE_CTX_init X509_STORE_CTX_new X509_STORE_CTX_set_error X509_VERIFY_PARAM_set1
-        X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags X509_VERIFY_PARAM_set_hostflags X509_verify_cert
+        strncmp strrchr strstr syscall sysconf sysctlbyname tan tanf tanh TLS_client_method TLS_server_method waitid
+        waitpid write writev X509_free X509_get_ext_d2i X509_get_issuer_name X509_get_subject_name X509_NAME_get0_der
+        X509_STORE_add_cert X509_STORE_CTX_free X509_STORE_CTX_get0_cert X509_STORE_CTX_get0_param
+        X509_STORE_CTX_get0_untrusted X509_STORE_CTX_get_error X509_STORE_CTX_init X509_STORE_CTX_new
+        X509_STORE_CTX_set_error X509_VERIFY_PARAM_set1 X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags
+        X509_VERIFY_PARAM_set_hostflags X509_verify_cert
     ";
 
     fn is_harmless(function: &str) -> bool {
@@ -844,6 +847,10 @@ mod tests {
             ("std/net::UnixListener", Kind::Files),
             // Only what is in BY_FUNCTION, and that counts by itself.
             ("std/http::Response", Kind::Network),
+            // They close what they hold, such as the open connections of `std/http`. Whoever puts a connection in has it
+            // from a module that counts by itself.
+            ("std/sync::Mutex", Kind::Network),
+            ("std/sync::Shared", Kind::Network),
         ];
         // What the list has although the C code calls nothing for it.
         let more_in_list = [
