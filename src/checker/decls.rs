@@ -6,7 +6,7 @@ use super::limits::{EarlyDefault, EarlyType};
 use super::own_names::{KnownVersion, LedTo, OwnName};
 use super::traits::Traits;
 use super::*;
-use crate::types::{SigPlaces, TASK, version_name};
+use crate::types::{SigPlaces, TASK, WhyNoKey, version_name};
 use std::collections::VecDeque;
 
 /// How to treat a source in a `from` that can't lend its borrow to the type that would keep it.
@@ -764,6 +764,7 @@ impl<'p> ProgramChecker<'p> {
                         let before = self.diagnostics.len();
                         for ((_, fty, _), field) in def.fields.iter().zip(&s.fields) {
                             check_array_size_limits(&self.registry, fty, field.span, &mut self.diagnostics);
+                            check_map_keys(&self.registry, fty, &field.ty, &mut self.diagnostics);
                         }
                         if self.diagnostics.len() == before {
                             let size = self.registry.find_size(&Type::Struct(s.name.name.clone()));
@@ -778,9 +779,10 @@ impl<'p> ProgramChecker<'p> {
                         && def.span == e.span
                     {
                         let before = self.diagnostics.len();
-                        for v in &def.variants {
-                            for (_, fty, fspan) in &v.fields {
+                        for (v, written) in def.variants.iter().zip(&e.variants) {
+                            for ((_, fty, fspan), field) in v.fields.iter().zip(&written.fields) {
                                 check_array_size_limits(&self.registry, fty, *fspan, &mut self.diagnostics);
+                                check_map_keys(&self.registry, fty, &field.ty, &mut self.diagnostics);
                             }
                         }
                         if self.diagnostics.len() == before {
@@ -806,6 +808,9 @@ impl<'p> ProgramChecker<'p> {
             for (_, pty, pspan) in &sig.params {
                 check_array_size_limits(&self.registry, pty, *pspan, &mut self.diagnostics);
             }
+            for ((_, ty, _), param) in sig.params.iter().zip(&f.params) {
+                check_map_keys(&self.registry, ty, &param.ty, &mut self.diagnostics);
+            }
             if let Some(rt) = &f.return_type {
                 check_array_size_limits(
                     &self.registry,
@@ -813,9 +818,11 @@ impl<'p> ProgramChecker<'p> {
                     rt.span,
                     &mut self.diagnostics,
                 );
+                check_map_keys(&self.registry, &sig.return_type, rt, &mut self.diagnostics);
             }
             if let (Some(et_ast), Some(et)) = (&f.error_type, &sig.error_type) {
                 check_array_size_limits(&self.registry, et, et_ast.span, &mut self.diagnostics);
+                check_map_keys(&self.registry, et, et_ast, &mut self.diagnostics);
             }
         }
     }
@@ -1158,15 +1165,54 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
     or_in_docs(or_similar(found, name, built_in.chain(in_module_of(name, declared)), "defined here"), name)
 }
 
-pub(super) fn wrong_map_key(ty: &Type, span: Span) -> Diagnostic {
-    // `Uuid.number` is such a number.
-    let own = match ty {
-        Type::Struct(name) => format!(", such as a number that says which `{}` it is", short(name)),
-        _ => String::new(),
-    };
-    Diagnostic::error(format!("`{ty}` cannot be used as a map key"), span)
-        .with_code("map-key-type")
-        .with_help(format!("map keys must be an integer, `bool`, `char`, `str`, or `&str`{own}"))
+/// Reports the maps in `ty` whose key is made of others and can't be one. All types have to be known. `written` is how the
+/// type stands in the program, so that the error can point at the key.
+pub(super) fn check_map_keys(registry: &TypeRegistry, ty: &Type, written: &TypeExpr, diagnostics: &mut Vec<Diagnostic>) {
+    let mut found = Vec::new();
+    wrong_keys_in(registry, ty, Some(written), written.span, &mut found);
+    diagnostics.extend(found.into_iter().map(|(key, at)| wrong_map_key(registry, &key, at)));
+}
+
+fn wrong_keys_in(registry: &TypeRegistry, ty: &Type, written: Option<&TypeExpr>, at: Span, found: &mut Vec<(Type, Span)>) {
+    let at = written.map_or(at, |written| written.span);
+    let kind = written.map(|written| &written.kind);
+    let mut go = |ty: &Type, written: Option<&TypeExpr>| wrong_keys_in(registry, ty, written, at, found);
+    match ty {
+        Type::Map(key, value) => {
+            let parts = if let Some(TypeKind::Map(key, value)) = kind { Some((&**key, &**value)) } else { None };
+            go(key, parts.map(|parts| parts.0));
+            go(value, parts.map(|parts| parts.1));
+            if key.is_made_of_keys() && registry.no_key(key).is_some() {
+                found.push(((**key).clone(), parts.map_or(at, |parts| parts.0.span)));
+            }
+        }
+        Type::List(inner) => go(inner, if let Some(TypeKind::List(inner)) = kind { Some(inner) } else { None }),
+        Type::Optional(inner) => go(inner, if let Some(TypeKind::Optional(inner)) = kind { Some(inner) } else { None }),
+        Type::Array(inner, _) => go(inner, if let Some(TypeKind::Array { elem, .. }) = kind { Some(elem) } else { None }),
+        Type::Ref { inner, .. } => go(inner, if let Some(TypeKind::Ref { inner, .. }) = kind { Some(inner) } else { None }),
+        Type::Fallible { ok, err } => {
+            go(ok, None);
+            go(err, None);
+        }
+        Type::Fn(f) => f.types().for_each(|ty| go(ty, None)),
+        _ => {}
+    }
+}
+
+pub(super) fn wrong_map_key(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
+    let mut error = Diagnostic::error(format!("`{ty}` cannot be used as a map key"), span).with_code("map-key-type");
+    if let Some(found) = registry.no_key(ty).filter(|found| found.why != WhyNoKey::Limit) {
+        if let Some((_, at)) = found.fields.last() {
+            let way: Vec<&str> = found.fields.iter().map(|(name, _)| name.as_str()).collect();
+            error = error.with_label(*at, format!("`{}` is a `{}`", way.join("."), found.ty));
+        }
+        match found.why {
+            WhyNoKey::ContainsItself => error = error.with_note(format!("a `{}` contains itself", found.ty)),
+            WhyNoKey::OwnEquals => error = error.with_note(format!("`{}` has its own `equals`", found.ty)),
+            _ => {}
+        }
+    }
+    error.with_help("map keys must be an integer, `bool`, `char`, `str`, `&str`, or a struct or enum made of these")
 }
 
 /// Works out a type. With `is_result`, it is what a function or a task gives, so it can also be `void` or say how
@@ -1288,8 +1334,9 @@ pub(super) fn resolve_type_with_registry(
         }
         TypeKind::Map(k, v) => {
             let kt = resolve_type_with_registry(registry, k, false, diagnostics);
-            if !kt.is_valid_map_key() {
-                diagnostics.push(wrong_map_key(&kt, k.span));
+            // The fields of a struct may not be known yet. `check_map_keys` looks at those.
+            if !kt.is_made_of_keys() && registry.no_key(&kt).is_some() {
+                diagnostics.push(wrong_map_key(registry, &kt, k.span));
             }
             let vt = resolve_type_with_registry(registry, v, false, diagnostics);
             Type::Map(Box::new(kt), Box::new(vt))
