@@ -166,6 +166,19 @@ fn look_up<'e, 't>(entries: &'e [Entry<'t>], asked: &str) -> Result<(Vec<&'e Ent
     if !whole.is_empty() {
         return Ok((whole, String::new()));
     }
+    // `&mut http.Call` is about the type.
+    let bare = name.trim_start_matches('&').trim_start();
+    let bare = bare.strip_prefix("mut ").unwrap_or(bare).trim_start();
+    if bare != name && !bare.is_empty() {
+        return look_up(entries, bare);
+    }
+    // `[u8]` and `int?` are the pages about them.
+    if name.starts_with('[') || name.ends_with('?') {
+        let page = own_type(name).and_then(|(page, _)| entries.iter().find(|entry| entry.page == *page && entry.is_page()));
+        if let Some(page) = page {
+            return Ok((vec![page], String::new()));
+        }
+    }
     // Of `len(xs)`, only the name counts.
     let short = name.split('(').next().unwrap_or(name).trim();
     if short != name && !short.is_empty() {
@@ -197,13 +210,7 @@ fn member_of<'e, 't>(
         let place = EVERYWHERE.iter().find(|(name, _)| *name == member).map(|(_, place)| *place);
         place.and_then(|place| entries.iter().find(|entry| entry.is_at(place))).map(|entry| (vec![entry], String::new()))
     };
-    let is_for_owner = |place: &str| OWN_TYPES.iter().find(|(page, _)| place.split('#').next() == Some(&format!("{page}.html")));
-    let other_name = || {
-        let mut places = words().filter(|(kind, names, _)| *kind == "names" && names.split(", ").any(|n| n == owner));
-        places.find_map(|(_, _, place)| is_for_owner(place))
-    };
-    // `Vec` is a list, and `HashMap` a map.
-    if let Some((page, own)) = OWN_TYPES.iter().find(|(_, own)| own.eq_ignore_ascii_case(owner)).or_else(other_name) {
+    if let Some((page, own)) = own_type(owner) {
         // A `[u8]` is a list too.
         let owns: &[&str] = if *own == "bytes" { &["bytes", "list"] } else { &[own] };
         let of_own = |own: &str, name: &str| entries.iter().find(|e| e.names().any(|n| *n == format!("{own}.{name}")));
@@ -248,6 +255,30 @@ fn member_of<'e, 't>(
     let is_type = owner.rsplit(['.', '/']).next().is_some_and(|last| last.starts_with(char::is_uppercase));
     let everywhere = if is_type { everywhere() } else { None };
     everywhere.ok_or_else(|| Some(no_member(entries, &owner, member, &starts, !all.is_empty())))
+}
+
+/// The page and the name of a built-in type: for `list`, for a type as a program writes it, such as `[str: int]` or `u8?`,
+/// and for one from another language, such as `Vec`.
+fn own_type(plain: &str) -> Option<&'static (&'static str, &'static str)> {
+    let known = |wanted: &str| OWN_TYPES.iter().find(|(_, own)| own.eq_ignore_ascii_case(wanted));
+    if plain.len() > 1 && plain.ends_with('?') {
+        return known("optional");
+    }
+    if let Some(inside) = plain.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        let mut depth = 0;
+        let is_map = inside.chars().any(|c| {
+            depth += i32::from(c == '[') - i32::from(c == ']');
+            c == ':' && depth == 0
+        });
+        let item = inside.split(';').next().unwrap_or_default().trim();
+        return known(if is_map { "map" } else if item == "u8" { "bytes" } else { "list" });
+    }
+    let of_place = |place: &str| OWN_TYPES.iter().find(|(page, _)| place.split('#').next() == Some(&format!("{page}.html")));
+    let number = || terms().find(|(name, place)| *name == plain && place.ends_with("#types")).and_then(|(_, place)| of_place(place));
+    // Only with a capital letter, because `first` and `size` are in the list too, and there they are variables.
+    let is_type = plain.starts_with(char::is_uppercase);
+    let mut others = words().filter(|(kind, names, _)| is_type && *kind == "names" && names.split(", ").any(|n| n == plain));
+    known(plain).or_else(number).or_else(|| others.find_map(|(_, _, place)| of_place(place)))
 }
 
 /// How the names of everything in a type or a module start: `http.Call.` for `Call`. Nothing does for a variable such as
@@ -754,7 +785,38 @@ fn parse_int(&self) -> int?
         }
         assert_eq!(first_lines("Vec.push"), ["## list.push"]);
         assert_eq!(first_lines("xs.push")[0], "## list.push");
-        assert_eq!(first_lines("text.split"), first_lines("split"));
+        for variable in ["text", "first", "size"] {
+            assert_eq!(first_lines(&format!("{variable}.split")), first_lines("split"));
+        }
+    }
+
+    /// The compiler writes types like this in its messages.
+    #[test]
+    fn types_as_a_program_writes_them() {
+        for (asked, first) in [
+            ("[u8].push", "list.push"),
+            ("[u8].text_of", ""),
+            ("[int].push", "list.push"),
+            ("&mut [http.Call].push", "list.push"),
+            ("[[str: int]].len", "list.len"),
+            ("[str: [int]].get", "map.get"),
+            ("[int; 4].len", "list.len"),
+            ("&str.split", "str.split"),
+            ("i64.abs", "int.abs"),
+            ("f64.sqrt", "float.sqrt"),
+            ("int?.copy", "optional.copy"),
+        ] {
+            match first {
+                "" => assert!(run(&[asked.to_string()]).is_err(), "{asked}"),
+                _ => assert_eq!(first_lines(asked), [format!("## {first}")], "{asked}"),
+            }
+        }
+        for (asked, first) in [("[u8]", "# Bytes"), ("[T]", "# Lists"), ("[K: V]", "# Maps"), ("&[int]", "# Lists"), ("int?", "# Optionals"), ("&str", "## str and &str"), ("&http.Call", "## http.Call")] {
+            assert!(docs(asked).starts_with(first), "{asked}: {}", docs(asked));
+        }
+        for asked in ["[", "]", "?", "&", "[]", "[?", "&?", "[u8", "u8].push", "[].push", "?.x"] {
+            let _ = run(&[asked.to_string()]);
+        }
     }
 
     /// Everything that the compiler knows for a built-in type is there. If a method is new, it needs an entry.
