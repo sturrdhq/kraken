@@ -495,6 +495,22 @@ test "with a value" {
     assert((sync.catch_panic(third, [1, 2, 3]) else 0) == 3)
 }
 
+fn run(f: fn(fn(int) -> int, int) -> int?, n: int) -> int? { return f(half, n) }
+
+test "as a value" { assert(run(sync.catch_panic[int, int], 3).is_none()) }
+
+struct Checks { catch: fn(fn(int) -> bool, int) -> bool? }
+
+fn is_even(n: int) -> bool {
+    assert(n % 2 == 0)
+    return true
+}
+
+test "in a field" {
+    let checks = Checks(catch: sync.catch_panic)
+    assert((checks.catch)(is_even, 3).is_none())
+}
+
 test "closes all" {
     let seen = sync.mutex(0)
     let handle = seen.clone_handle()
@@ -608,7 +624,7 @@ test "fails: a panic in the function of a visitor" {
             _ => false,
         };
         assert_eq!(shown.lines().filter(wrong).collect::<Vec<_>>(), [""; 0], "{mode}:\n{shown}");
-        assert!(shown.contains("13 passed, 11 failed"), "{mode}:\n{shown}");
+        assert!(shown.contains("17 passed, 11 failed"), "{mode}:\n{shown}");
     }
     // Outside of tests, nothing has changed.
     let program = "import \"std/sync\"\n\nfn main() { print(sync.catch_panic(|| assert(false))) }\n";

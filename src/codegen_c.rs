@@ -19,6 +19,7 @@ use crate::c_code::CParts;
 use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
+use crate::closure_versions::names_in;
 use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
@@ -28,6 +29,7 @@ use crate::ir::{
     Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
+use crate::names::module_of;
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
@@ -10442,13 +10444,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
     }
 
-    /// Whether nobody but the library calls this function. `std/http` goes on after a panic in the function of a visitor,
+    /// Whether nobody but the library uses this function. `std/http` goes on after a panic in the function of a visitor,
     /// but that is a mistake in the function all the same.
     fn is_only_for_library(&self, f: &IrFunction) -> bool {
-        let calls =
-            |inst: &IrInst| matches!(inst, IrInst::Call { callee, .. } if callee.function() == Some(&f.name[..]));
-        let mut callers = self.all_functions().filter(|caller| caller.blocks.iter().flat_map(|b| &b.insts).any(calls));
-        callers.all(|caller| caller.name.starts_with("std/"))
+        let users: Vec<_> = self.all_functions().filter(|user| names_in(user).any(|name| f.name == name)).collect();
+        !users.is_empty() && users.iter().all(|user| module_of(outermost(&user.name)).starts_with("std/"))
     }
 
     /// Writes a function that does `call` and gives its result, or `none` if there was a panic in it. Without a result, it
@@ -12542,6 +12542,14 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             write!(self.out, "int main({params}) {{\n{lines}{start}{call}}}\n").unwrap();
         }
     }
+}
+
+/// The function that a closure is in: `main` for `closure 1 in closure 2 in main`.
+fn outermost(mut name: &str) -> &str {
+    while let Some((_, rest)) = name.split_once(" in ").filter(|_| name.starts_with("closure ")) {
+        name = rest;
+    }
+    name
 }
 
 /// Writes a name such as `Stack[i64]` with only letters, digits and `_`. Different names always give
