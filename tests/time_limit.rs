@@ -3,8 +3,11 @@
 mod common;
 
 use common::limit::InTime;
+use std::env;
+use std::fs;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,6 +63,53 @@ fn another_group_is_stopped_too() {
     let message = message("set -m; sleep 1000 & echo $!; sleep 1000");
     let id = message.split_once("--- its output, ").expect("the output").1.lines().nth(1);
     assert!(ends(id.expect("the number of the other program")), "{message}");
+}
+
+#[test]
+fn a_program_that_writes_without_an_end_is_stopped_early() {
+    let start = Instant::now();
+    let endless = || shell("echo $$; exec yes and on and on").output_within(Duration::from_secs(300), b"");
+    let failed = catch_unwind(AssertUnwindSafe(endless)).expect_err("it has to fail");
+    let message = *failed.downcast::<String>().expect("a text");
+    assert!(message.contains("because it had written too much, more than 256 MB, after "), "{message}");
+    assert!(message.len() < 6000 && message.contains("and on and on\n"), "{message}");
+    assert!(start.elapsed().as_secs() < 200, "{message}");
+}
+
+/// A test run that somebody stops can't stop its programs any more.
+#[test]
+fn a_test_run_that_is_stopped_leaves_nothing_behind() {
+    let folder = env::temp_dir().join(format!("kraken_time_limit_{}", std::process::id()));
+    fs::create_dir_all(&folder).expect("a folder");
+    let mut run = Command::new(env::current_exe().expect("this program"));
+    run.args(["--exact", "hangs_for_another_test"]).env(HANGS, &folder).stdout(Stdio::null());
+    let mut run = run.spawn().expect("this program again");
+    let id = |name: &str| {
+        let read = |_| {
+            thread::sleep(Duration::from_millis(20));
+            fs::read_to_string(folder.join(name)).ok().filter(|text| text.ends_with('\n'))
+        };
+        (0..1000).find_map(read).expect("a number")
+    };
+    let ids = [id("output"), id("spawn")];
+    // What stops the programs starts right after them.
+    thread::sleep(Duration::from_millis(500));
+    run.kill().expect("it runs");
+    run.wait().expect("it has ended");
+    assert!(ids.iter().all(|id| ends(id.trim())), "{ids:?}");
+    fs::remove_dir_all(&folder).expect("the folder");
+}
+
+const HANGS: &str = "KRAKEN_TEST_HANGS_IN";
+
+/// Only does something when `a_test_run_that_is_stopped_leaves_nothing_behind` starts it.
+#[test]
+fn hangs_for_another_test() {
+    let Some(folder) = env::var_os(HANGS).map(PathBuf::from) else { return };
+    let script = |name: &str| format!("echo $$ > '{}'; sleep 1000", folder.join(name).display());
+    let limit = Duration::from_secs(60);
+    let _program = shell(&script("spawn")).spawn_within(limit).expect("sh");
+    shell(&script("output")).output_within(limit, b"").expect("sh");
 }
 
 #[test]

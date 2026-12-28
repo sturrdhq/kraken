@@ -4,11 +4,11 @@
 // Not every test needs all of it.
 #![allow(dead_code)]
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,23 +18,30 @@ pub const LIMIT: Duration = Duration::from_secs(600);
 /// How long to wait for the end of a program that was stopped.
 const AFTER_STOP: Duration = Duration::from_secs(5);
 
+/// A program that writes more than this is in an endless loop. It would fill the memory long before the limit.
+const MOST: usize = 1 << 28;
+
 /// How many bytes of each output a message shows, from the end.
 const SHOWN: usize = 4000;
 
-/// A program that isn't stopped any more when this is dropped.
+/// While this is there, the program has a limit. Drop it soon after the program has ended, because then its number can
+/// belong to another program.
 pub struct Watch {
     _end: Sender<()>,
+    _guard: Guard,
 }
 
 pub trait InTime {
-    /// Like `output`, but a program that runs for longer than `LIMIT` is stopped, and the test fails.
+    /// Like `output`, but a program that runs for longer than `LIMIT` or writes without an end is stopped, and the test
+    /// fails. It can't have an input or output of its own.
     fn output_in_time(&mut self) -> io::Result<Output>;
 
     /// The same with another limit, and with something to read for the program.
     fn output_within(&mut self, limit: Duration, input: &[u8]) -> io::Result<Output>;
 
-    /// Like `spawn`, for a test that talks to the program while it runs. After the limit, the program is stopped, so the
-    /// test reads the end of its output and fails.
+    /// Like `spawn`, for a test that talks to the program while it runs. After the limit, the program is stopped, so
+    /// the test reads the end of its output and fails. Give a program that reads an input of its own: from a terminal,
+    /// the system doesn't let it read.
     fn spawn_within(&mut self, limit: Duration) -> io::Result<(Child, Watch)>;
 }
 
@@ -45,48 +52,60 @@ impl InTime for Command {
 
     fn output_within(&mut self, limit: Duration, input: &[u8]) -> io::Result<Output> {
         self.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = self.process_group(0).spawn()?;
+        let (mut child, guard) = start(self)?;
         let start = Instant::now();
-        let program = child.id();
         // A program can end before it has read everything. That is no mistake here.
         let (mut stdin, input) = (child.stdin.take().expect("a pipe"), input.to_vec());
         thread::spawn(move || drop(stdin.write_all(&input)));
 
-        // Each of the three says when it is over, and the program itself also how. Something that it has started can write
-        // for longer than it runs.
+        // First both outputs, because something that the program has started can write for longer than it runs. Until
+        // the program is stopped, nobody waits for it: after that, its number can belong to another one.
         let (over, events) = mpsc::channel();
         let stdout = read_all(child.stdout.take().expect("a pipe"), over.clone());
-        let stderr = read_all(child.stderr.take().expect("a pipe"), over.clone());
-        thread::spawn(move || over.send(Some(child.wait())));
-        let (mut left, mut status) = (3, None);
-        let mut are_over = |end: Instant| {
-            while left > 0
-                && let Ok(event) = events.recv_timeout(end.saturating_duration_since(Instant::now()))
-            {
-                left -= 1;
-                status = event.or(status.take());
+        let stderr = read_all(child.stderr.take().expect("a pipe"), over);
+        let mut left = 2;
+        let mut read_until = |end: Instant| {
+            while left > 0 {
+                match events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                    Ok(Read::All) => left -= 1,
+                    Ok(Read::TooMuch) => return Some(Problem::TooMuch),
+                    Err(_) => return Some(Problem::TooLong),
+                }
             }
-            left == 0
+            None
         };
-
-        let in_time = are_over(start + limit);
-        let ran = start.elapsed();
-        if !in_time {
-            stop(program);
-            are_over(Instant::now() + AFTER_STOP);
+        let mut problem = read_until(start + limit);
+        let mut status = None;
+        let mut pause = Duration::from_micros(100);
+        while problem.is_none() && status.is_none() {
+            status = child.try_wait()?;
+            if status.is_none() {
+                problem = (start.elapsed() >= limit).then_some(Problem::TooLong);
+                thread::sleep(pause);
+                pause = (2 * pause).min(Duration::from_millis(20));
+            }
         }
+
+        let ran = start.elapsed();
+        if problem.is_some() {
+            stop(child.id());
+            read_until(Instant::now() + AFTER_STOP);
+            child.wait()?;
+        }
+        drop(guard);
         let taken = |bytes: &Mutex<Vec<u8>>| std::mem::take(&mut *bytes.lock().expect("reading doesn't panic"));
         let (stdout, stderr) = (taken(&stdout), taken(&stderr));
-        if !in_time {
-            panic!("{}\n{}{}", too_long(self, ran), shown("output", &stdout), shown("errors", &stderr));
+        if let Some(problem) = problem {
+            let (output, errors) = (shown("output", &stdout), shown("errors", &stderr));
+            panic!("{}\n{output}{errors}", message(self, &problem, ran));
         }
-        Ok(Output { status: status.expect("the program has ended")?, stdout, stderr })
+        Ok(Output { status: status.expect("the program has ended"), stdout, stderr })
     }
 
     fn spawn_within(&mut self, limit: Duration) -> io::Result<(Child, Watch)> {
-        let child = self.process_group(0).spawn()?;
+        let (child, guard) = start(self)?;
         let program = child.id();
-        let message = too_long(self, limit);
+        let message = message(self, &Problem::TooLong, limit);
         let (end, ended) = mpsc::channel();
         thread::spawn(move || {
             if ended.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
@@ -95,29 +114,101 @@ impl InTime for Command {
                 stop(program);
             }
         });
-        Ok((child, Watch { _end: end }))
+        Ok((child, Watch { _end: end, _guard: guard }))
     }
 }
 
+/// Why a program was stopped.
+enum Problem {
+    TooLong,
+    TooMuch,
+}
+
+/// What a thread says when it reads no more.
+enum Read {
+    All,
+    TooMuch,
+}
+
+/// Starts a program in a group of its own, so that everything in it can be stopped at once.
+fn start(command: &mut Command) -> io::Result<(Child, Guard)> {
+    let child = command.process_group(0).spawn()?;
+    let guard = Guard::of(child.id());
+    Ok((child, guard))
+}
+
+/// While this is there, the program is stopped when the whole test run ends, for example after Ctrl+C. That doesn't
+/// reach the program itself, because it is in another group.
+struct Guard {
+    program: u32,
+}
+
+impl Guard {
+    fn of(program: u32) -> Self {
+        tell(&format!("start {program}\n"));
+        Self { program }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        tell(&format!("end {}\n", self.program));
+    }
+}
+
+/// Tells a shell which programs are running. There is one for the whole test run. When that ends in any way, the shell
+/// can't read any more, and stops the ones that are left.
+fn tell(line: &str) {
+    static SHELL: OnceLock<Mutex<Child>> = OnceLock::new();
+    let start = || {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", STOP_THE_REST]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        Mutex::new(shell.process_group(0).spawn().expect("sh"))
+    };
+    let mut shell = SHELL.get_or_init(start).lock().expect("nobody panics with it");
+    let to = shell.stdin.as_mut().expect("a pipe");
+    to.write_all(line.as_bytes()).expect("the shell reads until the end");
+}
+
+const STOP_THE_REST: &str = "
+all=
+while read -r what id; do
+    if [ $what = start ]; then
+        all=\"$all $id\"
+    else
+        left=
+        for one in $all; do
+            [ $one = $id ] || left=\"$left $one\"
+        done
+        all=$left
+    fi
+done
+for one in $all; do
+    kill -s KILL -- -$one
+done
+";
+
 /// Reads in a thread of its own. What is there already can be used before the end.
-fn read_all<T>(mut from: impl Read + Send + 'static, over: Sender<Option<T>>) -> Arc<Mutex<Vec<u8>>>
-where
-    T: Send + 'static,
-{
+fn read_all(mut from: impl io::Read + Send + 'static, over: Sender<Read>) -> Arc<Mutex<Vec<u8>>> {
     let all = Arc::new(Mutex::new(Vec::new()));
     let to = all.clone();
     thread::spawn(move || {
         let mut part = vec![0; 1 << 16];
         while let Ok(size @ 1..) = from.read(&mut part) {
-            to.lock().expect("nobody panics with it").extend(&part[..size]);
+            let mut all = to.lock().expect("nobody panics with it");
+            all.extend(&part[..size]);
+            if all.len() > MOST {
+                return over.send(Read::TooMuch);
+            }
         }
-        over.send(None)
+        over.send(Read::All)
     });
     all
 }
 
-/// Stops a program and everything it has started. Most of that is in its group. What `std/exec` starts has a group of its
-/// own.
+/// Stops a program and everything it has started. Most of that is in its group. What `std/exec` starts has a group of
+/// its own, and is found because the program is its parent. If that parent has ended already, nothing finds it any
+/// more, and it goes on.
 fn stop(program: u32) {
     let ps = Command::new("ps").args(["-Ao", "pid=,ppid="]).output();
     let text = ps.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
@@ -141,8 +232,12 @@ fn stop(program: u32) {
     let _ = Command::new("sh").args(["-c", &kill]).output();
 }
 
-fn too_long(command: &Command, ran: Duration) -> String {
-    format!("a program was stopped, because it was still running after {:.0?}: {command:?}", ran)
+fn message(command: &Command, problem: &Problem, ran: Duration) -> String {
+    let why = match problem {
+        Problem::TooLong => "it was still running",
+        Problem::TooMuch => "it had written too much, more than 256 MB,",
+    };
+    format!("a program was stopped, because {why} after {ran:.0?}: {command:?}")
 }
 
 fn shown(name: &str, bytes: &[u8]) -> String {
