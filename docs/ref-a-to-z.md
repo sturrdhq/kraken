@@ -742,7 +742,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`stop_on_signals`](std-net.md#stop_on_signals) | `std/net` · Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections with a stop event. |
 | [`stopping`](std-net.md#stopping) | `std/net` · Returns `true` if a graceful stop has been requested. |
 | [`str`](ref-text.md#str-and-str) | A function that only reads text should take a &str, because &name and "hi" both fit. |
-| [`str.from_utf8`](ref-text.md#strfrom_utf8) | New text from bytes, or none if they aren't valid UTF-8. |
+| [`str.from_utf8`](ref-text.md#strfrom_utf8) | Text from bytes, if they are valid UTF-8. |
 | [`stringify`](std-json.md#stringify) | `std/json` · Writes a value as JSON: a struct, a list, a map, text, a number, or a `Json`. |
 | [`.strip_prefix`](ref-text.md#strip_prefix) | The rest after text, or none if it doesn't begin with text. |
 | [`.strip_suffix`](ref-text.md#strip_suffix) | The part before text, or none if it doesn't end with text. |

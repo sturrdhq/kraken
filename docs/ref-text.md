@@ -382,21 +382,44 @@ fn parse_float(&self) -> float?
 
 The number in the text, or `none`. It also gives `none` for `inf`, for `nan` and for a number that is too large, such as `1e400`.
 
+```kraken body
+let port = "8080".parse_int() else 80
+print(port, "80 ".parse_int(), "2.5".parse_float())
+//> 8080 none 2.5
+```
+
 ### str.from_utf8
 
 ```api
 fn str.from_utf8(bytes: &[u8]) -> str?
+fn str.from_utf8(bytes: [u8]) -> str fails [u8]
 ```
 
-New text from bytes, or `none` if they aren't valid UTF-8.
+Text from bytes, if they are valid UTF-8. There are two forms:
+
+- **With a `&`,** it copies the bytes. If they aren't valid UTF-8, you get `none`.
+- **With a list that you own,** it takes the list over, so you can't use the list after that. If the bytes aren't valid UTF-8, the error is the list, so nothing is lost.
 
 ```kraken body
-let port = "8080".parse_int() else 80
-print(port, "80 ".parse_int(), "2.5".parse_float())
-print(str.from_utf8(&[72u8, 105]))
-//> 8080 none 2.5
+let bytes: [u8] = [72, 105]
+print(str.from_utf8(&bytes))
+let text = str.from_utf8(bytes) else "?"
+print(text)
+
+let wrong: [u8] = [72, 255]
+let other = str.from_utf8(wrong) else back {
+    print("not a text:", back)
+    return
+}
+print(other)
 //> "Hi"
+//> Hi
+//> not a text: [72, 255]
 ```
+
+Take the second form if you don't need the bytes any more, for example after reading a file or a message. For a long text, that saves a copy and the memory for it.
+
+An array such as `[u8; 4]` needs the `&`, and a part of a list such as `bytes[..4]` is borrowed already. So both are always copied.
 
 ## Mistakes
 

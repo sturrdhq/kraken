@@ -331,7 +331,8 @@ Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `
 | `s.replace(from: &str, to: &str) -> str`, `s.to_lower() -> str`, `s.to_upper() -> str` | New text. The last two only change `a` to `z` and `A` to `Z`. |
 | `s.parse_int() -> int?`, `s.parse_float() -> float?` | The number, or `none`. All of the text has to be the number: no spaces, no `_`. `parse_float` also gives `none` for `inf`, for `nan` and for a number that is too large, such as `1e400`, so a number from outside never becomes NaN or infinity unnoticed. |
 | `s.bytes() -> &[u8]` | The bytes of the text, without copying them. |
-| `str.from_utf8(bytes: &[u8]) -> str?` | New text with these bytes, or `none` if they aren't valid UTF-8. |
+| `str.from_utf8(bytes: &[u8]) -> str?` | New text with a copy of these bytes, or `none` if they aren't valid UTF-8. |
+| `str.from_utf8(bytes: [u8]) -> str fails [u8]` | The same for a list that is given away. Its memory becomes the text, without a copy, and if the bytes aren't valid UTF-8, the error is the list. The type of the argument decides which of the two it is. The text doesn't keep the room that the list had for more: up to 512 bytes it is copied if a smaller block is enough, and a larger block gets smaller where it is. |
 | `char.from(n: u32) -> char?` | The character with that number, or `none` if there isn't one (0xD800 to 0xDFFF, and above 0x10FFFF). |
 
 ```kraken
@@ -1949,9 +1950,11 @@ fn main() {
 
 ### When a program gets the library for TLS
 
-AWS-LC has 2 MB, and closing a `TlsStream` needs it. So a type that could hold one would be enough to get it. But `TlsStream`, `TlsServer` and `Trust` have private fields, and only four functions make the first of them: `TlsStream.connect`, `Trust.system`, `Trust.from_pem` and `TlsServer.new`. They are the ones of `std/tls` that take none of the three types. If a program has no such function, `has_tls` in `src/crashes.rs` leaves the library out, and the other functions of `std/tls` only end the program with a message. **A function outside of `std/tls` that makes one of these values in C would break this rule.**
+AWS-LC has 2 MB, and closing a `TlsStream` needs it. So a type that could hold one would be enough to get it. But `TlsStream`, `TlsServer` and `Trust` have private fields, and only four functions make the first of them: `TlsStream.connect`, `Trust.system`, `Trust.from_pem` and `TlsServer.new`. They are the ones of `std/tls` that take none of the three types. If none of these can run, `has_tls` in `src/crashes.rs` leaves the library out, and the other functions of `std/tls` only end the program with a message. **A function outside of `std/tls` that makes one of these values in C would break this rule.**
 
-On macOS, the system itself decides about certificates, and that needs two frameworks. Loading them takes longer than the rest of a small program. So only a program that can call `TlsStream.connect` or `Trust.system` is linked with them (`asks_system` in the same file). A new function of `std/tls` that asks the system has to be added there. If it is missing, `clang` refuses the program, because `tls.h` then leaves out the code for it.
+On macOS, the system itself decides about certificates, and that needs two frameworks. Loading them takes longer than the rest of a small program. So only a program where `TlsStream.connect` or `Trust.system` can run is linked with them (`asks_system` in the same file). A new function of `std/tls` that asks the system has to be added there. If it is missing, `clang` refuses the program, because `tls.h` then leaves out the code for it.
+
+A library can have functions that a program doesn't use, so `tls_that_runs` first follows the calls from `main`, or from the tests. A function also counts if something that runs only names it, as a value or in a closure. `close`, `equals` and the function of an `impl Debug` always count, because the C code calls these where the program only drops, compares or shows a value. They count even if the program never has a value of their type. So a `close` that makes a connection is enough to get the library, but one that only closes a `TlsStream` isn't. **New C code that calls a function of the program by its name has to be added there.** If it is missing, the program ends with a message when it gets to the function that was left out.
 
 ### A program for one processor (`--cpu`)
 

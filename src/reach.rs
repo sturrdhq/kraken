@@ -794,7 +794,9 @@ mod tests {
         let project = all_of_std();
         let (program, registry, errors) = project.check();
         assert!(errors.is_empty(), "{errors:?}");
-        let module = ir::lower(&program, &registry);
+        let mut module = ir::lower(&program, &registry);
+        // Otherwise the C code for TLS is left out, because this `main` doesn't call it.
+        module.functions.retain(|f| f.name != "main");
         let code = codegen_c::emit_c(&module, &registry);
         let uses = uses_in_c(&code);
         let gone: Vec<&str> = ABOUT_THE_SYSTEM.into_iter().filter(|name| !uses.contains_key(*name)).collect();
