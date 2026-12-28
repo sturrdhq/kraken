@@ -1,3 +1,5 @@
+import "std/json"
+
 /// A request that has arrived completely and follows the rules of HTTP/1.1.
 pub struct Request {
     pub method: Method
@@ -48,6 +50,17 @@ pub struct Request {
 
     /// Returns the body as text, or `none` if it isn't valid UTF-8.
     pub fn text(&self) -> str? { return to_text(&self.body) }
+
+    /// Reads the body as JSON, into the type that the result goes to. See `json.parse`.
+    ///
+    ///     let question: Question = request.json() else { return Response.error(Status.BadRequest) }
+    ///
+    /// The error says what is wrong and where, also if the body isn't text. It doesn't matter which
+    /// `Content-Type` the request has.
+    pub fn json[T = json.Json](&self) -> T fails json.ParseError {
+        let text = self.text() else { fail not_text(&self.body) }
+        return try json.parse(&text)
+    }
 
     /// Returns the value of the first cookie with this name.
     ///
@@ -130,4 +143,27 @@ pub struct Limits {
     pub fn standard() -> Limits {
         return Limits(request_line: 8192, headers: 32768, header_count: 100, body: 1048576)
     }
+}
+
+/// The error for a body with JSON that isn't valid UTF-8. It has the place of the first wrong byte.
+fn not_text(bytes: &[u8]) -> json.ParseError {
+    let mut line = 1
+    let mut column = 1
+    let mut i = 0usize
+    while i < bytes.len() {
+        let size = character_size(bytes[i..bytes.len()])
+        if size == 0 { break }
+        column += 1
+        if bytes[i] == '\n' as u8 {
+            line += 1
+            column = 1
+        }
+        i += size
+    }
+    return json.ParseError(
+        message: str("this isn't valid UTF-8"),
+        path: str(""),
+        line: line,
+        column: column,
+    )
 }
