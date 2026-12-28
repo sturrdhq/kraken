@@ -1,6 +1,7 @@
 //! The built-in methods that change a list, and what they have in common with those of maps and arrays.
 
 use super::calls::all_args;
+use super::wording::simple_place;
 use super::*;
 
 impl<'a> FnChecker<'a> {

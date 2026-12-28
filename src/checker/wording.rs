@@ -6,7 +6,7 @@ use super::lending::pointed_at;
 use super::stmts::is_assignable;
 use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
 use super::*;
-use crate::analysis::{METHODS, On};
+use crate::analysis::{METHODS, On, name_of_end};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
@@ -331,7 +331,7 @@ impl<'a> FnChecker<'a> {
             return found.with_help(help);
         }
         let known: Vec<Known> = built_in_methods(ty).map(|name| (name, Span::default())).chain(own).collect();
-        if let Some(end) = analysis::name_of_end(name, |other| known.iter().any(|(known, _)| *known == other)) {
+        if let Some(end) = name_of_end(name, |other| known.iter().any(|(known, _)| *known == other)) {
             return found.with_help(format!("did you mean `{end}`?"));
         }
         let found = or_similar(found, name, known, "defined here");
