@@ -76,7 +76,8 @@ fn changed(app: &App, request: &Request) -> Response {
 /// Its status has no content.
 fn wrong(app: &App, request: &Request) -> Response {
     let mut response = parts(app, request)
-    response.status = Status.NoContent
+    let switches = request.headers.get("switches").is_some()
+    response.status = switches ? Status.SwitchingProtocols : Status.NoContent
     return response
 }
 
@@ -119,7 +120,9 @@ fn a_head_gets_only_the_start(port: u16, app: &App) fails str {
 
 /// The mistake is a crash of the page, and the program ends with 1. So this is in another process.
 fn a_wrong_page_gets_500(port: u16) fails str {
-    print(try all_of(port, "GET /wrong HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n"))
+    let start = "GET /wrong HTTP/1.1\r\nhost: a\r\nconnection: close\r\n"
+    print(try all_of(port, f"{start}\r\n"))
+    print(try all_of(port, f"{start}switches: yes\r\n\r\n"))
 }
 
 /// Reads until `wanted` has arrived.
@@ -221,6 +224,8 @@ fn main() fails str {
 }
 
 //> HTTP/1.1 200 OK|content-type: text/plain|x-content-type-options: nosniff|connection: close||
+//> HTTP/1.1 500 Internal Server Error|content-type: text/plain; charset=utf-8|x-content-type-options: nosniff|content-length: 26|connection: close||500 Internal Server Error
+//>
 //> HTTP/1.1 500 Internal Server Error|content-type: text/plain; charset=utf-8|x-content-type-options: nosniff|content-length: 26|connection: close||500 Internal Server Error
 //>
 //> the server has ended
