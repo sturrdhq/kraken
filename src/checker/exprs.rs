@@ -2017,17 +2017,33 @@ impl<'a> FnChecker<'a> {
                 || ki.ty == Type::StrView
                 || matches!(&ki.ty, Type::Ref { inner, .. } if **inner == Type::Str)
             {
-                return self.key_borrows(&ki, span);
+                return self.lookup_key_borrows(&ki, None, span);
             }
+            let given = ki.clone();
             self.check_assignable_type(&Type::StrView, &mut ki, span);
-            self.key_borrows(&ki, span)
+            self.lookup_key_borrows(&given, Some(&ki), span)
         } else {
             let mut ki = self.check_expr(key_expr, Some(k_ty));
             self.needs_value(&mut ki, key_expr);
+            let given = ki.clone();
             self.check_assignable_type(k_ty, &mut ki, span);
             self.check_key_by_limit(k_ty, span);
-            self.key_borrows(&ki, span)
+            self.lookup_key_borrows(&given, Some(&ki), span)
         }
+    }
+
+    /// What nothing can change until the map has read the key in `m[key]`, because that happens after everything else in
+    /// the statement: `m[r].push(change(r))`. `given` is the key as it is written, and `ki` what the map takes instead.
+    /// With a `&mut` pointer as the key, that is also what it points at, as for `m[*r]`.
+    fn lookup_key_borrows(&mut self, given: &ExprInfo, ki: Option<&ExprInfo>, span: Span) -> Vec<BorrowEntry> {
+        let mut out = self.key_borrows(ki.unwrap_or(given), span);
+        if matches!(given.ty, Type::Ref { mutable: true, .. }) && given.place.is_some() {
+            let (behind, ..) = self.deref_once_place(given, true, span);
+            for b in self.derive_place_borrows(&behind, false, true, false, span) {
+                push_borrow_unique(&mut out, b);
+            }
+        }
+        out
     }
 
     pub(super) fn key_borrows(&self, ki: &ExprInfo, span: Span) -> Vec<BorrowEntry> {
