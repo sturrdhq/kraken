@@ -1,0 +1,551 @@
+// Calls to servers in the same program. Each one sends exactly the bytes that a test wants, also wrong ones.
+import { Call, to_bytes } from "http"
+import "std/clock"
+import "std/compress"
+import "std/net"
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+import { TlsCert, TlsServer, Trust } from "std/tls"
+
+// For `localhost` and `127.0.0.1`, until the year 2126. Nobody else trusts it.
+const CERT: &str = """
+-----BEGIN CERTIFICATE-----
+MIIBgDCCASagAwIBAgIUMqsx2VmLdmO14/EqxhQrXmbZC3AwCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMS3Jha2VuIHRlc3RzMCAXDTI2MTIyODAxMjAyM1oYDzIxMjYx
+MjA0MDEyMDIzWjAXMRUwEwYDVQQDDAxLcmFrZW4gdGVzdHMwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAQdmzP+4MIuYGVMRGwW7L5MOGTxHXcKD2taaiNAj9hfRAYm
+bHTZDC9ePo2ds2ksxuUIIZHS+Asx/uucg2gbze4eo04wTDAdBgNVHQ4EFgQUYBoH
+IoDGOCmclML3BasU9ei8LeUwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARggls
+b2NhbGhvc3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIhAPjUpqwOzVRm3FhlyrD3
+QvD2/uWSPmtmd/aOKXUeI5ssAiAr40Adcj4Ky99Wq/iv7tPVEIuHe/spAD2nYpjT
+Aa8tJw==
+-----END CERTIFICATE-----
+"""
+
+const KEY: &str = """
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwhYbpu+rTFEDKEeG
+wvRtw6wy2TBshJnGutYV3OVbAMWhRANCAAQdmzP+4MIuYGVMRGwW7L5MOGTxHXcK
+D2taaiNAj9hfRAYmbHTZDC9ePo2ds2ksxuUIIZHS+Asx/uucg2gbze4e
+-----END PRIVATE KEY-----
+"""
+
+struct Item {
+    name: str
+    size: int
+}
+
+/// A server that has one answer for each connection, and closes it after that.
+struct Script {
+    port: u16
+    asked: Receiver[str]
+
+    fn start(answers: [[u8]]) -> Script fails str {
+        let listener = try net.TcpListener.bind("127.0.0.1", 0)
+        let port = listener.port()
+        let asked = sync.channel[str](answers.len())
+        sync.spawn2(play, Playing(listener: listener, answers: answers), asked.sender)
+        return Script(port: port, asked: asked.receiver)
+    }
+
+    fn with(answer: &str) -> Script fails str { return try Script.start([to_bytes(answer)]) }
+
+    fn address(&self, path: &str) -> str { return f"http://127.0.0.1:{self.port}{path}" }
+
+    /// Prints what the next call has sent. The port is another one each time.
+    fn show(&mut self) {
+        let text = self.asked.recv() else str("nothing")
+        for line in text.split("\r\n") {
+            print(line.is_empty() ? str("  >") : f"  > {self.without_port(line)}")
+        }
+    }
+
+    fn without_port(&self, text: &str) -> str {
+        let mut out = str("")
+        for part in text.split(&f":{self.port}") {
+            if !out.is_empty() { out.push_str(":PORT") }
+            out.push_str(part)
+        }
+        return out
+    }
+}
+
+struct Playing {
+    listener: net.TcpListener
+    answers: [[u8]]
+}
+
+fn play(playing: Playing, asked: Sender[str]) {
+    for answer in &playing.answers {
+        let mut stream = playing.listener.accept(20000) else _ { return }
+        let request = read_request(&mut stream) else err {
+            asked.send(err)
+            return
+        }
+        asked.send(request)
+        stream.write_all(answer, 20000) else _ { return }
+    }
+}
+
+/// Reads until everything is there that `Content-Length` promises.
+fn read_request(stream: &mut net.TcpStream) -> str fails str {
+    let mut bytes: [u8] = []
+    while true {
+        let size = try stream.read(&mut bytes, 65536, 20000)
+        let text = str.from_utf8(&bytes) else str("")
+        if size == 0 { return text }
+        let end = text.find("\r\n\r\n") else { continue }
+        let mut length = 0
+        for line in text[0..end].split("\r\n") {
+            if line.starts_with("content-length: ") {
+                length = line[16..line.len()].parse_int() else 0
+            }
+        }
+        if bytes.len() >= end + 4 + length as usize { return text }
+    }
+}
+
+fn show(title: &str, call: &Call, server: &Script) {
+    let answer = call.send() else err {
+        print(f"{title}: error: {server.without_port(&f"{err}")}")
+        return
+    }
+    let place = server.without_port(&answer.address)
+    print(
+        f"{title}: {answer.status} from {place}, {answer.body.len()} bytes `{shorten(&answer.text())}`",
+    )
+}
+
+fn shorten(text: &str) -> str { return text.len() > 40 ? f"{text[0..40]}..." : str(text) }
+
+fn what_is_sent() fails str {
+    let ok = to_bytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+    let mut server = try Script.start([ok.copy(), ok.copy(), ok.copy(), ok.copy()])
+    show("get", &Call.get(&server.address("/a b?c=d#e")), &server)
+    server.show()
+    let item = Item(name: str("ä\"b"), size: 3)
+    let post = Call
+        .post(&server.address("/users/"))
+        .part("../admin")
+        .query("q", "a&b")
+        .query("r", "")
+        .bearer("secret")
+        .header("X-Own", " value ")
+        .header("x-own", "second")
+        .header("user-agent", "test")
+        .json(&item)
+    show("post", &post, &server)
+    server.show()
+    let form = Call.put(&server.address("")).basic("ada", "p:w").form("a", "1 2").form("b&", "ä=")
+    show("form", &form, &server)
+    server.show()
+    show("empty", &Call.post(&server.address("/")), &server)
+    server.show()
+}
+
+fn wrong_calls() fails str {
+    let server = try Script.with("")
+    let key = str("a\r\nx: b")
+    show("line end", &Call.get("https://a.b/").header("x-key", &key), &server)
+    show("name", &Call.get("https://a.b/").header("x key", "1"), &server)
+    show("length", &Call.get("https://a.b/").header("Content-Length", "1"), &server)
+    show("first one counts", &Call.get("a.b").part("..").header("", ""), &server)
+    show("dots", &Call.get("https://a.b/users").part(".."), &server)
+    show("no name", &Call.get("https://a.b/users").part(""), &server)
+    show("two bodies", &Call.post("https://a.b/").form("a", "b").body("text/plain", []), &server)
+    show("password", &Call.get("https://ada:pw@a.b/"), &server)
+    show("password with a slash", &Call.get("https://ada:p/w@a.b/"), &server)
+    show("password with a mark", &Call.get("https://ada:p?w@a.b/"), &server)
+    show("password with a hash", &Call.get("https://ada:p#w@a.b/"), &server)
+    show("user", &Call.get("https://a.b/").basic("a:b", "c"), &server)
+    // Ends the server, which still waits for its one call.
+    show("nothing comes back", &Call.get(&server.address("/")), &server)
+}
+
+struct Case {
+    title: &str
+    answer: &str
+}
+
+fn answers() fails str {
+    let cases = [
+        Case(title: "length", answer: "HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\nabc"),
+        Case(
+            title: "chunks",
+            answer: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1;x\r\nc\r\n0\r\n\r\n",
+        ),
+        Case(title: "until the end", answer: "HTTP/1.0 200 OK\r\n\r\nabc"),
+        Case(
+            title: "early answers",
+            answer: "HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+        ),
+        Case(title: "cut off", answer: "HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\nabc"),
+        Case(
+            title: "cut off chunk",
+            answer: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+        ),
+        Case(title: "too large", answer: "HTTP/1.1 200 OK\r\nContent-Length: 2001\r\n\r\nabc"),
+        Case(title: "not HTTP", answer: "SSH-2.0-OpenSSH_9.9\r\n"),
+        Case(
+            title: "not found",
+            answer: "HTTP/1.1 404 Not Found\r\nContent-Length: 26\r\n\r\n{\n  \"error\": \"no such\"\n}\r\n",
+        ),
+        Case(title: "own number", answer: "HTTP/1.1 529\r\nContent-Length: 0\r\n\r\n"),
+        Case(
+            title: "not changed",
+            answer: "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
+        ),
+        Case(title: "broken text", answer: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nä"),
+    ]
+    for case in cases {
+        let server = try Script.with(case.answer)
+        show(case.title, &Call.get(&server.address("/x?key=1")).max_bytes(2000), &server)
+    }
+    let server = try Script.with("HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n")
+    show("head", &Call.head(&server.address("/")), &server)
+}
+
+fn redirects() fails str {
+    let last = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    let mut other = try Script.with(last)
+    let there = f"HTTP/1.1 302 Found\r\nLocation: {other.address("/b")}\r\nContent-Length: 0\r\n\r\n"
+    let here = "HTTP/1.1 307 x\r\nLocation: c?d\r\nContent-Length: 0\r\n\r\n"
+    let mut first = try Script.start([to_bytes(here), to_bytes(&there)])
+    let call = Call
+        .get(&first.address("/a/b"))
+        .bearer("secret")
+        .header("x-api-key", "secret")
+        .header("accept-language", "de")
+    show("followed", &call, &other)
+    first.show()
+    first.show()
+    other.show()
+
+    let to_c = to_bytes("HTTP/1.1 301 x\r\nLocation: /c?key=1\r\nContent-Length: 1\r\n\r\nx")
+    let server = try Script.start([to_c.copy(), to_c.copy(), to_c.copy(), to_c.copy(), to_c.copy()])
+    show("post", &Call.post(&server.address("/a")), &server)
+    show("post with any status", &Call.post(&server.address("/a")).any_status(), &server)
+    show("no redirects", &Call.get(&server.address("/a")).redirects(0), &server)
+    show(
+        "no redirects with any status",
+        &Call.get(&server.address("/a")).redirects(0).any_status(),
+        &server,
+    )
+    let moved = Call.delete(&server.address("/a")).send() else err {
+        when err {
+            Moved(address, _) { print("it has moved to", server.without_port(&address)) }
+            _ { print(err) }
+        }
+        return
+    }
+    print("not expected:", moved.status)
+}
+
+fn packed() fails str {
+    let head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nX-Other: 1\r\nContent-Length: "
+    let mut text = str("")
+    for i in 0..500 { text.push_str(&f"line {i}\n") }
+    let body = compress.gzip(text.bytes())
+    let mut answer = to_bytes(&f"{head}{body.len()}\r\n\r\n")
+    answer.extend(&body)
+    let mut wrong = answer.copy()
+    wrong[wrong.len() - 6] ^= 1u8
+    let server = try Script.start([answer.copy(), answer.copy(), answer.copy(), wrong])
+    let unpacked = Call.get(&server.address("/")).send() else err { fail f"{err}" }
+    print("unpacked:", unpacked.text() == text)
+    for header in unpacked.headers.list() { print(f"  {header.name}: {header.value}") }
+    let as_it_is = Call
+        .get(&server.address("/"))
+        .header("accept-encoding", "gzip")
+        .send() else err {
+        fail f"{err}"
+    }
+    print("as it is:", as_it_is.body == body, as_it_is.headers.get("content-encoding") else "none")
+    show("too large when unpacked", &Call.get(&server.address("/")).max_bytes(4000), &server)
+    show("damaged", &Call.get(&server.address("/")), &server)
+}
+
+/// Waits before it answers.
+fn slow(listener: net.TcpListener) {
+    let mut stream = listener.accept(20000) else _ { return }
+    stream.write_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab", 1000) else _ { return }
+    stream.wait(20000) else _ { return }
+    let mut bytes: [u8] = []
+    while (stream.read(&mut bytes, 4096, 20000) else 0) > 0 {}
+}
+
+/// Never stops sending, in chunks of 1 byte.
+fn endless(listener: net.TcpListener) {
+    let mut stream = listener.accept(20000) else _ { return }
+    stream.write_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 1000) else _ {
+        return
+    }
+    let mut chunks = str("")
+    for _ in 0..100000 { chunks.push_str("1\r\na\r\n") }
+    while true { stream.write_str(&chunks, 1000) else _ { return } }
+}
+
+fn limits() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let call = Call.get(&f"http://127.0.0.1:{listener.port()}/")
+    sync.spawn1(endless, listener)
+    let start = clock.monotonic_ns()
+    let answer = call.timeout_ms(300).max_bytes(100000000000).send() else err {
+        let ms = (clock.monotonic_ns() - start) / 1000000
+        let text = f"{err}"
+        print("endless:", text.contains("took longer than 300 ms"), ms >= 290 && ms < 5000)
+        try largest()
+        return
+    }
+    print("endless:", answer.body.len())
+}
+
+/// Answers before it has read the body, and doesn't read the rest of it.
+fn hasty(listener: net.TcpListener, over: sync.Receiver[int]) {
+    let mut stream = listener.accept(20000) else _ { return }
+    let mut bytes: [u8] = []
+    stream.read(&mut bytes, 100, 20000) else _ { return }
+    let answer = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\n\r\nwrong key"
+    stream.write_str(answer, 1000) else _ { return }
+    over.recv() else { return }
+}
+
+/// Sending uses up all the time, and the answer is there already.
+fn early() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let address = f"http://127.0.0.1:{listener.port()}/"
+    let over = sync.channel[int](1)
+    sync.spawn2(hasty, listener, over.receiver)
+    let mut body = str("")
+    for _ in 0..500000 {
+        body.push_str("a body that is a bit larger, and longer than what a buffer holds")
+    }
+    let call = Call.post(&address).body("text/plain", to_bytes(&body)).timeout_ms(500)
+    let answer = call.any_status().send() else err { fail f"no early answer: {err}" }
+    over.sender.send(1)
+    print("answer before the body:", answer.status, answer.text())
+}
+
+/// The largest number means no limit.
+fn largest() fails str {
+    let server = try Script.with("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+    let call = Call.get(&server.address("/")).timeout_ms(9223372036854775807)
+    show(
+        "largest limit",
+        &call.max_bytes(18446744073709551615).redirects(9223372036854775807),
+        &server,
+    )
+}
+
+fn time_and_json() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let port = listener.port()
+    sync.spawn1(slow, listener)
+    let call = Call.get(&f"http://127.0.0.1:{port}/").timeout_ms(200)
+    show("slow", &call, &Script(port: port, asked: sync.channel[str](1).receiver))
+
+    let good = "HTTP/1.1 200 OK\r\nContent-Length: 23\r\n\r\n{\"name\":\"ada\",\"size\":7}"
+    let other = "HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\n{\"name\":\"x\",\"size\":\"\"}"
+    let gone = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    let server = try Script.start([to_bytes(good), to_bytes(other), to_bytes(gone)])
+    for i in 0..3 {
+        let item: Item = Call.get(&server.address("/")).read_json() else err {
+            print(f"{i}: {server.without_port(&f"{err}")} {err.is_status(404)}")
+            continue
+        }
+        print(f"{i}: {item}")
+    }
+}
+
+/// Answers each connection with the address that it asks for.
+fn echo(listener: net.TcpListener, server: TlsServer) {
+    while true {
+        let stream = listener.accept(20000) else _ { return }
+        sync.spawn2(echo_one, stream, server.clone_handle())
+    }
+}
+
+fn echo_one(stream: net.TcpStream, server: TlsServer) {
+    let mut stream = server.accept(stream, 20000) else _ { return }
+    let mut bytes: [u8] = []
+    while bytes.len() < 4 || bytes[bytes.len() - 4..bytes.len()] != "\r\n\r\n".bytes() {
+        let size = stream.read(&mut bytes, 4096, 20000) else _ { return }
+        if size == 0 { return }
+    }
+    let text = str.from_utf8(&bytes) else str("")
+    let path = text.split(" ")[1]
+    let answer = f"HTTP/1.1 200 OK\r\nContent-Length: {path.len()}\r\n\r\n{path}"
+    stream.write_str(&answer, 20000) else _ { return }
+}
+
+fn encrypted() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let port = listener.port()
+    let certs = [TlsCert(chain: str(CERT), key: str(KEY))]
+    sync.spawn2(echo, listener, try TlsServer.new(&certs, ""))
+    let trust = try Trust.from_pem(CERT)
+    let address = f"https://localhost:{port}"
+    let answer = Call.get(&address).part("a b").trust(&trust).send() else err { fail f"{err}" }
+    print("with our own list:", answer.text())
+    let refused = Call.get(&address).send() else err {
+        print(
+            "with the list of the system:",
+            when err {
+                NotTrusted(_, _) { "not trusted" }
+                _ { "wrong" }
+            },
+        )
+        let mut right = 0
+        let mut calls: [sync.Task[str]] = []
+        for i in 0..50 {
+            let call = Call.get(&address).part(&f"{i}").trust(&trust)
+            calls.push(sync.spawn(|| (call.send() else _ { return str("") }).text()))
+        }
+        let texts = sync.wait_each(calls)
+        for i in 0..50 {
+            if texts[i] == f"/{i}" { right += 1 }
+        }
+        print("several at once:", right)
+        return
+    }
+    print("not expected:", refused.status)
+}
+
+fn main() {
+    for part in [
+        what_is_sent,
+        wrong_calls,
+        answers,
+        redirects,
+        packed,
+        limits,
+        early,
+        time_and_json,
+        encrypted,
+    ] {
+        part() else err {
+            print("failed:", err)
+            return
+        }
+    }
+    // The servers that still wait for a visitor end now.
+    net.stop() else _ { return }
+    print("all have ended:", sync.wait_all(5000))
+}
+
+//> get: 200 from http://127.0.0.1:PORT/a%20b?c=d, 2 bytes `hi`
+//>   > GET /a%20b?c=d HTTP/1.1
+//>   > host: 127.0.0.1:PORT
+//>   > user-agent: kraken
+//>   > accept: */*
+//>   > accept-encoding: gzip
+//>   >
+//>   >
+//> post: 200 from http://127.0.0.1:PORT/users/..%2Fadmin?q=a%26b&r=, 2 bytes `hi`
+//>   > POST /users/..%2Fadmin?q=a%26b&r= HTTP/1.1
+//>   > authorization: Bearer secret
+//>   > x-own: second
+//>   > user-agent: test
+//>   > content-type: application/json
+//>   > host: 127.0.0.1:PORT
+//>   > accept: */*
+//>   > accept-encoding: gzip
+//>   > content-length: 25
+//>   >
+//>   > {"name":"ä\"b","size":3}
+//> form: 200 from http://127.0.0.1:PORT/, 2 bytes `hi`
+//>   > PUT / HTTP/1.1
+//>   > authorization: Basic YWRhOnA6dw==
+//>   > content-type: application/x-www-form-urlencoded
+//>   > host: 127.0.0.1:PORT
+//>   > user-agent: kraken
+//>   > accept: */*
+//>   > accept-encoding: gzip
+//>   > content-length: 22
+//>   >
+//>   > a=1%202&b%26=%C3%A4%3D
+//> empty: 200 from http://127.0.0.1:PORT/, 2 bytes `hi`
+//>   > POST / HTTP/1.1
+//>   > host: 127.0.0.1:PORT
+//>   > user-agent: kraken
+//>   > accept: */*
+//>   > accept-encoding: gzip
+//>   > content-length: 0
+//>   >
+//>   >
+//> line end: error: the value of `x-key` has a line end or another control character in it
+//> name: error: the name of a header is empty or has a wrong character in it
+//> length: error: the header `content-length` can't be set, because Kraken does that
+//> first one counts: error: the address `a.b` has to start with `https://` or `http://`
+//> dots: error: `..` can't be a part of the path
+//> no name: error: a part of the path is empty
+//> two bodies: error: a call can only have one body
+//> password: error: an address can't have a name or a password before the host. Use `basic(user, password)`
+//> password with a slash: error: the host has a wrong character or a wrong port
+//> password with a mark: error: the host has a wrong character or a wrong port
+//> password with a hash: error: the host has a wrong character or a wrong port
+//> user: error: the name for `basic` can't have a `:` in it
+//> nothing comes back: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came
+//> length: 201 from http://127.0.0.1:PORT/x?key=1, 3 bytes `abc`
+//> chunks: 200 from http://127.0.0.1:PORT/x?key=1, 3 bytes `abc`
+//> until the end: 200 from http://127.0.0.1:PORT/x?key=1, 3 bytes `abc`
+//> early answers: 204 from http://127.0.0.1:PORT/x?key=1, 0 bytes ``
+//> cut off: error: the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
+//> cut off chunk: error: the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
+//> too large: error: the answer of 127.0.0.1:PORT is larger than 2 KB. `max_bytes` changes the limit
+//> not HTTP: error: the answer of 127.0.0.1:PORT can't be used: the answer doesn't start with a line such as `HTTP/1.1 200 OK`
+//> not found: error: 404 Not Found from http://127.0.0.1:PORT/x: { "error": "no such" }
+//> own number: error: 529 from http://127.0.0.1:PORT/x
+//> not changed: error: 304 Not Modified from http://127.0.0.1:PORT/x
+//> broken text: 200 from http://127.0.0.1:PORT/x?key=1, 2 bytes `ä`
+//> head: 200 from http://127.0.0.1:PORT/, 0 bytes ``
+//> followed: 200 from http://127.0.0.1:PORT/b, 0 bytes ``
+//>   > GET /a/b HTTP/1.1
+//>   > authorization: Bearer secret
+//>   > x-api-key: secret
+//>   > accept-language: de
+//>   > host: 127.0.0.1:PORT
+//>   > user-agent: kraken
+//>   > accept: */*
+//>   > accept-encoding: gzip
+//>   >
+//>   >
+//>   > GET /a/c?d HTTP/1.1
+//>   > authorization: Bearer secret
+//>   > x-api-key: secret
+//>   > accept-language: de
+//>   > host: 127.0.0.1:PORT
+//>   > user-agent: kraken
+//>   > accept: */*
+//>   > accept-encoding: gzip
+//>   >
+//>   >
+//>   > GET /b HTTP/1.1
+//>   > accept-language: de
+//>   > host: 127.0.0.1:PORT
+//>   > user-agent: kraken
+//>   > accept: */*
+//>   > accept-encoding: gzip
+//>   >
+//>   >
+//> post: error: a POST to http://127.0.0.1:PORT/a isn't sent again to its new address http://127.0.0.1:PORT/c
+//> post with any status: 301 from http://127.0.0.1:PORT/a, 1 bytes `x`
+//> no redirects: error: more than 0 redirects, the last one to http://127.0.0.1:PORT/c
+//> no redirects with any status: 301 from http://127.0.0.1:PORT/a, 1 bytes `x`
+//> it has moved to http://127.0.0.1:PORT/c?key=1
+//> unpacked: true
+//>   x-other: 1
+//> as it is: true gzip
+//> too large when unpacked: error: the answer of 127.0.0.1:PORT is larger than 4 KB. `max_bytes` changes the limit
+//> damaged: error: the answer of 127.0.0.1:PORT can't be used: it can't be unpacked: The packed data is damaged
+//> endless: true true
+//> largest limit: 200 from http://127.0.0.1:PORT/, 2 bytes `hi`
+//> answer before the body: 401 wrong key
+//> slow: error: 127.0.0.1:PORT took longer than 200 ms. `timeout_ms` changes the limit
+//> 0: Item(name: "ada", size: 7)
+//> 1: the answer isn't the expected JSON: size: expected a number, found "" (line 1, column 20) false
+//> 2: 404 Not Found from http://127.0.0.1:PORT/ true
+//> with our own list: /a%20b
+//> with the list of the system: not trusted
+//> several at once: 50
+//> all have ended: true

@@ -802,10 +802,10 @@ fn answer_all[A](
         let is_head = request.method == Method.Head
         request.peer_ip = stream.peer_ip.copy()
         // If the function has a panic, only this visitor notices.
-        let answer = sync.catch_panic(
-            answer_one[A],
-            Turn(site: site, request: request),
-        ) else Answer(response: Response.error(Status.InternalServerError), keep_open: false)
+        let answer = sync.catch_panic(answer_one[A], Turn(site: site, request: request)) else Reply(
+            response: Response.error(Status.InternalServerError),
+            keep_open: false,
+        )
         half.visitor.count += 1
         let mut response = answer.response
         let keep_open = answer.keep_open &&
@@ -853,18 +853,18 @@ struct Turn[A] {
     request: Request
 }
 
-struct Answer {
+struct Reply {
     response: Response
     keep_open: bool
 }
 
 /// Lets the function for the address answer. The request ends here, because sending can take long, and nobody
 /// needs it any more.
-fn answer_one[A](turn: Turn[A]) -> Answer {
+fn answer_one[A](turn: Turn[A]) -> Reply {
     let mut turn = turn
     let response = (turn.site.answer)(&turn.site.app, &mut turn.request)
     let keep_open = response.keeps_open(&turn.request)
-    return Answer(response: response, keep_open: keep_open)
+    return Reply(response: response, keep_open: keep_open)
 }
 
 /// The text for the header `Date`. It is the same for a whole second, so it isn't made again for each response.

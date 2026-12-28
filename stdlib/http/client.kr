@@ -1,0 +1,539 @@
+import "std/clock"
+import "std/compress"
+import "std/encoding"
+import "std/json"
+import "std/net"
+import { TlsStream, Trust } from "std/tls"
+
+/// Loads an address, such as `http.get("https://example.com")`. See `Call` for everything else.
+pub fn get(address: &str) -> Answer fails CallError { return try Call.get(address).send() }
+
+/// A call to a server. It is made first, and then sent:
+///
+/// ```
+/// let question = Question(text: str("How are you?"))
+/// let reply: Reply = try Call.post("https://api.example.com/ask")
+///     .bearer(&key)
+///     .json(&question)
+///     .read_json()
+/// ```
+///
+/// - A call ends after 60 seconds, and an answer can have 10 MB. See `timeout_ms` and `max_bytes`.
+/// - An answer such as 404 or 500 is an error, `CallError.Status`, with the whole answer in it. See `any_status`.
+/// - `GET` and `HEAD` follow up to 10 redirects. To another server, no headers go along that you have set, apart from
+///   `accept`, `accept-language` and `user-agent`.
+/// - If something is wrong with the address or a header, `send` says so, and nothing is sent.
+pub struct Call {
+    method: Method
+    address: Address
+    headers: Headers
+    body: [u8]
+    has_form: bool
+    limit_ms: int
+    most: usize
+    own_trust: Trust?
+    most_redirects: int
+    takes_every_status: bool
+    // The first thing that is wrong with it.
+    wrong: str?
+
+    pub fn new(method: Method, address: &str) -> Call {
+        let place = Address.parse(address, false) else err {
+            let mut call = Call.to(method, Address.nowhere())
+            call.is_wrong(err)
+            return call
+        }
+        return Call.to(method, place)
+    }
+
+    fn to(method: Method, address: Address) -> Call {
+        return Call(
+            method: method,
+            address: address,
+            headers: Headers.new(),
+            body: [],
+            has_form: false,
+            limit_ms: 60000,
+            most: 10000000,
+            own_trust: none,
+            most_redirects: 10,
+            takes_every_status: false,
+            wrong: none,
+        )
+    }
+
+    pub fn get(address: &str) -> Call { return Call.new(Method.Get, address) }
+
+    pub fn head(address: &str) -> Call { return Call.new(Method.Head, address) }
+
+    pub fn post(address: &str) -> Call { return Call.new(Method.Post, address) }
+
+    pub fn put(address: &str) -> Call { return Call.new(Method.Put, address) }
+
+    pub fn patch(address: &str) -> Call { return Call.new(Method.Patch, address) }
+
+    pub fn delete(address: &str) -> Call { return Call.new(Method.Delete, address) }
+
+    /// Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. Use it for every value that isn't your own, such as a
+    /// name that a visitor has typed. Then the value can't lead to another place, as `../admin` could.
+    pub fn part(self, text: &str) -> Call {
+        let mut call = self
+        call.address.add_part(text) else err {
+            call.is_wrong(err)
+            return call
+        }
+        return call
+    }
+
+    /// Adds a name and a value after the `?` of the address. Both can have any text in them.
+    pub fn query(self, name: &str, value: &str) -> Call {
+        let mut call = self
+        call.address.add_query(name, value)
+        return call
+    }
+
+    /// Sets a header. If there is one with this name already, it is replaced.
+    pub fn header(self, name: &str, value: &str) -> Call {
+        let mut call = self
+        for own in ["content-length", "transfer-encoding", "connection", "upgrade"] {
+            if is_same_name(own, name) {
+                call.is_wrong(f"the header `{own}` can't be set, because Kraken does that")
+                return call
+            }
+        }
+        call.headers.set(name, value) else err {
+            call.is_wrong(err)
+            return call
+        }
+        return call
+    }
+
+    /// Sends a token, as most services want their keys: `Authorization: Bearer <token>`.
+    pub fn bearer(self, token: &str) -> Call {
+        return self.header("authorization", &f"Bearer {token}")
+    }
+
+    /// Sends a name and a password.
+    pub fn basic(self, user: &str, password: &str) -> Call {
+        let mut call = self
+        if user.contains(":") { call.is_wrong(str("the name for `basic` can't have a `:` in it")) }
+        let both = encoding.encode_base64(f"{user}:{password}".bytes())
+        return call.header("authorization", &f"Basic {both}")
+    }
+
+    /// Sends a value as JSON.
+    pub fn json[T](self, value: &T) -> Call {
+        return self.body("application/json", to_bytes(&json.stringify(value)))
+    }
+
+    /// Adds a field of a form, as a browser sends it. Each field needs its own `form`.
+    pub fn form(self, name: &str, value: &str) -> Call {
+        let field = f"{percent_encode(name)}={percent_encode(value)}"
+        if !self.has_form {
+            let mut call = self.body("application/x-www-form-urlencoded", to_bytes(&field))
+            call.has_form = true
+            return call
+        }
+        let mut call = self
+        call.body.push('&' as u8)
+        add_text(&mut call.body, &field)
+        return call
+    }
+
+    /// Sends these bytes. If you have already set a `content-type` with `header`, that one counts.
+    pub fn body(self, content_type: &str, content: [u8]) -> Call {
+        let mut call = self
+        if !call.body.is_empty() || call.has_form {
+            call.is_wrong(str("a call can only have one body"))
+        }
+        call.body = content
+        if call.headers.get("content-type").is_some() { return call }
+        return call.header("content-type", content_type)
+    }
+
+    /// How long all of it can take, with redirects. It is 60 seconds if you say nothing, and a negative number means no
+    /// limit.
+    pub fn timeout_ms(self, ms: int) -> Call {
+        let mut call = self
+        // Somebody can also write the largest number for no limit. Adding that to the time would be too much.
+        call.limit_ms = ms > 1000000000000000 ? -1 : ms
+        return call
+    }
+
+    /// How large the body of the answer can be, also after it is unpacked. It is 10 MB if you say nothing.
+    pub fn max_bytes(self, count: usize) -> Call {
+        let mut call = self
+        call.most = count
+        return call
+    }
+
+    /// Trusts these certificates, and not those of the system. This is for servers of your own.
+    pub fn trust(self, trust: &Trust) -> Call {
+        let mut call = self
+        call.own_trust = trust.clone_handle()
+        return call
+    }
+
+    /// Follows at most so many redirects. One more is the error `CallError.Moved`.
+    pub fn redirects(self, most: int) -> Call {
+        let mut call = self
+        call.most_redirects = most
+        return call
+    }
+
+    /// Returns every answer, also one such as 404 or 500, or a redirect that isn't followed.
+    pub fn any_status(self) -> Call {
+        let mut call = self
+        call.takes_every_status = true
+        return call
+    }
+
+    /// Sends the call, and waits for the whole answer. The same call can be sent again.
+    pub fn send(&self) -> Answer fails CallError {
+        if let wrong = &self.wrong { fail CallError.WrongCall(wrong.copy()) }
+        let ends_at = self.limit_ms < 0 ? -1 : clock.monotonic_ns() / 1000000 + self.limit_ms
+        let mut address = self.address.copy()
+        let mut keeps_headers = true
+        let mut count = 0
+        while true {
+            // Starting a TLS connection needs the most of a task's stack, so nothing else is on it by then.
+            let wire = try self.connect(&address, ends_at)
+            let answer = try self.exchange(wire, &address, keeps_headers, ends_at)
+            let next = (try self.next_address(&answer, &address, count)) else {
+                if self.takes_every_status || answer.status / 100 == 2 { return answer }
+                fail CallError.Status(answer)
+            }
+            // Headers that were left out once don't come back, also not on the way back to the first server.
+            keeps_headers = keeps_headers && next.can_have_headers_of(&address)
+            address = next
+            count += 1
+        }
+    }
+
+    /// Sends the call, and reads the answer as JSON.
+    pub fn read_json[T](&self) -> T fails CallError { return try (try self.send()).json() }
+
+    fn is_wrong(&mut self, reason: str) {
+        if self.wrong.is_none() { self.wrong = reason }
+    }
+
+    /// Returns where a redirect goes, or `none` if this isn't one.
+    fn next_address(
+        &self,
+        answer: &Answer,
+        from: &Address,
+        count: int,
+    ) -> Address? fails CallError {
+        when answer.status {
+            301 | 302 | 303 | 307 | 308 {}
+            _ { return none }
+        }
+        let location = answer.headers.get("location") else { return none }
+        let next = from.follow(location) else err {
+            if self.takes_every_status { return none }
+            fail CallError.Broken(from.place(), f"it sends us to a wrong place: {err}")
+        }
+        let is_read = self.method == Method.Get || self.method == Method.Head
+        let reason = if !is_read || !self.body.is_empty() {
+            f"a {self.method.to_text()} to {from.without_query()} isn't sent again to its new address {next.without_query()}"
+        } else if from.is_https && !next.is_https {
+            f"{from.without_query()} has moved to {next.without_query()}, which isn't encrypted"
+        } else if count >= self.most_redirects {
+            f"more than {self.most_redirects} redirects, the last one to {next.without_query()}"
+        } else {
+            return next
+        }
+        if self.takes_every_status { return none }
+        fail CallError.Moved(next.full(), reason)
+    }
+
+    /// Sends it over this connection, and reads the answer.
+    fn exchange(
+        &self,
+        wire: Wire,
+        address: &Address,
+        keeps_headers: bool,
+        ends_at: int,
+    ) -> Answer fails CallError {
+        let mut wire = wire
+        let unpacks = self.headers.get("accept-encoding").is_none() &&
+            self.headers.get("range").is_none()
+        let head = self.head_for(address, keeps_headers, unpacks)
+        let mut reader = AnswerReader.new(self.method == Method.Head, false, self.most)
+        // If this fails, the server can still have said why, such as that the body is too large.
+        let reason = wire.write(&head, &self.body, ends_at)
+        self.receive(&mut wire, &mut reader, ends_at) else err {
+            if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
+            when err {
+                TooLarge { fail CallError.TooLarge(address.place(), self.most) }
+                Broken(text) {
+                    fail CallError.Broken(address.place(), reason else text)
+                }
+            }
+        }
+        return try self.finish(reader, address, unpacks)
+    }
+
+    fn connect(&self, address: &Address, ends_at: int) -> Wire fails CallError {
+        // The list of the system is loaded while the connection starts, so this comes first.
+        let trust = try self.trust_for(address)
+        let host = &address.host
+        let stream = net.TcpStream.connect(host, address.port, left_ms(ends_at)) else err {
+            if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
+            // The runtime has only this text for it.
+            if err == "No address found for this name" { fail CallError.NoSuchHost(host.copy()) }
+            fail CallError.NotConnected(address.place(), err)
+        }
+        let list = trust else { return Wire.Plain(stream) }
+        let safe = TlsStream.upgrade(stream, host, "http/1.1", &list, left_ms(ends_at)) else err {
+            if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
+            if err.contains("certificate") { fail CallError.NotTrusted(address.place(), err) }
+            fail CallError.NotConnected(address.place(), err)
+        }
+        return Wire.Safe(safe)
+    }
+
+    fn trust_for(&self, address: &Address) -> Trust? fails CallError {
+        if !address.is_https { return none }
+        if let own = &self.own_trust { return own.clone_handle() }
+        return Trust.system() else err { fail CallError.NotTrusted(address.place(), err) }
+    }
+
+    fn too_slow(&self, address: &Address) -> CallError {
+        return CallError.TooSlow(address.place(), self.limit_ms)
+    }
+
+    /// Returns everything that comes before the body.
+    fn head_for(&self, address: &Address, keeps_headers: bool, unpacks: bool) -> [u8] {
+        let mut out: [u8] = []
+        add_text(&mut out, self.method.to_text())
+        add_text(&mut out, " ")
+        add_text(&mut out, &address.path)
+        add_text(&mut out, &address.query)
+        add_text(&mut out, " HTTP/1.1\r\n")
+        let mut has_host = false
+        let mut has_agent = false
+        let mut has_accept = false
+        for header in self.headers.list() {
+            let name = &header.name
+            let is_agent = name == "user-agent"
+            let is_accept = name == "accept"
+            if !keeps_headers && !is_agent && !is_accept && name != "accept-language" { continue }
+            has_host = has_host || name == "host"
+            has_agent = has_agent || is_agent
+            has_accept = has_accept || is_accept
+            add_header(&mut out, name, &header.value)
+        }
+        if !has_host { add_header(&mut out, "host", &address.place()) }
+        // Some services refuse a call without this.
+        if !has_agent { add_header(&mut out, "user-agent", "kraken") }
+        if !has_accept { add_header(&mut out, "accept", "*/*") }
+        if unpacks { add_header(&mut out, "accept-encoding", "gzip") }
+        let is_sending = self.method == Method.Post ||
+            self.method == Method.Put ||
+            self.method == Method.Patch
+        if is_sending || !self.body.is_empty() {
+            add_text(&mut out, "content-length: ")
+            add_number(&mut out, self.body.len())
+            add_text(&mut out, "\r\n")
+        }
+        add_text(&mut out, "\r\n")
+        return out
+    }
+
+    /// Reads until the answer is complete.
+    fn receive(&self, wire: &mut Wire, reader: &mut AnswerReader, ends_at: int) fails BadAnswer {
+        let mut has_read = false
+        while true {
+            // A read without any time left still gets what is there. So a server that never stops sending could go on
+            // for as long as it likes.
+            let left = left_ms(ends_at)
+            // Sending can use up all the time, and the server can still have said why. So the first read always happens.
+            if left == 0 && has_read { fail BadAnswer.Broken(str("it took too long")) }
+            has_read = true
+            let straight = reader.straight()
+            let into = straight > 0 ? &mut reader.body : &mut reader.input
+            let size = wire.read(into, straight > 0 ? straight : 65536, left) else err {
+                fail BadAnswer.Broken(err)
+            }
+            if straight > 0 { reader.add_body(size) }
+            if size == 0 {
+                try reader.end()
+                return
+            }
+            if try reader.read() { return }
+        }
+    }
+
+    /// Unpacks the body, if the server has packed it for us.
+    fn finish(
+        &self,
+        reader: AnswerReader,
+        address: &Address,
+        unpacks: bool,
+    ) -> Answer fails CallError {
+        let mut answer = Answer(
+            status: reader.status,
+            headers: reader.headers,
+            body: reader.body,
+            address: address.full(),
+            reason: reader.reason,
+        )
+        if !unpacks || answer.body.is_empty() { return answer }
+        let coding = (answer.headers.get("content-encoding") else "").to_lower()
+        if coding != "gzip" && coding != "x-gzip" { return answer }
+        answer.body = compress.gunzip(&answer.body, self.most) else err {
+            // The runtime has only this text for it.
+            if err == "Larger than allowed" { fail CallError.TooLarge(address.place(), self.most) }
+            fail CallError.Broken(address.place(), f"it can't be unpacked: {err}")
+        }
+        // They were about the packed body.
+        answer.headers.remove("content-encoding")
+        answer.headers.remove("content-length")
+        return answer
+    }
+}
+
+/// A connection to a server.
+enum Wire {
+    Plain(net.TcpStream)
+    Safe(TlsStream)
+
+    /// Sends both, and returns what went wrong.
+    fn write(&mut self, head: &[u8], body: &[u8], ends_at: int) -> str? {
+        let size = head.len() + body.len()
+        when self {
+            Plain(stream) {
+                stream.write_parts(head, body, size, left_ms(ends_at)) else err { return err }
+            }
+            Safe(stream) {
+                stream.write_parts(head, body, size, left_ms(ends_at)) else err { return err }
+            }
+        }
+        return none
+    }
+
+    fn read(&mut self, into: &mut [u8], most: usize, timeout_ms: int) -> usize fails str {
+        return when self {
+            Plain(stream) { try stream.read(into, most, timeout_ms) }
+            Safe(stream) { try stream.read(into, most, timeout_ms) }
+        }
+    }
+}
+
+/// How much of the time is left. A negative number is no limit.
+fn left_ms(ends_at: int) -> int {
+    if ends_at < 0 { return -1 }
+    let left = ends_at - clock.monotonic_ns() / 1000000
+    return left < 0 ? 0 : left
+}
+
+/// What a server has sent back, all of it.
+pub struct Answer {
+    /// The number, such as 200. Some services have numbers of their own, such as 529.
+    pub status: int
+    pub headers: Headers
+    pub body: [u8]
+    /// Where it came from, after all redirects.
+    pub address: str
+    // What the server has written after the number. It is for messages only.
+    reason: str
+
+    /// Returns the body as text. Each byte that can't be a part of UTF-8 becomes a `�`.
+    pub fn text(&self) -> str { return to_text_always(&self.body) }
+
+    /// Reads the body as JSON.
+    pub fn json[T](&self) -> T fails CallError {
+        return json.parse(&self.text()) else err { fail CallError.NotJson(err) }
+    }
+}
+
+/// Why a call didn't work. With `WrongCall`, `NoSuchHost`, `NotConnected` and `NotTrusted`, the server has not
+/// received it. So then it is safe to send it again, also if it pays something. With all others it isn't.
+pub enum CallError {
+    /// Something is wrong with the call itself, such as a line end in a header.
+    WrongCall(reason: str)
+    NoSuchHost(host: str)
+    NotConnected(host: str, reason: str)
+    /// The certificate of the server isn't good.
+    NotTrusted(host: str, reason: str)
+    /// It took longer than `timeout_ms`.
+    TooSlow(host: str, limit_ms: int)
+    /// The answer has more than `max_bytes`.
+    TooLarge(host: str, limit: usize)
+    /// The connection ended too early, or the answer breaks the rules of HTTP.
+    Broken(host: str, reason: str)
+    /// The server sends us to another address, and the call can't just follow.
+    Moved(address: str, reason: str)
+    /// The server has answered, but not with a status from 200 to 299.
+    Status(Answer)
+    /// The answer isn't the JSON that was expected.
+    NotJson(json.ParseError)
+
+    /// Whether the server has answered with this status, such as 404.
+    pub fn is_status(&self, status: int) -> bool {
+        return when self {
+            Status(answer) { answer.status == status }
+            _ { false }
+        }
+    }
+}
+
+impl Debug for CallError {
+    fn string(&self) -> str {
+        return when self {
+            WrongCall(reason) { reason.copy() }
+            NoSuchHost(host) { f"there is no address for {host}" }
+            NotConnected(host, reason) { f"can't connect to {host}: {reason}" }
+            NotTrusted(host, reason) { f"can't trust {host}: {reason}" }
+            TooSlow(host, limit_ms) {
+                f"{host} took longer than {duration(limit_ms)}. `timeout_ms` changes the limit"
+            }
+            TooLarge(host, limit) {
+                f"the answer of {host} is larger than {size_text(limit)}. `max_bytes` changes the limit"
+            }
+            Broken(host, reason) { f"the answer of {host} can't be used: {reason}" }
+            Moved(_, reason) { reason.copy() }
+            Status(answer) { status_text(answer) }
+            NotJson(error) { f"the answer isn't the expected JSON: {error}" }
+        }
+    }
+}
+
+/// Says what a server has answered, without what comes after the `?` of the address, because a key can be there.
+fn status_text(answer: &Answer) -> str {
+    let place = answer.address[0..first_of(&answer.address, "?")]
+    let mut out = f"{answer.status} {answer.reason}"
+    if answer.reason.is_empty() { out = f"{answer.status}" }
+    out.push_str(&f" from {place}")
+    let mut shown = 0usize
+    let mut has_space = false
+    let most = answer.body.len() < 1000 ? answer.body.len() : 1000
+    for c in &to_text_always(answer.body[0..most]) {
+        // JSON can come in many lines, and here it has to fit into one.
+        if c <= ' ' || c == '\u{7F}' {
+            has_space = true
+            continue
+        }
+        if shown >= 200 {
+            out.push_str("...")
+            break
+        }
+        out.push_str(shown == 0 ? ": " : has_space ? " " : "")
+        out.push(c)
+        shown += 1
+        has_space = false
+    }
+    return out
+}
+
+fn duration(ms: int) -> str {
+    if ms % 1000 != 0 || ms == 0 { return f"{ms} ms" }
+    return ms == 1000 ? str("1 second") : f"{ms / 1000} seconds"
+}
+
+fn size_text(bytes: usize) -> str {
+    if bytes % 1000000 == 0 && bytes > 0 { return f"{bytes / 1000000} MB" }
+    if bytes % 1000 == 0 && bytes > 0 { return f"{bytes / 1000} KB" }
+    return bytes == 1 ? str("1 byte") : f"{bytes} bytes"
+}
