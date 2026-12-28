@@ -709,7 +709,8 @@ impl NumberOp {
 
     pub fn name(self) -> String {
         let does = if self.writes { "write" } else { "read" };
-        format!("{does}_u{}_{}", self.number.bits(), if self.big_first { "be" } else { "le" })
+        let order = if self.big_first { "be" } else { "le" };
+        format!("{does}_{}_{order}", self.number.as_str())
     }
 
     pub fn bytes(self) -> usize {

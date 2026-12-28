@@ -9073,6 +9073,19 @@ fn main() {
                 ],
             ),
             (
+                "[u8; 4]",
+                &[
+                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get",
+                    "slice", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le", "read_u64_be",
+                ],
+                &[
+                    "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
+                    "get", "slice", "swap", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le",
+                    "read_u64_be", "write_u16_le", "write_u16_be", "write_u32_le", "write_u32_be", "write_u64_le",
+                    "write_u64_be",
+                ],
+            ),
+            (
                 "[int: int]",
                 &["len", "is_empty", "contains", "get", "next_key"],
                 &[

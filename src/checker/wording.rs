@@ -96,6 +96,8 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
     let on: &[On] = match ty.behind_pointers() {
         Type::Str | Type::StrView => &[On::Text],
         Type::List(item) if item.is_text() => &[On::List, On::TextList],
+        Type::List(item) if **item == Type::Int(IntType::U8) => &[On::List, On::Bytes],
+        Type::Array(item, _) if **item == Type::Int(IntType::U8) => &[On::Array, On::Bytes],
         Type::List(_) => &[On::List],
         Type::Array(..) => &[On::Array],
         Type::Map(..) => &[On::Map],

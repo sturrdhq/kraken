@@ -14,7 +14,7 @@ use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::Span;
-use crate::types::built_in_members;
+use crate::types::{NumberOp, built_in_members};
 
 pub type SymbolId = usize;
 
@@ -59,6 +59,8 @@ pub enum On {
     Text,
     List,
     TextList,
+    /// A list or an array of `u8`.
+    Bytes,
     Array,
     /// A list or an array.
     Items,
@@ -499,6 +501,90 @@ pub const METHODS: &[Method] = &[
         "Swaps two items. Stops the program if either is out of range.",
     ),
     method(
+        On::Bytes,
+        "read_u16_le",
+        "read_u16_le(at: usize) -> u16",
+        false,
+        "Two bytes from `at` on as one number, the smallest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "read_u16_be",
+        "read_u16_be(at: usize) -> u16",
+        false,
+        "Two bytes from `at` on as one number, the largest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "read_u32_le",
+        "read_u32_le(at: usize) -> u32",
+        false,
+        "Four bytes from `at` on as one number, the smallest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "read_u32_be",
+        "read_u32_be(at: usize) -> u32",
+        false,
+        "Four bytes from `at` on as one number, the largest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "read_u64_le",
+        "read_u64_le(at: usize) -> u64",
+        false,
+        "Eight bytes from `at` on as one number, the smallest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "read_u64_be",
+        "read_u64_be(at: usize) -> u64",
+        false,
+        "Eight bytes from `at` on as one number, the largest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "write_u16_le",
+        "write_u16_le(at: usize, number: u16)",
+        true,
+        "Writes `number` into the two bytes from `at` on, the smallest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "write_u16_be",
+        "write_u16_be(at: usize, number: u16)",
+        true,
+        "Writes `number` into the two bytes from `at` on, the largest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "write_u32_le",
+        "write_u32_le(at: usize, number: u32)",
+        true,
+        "Writes `number` into the four bytes from `at` on, the smallest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "write_u32_be",
+        "write_u32_be(at: usize, number: u32)",
+        true,
+        "Writes `number` into the four bytes from `at` on, the largest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "write_u64_le",
+        "write_u64_le(at: usize, number: u64)",
+        true,
+        "Writes `number` into the eight bytes from `at` on, the smallest part first. Stops the program if there are fewer.",
+    ),
+    method(
+        On::Bytes,
+        "write_u64_be",
+        "write_u64_be(at: usize, number: u64)",
+        true,
+        "Writes `number` into the eight bytes from `at` on, the largest part first. Stops the program if there are fewer.",
+    ),
+    method(
         On::Map,
         "len",
         "len() -> usize",
@@ -787,8 +873,10 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
                     Ty::Ref { mutable: false, inner: s } if matches!(s.as_ref(), Ty::Named(n) if n == "str")
                 )
     );
+    let is_bytes = is_bytes(ty.target());
     let fits = move |m: &&Method| {
         Some(m.on) == on
+            || (is_bytes && m.on == On::Bytes)
             || (is_text_list && m.on == On::TextList)
             || (is_value && m.on == On::Any)
             || (is_value && m.on == On::Value && on != Some(On::Optional))
@@ -796,6 +884,11 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
             || (m.on == On::Items && matches!(on, Some(On::List | On::Array)))
     };
     METHODS.iter().filter(fits)
+}
+
+/// True for `[u8]` and `[u8; N]`.
+fn is_bytes(ty: &Ty) -> bool {
+    matches!(ty, Ty::List(item) | Ty::Array(item, _) if **item == Ty::named("u8"))
 }
 
 /// What each type parameter stands for: `T` is `int`.
@@ -6561,6 +6654,13 @@ impl Walker {
             self.expect(&index.value, &Ty::named("usize"));
             self.expect(&value.value, item);
         }
+        let number_op = NumberOp::method(&method.name).filter(|_| is_bytes(&target));
+        if let (Some(op), [at, rest @ ..]) = (number_op, args) {
+            self.expect(&at.value, &Ty::named("usize"));
+            for number in rest {
+                self.expect(&number.value, &Ty::named(op.number.as_str()));
+            }
+        }
         if let ("get_or_insert", Ty::Map(key_ty, value_ty), [key, value, ..]) =
             (method.name.as_str(), &target, args)
         {
@@ -6611,6 +6711,9 @@ impl Walker {
         }
         if let Some(item) = of_item {
             return self.result_of_item_fn(item, (whole.span, object.span), &method.name, args, &actual);
+        }
+        if let Some(op) = number_op {
+            return if op.writes { Ty::Void } else { Ty::named(op.number.as_str()) };
         }
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied(),
@@ -8274,6 +8377,15 @@ pub(crate) mod tests {
         let sig = FnSig::get_or_insert(key, value, [false; 2]);
         assert_eq!(inserts.signature, written("get_or_insert", sig));
         assert!(inserts.changes);
+        let on_bytes: Vec<_> = METHODS.iter().filter(|m| m.on == On::Bytes).collect();
+        assert_eq!(on_bytes.len(), 12);
+        for m in on_bytes {
+            let op = NumberOp::method(m.name).unwrap();
+            let number = op.number.as_str();
+            let rest = if op.writes { format!(", number: {number})") } else { format!(") -> {number}") };
+            assert_eq!(m.signature, format!("{}(at: usize{rest}", op.name()));
+            assert_eq!(m.changes, op.writes);
+        }
     }
 
     /// The names of every loop over a map.

@@ -2566,7 +2566,8 @@ impl<'a> FnChecker<'a> {
             && **item == Type::Int(IntType::U8)
             && let Some(op) = NumberOp::method(&method.name)
         {
-            return self.check_number_op(op, method, (object, &recv), deref_place.as_ref(), args, span);
+            let len = if let Type::Array(_, len) = &base_ty { Some(*len) } else { None };
+            return self.check_number_op(op, method, (object, &recv, len), deref_place.as_ref(), args, span);
         }
 
         match base_ty {
