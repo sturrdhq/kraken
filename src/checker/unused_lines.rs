@@ -197,9 +197,9 @@ impl<'a> FnChecker<'a> {
         })
     }
 
-    /// True if the line `expr` with a value of the type `ty` would give the value of the function, with a `return` in
-    /// front of it.
-    fn is_value_of_function(&self, expr: &Expr, ty: &Type) -> bool {
+    /// True if the line `expr` is a place where the function gets to its end, so that the error that a `return` is
+    /// missing can point at it: with `return` in front, if the value fits, and else with a `return` after it.
+    fn is_end_of_function(&self, expr: &Expr) -> bool {
         if self.in_closure() || self.return_type == Type::Void || self.return_type.is_error() {
             return false;
         }
@@ -207,7 +207,7 @@ impl<'a> FnChecker<'a> {
         if let Some(body) = self.body {
             last_lines(body, &mut lines);
         }
-        lines.contains(&expr.span) && stmts::is_assignable(self.registry, &self.return_type, ty)
+        lines.contains(&expr.span)
     }
 
     /// Reports a line that is only a value which nobody uses, and says if it did. `line` says whether another line of
@@ -218,9 +218,11 @@ impl<'a> FnChecker<'a> {
         if self.else_value_end == Some(expr.span) || expr.span.is_hidden() || info.ty.is_error() || info.diverges {
             return false;
         }
-        // After a line that leaves, a `return` in front of this one would never be reached.
-        let gives_back = !line.has_left() && self.is_value_of_function(expr, &info.ty);
-        let operator = starts_with_operator(expr).filter(|_| !gives_back);
+        // A value that the function could give back gets the error that a `return` is missing, at the end of the
+        // function, with `return` in front of it. If the function can't get to its end, that error doesn't come, and
+        // then this one does: `check_body` decides. After a line that leaves, a `return` would never be reached.
+        let kept = !line.has_left() && self.is_end_of_function(expr);
+        let operator = starts_with_operator(expr).filter(|_| !kept);
         if let (Some((op, at, rest)), Line::Later { before, join, .. }) = (operator, line)
             && join != Join::No
         {
@@ -229,10 +231,6 @@ impl<'a> FnChecker<'a> {
             return true;
         }
         let help = match &expr.kind {
-            _ if gives_back => {
-                self.said_return = true;
-                format!("to give it back from {}, write `return` in front of it", self.this_function())
-            }
             _ if self.is_test() && !self.in_closure() && is_check(expr, &info.ty) => {
                 "to check it, write `assert(` in front of it and `)` after it".to_string()
             }
@@ -245,6 +243,11 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("nothing uses this {what}"), expr.span)
             .with_code(UNUSED_VALUE)
             .with_help(help);
+        // The line goes through the rest of the checks, which write down what it gives for that error.
+        if kept {
+            self.kept_values.push(found);
+            return false;
+        }
         self.report(found);
         true
     }

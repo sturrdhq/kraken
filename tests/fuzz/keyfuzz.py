@@ -4,7 +4,9 @@ r"""Maps with random keys made of others, against a model.
     enum K1 { A, B(str, bool), C(x: i128) }
 
 Makes random types of structs, enums, optionals and arrays, and about 30 values of each. Many of them differ in only one field, by a little. The
-program then does random steps with a `[K: int]`, and prints each answer. The model is a dict of Python with the number of the value as its key.
+program then does random steps with a `[K: int]`, and prints each answer. The model is a dict of Python with what counts of the value as its key.
+
+Some of the types say themselves what counts, with an `impl Hashable`. They also have fields that can't be in a key, such as a list.
 
 - Each answer has to be the same, also in a large program, which is compiled in several parts.
 - With the address checker, no step may read or free memory a second time, and no block stays.
@@ -39,21 +41,37 @@ class Program:
         return (way,)
 
     def struct(self, deep):
-        fields = [self.type(deep - 1) for _ in range(self.r.choice([1, 1, 2, 2, 3, 4, 6]))]
+        r = self.r; fields = [self.type(deep - 1) for _ in range(r.choice([1, 1, 2, 2, 3, 4, 6]))]; count = None
         name = f'K{self.n}'; self.n += 1
+        if r.random() < 0.3:
+            count = r.sample(range(len(fields)), r.randint(1, len(fields)))
+            for _ in range(r.randint(0, 2)):
+                at = r.randint(0, len(fields)); fields.insert(at, r.choice([('float',), ('list',), ('str',)])); count = [i + (i >= at) for i in count]
         self.types.append(f'struct {name} {{ ' + ', '.join(f'f{i}: {self.text(t)}' for i, t in enumerate(fields)) + ' }')
-        return ('struct', name, fields)
+        if count is None: return ('struct', name, fields)
+        gives, value = self.text(fields[count[0]]), f'self.f{count[0]}'
+        if len(count) == 1 and fields[count[0]] == ('str',) and r.random() < 0.6: gives, value = '&str', '&' + value
+        elif len(count) == 1 and not is_copied(fields[count[0]]): gives, value = r.choice([('&' + gives, '&' + value), (gives, value + '.copy()')])
+        elif len(count) > 1:
+            inside = [('&str', f'&self.f{i}') if fields[i] == ('str',) and r.random() < 0.7 else (self.text(fields[i]), f'self.f{i}' + '.copy()' * (not is_copied(fields[i]))) for i in count]
+            gives = f'By{name}'; value = f'{gives}(' + ', '.join(f'g{i}: {v}' for i, (_, v) in enumerate(inside)) + ')'
+            self.types.append(f'struct {gives} {{ ' + ', '.join(f'g{i}: {t}' for i, (t, _) in enumerate(inside)) + ' }')
+        self.types.append(f'impl Hashable for {name} {{ fn key(&self) -> {gives} {{ return {value} }} }}')
+        return ('struct', name, fields, count)
 
     def enum(self, deep):
         variants = [[self.type(deep - 1) for _ in range(self.r.choice([0, 0, 1, 1, 2, 3]))] for _ in range(self.r.randint(1, 5))]
         name = f'K{self.n}'; self.n += 1
         self.types.append(f'enum {name} {{ ' + ', '.join(f'V{i}' + (f'({", ".join(f"x{j}: {self.text(t)}" for j, t in enumerate(v))})' if v else '') for i, v in enumerate(variants)) + ' }')
-        return ('enum', name, variants)
+        if self.r.random() < 0.85: return ('enum', name, variants)
+        self.types.append(f'impl Hashable for {name} {{ fn key(&self) -> u8 {{ when self {{ ' + ' '.join(f'V{i}{"(" + ", ".join("_" * len(v)) + ")" if v else ""} {{ return {i} }}' for i, v in enumerate(variants)) + ' } } }')
+        return ('enum', name, variants, [])
 
     def text(self, t):
         if t[0] == 'int': return t[1]
         if t[0] == 'opt': return self.text(t[1]) + '?'
         if t[0] == 'arr': return f'[{self.text(t[1])}; {t[2]}]'
+        if t[0] == 'list': return '[int]'
         return t[1] if t[0] in ('struct', 'enum') else t[0]
 
     def value(self, t):
@@ -64,6 +82,8 @@ class Program:
         if t[0] == 'bool': return r.random() < 0.5
         if t[0] == 'char': return r.choice('abé🦀')
         if t[0] == 'str': return r.choice(TEXTS)
+        if t[0] == 'float': return r.choice([0.5, 1.5, 2.0])
+        if t[0] == 'list': return tuple(r.randint(0, 2) for _ in range(r.randint(0, 3)))
         if t[0] == 'opt': return None if r.random() < 0.4 else (self.value(t[1]),)
         if t[0] == 'arr': return tuple(self.value(t[1]) for _ in range(t[2]))
         if t[0] == 'struct': return tuple(self.value(f) for f in t[2])
@@ -84,8 +104,17 @@ class Program:
             return v[:i] + (self.near(of, v[i]),) + v[i + 1:]
         return self.value(t)
 
+    def counts(self, t, v):
+        """What counts of `v` when it is a key."""
+        if t[0] == 'opt': return v and (self.counts(t[1], v[0]),)
+        if t[0] == 'arr': return tuple(self.counts(t[1], w) for w in v)
+        if t[0] == 'struct': return tuple(self.counts(t[2][i], v[i]) for i in (t[3] if len(t) > 3 else range(len(v))))
+        if t[0] == 'enum': return v[:1] if len(t) > 3 else (v[0], *(self.counts(f, w) for f, w in zip(t[2][v[0]], v[1:])))
+        return v
+
     def code(self, t, v):
-        if t[0] == 'int': return str(v)
+        if t[0] in ('int', 'float'): return str(v)
+        if t[0] == 'list': return str(list(v))
         if t[0] == 'bool': return 'true' if v else 'false'
         if t[0] == 'char': return f"'{v}'"
         if t[0] == 'str': return f'str("{v}")'
@@ -132,17 +161,18 @@ def program(seed):
         }}
     }}
 }}''')
-        model, n = {}, 0
-        for way, key in steps:
-            n += 1
-            if way == 0: model[key] = n
-            elif way == 1: model[key] = model.get(key, 100) + 1
-            elif way == 2: want.append(str(model.get(key, -1)))
+        # For what counts of a key: which value is in the map as the key, and the number for it.
+        model, n = {}, 0; counts = [p.counts(t, v) for v in values]
+        for way, value in steps:
+            n += 1; key = counts[value]; there, now = model.get(key, (value, None))
+            if way == 0: model[key] = (value, n)
+            elif way == 1: model[key] = (there, (100 if now is None else now) + 1)
+            elif way == 2: want.append(str(-1 if now is None else now))
             elif way == 3: want.append(f'{str(key in model).lower()} {len(model)}')
-            elif way == 4: want.append(str(model.pop(key, -2)))
+            elif way == 4: want.append(str(-2 if now is None else now)); model.pop(key, None)
             elif way == 5:
-                if key in model: model[key] += 3
-            elif way == 6: want.append(str(sum(v * 1000 if i == key else v for i, v in model.items())))
+                if key in model: model[key] = (there, now + 3)
+            elif way == 6: want.append(str(sum(v * 1000 if i == value else v for i, v in model.values())))
             else: want.append(f'true {len(model)}')
         main.append(f'    steps{k}(&[{", ".join(str(key * 8 + way) for way, key in steps)}])')
     more = [f'fn more{i}(n: int) -> int {{ return n * {i} + 1 }}' for i in range(70)] if seed % 4 == 0 else []

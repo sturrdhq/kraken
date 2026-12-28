@@ -1,0 +1,93 @@
+=== equals_for_another_type
+struct A { n: int }
+
+impl Equatable for A {
+    fn equals(&self, other: &int) -> bool { return true }
+}
+
+fn main() {}
+//> `equals` has the wrong signature for `==`
+
+=== an_empty_impl
+struct B { n: int }
+
+impl Equatable for B {}
+
+fn main() {}
+//> `equals` of the trait `Equatable` is missing in this `impl`
+
+=== a_number_has_its_rule_already
+impl Equatable for int {
+    fn equals(&self, other: &int) -> bool { return true }
+}
+
+fn main() {}
+//> `int` already has the trait `Equatable`
+
+=== two_rules_for_one_type
+struct C {
+    n: int
+
+    fn equals(&self, other: &C) -> bool { return true }
+}
+
+impl Equatable for C {
+    fn equals(&self, other: &C) -> bool { return true }
+}
+
+fn main() {}
+//> there are two functions called `C.equals`
+//> `==` can only follow one of them, so leave the other one out
+
+=== equals_that_calls_itself
+struct D { n: int }
+
+impl Equatable for D {
+    fn equals(&self, other: &D) -> bool { return *self == *other }
+}
+
+fn main() {}
+//> `equals` calls itself directly, which would loop forever
+
+=== another_function_in_the_impl
+struct E { n: int }
+
+impl Equatable for E {
+    fn equal(&self, other: &E) -> bool { return true }
+}
+
+fn main() {}
+//> the trait `Equatable` has no function `equal`
+
+=== a_function_in_a_struct
+struct F { f: fn(int) -> int }
+
+fn same[T: Equatable](a: &T, b: &T) -> bool { return a.equals(b) }
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn main() { print(same(&F(f: twice), &F(f: twice))) }
+//> `F` doesn't have the trait `Equatable`
+//> say when two of them are equal: `impl Equatable for F { fn equals(&self, other: &F) -> bool { ... } }`
+
+=== a_limit_that_allows_no_equals
+trait Shape { fn area(&self) -> int }
+
+fn same[T: Equatable](a: &T, b: &T) -> bool { return a.equals(b) }
+
+fn by_shape[U: Shape](a: &U) -> bool { return same(a, a) }
+
+fn main() {}
+//> `U` doesn't have the trait `Equatable`
+
+=== equals_of_a_number
+fn main() { print(1.equals(&1)) }
+//> `int` has no method `equals`
+//> compare the two with `==`
+
+=== the_function_of_a_number_as_a_value
+fn main() {
+    let f: fn(&int, &int) -> bool = Equatable.equals
+    print(f(&1, &1))
+}
+//> `int` has no function of its own for this

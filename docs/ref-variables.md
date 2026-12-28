@@ -39,7 +39,9 @@ fn main() {
 ```
 
 ```text
-error: cannot assign to `count` because it is not mutable
+error: cannot change `count`, because it was made without `mut`
+  = help: write `let mut`:
+              let mut count = 0
 ```
 
 ## Where a variable exists

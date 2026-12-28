@@ -690,6 +690,9 @@ Adding, removing and looking up a value take the same time however large the set
 A loop gives the values in a random order that changes from run to run. `a == b` is true if both
 sets have the same values.
 
+Two values can be equal and still differ, if their type says with `Hashable` what counts. A set keeps the one that was
+there first.
+
 ### Set.new
 
 ```api
@@ -704,7 +707,7 @@ Makes an empty set.
 fn of(values: &[T]) -> Set[T]
 ```
 
-Makes a set with a copy of each value in a list. Values that are in the list twice are kept once.
+Makes a set with a copy of each value in a list. Of equal values, the first one is kept.
 
 ### Set.len
 
@@ -744,7 +747,7 @@ Goes over all values: `for x in set.iter() { ... }`.
 fn insert(&mut self from value, value: T) -> bool
 ```
 
-Adds a value. Returns false if it was already there.
+Adds a value. If an equal one is already there, that one stays, and this returns false.
 
 ### Set.remove
 
@@ -768,7 +771,7 @@ Removes everything.
 fn union(&self, other: &Set[T]) -> Set[T] from self, other
 ```
 
-The values that are in either set.
+The values that are in either set. Of two equal values, the one of this set is kept.
 
 ### Set.intersection
 
@@ -776,7 +779,7 @@ The values that are in either set.
 fn intersection(&self, other: &Set[T]) -> Set[T]
 ```
 
-The values that are in both sets. This looks at every value of this set, so it is faster to
+The values that are in both sets, as this set has them. This looks at every value of this set, so it is faster to
 start from the smaller one.
 
 ### Set.difference

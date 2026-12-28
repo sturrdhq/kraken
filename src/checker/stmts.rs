@@ -20,14 +20,12 @@ impl<'a> FnChecker<'a> {
         if !diverges {
             self.leave(0, &[], Way::Out, body.span);
         }
-        // A last line without `return` has an error already, which says what to write.
-        if self.return_type != Type::Void && !self.return_type.is_error() && !diverges && !self.said_return {
-            let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
-            let message = format!("{} does not return a value on every path", self.this_function());
-            let found = Diagnostic::error(message, body.span)
-                .with_code("missing-return")
-                .with_label(result, format!("must return `{}`", self.return_type));
+        let kept = std::mem::take(&mut self.kept_values);
+        if self.return_type != Type::Void && !self.return_type.is_error() && !diverges {
+            let found = self.missing_return(body);
             self.report(found);
+        } else {
+            kept.into_iter().for_each(|found| self.report(found));
         }
     }
 
@@ -82,6 +80,7 @@ impl<'a> FnChecker<'a> {
             }
 
             self.line = unused_lines::Line::at(&block.stmts, i, diverges);
+            self.last_type = Type::Void;
             let stmt_div = self.check_stmt(stmt);
             if stmt_div {
                 diverges = true;
@@ -97,6 +96,9 @@ impl<'a> FnChecker<'a> {
         if !diverges {
             let span = block.stmts.last().map_or(block.span, |s| s.span);
             self.leave(first_var, &tail_info.borrowed_vars, Way::End, span);
+            if !expect_value && self.return_type != Type::Void {
+                self.open_ends.insert(block.span, std::mem::replace(&mut self.last_type, Type::Void));
+            }
         }
 
         self.skip_spans.pop();
@@ -155,18 +157,24 @@ impl<'a> FnChecker<'a> {
                 .with_code("return-local-borrow")
                 .with_some_help(copy);
         };
-        let VarInfo { name: local, ty, .. } = &self.vars[id];
+        let VarInfo { name: local, ty, .. } = &*self.vars[id];
         let is_all_of_it = matches!(&expr.kind, ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr }
             if matches!(&expr.kind, ExprKind::Ident(name) if name == local));
         let is_pointer = matches!(self.return_type, Type::Ref { .. } | Type::StrView);
-        let owned = (is_all_of_it && is_pointer && !self.registry.contains_borrow(ty)).then(|| {
-            format!("return an owned `{ty}` instead: change the return type to `-> {ty}` and write `return {local}`")
-        });
-        Diagnostic::error(format!("cannot return a borrow of local variable `{local}`"), expr.span)
+        let owned = is_all_of_it && is_pointer && !self.contains_borrow(ty);
+        let found = Diagnostic::error(format!("cannot return a borrow of local variable `{local}`"), expr.span)
             .with_code("return-local-borrow")
             .with_label(self.vars[id].decl_span, format!("dropped when {name} returns"))
-            .with_primary_label(format!("returns a borrow of `{local}`"))
-            .with_some_help(owned.or(copy))
+            .with_primary_label(format!("returns a borrow of `{local}`"));
+        let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
+        if !owned || !self.is_only_result(result) || !self.env.is_empty() {
+            let help = format!("return an owned `{ty}` instead: change the return type to `-> {ty}` and write `return {local}`");
+            return found.with_some_help(owned.then_some(help).or(copy));
+        }
+        found
+            .with_help(format!("give back the `{ty}` itself, and not a pointer to it"))
+            .with_change(result, ty.to_string())
+            .with_change(expr.span, local.clone())
     }
 
     /// Returns `true` if this statement always diverges.
@@ -207,6 +215,10 @@ impl<'a> FnChecker<'a> {
                 {
                     let found = self.gives_nothing(value).with_help(help);
                     self.report(found);
+                    val_info.ty = Type::Error;
+                }
+                if val_info.ty == Type::Void {
+                    self.report(self.keeps_nothing(value, stmt.span));
                     val_info.ty = Type::Error;
                 }
                 self.needs_value(&mut val_info, value);
@@ -252,6 +264,9 @@ impl<'a> FnChecker<'a> {
 
                 self.define_var(name, final_ty, *mutable, val_info.value_depth, var_write_depth, holds);
                 self.first_values.insert(name.span, value);
+                if ty.is_some() {
+                    self.with_type.insert(name.span);
+                }
                 val_info.diverges
             }
 
@@ -378,6 +393,7 @@ impl<'a> FnChecker<'a> {
                     false => "nothing uses this value, so leave it out",
                 };
                 self.reject_open_none(&info.ty, expr.span, help);
+                self.last_type = info.ty;
                 info.diverges
             }
         }
@@ -504,7 +520,7 @@ impl<'a> FnChecker<'a> {
                 let mut k_info = self.check_expr(index, Some(&k_ty));
                 self.needs_value(&mut k_info, index);
                 self.check_value_type(&k_ty, &mut k_info, index);
-                self.check_key_by_limit(&k_ty, index.span);
+                self.check_key(&k_ty, index.span);
                 self.consume_value(&k_info, index.span);
 
                 // Keep key borrows locked while evaluating value.
@@ -609,7 +625,7 @@ impl<'a> FnChecker<'a> {
             let mut found = self.cannot_change(Change::Assign, Some(&place), target.span);
             if matches!(target.kind, ExprKind::Ident(_))
                 && !matches!(target_info.ty, Type::Ref { mutable: true, .. })
-                && let Some((help, change)) = place.root.and_then(|id| self.needs_source(id, target, true))
+                && let Some((help, change)) = place.root.and_then(|id| self.needs_source(id, Some(target), true))
             {
                 (found.help, found.change, has_help) = (Some(help), change, true);
             }
@@ -674,6 +690,16 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut val_info, value);
 
         if op == AssignOp::Assign {
+            if let Some(help) = self.two_pointers(target, &target_info.ty, &val_info.ty, value).filter(|_| !place.mutable) {
+                let first = self.diagnostics.iter_mut().rfind(|d| d.span == target.span && d.code == Some("not-mutable"));
+                if let Some(first) = first {
+                    (first.help, first.change) = (Some(help), Vec::new());
+                }
+                // A number for a `&mut int?` is the same mistake once more.
+                if self.kind != BodyKind::Alone && val_info.ty != target_info.ty {
+                    val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
+                }
+            }
             if self.is_meant_behind(&target_info.ty, &val_info.ty, value) {
                 // That the pointer itself can't change is the same mistake. If nothing behind it can, that is the only one.
                 self.take_back(target.span, &["not-mutable"]);
@@ -786,7 +812,7 @@ impl<'a> FnChecker<'a> {
     /// The state to start checking a loop body with. A loop inside another loop is checked once for
     /// every round of the outer one. Each round only adds to what is known, so the state this loop
     /// settled on last time still holds, and starting from it saves most of the work.
-    pub(super) fn loop_entry(&self, entry: &[VarInfo], body: Span) -> Vec<VarInfo> {
+    pub(super) fn loop_entry(&self, entry: &[SharedVar], body: Span) -> Vec<SharedVar> {
         let mut state = entry.to_vec();
         if let Some(settled) = self.settled_loops.get(&body.start)
             && settled.len() == state.len()
@@ -801,7 +827,7 @@ impl<'a> FnChecker<'a> {
         let entry_len = self.vars.len();
         let entry_snap = self.snapshot_vars();
         let mut iter_entry = self.loop_entry(&entry_snap, body.span);
-        let mut all_break_states: Vec<Vec<VarInfo>> = Vec::new();
+        let mut all_break_states: Vec<Vec<SharedVar>> = Vec::new();
 
         self.remaining_scopes.push(RemainingScope {
             block_depth: loop_depth,
@@ -831,10 +857,7 @@ impl<'a> FnChecker<'a> {
             self.needs_value(&mut cond_info, cond);
             self.close_temps(open);
             if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
-                self.report(Diagnostic::error(
-                    format!("`while` condition must be `bool`, found `{}`", cond_info.ty),
-                    cond.span,
-                ).with_code("condition-type"));
+                self.report(self.wrong_condition("`while` condition", &cond_info.ty, cond));
             }
             // Capture state right after condition evaluates (the loop can exit here when `cond` is false).
             let mut cond_end = self.snapshot_vars();
@@ -908,7 +931,7 @@ impl<'a> FnChecker<'a> {
             && a.name == b.name
             && a.name != "_"
         {
-            let found = Diagnostic::error(format!("duplicate loop variable `{}`", a.name), b.span)
+            let found = Diagnostic::error(format!("both variables of this `for` are called `{}`", a.name), b.span)
                 .with_code("loop-names")
                 .with_label(a.span, "first defined here");
             self.report(found);
@@ -918,8 +941,7 @@ impl<'a> FnChecker<'a> {
             && matches!(iter_info.ty.behind_pointers(), Type::List(_) | Type::Array(..) | Type::Map(..))
         {
             let first = names.first().copied().filter(|_| names.len() == 2);
-            let reads = self.has_read_inside(iter, Some(&iter_info.ty), iter_info.place.as_ref());
-            self.taken_from.insert(item.span, TakenFrom { value: iter, reads, body, origin: Origin::Loop(first) });
+            self.taken_from.insert(item.span, TakenFrom { value: iter, body, origin: Origin::Loop(first) });
         }
 
         self.push_scope();
@@ -934,7 +956,7 @@ impl<'a> FnChecker<'a> {
         let entry_snap = self.snapshot_vars();
         let scope_snap = self.scopes.last().unwrap().clone();
         let mut iter_entry = self.loop_entry(&entry_snap, body.span);
-        let mut all_break_states: Vec<Vec<VarInfo>> = Vec::new();
+        let mut all_break_states: Vec<Vec<SharedVar>> = Vec::new();
 
         self.remaining_scopes.push(RemainingScope {
             block_depth: loop_depth,
@@ -1031,7 +1053,7 @@ impl<'a> FnChecker<'a> {
 
     /// Makes every pointer into the `items` of a loop a pointer into what the loop goes over. That stays
     /// locked, but the next items are other data than the last ones, so their names are free again.
-    fn leave_items(&self, state: &mut [VarInfo], items: std::ops::Range<VarId>) {
+    fn leave_items(&self, state: &mut [SharedVar], items: std::ops::Range<VarId>) {
         debug_assert!(all_are_there(state), "a copy of the variables names one that isn't there any more");
         let (outside, inside) = state.split_at_mut(items.start);
         let is_in_item = |b: &BorrowEntry| items.contains(&b.target) && !b.points_at_target();
@@ -1045,7 +1067,8 @@ impl<'a> FnChecker<'a> {
             let item = &inside[b.target - items.start];
             item.holds_borrows.iter().map(|i| behind(b, i)).collect::<Vec<_>>()
         };
-        for var in outside {
+        for var in outside.iter_mut().filter(|var| !var.holds_borrows.is_empty() || !var.stored.places.is_empty()) {
+            let var: &mut VarInfo = var;
             let (in_item, others) = std::mem::take(&mut var.holds_borrows).into_iter().partition(is_in_item);
             var.holds_borrows = others;
             let in_item: Vec<BorrowEntry> = in_item;
@@ -1147,7 +1170,7 @@ impl<'a> FnChecker<'a> {
             _ => vec![span],
         };
 
-        let flat = !self.registry.contains_borrow(inside);
+        let flat = !self.contains_borrow(inside);
         let locks = self.loop_locks(iter, mutable, is_pointer, flat, span);
         let mut items = Vec::new();
         if names.len() > 1 && !matches!(inside, Type::Map(..)) {
@@ -1157,7 +1180,7 @@ impl<'a> FnChecker<'a> {
         for ((part, can_change), site) in parts.into_iter().zip(sites) {
             let mutable = mutable && can_change;
             let is_copy = !mutable && self.copies_item(part, site);
-            let holds_borrows = self.registry.contains_borrow(part);
+            let holds_borrows = self.contains_borrow(part);
             if is_copy && !holds_borrows {
                 items.push(plain(part.clone()));
                 continue;
@@ -1243,7 +1266,7 @@ impl<'a> FnChecker<'a> {
             }
         } else if let Some(p) = &iter.place {
             if mutable && p.through_immutable_ref {
-                let message = "cannot mutably iterate through a read-only `&` borrow";
+                let message = "cannot change the items in this loop, because they are behind a `&`";
                 self.report(Diagnostic::error(message, span).with_code("read-only-borrow"));
             }
             self.check_place_not_locked(p, mutable, "iterate over", span);
@@ -1318,18 +1341,21 @@ impl<'a> FnChecker<'a> {
         };
         if !valid {
             let message = format!("cannot apply `{}` to `{target_ty}` and `{}`", op.as_str(), val_info.ty);
-            let found = Diagnostic::error(message, span)
-                .with_code("cannot-apply")
-                .with_some_help(how_to_fit(target_ty, &val_info.ty));
-            let is_number = matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric());
-            let found = match is_number && self.is_meant_behind(target_ty, &val_info.ty, value) {
-                true => {
-                    self.take_back(target.span, &["not-mutable"]);
-                    self.with_star(found, target, &val_info.ty, value)
-                }
-                false => found,
+            let found = Diagnostic::error(message, span).with_code("cannot-apply");
+            if matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric()) && self.is_meant_behind(target_ty, &val_info.ty, value) {
+                self.take_back(target.span, &["not-mutable"]);
+                self.report(self.with_star(found, target, target_ty, &val_info.ty, value));
+                return val_info;
+            }
+            // The variable keeps its type, so the value has to change.
+            let fit = match op == AssignOp::AddAssign && *target_ty == Type::Str {
+                true => self.add_to_text(target, &val_info.ty, value),
+                false => self.to_fit(target_ty, &val_info.ty, value, Wanted::Here).filter(|_| target_ty.is_numeric()),
             };
-            self.report(found);
+            self.report(match fit {
+                Some(fit) => fit.on(found),
+                None => found.with_some_help(how_to_fit(target_ty, &val_info.ty)),
+            });
         }
         val_info
     }
@@ -1356,6 +1382,10 @@ impl<'a> FnChecker<'a> {
     /// function that returns nothing.
     pub(super) fn needs_value(&mut self, info: &mut ExprInfo, expr: &Expr) {
         self.reject_unhandled_fallible(&info.ty, expr);
+        // One mistake is enough: what follows gets the value.
+        if let Type::Fallible { ok, .. } = &info.ty {
+            info.ty = if **ok == Type::Void { Type::Error } else { (**ok).clone() };
+        }
         if info.ty != Type::Void {
             return;
         }
@@ -1367,7 +1397,7 @@ impl<'a> FnChecker<'a> {
     /// Reports a value that can be `none`, where nothing says what else it could be.
     pub(super) fn reject_open_none(&mut self, ty: &Type, span: Span, help: &str) {
         if matches!(ty.behind_pointers(), Type::Optional(inner) if has_unknown_ty(inner)) {
-            let found = Diagnostic::error("cannot infer type of `none`", span).with_code("cannot-infer");
+            let found = Diagnostic::error(OPEN_NONE, span).with_code("cannot-infer");
             self.report(found.with_help(help));
         }
     }
@@ -1375,24 +1405,15 @@ impl<'a> FnChecker<'a> {
     pub(super) fn finalize_inferred_type(&mut self, ty: &Type, span: Span) -> Type {
         match ty {
             Type::List(inner) if **inner == Type::Unknown => {
-                let found = Diagnostic::error("cannot infer element type of `[]`", span)
-                    .with_code("cannot-infer")
-                    .with_help("add a type annotation, such as `let xs: [int] = []`");
-                self.report(found);
+                self.report(self.open_type("nothing says what this `[]` will hold", "[int]", "[]", span));
                 Type::Error
             }
             Type::Map(k, v) if **k == Type::Unknown || **v == Type::Unknown => {
-                let found = Diagnostic::error("cannot infer key and value types of `[:]`", span)
-                    .with_code("cannot-infer")
-                    .with_help("add a type annotation, such as `let m: [str: int] = [:]`");
-                self.report(found);
+                self.report(self.open_type("nothing says what this `[:]` will hold", "[str: int]", "[:]", span));
                 Type::Error
             }
             Type::Optional(inner) if **inner == Type::Unknown => {
-                let found = Diagnostic::error("cannot infer type of `none`", span)
-                    .with_code("cannot-infer")
-                    .with_help(NONE_NEEDS_TYPE);
-                self.report(found);
+                self.report(self.open_type(OPEN_NONE, "int?", "none", span));
                 Type::Error
             }
             Type::Array(inner, len) => match self.finalize_inferred_type(inner, span) {
@@ -1450,6 +1471,14 @@ impl<'a> FnChecker<'a> {
             && value.is_some_and(|value| matches!(value.kind, ExprKind::Unary { op: UnaryOp::RefMut, .. }))
         {
             self.take_back(span, &[CHANGED_TEMPORARY, "not-mutable", "read-only-borrow"]);
+        }
+        // `&mut user` for the `user` of a loop, which is a `&User`: that it can't change is the whole mistake.
+        if self.kind != BodyKind::Alone
+            && let (Type::Ref { mutable: true, inner: wanted }, Type::Ref { mutable: true, inner: given }) = (expected, &actual.ty)
+            && matches!(&**given, Type::Ref { mutable: false, inner } if inner == wanted)
+            && self.diagnostics.iter().any(|d| d.span == span && d.code == Some("not-mutable"))
+        {
+            return Type::Error;
         }
         let found = self.wrong_type(expected, &actual, value, span, wanted);
         self.report(found);
@@ -1551,12 +1580,12 @@ impl<'a> FnChecker<'a> {
         expected.into_iter().chain([a, b]).filter(|ty| can_be_shared(ty)).find(fits)
     }
 
-    pub(super) fn snapshot_vars(&self) -> Vec<VarInfo> {
+    pub(super) fn snapshot_vars(&self) -> Vec<SharedVar> {
         self.vars.clone()
     }
 
     /// Makes the variables what they are in `snap`. The ones that came later are gone.
-    pub(super) fn restore_vars(&mut self, snap: Vec<VarInfo>) {
+    pub(super) fn restore_vars(&mut self, snap: Vec<SharedVar>) {
         let n = snap.len().min(self.vars.len());
         self.vars.truncate(n);
         for (dst, src) in self.vars.iter_mut().zip(snap) {
@@ -1569,9 +1598,9 @@ impl<'a> FnChecker<'a> {
     pub(super) fn merge_two_branches(
         &mut self,
         base_len: usize,
-        mut after_then: Vec<VarInfo>,
+        mut after_then: Vec<SharedVar>,
         then_div: bool,
-        mut after_else: Vec<VarInfo>,
+        mut after_else: Vec<SharedVar>,
         else_div: bool,
     ) {
         cut_vars(&mut after_then, base_len);
@@ -1592,6 +1621,9 @@ impl<'a> FnChecker<'a> {
         for i in 0..n {
             let t = &after_then[i];
             let e = &after_else[i];
+            if self.vars[i].is_same(t) && t.stays_as(e) {
+                continue;
+            }
             self.vars[i].start_moves_as(t);
             merge_moves(&mut self.vars[i], e);
             self.vars[i].value_depth = t.value_depth.max(e.value_depth);
@@ -1606,9 +1638,9 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    pub(super) fn merge_many_branches(&mut self, snap: Vec<VarInfo>, mut states: Vec<(Vec<VarInfo>, bool)>) {
+    pub(super) fn merge_many_branches(&mut self, snap: Vec<SharedVar>, mut states: Vec<(Vec<SharedVar>, bool)>) {
         states.iter_mut().for_each(|(state, _)| cut_vars(state, snap.len()));
-        let live: Vec<&Vec<VarInfo>> = states
+        let live: Vec<&Vec<SharedVar>> = states
             .iter()
             .filter(|(_, div)| !*div)
             .map(|(s, _)| s)
@@ -1619,6 +1651,9 @@ impl<'a> FnChecker<'a> {
         let base_len = snap.len();
         self.restore_vars(snap);
         for i in 0..base_len {
+            if live.iter().all(|state| self.vars[i].stays_as(&state[i])) {
+                continue;
+            }
             self.vars[i].start_moves_as(&live[0][i]);
             let mut depth = live[0][i].value_depth;
             let mut wdepth = live[0][i].write_depth;

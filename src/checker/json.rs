@@ -302,7 +302,7 @@ fn own<'r>(registry: &'r TypeRegistry, name: &str, way: Way) -> Option<Own<'r>> 
     let own = registry.own_json.get(registry.declared_name(name))?;
     let Some(half) = own.half(way) else { return Some(Own::OnlyOther) };
     let Some(form) = &half.form else { return Some(Own::Wrong) };
-    let known = |ty: &TypeExpr| resolve_type_with_registry(registry, &for_version(registry, name, half, ty), false, &mut Vec::new());
+    let known = |ty: &TypeExpr| resolve_type_with_registry(registry, &for_version(registry, name, &half.params, ty), false, &mut Vec::new());
     let shape = match form {
         OwnForm::Value(ty) => Shape::Value(known(ty)),
         OwnForm::Items(item) => Shape::Items(known(item)),
@@ -313,10 +313,15 @@ fn own<'r>(registry: &'r TypeRegistry, name: &str, way: Way) -> Option<Own<'r>> 
     Some(Own::By(half, shape))
 }
 
-/// A type in an `impl` as it is for `name`, which can be one version of a generic type.
-fn for_version(registry: &TypeRegistry, name: &str, half: &OwnHalf, ty: &TypeExpr) -> TypeExpr {
+/// A type in an `impl` as it is for `name`. `params` is what the `impl` calls the types in the brackets.
+pub(crate) fn type_in_impl(registry: &TypeRegistry, name: &str, params: &[String], ty: &TypeExpr) -> Type {
+    resolve_type_with_registry(registry, &for_version(registry, name, params, ty), false, &mut Vec::new())
+}
+
+/// The same as it would be written there. `name` can be one version of a generic type.
+fn for_version(registry: &TypeRegistry, name: &str, params: &[String], ty: &TypeExpr) -> TypeExpr {
     let args = registry.instances.get(name).map(|(_, args)| args.as_slice()).unwrap_or_default();
-    let env: HashMap<String, Type> = half.params.iter().cloned().zip(args.iter().cloned()).collect();
+    let env: HashMap<String, Type> = params.iter().cloned().zip(args.iter().cloned()).collect();
     let mut ty = ty.clone();
     walk_type(&mut ty, &mut Substitute(&env));
     ty
@@ -332,7 +337,7 @@ pub(super) fn unknown_types(registry: &TypeRegistry, ty: &Type, way: Way) -> Vec
         if let Some(Own::By(half, shape)) = own(registry, name, way) {
             let written = half.form.iter().flat_map(OwnForm::types);
             let all = written.zip(shape.types()).filter(|(_, ty)| ty.is_error());
-            unknown.extend(all.map(|(written, _)| for_version(registry, name, half, written)));
+            unknown.extend(all.map(|(written, _)| for_version(registry, name, &half.params, written)));
         }
     });
     unknown

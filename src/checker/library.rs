@@ -173,6 +173,8 @@ impl ProgramChecker<'_> {
         let mut numbers: HashMap<String, usize> = HashMap::new();
         // One call can give values to other tasks in many places. The first one says enough.
         let mut sending: HashSet<Span> = all.iter().filter(|d| is_about_tasks(d)).map(|d| d.span).collect();
+        // The same if a function of the library uses `<` and `<=` for the same two items.
+        let mut compared: HashSet<(String, Span)> = HashSet::new();
         for InVersion { found, function } in theirs {
             let of_function = |function| leading.entry(function).or_insert_with(|| calls.leading_to(function)).clone();
             let Way { calls: mut at, through } = function.map(of_function).unwrap_or_default();
@@ -181,6 +183,9 @@ impl ProgramChecker<'_> {
             }
             if is_about_tasks(&found) {
                 at.retain(|call| sending.insert(*call));
+            }
+            if let Some(types) = without_order(&found) {
+                at.retain(|call| compared.insert((types.to_string(), *call)));
             }
             match numbers.get(&found.message) {
                 Some(&i) => {
@@ -237,6 +242,12 @@ impl ProgramChecker<'_> {
 
 fn is_about_tasks(d: &Diagnostic) -> bool {
     matches!(d.code, Some("borrow-in-task" | "c-pointer-in-task"))
+}
+
+/// For a comparison of types that have no order: its message up to the operator, so with both types.
+fn without_order(d: &Diagnostic) -> Option<&str> {
+    let (types, operator) = d.message.rsplit_once(" with ")?;
+    (d.code == Some(NO_ORDER) && matches!(operator, "`<`" | "`<=`" | "`>`" | "`>=`")).then_some(types)
 }
 
 /// Shows a mistake in the library at the calls that lead to it.

@@ -82,7 +82,7 @@ fn main() { save() }
 ```
 
 ```text
-error: duplicate function `save`
+error: there are two functions called `save`
 ```
 
 **Fix:** Rename one.
@@ -101,7 +101,7 @@ when n {
 ```
 
 ```text
-error: duplicate `when` arm for `1`
+error: there are two arms for `1`
 ```
 
 **Fix:** Remove one.
@@ -206,7 +206,8 @@ print(a + b)
 
 ```text
 error: cannot apply `+` to `u8` and `int`
-  = help: convert one side explicitly with `as`
+  = help: numbers of different types never mix by themselves, so convert it with `as int`:
+              print(a as int + b)
 ```
 
 **Fix:** Convert one side with [`as`](ref-conversions.md).
@@ -270,8 +271,9 @@ print(xs.len())
 ```
 
 ```text
-error: cannot infer element type of `[]`
-  = help: add a type annotation, such as `let xs: [int] = []`
+error: nothing says what this `[]` will hold
+  = help: say it with a type, such as:
+              let xs: [int] = []
 ```
 
 **Fix:** Write the type.
@@ -381,7 +383,7 @@ error: `float` cannot be used as a map key
   = help: use a whole number, such as hundredths, instead, with `(x * 100.0).round() as int` as the key
 ```
 
-**Fix:** Do what the message says for this type. Here, count in cents: `[150: "low"]`. For a struct, the message names the field that is wrong, and what to use instead, such as its `id`.
+**Fix:** Do what the message says for this type. Here, count in cents: `[150: "low"]`. For a struct, the message names the field that is wrong. An [`impl Hashable`](ref-maps.md#say-what-counts) can say that only the other fields count.
 
 ### array-length
 
@@ -645,7 +647,8 @@ fn main() { print(sign(1)) }
 ```
 
 ```text
-error: `sign` does not return a value on every path
+error: `sign` can finish without returning a value
+  = help: add a `return` with a value of type `int` after the `if`
 ```
 
 **Fix:** Add one at the end.
@@ -858,7 +861,7 @@ fn main() {
 
 ```text
 error: cannot access `.name` on optional value `user`
-  = help: handle `none` with `else`, such as `let user = ... else { return }`
+  = help: say what happens if it is `none`, such as `let user = ... else { return }`
 ```
 
 **Fix:** Get the value with `else` or `if let` first.
@@ -937,7 +940,8 @@ fn main() { save() }
 
 ```text
 error: unhandled error from `save`
-  = help: handle the error with `else err { ... }`
+  = help: say what happens if it fails:
+              fn main() { save() else err { print(err) } }
 ```
 
 **Fix:** Use [`try`](ref-errors.md#try) or [`else`](ref-errors.md#else).
@@ -1041,7 +1045,9 @@ n = 2
 ```
 
 ```text
-error: cannot assign to `n` because it is not mutable
+error: cannot change `n`, because it was made without `mut`
+  = help: write `let mut`:
+              let mut n = 1
 ```
 
 **Fix:** Write `let mut`.
@@ -1057,7 +1063,8 @@ fn main() { add(&[1]) }
 ```
 
 ```text
-error: cannot call `.push()` through a read-only `&` borrow
+error: cannot change what `xs` points at with `.push()`, because `xs` is a `&`
+  = help: take `xs: &mut [int]`, and pass it with `&mut`
 ```
 
 **Fix:** Take a `&mut`, or write `let mut`.
@@ -1126,7 +1133,9 @@ print(name.take())
 ```
 
 ```text
-error: cannot call `.take()` on `name` because it is not mutable
+error: cannot change `name` with `.take()`, because `name` was made without `mut`
+  = help: write `let mut`:
+              let mut name: str? = "Ada"
 ```
 
 **Fix:** Write `let mut`.
@@ -1228,7 +1237,9 @@ fn main() {
 
 ```text
 error: `name` was already moved
-  = help: borrow it with `&name`, or copy it with `name.copy()`
+  = note: each `str` has one owner at a time, and since then that isn't `name` any more
+  = help: write `&name` there if it only has to be read, or give a copy away:
+              save(name.copy())
 ```
 
 **Fix:** Pass `&name`, or a copy. See [Ownership](ref-ownership.md#moves).
@@ -1249,7 +1260,9 @@ fn main() {
 
 ```text
 error: `name` may have already been moved
-  = help: borrow it with `&name`, or copy it with `name.copy()`
+  = note: each `str` has one owner at a time, and since then that isn't `name` any more
+  = help: write `&name` there if it only has to be read, or give a copy away:
+              if name.len() > 2 { save(name.copy()) }
 ```
 
 **Fix:** Pass `&name` or a copy, or give the variable a new value.
@@ -1452,7 +1465,10 @@ fn main() { print(name()) }
 
 ```text
 error: cannot return a borrow of local variable `name`
-  = help: return an owned `str` instead: change the return type to `-> str` and write `return name`
+  = help: give back the `str` itself, and not a pointer to it:
+              fn name() -> str {
+                  let name = str("Ada")
+                  return name
 ```
 
 **Fix:** Return the value itself.
@@ -2126,6 +2142,70 @@ error: `area` doesn't fit the trait `Shape`: it gives `int`, but the trait says 
 
 **Fix:** Use the signature of the trait. This also counts for `self`, `fails`, [`from`](ref-traits.md#the-signature-has-to-fit) and the names of the parameters.
 
+### own-key
+
+What the `key` of an [`impl Hashable`](ref-traits.md#hashable) gives can't be the key of a map itself.
+
+```kraken error
+struct Temp { c: float }
+
+impl Hashable for Temp {
+    fn key(&self) -> float { return self.c }
+}
+
+fn main() { print(Temp(c: 1.5).key()) }
+```
+
+```text
+error: `key` can't give a `float`
+  = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
+```
+
+**Fix:** Give a number, a text, a pointer to one, or a struct with these. The message says how for this type. An empty `impl Hashable` has this error too, if one of the fields can't be a key.
+
+### built-in-impl
+
+This type already has the trait, and there can't be a second rule.
+
+```kraken error
+impl Equatable for int {
+    fn equals(&self, other: &int) -> bool { return *self % 10 == *other % 10 }
+}
+
+fn main() { print(1 == 11) }
+```
+
+```text
+error: `int` already has the trait `Equatable`
+  = help: only a struct or an enum can say itself when two of its values are equal
+```
+
+**Fix:** Write a struct with the number in it, and give that one the `impl`.
+
+### impl-elsewhere
+
+An `impl` of [`Equatable`](ref-traits.md#equatable) or [`Hashable`](ref-traits.md#hashable) stands in another file than its type. Two files could each give the type another rule.
+
+```kraken project-error
+// file: main.kr
+import { User } from "users"
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+fn main() { print(User(id: 1, score: 1.5).id) }
+// file: users.kr
+pub struct User { pub id: int, pub score: float }
+```
+
+```text
+error: `impl Hashable for users.User` has to be in the module of `users.User`
+  = help: write it next to the type `User`
+```
+
+**Fix:** Move the `impl` to the type. If the type isn't yours, put it in a struct of your own.
+
 ### trait-as-value
 
 A trait is used like a type or a value.
@@ -2329,7 +2409,7 @@ fn main() { let xs = make() }
 ```
 
 ```text
-error: cannot infer type parameter `T` for `make`
+error: nothing says what `T` is in this call of `make`
   = help: specify it in brackets: `make[...]`
 ```
 
@@ -3225,7 +3305,7 @@ Mistakes in [`kraken.toml`](tool-project.md).
 | `invalid-version` | ``invalid package version `1`: expected `major.minor.patch` `` | Write three numbers, such as `0.1.0` |
 | `entry-file` | ``entry file `start.kr` does not exist`` | Name a `.kr` file inside the project |
 | `wrong-value` | `` `link` needs only the name of a library`` | Write `"z"`, and not `"libz.so"` |
-| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.6, and this is Kraken 0.5.1`` | Install a newer Kraken |
+| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.7, and this is Kraken 0.6.0`` | Install a newer Kraken |
 | `only-on-a-mac` | `` `mac/looks.m` is Objective-C, which can only be built on a Mac`` | Build it there. `kraken check` works everywhere |
 
 And with [libraries](libraries.md):

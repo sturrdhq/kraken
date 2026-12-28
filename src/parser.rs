@@ -1084,7 +1084,7 @@ impl<'a> Parser<'a> {
                 match &arg.kind {
                     TypeKind::Named(name) => {
                         if let Some(first) = type_params.iter().find(|p| p.name == *name) {
-                            let problem = Diagnostic::error(format!("duplicate type parameter `{name}`"), arg.span);
+                            let problem = Diagnostic::error(format!("there are two type parameters called `{name}`"), arg.span);
                             self.diagnostics.push(problem.with_label(first.span, "first declared here"));
                         }
                         type_params.push(Ident::new(name.clone(), arg.span));
@@ -1450,7 +1450,7 @@ impl<'a> Parser<'a> {
         while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
             let param = self.expect_ident("type parameter name, such as `T`")?;
             if let Some(first) = params.iter().find(|p| p.name == param.name) {
-                let problem = Diagnostic::error(format!("duplicate type parameter `{}`", param.name), param.span);
+                let problem = Diagnostic::error(format!("there are two type parameters called `{}`", param.name), param.span);
                 self.diagnostics.push(problem.with_label(first.span, "first declared here"));
             } else {
                 params.push(param);
