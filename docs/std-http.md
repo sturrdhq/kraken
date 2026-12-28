@@ -186,7 +186,10 @@ fn say(room: &Mutex[Room], request: &Request) -> Response {
         for _, writer in all.visitors { writers.push(writer.share()) }
     })
     for writer in &mut writers {
-        writer.write_str(&message, 1000) else _ { continue }
+        writer.write_str(&message, 1000) else _ {
+            writer.shutdown()
+            continue
+        }
     }
     return Response.text(Status.Ok, "sent\n")
 }
@@ -201,6 +204,7 @@ fn main() fails str {
 
 - **`stay`** runs until the visitor leaves or the server stops. Then it takes the writer out of the list. Without that, the connection would stay open.
 - **`say`** makes its own list of handles first, and sends after that. So a slow visitor doesn't keep others from joining.
+- **`shutdown`** ends the connection of a visitor who was too slow. After an error, nobody can write to it any more, so they would stay in the list and never get news again. Now `wait` in `stay` returns, and an `EventSource` in the browser connects again by itself. It misses what was sent in between.
 - **In a chat,** the function of [`take_over`](#websockets-and-other-protocols) reads what its visitor writes, and the list keeps the writers. If most visitors are silent, use [`park`](#connectionpark) in place of `wait`.
 
 [`conn.share()`](#connectionshare) gives a second handle that can read too. Most programs don't need that.
