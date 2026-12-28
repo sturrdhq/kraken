@@ -31,8 +31,14 @@ fn add_escaped(out: &mut str, text: &str) {
     while true {
         let i = next_of(text, start, &ESCAPES)
         out.push_str(text[start..i])
-        out.push_str(SAFE[ESCAPED[(text.byte(i) else { break })]])
-        start = i + 1
+        start = i
+        // Often one directly follows another, as in `">`.
+        while true {
+            let place = ESCAPED[(text.byte(start) else { return })]
+            if place == 0 { break }
+            out.push_str(SAFE[place])
+            start += 1
+        }
     }
 }
 
