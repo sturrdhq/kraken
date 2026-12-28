@@ -61,6 +61,8 @@ fn two(parser: &mut Parser) -> bool {
 - **`std/csv` is faster with long values and many quotes**: it looks at 16 bytes at once for the next special one.
 - **Short texts are put together faster on the Mac**: `push_str` with up to 16 letters, and `f".."` with short pieces, need 15 to 50 % less time.
 - `x as int` and the other conversions from a decimal number to a whole one are faster, with the same results. On ARM each one up to 64 bits is only a few instructions now, for an `int` a single one, as in Rust. In a loop over a list they take between half and a twentieth of the time. On x86-64, only the ones to `i128` and `u128` are faster, and the others stay as they were.
+- **`return try f()`** hands on the result of `f` in one piece if both functions have the same types. Before, the value or the error was copied out of it and into a new one. Three such functions in a row take 14 cycles on a Mac instead of 80, and a recursion needs 32 bytes of stack a level instead of 272. The same goes for `let x = try f()` right before `return x`, and for `try f()` at the end of a function that gives back nothing.
+- **Large values are copied less often**: a struct, an array, an enum or an optional of more than 16 bytes goes straight from a function into its variable. One that comes out of a `T?`, a result or an enum stays where it is, if nothing else needs that place any more, as in `let user = find(id) else { .. }` or `when shape { Circle(c) { .. } }`. On Linux with x86-64, a function also gets such an argument without a copy. There, with an AMD processor and a struct of 72 bytes, `let user = try load()` takes 2.9 ns instead of 12.1 (Rust: 7.9). Programs don't need more memory for it.
 
 ### Repaired
 
