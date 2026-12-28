@@ -211,6 +211,25 @@ error: cannot apply `+` to `u8` and `int`
 
 **Fix:** Convert one side with [`as`](ref-conversions.md).
 
+### operand-type
+
+The operator, or the function, needs a value of another kind. A `*` only works on a [pointer](ref-borrowing.md), `!` on a `bool`, `~` on an integer, and `-` on a number.
+
+```kraken error
+fn main() {
+    let x = 5
+    print(*x)
+}
+```
+
+```text
+error: cannot use `*` on `x`, because it isn't a pointer
+  = help: `x` is the `int` itself, so leave out the `*`:
+              print(x)
+```
+
+**Fix:** Leave the operator out, or give it a value that it works with.
+
 ### cannot-compare
 
 These two values can't be compared.
@@ -358,14 +377,11 @@ let prices = [1.5: "low"]
 
 ```text
 error: `float` cannot be used as a map key
-  |
-2 |     let prices = [1.5: "low"]
-  |                   ^^^
   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
   = help: use a whole number, such as hundredths, instead, with `(x * 100.0).round() as int` as the key
 ```
 
-**Fix:** Use one of these, for example a number that belongs to the value.
+**Fix:** Do what the message says for this type. Here, count in cents: `[150: "low"]`. For a struct, use a field that is different for each one, such as its `id`.
 
 ### array-length
 
