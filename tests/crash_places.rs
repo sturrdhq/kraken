@@ -140,6 +140,40 @@ const CRASHES: &[Crash] = &[
         printed: "",
     },
     Crash {
+        name: "read_number",
+        helper: "fn read_number(data: &[u8], at: int) -> u64 { return data.read_u64_le(@at) }",
+        call: "print(read_number(&[1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10], 5))",
+        message: "list index out of bounds: 8 bytes at index 5, len 10",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
+        name: "read_number_before",
+        helper: "fn read_number_before(data: &[u8], at: int) -> u16 { return data.read_u16_be(@at - 1) }",
+        call: "print(read_number_before(&[1u8, 2, 3], 0))",
+        message: "list index out of bounds: 2 bytes at index -1, len 3",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
+        name: "write_number",
+        helper: "fn write_number(data: &mut [u8], at: usize) { data.write_u32_be(@at, 1) }",
+        call: r#"let mut data = [0u8; 4][..].copy()
+    write_number(&mut data, usize.max)"#,
+        message: "list index out of bounds: 4 bytes at index 18446744073709551615, len 4",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
+        name: "write_number_array",
+        helper: "fn write_number_array(data: &mut [u8; 5], at: i32) { data.write_u32_le(@at, 1) }",
+        call: r#"let mut data = [0u8; 5]
+    write_number_array(&mut data, 2)"#,
+        message: "array index out of bounds: 4 bytes at index 2, len 5",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
         name: "insert",
         helper: "fn insert(xs: &mut [int], i: int) { xs.insert(@i, 9) }",
         call: r#"let mut xs = [1, 2]

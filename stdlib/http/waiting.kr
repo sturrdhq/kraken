@@ -53,6 +53,8 @@ struct Waiting {
     entries: [Entry]
     // A place that nobody uses. Its `after` leads to the next one. 0 if there is none.
     free: usize
+    // How many connections are taken over. It is here because a lock of its own would make every server larger.
+    taken: int
 
     fn new(most: usize) -> Waiting {
         let mut starts: [Entry] = []
@@ -67,7 +69,7 @@ struct Waiting {
                 after: i,
             ))
         }
-        return Waiting(most: most, bytes: 0, entries: starts, free: 0)
+        return Waiting(most: most, bytes: 0, entries: starts, free: 0, taken: 0)
     }
 
     /// Drops silent ones until there is room for so many bytes. Returns whether there is.

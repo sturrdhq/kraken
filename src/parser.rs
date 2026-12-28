@@ -3420,10 +3420,10 @@ fn c_part(of: Ident, part: Ident) -> Param {
 fn parts_of_functions(params: &mut [Param]) {
     let names: Vec<String> = params.iter().map(|param| param.name.name.clone()).collect();
     for param in params {
-        let ty = match &mut param.ty.kind {
-            TypeKind::Ref { inner, .. } | TypeKind::Optional(inner) => &mut inner.kind,
-            kind => kind,
-        };
+        let mut ty = &mut param.ty.kind;
+        while let TypeKind::Ref { inner, .. } | TypeKind::Optional(inner) = ty {
+            ty = &mut inner.kind;
+        }
         let TypeKind::Fn(f) = ty else { continue };
         for given in &mut f.params {
             let TypeKind::Qualified { module, item } = &given.ty.kind else {
