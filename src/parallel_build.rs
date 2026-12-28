@@ -1310,7 +1310,8 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #endif
 #endif
 /* Where the runtime has no such lists, see its allocator. */
-#if defined(KR_CHECK_ALLOC_SIZE) || (!defined(KR_FAST_ALLOC) && (defined(KR_PLAIN_MALLOC) || defined(KR_SANITIZER_ACTIVE)))
+#if defined(KR_CHECK_ALLOC_SIZE) || \
+    (!defined(KR_FAST_ALLOC) && (defined(KR_PLAIN_MALLOC) || defined(KR_SANITIZER_ACTIVE) || defined(malloc)))
 #define kr_short_xmalloc kr_xmalloc
 #define kr_short_free kr_free
 #else
