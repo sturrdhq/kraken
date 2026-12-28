@@ -147,7 +147,7 @@ fn add(first: int, out: Sender[int]) {
 
 fn main() {
     let sums = sync.channel[int](4)
-    for i in 0..10 { sync.spawn2(add, i * 100, sums.sender.clone_handle()) }
+    for i in 0..10 { sync.spawn2(add, i * 100, sums.sender.share()) }
     let mut all = 0
     for _i in 0..10 { all += sums.receiver.recv() else 0 }
     print(all)
@@ -262,7 +262,7 @@ fn wait(go: Receiver[bool]) { let _ = go.recv() }
 
 fn main() {
     let gate = sync.channel[bool](1)
-    for _i in 0..30 { sync.spawn1(wait, gate.receiver.clone_handle()) }
+    for _i in 0..30 { sync.spawn1(wait, gate.receiver.share()) }
     clock.sleep_ms(200)
     gate.sender.close()
     if sync.wait_all(2000) { print("30 waited") }
@@ -278,7 +278,7 @@ fn wait(go: Receiver[bool]) { let _ = go.recv() }
 
 fn main() {
     let gate = sync.channel[bool](1)
-    for _i in 0..10000 { sync.spawn1(wait, gate.receiver.clone_handle()) }
+    for _i in 0..10000 { sync.spawn1(wait, gate.receiver.share()) }
     clock.sleep_ms(1000)
     gate.sender.close()
     print("all of them", sync.wait_all(4000))
@@ -666,7 +666,7 @@ fn wait(go: Receiver[bool]) { let _ = go.recv() }
 fn main() {
     let gate = sync.channel[bool](1)
     for i in 1..10000 {
-        sync.spawn1(wait, gate.receiver.clone_handle())
+        sync.spawn1(wait, gate.receiver.share())
         os.eprint(f"{i} tasks")
     }
 }

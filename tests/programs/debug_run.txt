@@ -371,7 +371,7 @@ fn see(n: &mut int, m: Mutex[int]) { print(m, "while it is locked", *n) }
 fn main() {
     let m = Mutex.new(5)
     print(m, f"{m}", m.string(), [Mutex.new(str("secret"))])
-    m.update_with(m.clone_handle(), see)
+    m.update_with(m.share(), see)
     print(State(count: Mutex.new(1), name: str("a"), config: Shared.new([str("x")]), maybe: Shared.new(none)))
     print(Shared.new(str("a text")), Shared.new(Shared.new(7)))
     print(sync.channel[int](3))

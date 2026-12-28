@@ -426,10 +426,10 @@ fn take_back(storage: Storage) -> Taken? {
 fn reserve(waiting: &Mutex[Waiting], size: usize, since: int?) -> Ticket? {
     let load: Mutex[Load?] = sync.mutex(none)
     let now = clock.monotonic_ns()
-    let new = New(load: load.clone_handle(), size: size, moved_at: since else now, now: now)
+    let new = New(load: load.share(), size: size, moved_at: since else now, now: now)
     let entered = waiting.with_lock_with(new, enter)
     if entered.place == 0 { return none }
-    return Ticket(waiting: waiting.clone_handle(), place: entered.place, load: load)
+    return Ticket(waiting: waiting.share(), place: entered.place, load: load)
 }
 
 /// Gives the place back, and returns when there was progress the last time.

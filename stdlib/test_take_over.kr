@@ -31,7 +31,7 @@ fn value_of(count: &Mutex[int]) -> int {
 fn new_app() -> App { return App(runs: sync.mutex(0), kept: sync.mutex([])) }
 
 fn echo(app: &App, _request: &Request) -> Response {
-    let runs = app.runs.clone_handle()
+    let runs = app.runs.share()
     return Response.take_over("Echo", |conn| {
         runs.update(|count| *count += 1)
         talk(conn)
@@ -104,7 +104,7 @@ fn read_two(conn: Connection, woken: Sender[bool], _reason: WakeReason) {
 
 /// Keeps a second handle, although the function ends at once.
 fn keeper(app: &App, _request: &Request) -> Response {
-    let kept = app.kept.clone_handle()
+    let kept = app.kept.share()
     return Response.take_over("echo", |conn| {
         let second: Connection = conn.share()
         kept.update_with(second, |all, one| all.push(one))
@@ -113,7 +113,7 @@ fn keeper(app: &App, _request: &Request) -> Response {
 
 /// Closes it, and keeps what is left of it.
 fn closer(app: &App, _request: &Request) -> Response {
-    let kept = app.kept.clone_handle()
+    let kept = app.kept.share()
     return Response.take_over("echo", |conn| {
         let mut conn: Connection = conn
         conn.close_now(100)
@@ -421,7 +421,7 @@ fn many_closed_with_few_tasks() fails str {
         let _other = try net.TcpStream.connect("127.0.0.1", listener.port(), 5000)
         let mut conn = Connection.new(try listener.accept(5000), [])
         conn.close_now(0)
-        sync.spawn2(park_soon, conn, closed.clone_handle())
+        sync.spawn2(park_soon, conn, closed.share())
     }
     print(sync.wait_all(20000), value_of(&closed))
 }
@@ -479,7 +479,7 @@ fn small_config() -> ServerConfig {
 
 fn without_a_server() fails str {
     let app = new_app()
-    let runs = app.runs.clone_handle()
+    let runs = app.runs.share()
     let server = try new_server(ServerConfig.standard(), app)
     let mut request = try Request.new(Method.Get, "/echo")
     let response = server.handle(&mut request)
@@ -502,7 +502,7 @@ fn main() fails str {
         return
     }
     let app = new_app()
-    let mine = App(runs: app.runs.clone_handle(), kept: app.kept.clone_handle())
+    let mine = App(runs: app.runs.share(), kept: app.kept.share())
     let server = try new_server(small_config(), app)
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     let port = listener.port()

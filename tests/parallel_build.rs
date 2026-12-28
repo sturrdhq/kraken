@@ -650,7 +650,7 @@ fn dot_prod(a: &[int], b: &[int]) -> int {
     let ch = Channel[int].new(8)
     let mu = Mutex[int].new(0)
     for k in 1..5 {
-        sync.spawn3(worker, ch.sender.clone_handle(), mu.clone_handle(), k)
+        sync.spawn3(worker, ch.sender.share(), mu.share(), k)
     }
     let mut ch_sum = 0
     for _ in 0..4 {

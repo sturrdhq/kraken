@@ -23,7 +23,7 @@ fn main() {
     let results = sync.mutex[[int]]([])
     for i in 0..20 {
         sync.spawn2(work, results, i)                   //! E0382 `results` may have already been moved
-        sync.spawn2(work, results.clone_handle(), i)    //+
+        sync.spawn2(work, results.share(), i)           //+
     }
     let _ = sync.wait_all(5000)                         //+
     print(results.with_lock(count))                     //+
@@ -903,7 +903,7 @@ fn main() {
     let v = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     let arc_v = sync.shared(v)
     sync.spawn1(look, arc_v)                    //-
-    sync.spawn1(look, arc_v.clone_handle())     //+
+    sync.spawn1(look, arc_v.share())            //+
     print(arc_v.get()[2])                       //= E0382 `arc_v` was already moved
     let _ = sync.wait_all(5000)
 }
@@ -1017,7 +1017,7 @@ struct Two[T] { a: T, b: T }
 
 fn duplicate_rc[T](t: Shared[T]) -> Two[Shared[T]] {
     return Two(a: t, b: t)                  //! E0382 `t` was already moved
-    return Two(a: t.clone_handle(), b: t)   //+
+    return Two(a: t.share(), b: t)          //+
 }
 
 fn main() {

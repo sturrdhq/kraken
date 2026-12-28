@@ -75,7 +75,7 @@ fn worker(job: Job) {
 
 fn spawner(nums: Sender[int], msgs: Sender[str]) {
     for i in 0..1000 {
-        sync.spawn1(worker, Job(id: i, nums: nums.clone_handle(), msgs: msgs.clone_handle()))
+        sync.spawn1(worker, Job(id: i, nums: nums.share(), msgs: msgs.share()))
     }
 }
 
@@ -222,7 +222,7 @@ fn main() {
 
     sync.spawn_os1(
         run_os_worker,
-        OsArgs(ch: ch.receiver, m: total.clone_handle(), items: items.clone_handle(), cfg: cfg.clone_handle()),
+        OsArgs(ch: ch.receiver, m: total.share(), items: items.share(), cfg: cfg.share()),
     )
 
     for i in 0..20 {
@@ -230,10 +230,10 @@ fn main() {
             run_fiber_sender,
             FiberArgs(
                 id: i,
-                ch: ch.sender.clone_handle(),
-                m: total.clone_handle(),
-                items: items.clone_handle(),
-                cfg: cfg.clone_handle(),
+                ch: ch.sender.share(),
+                m: total.share(),
+                items: items.share(),
+                cfg: cfg.share(),
             ),
         )
     }

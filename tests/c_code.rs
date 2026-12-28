@@ -449,8 +449,8 @@ fn main() {
     let slow = sync.Channel[int].new(100)
     let quick = sync.Channel[int].new(100)
     // More than most computers have processors.
-    for i in 0..32 { sync.spawn1(wait_long, slow.sender.clone_handle()) }
-    for i in 0..64 { sync.spawn1(use_much, quick.sender.clone_handle()) }
+    for i in 0..32 { sync.spawn1(wait_long, slow.sender.share()) }
+    for i in 0..64 { sync.spawn1(use_much, quick.sender.share()) }
     let mut sum = 0
     for i in 0..64 { sum += quick.receiver.recv() else 0 }
     let early = slow.receiver.try_recv() else 0

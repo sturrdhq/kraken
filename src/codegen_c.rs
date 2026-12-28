@@ -20812,11 +20812,11 @@ fn main() {
     let logs = Mutex[[str]].new([])
 
     for i in 0..32 {
-        sync.spawn3(fiber_worker, i, ch.sender.clone_handle(), counter.clone_handle())
+        sync.spawn3(fiber_worker, i, ch.sender.share(), counter.share())
     }
-    sync.spawn_os3(os_worker, ch.sender, logs.clone_handle(), cfg.clone_handle())
+    sync.spawn_os3(os_worker, ch.sender, logs.share(), cfg.share())
     for _ in 0..8 {
-        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.sender.clone_handle())
+        sync.spawn3(shared_reader, cfg.share(), text.share(), nums.sender.share())
     }
 
     let mut received = 0
