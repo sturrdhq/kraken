@@ -1,0 +1,219 @@
+import { Connection } from "http"
+import "std/net"
+import { WakeReason } from "std/net"
+import "std/sync"
+import { Sender } from "std/sync"
+
+/// Both ends of a new connection. Only one of them is a `Connection`.
+struct Ends {
+    conn: Connection
+    other: net.TcpStream
+}
+
+fn connect(input: &str) -> Ends fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let other = try net.TcpStream.connect("127.0.0.1", listener.port(), 5000)
+    let stream = try listener.accept(5000)
+    let mut early: [u8] = []
+    early.extend(input.bytes())
+    return Ends(conn: Connection.new(stream, early), other: other)
+}
+
+/// The next text that arrives, at most `max` bytes of it.
+fn next(conn: &mut Connection, max: usize) -> str {
+    let mut data: [u8] = []
+    let size = conn.read(&mut data, max, 5000) else _ { return str("an error") }
+    if size != data.len() { return f"{size} isn't {data.len()}" }
+    return size == 0 ? str("the end") : str.from_utf8(&data) else str("no text")
+}
+
+fn all(other: &mut net.TcpStream) -> str fails str {
+    let mut data: [u8] = []
+    while (try other.read(&mut data, 100, 5000)) > 0 {}
+    return str.from_utf8(&data) else str("no text")
+}
+
+fn early_bytes_come_first() fails str {
+    let mut ends = try connect("hello")
+    let conn = &mut ends.conn
+    print(conn.wait(0), conn.wait(-1))
+    //> Ready Ready
+    print(next(conn, 2), conn.wait(0), next(conn, 2), next(conn, 100))
+    //> he Ready ll o
+    print(conn.wait(20))
+    //> TimedOut
+    try ends.other.write_str("more", 5000)
+    print(conn.wait(5000), next(conn, 100))
+    //> Ready more
+    print(
+        conn.peer_ip(),
+        conn.peer_port() > 0u16,
+        f"{conn}" == f"Connection(127.0.0.1, port {conn.peer_port()})",
+    )
+    //> 127.0.0.1 true true
+}
+
+/// The other side can end the connection before anybody has read the early bytes.
+fn the_end_comes_after_them() fails str {
+    let mut ends = try connect("last")
+    let conn = &mut ends.conn
+    try ends.other.write_str(" words", 5000)
+    try ends.other.shutdown_write()
+    print(next(conn, 100), next(conn, 100), conn.wait(5000), next(conn, 100))
+    //> last  words Ready the end
+}
+
+fn nothing_can_be_asked_for() fails str {
+    let mut ends = try connect("early")
+    print(next(&mut ends.conn, 0), next(&mut ends.conn, 100))
+    //> an error early
+}
+
+fn it_writes_like_a_stream() fails str {
+    let mut ends = try connect("")
+    let conn = &mut ends.conn
+    try conn.write_all("one ".bytes(), 5000)
+    try conn.write_str("two ", 5000)
+    try conn.write_parts("three ".bytes(), "four ".bytes(), 1, 5000)
+    print(try conn.write_some("five ".bytes(), "six".bytes()))
+    //> 8
+    try conn.shutdown_write(5000)
+    print(try all(&mut ends.other))
+    //> one two three four five six
+    try ends.other.write_str("still here", 5000)
+    print(next(conn, 100))
+    //> still here
+}
+
+fn it_can_be_closed() fails str {
+    let mut ends = try connect("early")
+    let conn = &mut ends.conn
+    conn.close_now(100)
+    print(conn.wait(-1), conn.wait(100), next(conn, 100), try all(&mut ends.other))
+    //> Closed Closed an error
+}
+
+/// Reads one byte each time and waits again. If each time went one step deeper, this would need too much stack.
+fn count(conn: Connection, so_far: int, reason: WakeReason) {
+    let mut conn = conn
+    if reason != WakeReason.Ready {
+        conn.write_str(&f"{so_far} bytes, then {reason}", 5000) else _ { return }
+        return
+    }
+    let mut data: [u8] = []
+    let size = conn.read(&mut data, 1, 0) else _ { return }
+    if size != 1 { return }
+    conn.park_with(50, so_far + 1, count) else _ { return }
+}
+
+fn it_waits_without_a_task() fails str {
+    let mut ends = try connect("")
+    try ends.other.write_str("abc", 5000)
+    try ends.conn.park_with(5000, 0, count)
+    print(try all(&mut ends.other))
+    //> 3 bytes, then TimedOut
+
+    let mut ends = try connect(&str.from_utf8(&[101u8; 20000]) else "")
+    try ends.conn.park_with(5000, 0, count)
+    print(try all(&mut ends.other))
+    //> 20000 bytes, then TimedOut
+}
+
+fn answer(conn: Connection, reason: WakeReason) {
+    let mut conn = conn
+    let text = next(&mut conn, 100)
+    conn.write_str(&f"{reason}: {text}", 5000) else _ { return }
+}
+
+fn it_waits_without_a_state() fails str {
+    let mut ends = try connect("early")
+    try ends.conn.park(5000, answer)
+    print(try all(&mut ends.other))
+    //> Ready: early
+
+    let mut ends = try connect("")
+    try ends.conn.park(5000, answer)
+    try ends.other.write_str("late", 5000)
+    print(try all(&mut ends.other))
+    //> Ready: late
+
+    let mut ends = try connect("")
+    let word = str("a closure")
+    try ends.conn.park(1, |conn, reason| {
+        let mut conn = conn
+        conn.write_str(&f"{word}, {reason}", 5000) else _ { return }
+    })
+    print(try all(&mut ends.other))
+    //> a closure, TimedOut
+}
+
+fn write_again(conn: Connection, done: Sender[str], reason: WakeReason) {
+    let mut conn = conn
+    let text = next(&mut conn, 100)
+    let _ = done.send(f"{reason}, and still {text}")
+}
+
+/// The early bytes stay there while a connection waits until it can write.
+fn it_waits_until_it_can_write() fails str {
+    let mut ends = try connect("early")
+    let block = [120u8; 65536]
+    let mut sent = 0usize
+    while true {
+        let size = try ends.conn.write_some(&block, &[])
+        if size == 0 { break }
+        sent += size
+    }
+    let done = sync.channel[str](1)
+    try ends.conn.park_writing_with(5000, done.sender, write_again)
+    let mut data: [u8] = []
+    while data.len() < sent {
+        if (try ends.other.read(&mut data, 1000000, 5000)) == 0 { break }
+    }
+    print(data.len() == sent, done.receiver.recv() else str("nothing"))
+    //> true Ready, and still early
+}
+
+/// Whoever still has something to read gets that first, and hears of the end after it.
+fn it_hears_of_the_end() fails str {
+    let mut silent = try connect("")
+    let mut early = try connect("early")
+    let mut late = try connect("")
+    try late.other.write_str("late", 5000)
+    print(late.conn.wait(5000))
+    //> Ready
+    let mut parked = try connect("")
+    try parked.conn.park(-1, |conn, reason| {
+        let mut conn = conn
+        conn.write_str(&f"parked: {reason}", 5000) else _ { return }
+    })
+    let mut parked_early = try connect("hi")
+    try net.stop()
+    print(silent.conn.wait(-1), silent.conn.wait(5000))
+    //> Stopped Stopped
+    print(early.conn.wait(-1), next(&mut early.conn, 100), early.conn.wait(-1))
+    //> Ready early Stopped
+    print(late.conn.wait(-1), next(&mut late.conn, 100), late.conn.wait(-1))
+    //> Ready late Stopped
+    print(try all(&mut parked.other))
+    //> parked: Stopped
+    try parked_early.conn.park(-1, answer)
+    print(try all(&mut parked_early.other))
+    //> Ready: hi
+    silent.conn.close_now(100)
+    print(silent.conn.wait(-1))
+    //> Closed
+}
+
+fn main() fails str {
+    try early_bytes_come_first()
+    try the_end_comes_after_them()
+    try nothing_can_be_asked_for()
+    try it_writes_like_a_stream()
+    try it_can_be_closed()
+    try it_waits_without_a_task()
+    try it_waits_without_a_state()
+    try it_waits_until_it_can_write()
+    try it_hears_of_the_end()
+    print(sync.wait_all(5000))
+    //> true
+}

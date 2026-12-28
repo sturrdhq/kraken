@@ -1,0 +1,179 @@
+import "std/net"
+import { WakeReason } from "std/net"
+
+/// A connection that has left HTTP, such as for WebSockets. It works like `net.TcpStream`, with two differences:
+///
+/// - Bytes that arrived together with the request, but belong to what comes after it, can't get lost. `read` gives
+///   them first, and `wait` and `park_with` know that they are there.
+/// - `wait` returns why it ended.
+///
+/// ```
+/// fn echo(conn: Connection) {
+///     let mut conn = conn
+///     while conn.wait(60000) == WakeReason.Ready {
+///         let mut data: [u8] = []
+///         let size = conn.read(&mut data, 4096, 0) else _ { return }
+///         if size == 0 { return }
+///         conn.write_all(&data, 10000) else _ { return }
+///     }
+/// }
+/// ```
+///
+/// A task that waits needs 12 to 17 KB. For many connections that are silent most of the time, use `park_with`, which
+/// needs less than 1 KB for each. The connection closes when it goes out of scope.
+pub struct Connection {
+    stream: net.TcpStream
+    // What has arrived early, and how much of it `read` has given already. It is empty as soon as all of it is given.
+    early: [u8]
+    given: usize
+    is_closed: bool
+
+    /// `input` is what somebody has already read from `stream`, but not used.
+    pub fn new(stream: net.TcpStream, input: [u8]) -> Connection {
+        return Connection(stream: stream, early: input, given: 0, is_closed: false)
+    }
+
+    /// The address of the other side, such as `127.0.0.1`. Behind a proxy, this is the address of the proxy.
+    pub fn peer_ip(&self) -> &str { return &self.stream.peer_ip }
+
+    pub fn peer_port(&self) -> u16 { return self.stream.peer_port }
+
+    /// Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended:
+    ///
+    /// - `Ready`: something is there, or the other side has ended the connection. Then `read` returns `0`.
+    /// - `TimedOut`: nothing has arrived.
+    /// - `Stopped`: the program should stop, and nothing is there to read. This is the moment to say goodbye.
+    /// - `Closed`: `close_now` has closed this connection, or the system can't wait for it.
+    pub fn wait(&self, timeout_ms: int) -> WakeReason {
+        if self.has_early() { return WakeReason.Ready }
+        if self.is_closed { return WakeReason.Closed }
+        self.stream.wait(timeout_ms) else _ {
+            if net.stopping() { return WakeReason.Stopped }
+            return timeout_ms < 0 ? WakeReason.Closed : WakeReason.TimedOut
+        }
+        return WakeReason.Ready
+    }
+
+    /// Adds the next bytes to the end of `buf`, at most `max`, and returns how many. It waits up to `timeout_ms` for
+    /// them (negative for no limit). `0` is the end of the connection.
+    pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
+        if !self.has_early() || max == 0 { return try self.stream.read(buf, max, timeout_ms) }
+        let left = self.early.len() - self.given
+        let size = left < max ? left : max
+        buf.extend(self.early[self.given..self.given + size])
+        self.given += size
+        if size == left {
+            // This gives the memory back too.
+            self.early = []
+            self.given = 0
+        }
+        return size
+    }
+
+    /// Writes all of `data` within `timeout_ms` (negative for no limit).
+    pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {
+        try self.stream.write_all(data, timeout_ms)
+    }
+
+    /// Writes all of `text` within `timeout_ms` (negative for no limit).
+    pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {
+        try self.stream.write_str(text, timeout_ms)
+    }
+
+    /// See `net.TcpStream.write_parts`.
+    pub fn write_parts(
+        &mut self,
+        first: &[u8],
+        rest: &[u8],
+        part: usize,
+        timeout_ms: int,
+    ) fails str {
+        try self.stream.write_parts(first, rest, part, timeout_ms)
+    }
+
+    /// See `net.TcpStream.write_some`.
+    pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
+        return try self.stream.write_some(first, rest)
+    }
+
+    /// Says that no more will be written. Reading still works. `timeout_ms` is for an encrypted connection, which
+    /// has to send something for that.
+    pub fn shutdown_write(&mut self, _timeout_ms: int) fails str {
+        try self.stream.shutdown_write()
+    }
+
+    /// Closes the connection now, and waits up to `timeout_ms` until the other side has got everything.
+    pub fn close_now(&mut self, timeout_ms: int) {
+        self.stream.close_now(timeout_ms)
+        self.early = []
+        self.given = 0
+        self.is_closed = true
+    }
+
+    /// Does the same as `park_with` without a `state`.
+    pub fn park(self, timeout_ms: int, handler: fn(Connection, WakeReason)) fails str {
+        try self.park_with(timeout_ms, handler, call)
+    }
+
+    /// Lets the connection wait without a task until there is something to read. Then `handler(connection, state,
+    /// reason)` runs exactly once in a new task, and `reason` is what `wait` would return. `sync.wait_all` waits for it.
+    /// Pass a negative `timeout_ms` for no limit.
+    ///
+    /// If `read` hasn't given all bytes that arrived early, the handler starts at once.
+    pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(Connection, A, WakeReason),
+    ) fails str {
+        // A limit of 0 also starts a new task. Calling the handler here instead could go deeper and deeper, if it
+        // reads only a little each time.
+        let limit_ms = self.has_early() ? 0 : timeout_ms
+        let parked = Parked(early: self.early, given: self.given, state: state, handler: handler)
+        try self.stream.park_with(limit_ms, parked, wake_to_read[A])
+    }
+
+    /// Lets the connection wait without a task until there is room to write. See `net.TcpStream.park_writing_with`.
+    pub fn park_writing_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(Connection, A, WakeReason),
+    ) fails str {
+        let parked = Parked(early: self.early, given: self.given, state: state, handler: handler)
+        try self.stream.park_writing_with(timeout_ms, parked, wake[A])
+    }
+
+    fn has_early(&self) -> bool { return !self.early.is_empty() }
+}
+
+impl Debug for Connection {
+    fn string(&self) -> str { return f"Connection({self.peer_ip()}, port {self.peer_port()})" }
+}
+
+/// What a connection keeps while it waits without a task.
+struct Parked[A] {
+    early: [u8]
+    given: usize
+    state: A
+    handler: fn(Connection, A, WakeReason)
+}
+
+fn call(conn: Connection, handler: fn(Connection, WakeReason), reason: WakeReason) {
+    handler(conn, reason)
+}
+
+fn wake_to_read[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
+    let is_ready = !parked.early.is_empty() && reason != WakeReason.Closed
+    wake(stream, parked, is_ready ? WakeReason.Ready : reason)
+}
+
+fn wake[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
+    let conn = Connection(
+        stream: stream,
+        early: parked.early,
+        given: parked.given,
+        is_closed: reason == WakeReason.Closed,
+    )
+    (parked.handler)(conn, parked.state, reason)
+}
