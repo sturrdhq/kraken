@@ -2620,15 +2620,16 @@ impl<'a> CGenerator<'a> {
     }
 
     /// For the function that makes more room in a `Deque`, which is needed so rarely. With its code inside, `push_back` is so
-    /// large that clang makes a call out of it, and that takes more time than adding a value. Also for the function that makes
-    /// the text of an error for a `try`: without it, every `try` would have a copy.
+    /// large that clang makes a call out of it, and that takes more time than adding a value. The same goes for the way to
+    /// the next node of a `BTreeMap`, which would be a part of `next`. Also for the function that makes the text of an error
+    /// for a `try`: without it, every `try` would have a copy.
     fn never_inline(&self, name: &str) -> &'static str {
         // Without this, it would depend on the cuts between the parts whether each point of the curve gets a copy of it.
         if self.sharded && name == "std/crypto::fe_times" {
             return "KR_NOINLINE ";
         }
         match self.registry.written_from.get(name).map(String::as_str) {
-            Some("std/collections::double") => "KR_NOINLINE KR_COLD ",
+            Some("std/collections::double" | "std/collections::next_above") => "KR_NOINLINE KR_COLD ",
             Some(TEXT_OF) => "KR_NOINLINE ",
             _ => "",
         }
@@ -2638,6 +2639,14 @@ impl<'a> CGenerator<'a> {
     /// did that must not be gone.
     fn keeps_caller(&self, f: &IrFunction) -> &'static str {
         if f.starts_task() || crate::crashes::is_in_c(self.registry, &f.name) { "KR_KEEPS_CALLER " } else { "" }
+    }
+
+    /// Writes the function in `btree.kr` that says if a key is a text. Kraken has no way to ask that about a `K`.
+    fn emit_is_text(&mut self, f: &IrFunction) {
+        let (key, _, ty) = &f.params[0];
+        // In several lines, or the other parts of a large program would get no copy of it.
+        let is_text = ty.behind_pointers().is_text();
+        writeln!(self.out, "{} {{\n    (void)v{key};\n    return {is_text};\n}}\n", self.fn_sig_string(f)).unwrap();
     }
 
     /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
@@ -11905,6 +11914,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         if let Some(call) = in_text_h(template) {
             let values: Vec<String> = f.params.iter().map(|param| format!("v{}", param.0)).collect();
             writeln!(self.out, "{} {{ {call}({}); }}\n", self.fn_sig_string(f), values.join(", ")).unwrap();
+            return true;
+        }
+        if template == "std/collections::is_text" {
+            self.emit_is_text(f);
             return true;
         }
         if let Some(name) = template.strip_prefix("std/collections::") {
