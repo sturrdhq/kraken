@@ -640,7 +640,10 @@ KR_UNUSED static void kr_stack_drop(uint8_t* low) {
 #define KR_STACK_CLEAN_EACH 16u /* a power of 2 */
 
 /* A worker keeps so many. If each task starts others and waits for them, the number of stacks in use goes up and
- * down by a few all the time. */
+ * down by a few all the time. With 4, a tree of tasks took 18 % more processor time (AMD, 4 processors). The most
+ * memory that a server needed was the same with 1, 4 and 8, because a worker gives them back after a second without
+ * work, see KR_STACK_SPARE_MS. Only right after tasks that had used 600 KB of their stack each, a server with two
+ * workers had 10.8 MB, and 7.2 with 4. */
 #define KR_STACK_SPARES 8u
 
 KR_UNUSED static uint32_t kr_worker_random(KrWorker* w) {
