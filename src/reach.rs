@@ -847,6 +847,7 @@ mod tests {
         ];
         // What the list has although the C code calls nothing for it.
         let more_in_list = [
+            ("std/c::read", Kind::C),
             ("std/c::read_bytes", Kind::C),
             ("std/c::read_text", Kind::C),
             // Somebody who has one can read it.

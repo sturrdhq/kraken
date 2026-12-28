@@ -36,6 +36,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Repaired
 
 - **Security, for servers with `TlsServer`:** if a visitor said goodbye before TLS had started, the server used a whole processor core for them until the time limit of `accept`. So a few visitors could slow down a server. It was the same for a client whose server did that. Now the connection ends at once, with `The connection was cut off before its end`.
+- **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
+- **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 
 ## 0.4.1
 

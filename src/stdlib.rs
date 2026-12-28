@@ -109,7 +109,7 @@ pub fn random_bytes(len: usize) -> [u8] {
 pub fn exit(code: int) {}
 "#;
 
-static STD_C_KR: &str = r#"/// Texts and bytes for functions that are written in C, which `extern "C"` declares.
+static STD_C_KR: &str = r#"/// Texts, bytes and other values for functions that are written in C, which `extern "C"` declares.
 
 /// Returns `s` with the zero byte after it that ends every text in C. Pass it to a `*u8` with `&`.
 /// Returns `none` if `s` has a zero byte in it, because the text would end there for C.
@@ -129,6 +129,11 @@ pub fn read_text(p: *u8) -> str? {
 /// Copies `len` bytes that start at `p`.
 pub fn read_bytes(p: *u8, len: usize) -> [u8] {
     return []
+}
+
+/// Copies the value that `p` points to, such as a struct of C or a number.
+pub fn read[T](p: *T) -> T {
+    while true {}
 }
 "#;
 

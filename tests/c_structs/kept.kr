@@ -1,3 +1,4 @@
+import "std/c"
 import "std/sync"
 
 extern "C" from "kept.h" {
@@ -55,6 +56,43 @@ fn main() {
     let p = same(&mut l)
     print("in a function:", parameter(&mut l, p), l)
     structs()
+    print("c.read:", copied(), copied_in_a_function(), stored())
+}
+
+/// `c.read` reads what C could change, so it counts as C code.
+fn copied() -> int {
+    let mut l = [pair(a: 1, b: 0), pair(a: 2, b: 0)]
+    let p = keep(&mut l[0])
+    let mut t = 0
+    for v in &mut l {
+        v.a += 5
+        t = t * 10 + c.read(p).a as int
+    }
+    return t
+}
+
+fn any_copy[T](p: *mut T) -> T {
+    return c.read(p)
+}
+
+fn copied_in_a_function() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for v in &mut l {
+        *v += 5
+        t = t * 10 + any_copy(p)
+    }
+    return t
+}
+
+fn stored() -> [int] {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    for v in &mut l {
+        *v = c.read(p) + 1
+    }
+    return l
 }
 
 fn for_loop() -> int {

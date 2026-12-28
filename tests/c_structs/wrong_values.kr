@@ -1,0 +1,18 @@
+extern "C" from "values.h" {
+    struct vec2 { x: f32, y: f32 }
+    struct pair { a: i32, b: i32 }
+    fn div(a: i32, b: i32) -> i32
+    fn abs(a: i32) -> vec2
+    fn free(p: vec2)
+    fn add(a: f32) -> f32
+    fn take(o: i32, n: i32)
+    fn point(p: pair) -> pair
+    fn swap(p: *pair, q: *pair) -> *pair
+    fn twice(n: *u8) -> f64
+    fn count(a: pair, b: vec2) -> i32
+    fn open_it() -> pair
+    fn wide_number() -> pair
+    fn LENGTH(v: pair) -> f32
+}
+
+fn main() {}
