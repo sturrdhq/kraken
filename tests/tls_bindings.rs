@@ -249,7 +249,10 @@ fn waits(place: &Place, port: u16, trust: &Trust) fails str {
     let mut sender = tls.clone_handle()
     sync.spawn(|| {
         sync.sleep_ms(100)
-        sender.write_str("later", 5000) else err { print("write:", err) }
+        sender.write_str("later", 5000) else err {
+            print("write:", err)
+            return
+        }
     })
     print("later:", reason(&tls, 5000), try tls.read(&mut buf, 100, 0))
     let ending = tls.clone_handle()
