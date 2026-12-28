@@ -2444,15 +2444,19 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
  *   `isnan` first, then `signbit` if a == b        16 / 17 / 15
  *   `a < b`, then `b < a`, each with a jump        5.6 / 95 / 101
  *   no jumps: masks, choices, or both orders       37 to 103 / 6.4 to 15 / 17 to 22
- * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero. */
+ * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero.
+ *
+ * On ARM the processor knows it, but clang 18 doesn't: if it knows both numbers while it builds, or two of three
+ * in `x.max(a).max(b)`, it calculates the result itself and takes any zero. That needs a -0.0 that it knows. */
 #if defined(__aarch64__)
-#define KR_KNOWS_ZEROS true
+#define KR_IS_KNOWN_MINUS_ZERO(x) (__builtin_constant_p(x) && (x) == 0 && signbit(x))
+#define KR_KNOWS_ZEROS(a, b) (!KR_IS_KNOWN_MINUS_ZERO(a) && !KR_IS_KNOWN_MINUS_ZERO(b))
 #else
-#define KR_KNOWS_ZEROS false
+#define KR_KNOWS_ZEROS(a, b) false
 #endif
 #define KR_MIN_MAX(name, type, bits, op, c_name)                              \
     KR_UNUSED static inline type name(type a, type b) {                       \
-        if (KR_KNOWS_ZEROS || a != b) return c_name(a, b);                    \
+        if (KR_KNOWS_ZEROS(a, b) || a != b) return c_name(a, b);              \
         bits x, y;                                                            \
         memcpy(&x, &a, sizeof(x));                                            \
         memcpy(&y, &b, sizeof(y));                                            \
