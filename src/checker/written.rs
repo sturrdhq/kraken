@@ -44,9 +44,14 @@ pub(super) fn around(value: &Expr, before: &str, after: &str) -> Edits {
     both.into_iter().filter(|(_, text)| !text.is_empty()).collect()
 }
 
+/// A `&&` is no two pointers, so there is a bracket between them.
+fn is_double(sign: &str, value: &Expr) -> bool {
+    sign == "&" && matches!(&value.kind, ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, .. }) && !has_brackets(value)
+}
+
 /// Writes `sign` in front of a value.
 pub(super) fn in_front(value: &Expr, sign: &str) -> Edits {
-    match is_one(value) || matches!(value.kind, ExprKind::Literal(_)) {
+    match (is_one(value) || matches!(value.kind, ExprKind::Literal(_))) && !is_double(sign, value) {
         true => around(value, sign, ""),
         false => around(value, &format!("{sign}("), ")"),
     }
@@ -78,6 +83,9 @@ pub(super) fn copied_from_behind(value: &Expr) -> Edits {
 /// both aren't needed after that.
 pub(super) fn with_sign(span: Span, inner: &Expr, sign: &str) -> Edits {
     let (first, last) = (Span::new(span.start, inner.span.start), Span::new(inner.span.end, span.end));
+    if is_double(sign, inner) {
+        return vec![(first, format!("{sign}(")), (last, ")".to_string())];
+    }
     let mut change = vec![(first, sign.to_string())];
     if last.start < last.end {
         change.push((last, String::new()));

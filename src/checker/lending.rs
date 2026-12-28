@@ -1,12 +1,28 @@
 //! The errors for a value where a pointer to it is needed, such as `greet(ada)` for `greet(&ada)`.
 
 use super::wording::Wanted;
-use super::written::{Edits, at, copied, in_front, name_of, with_sign};
+use super::stmts::is_assignable;
+use super::written::{Edits, at, copied, in_front, is_place, name_of, with_sign};
 use super::*;
 use crate::ast::{Node, in_block};
 
+/// Where a variable gets its value from, if that is a part of something else.
+pub(super) struct TakenFrom<'a> {
+    pub(super) value: &'a Expr,
+    /// Everything that can use the variable.
+    pub(super) body: &'a Block,
+    pub(super) origin: Origin<'a>,
+}
+
+pub(super) enum Origin<'a> {
+    /// The first name of two, as in `for i, x in xs`.
+    Loop(Option<&'a Ident>),
+    IfLet,
+    When,
+}
+
 /// The type behind the pointer that is needed, and whether something can be changed through it.
-fn pointed_at(expected: &Type) -> Option<(bool, &Type)> {
+pub(super) fn pointed_at(expected: &Type) -> Option<(bool, &Type)> {
     match expected {
         Type::Optional(inner) => pointed_at(inner).filter(|_| !matches!(**inner, Type::Optional(_))),
         Type::Ref { mutable, inner } => Some((*mutable, inner)),
@@ -70,6 +86,12 @@ impl FnChecker<'_> {
         if only_reads {
             return self.needs_mut(expected, value, wanted);
         }
+        if let ExprKind::Unary { op: UnaryOp::Deref, expr: pointer } = &value.kind
+            && !mutable
+        {
+            let help = "the `*` reads the value, and a pointer to it is needed here, so leave out the `*`";
+            return Some((help.to_string(), with_sign(value.span, pointer, "")));
+        }
         if let Wanted::Return(result) = wanted {
             return Some(self.returned(expected, inner, actual, value, (sign, result)));
         }
@@ -107,15 +129,179 @@ impl FnChecker<'_> {
         if place.mutable {
             return Some((why, in_front(value, sign)));
         }
-        Some(self.with_let_mut(why, place, in_front(value, sign)))
+        Some(self.with_let_mut(why, place, value, in_front(value, sign)))
+    }
+
+    /// Whether `r = value` was meant as `*r = value`: `r` is a `&mut User`, and the value is a `User`.
+    pub(super) fn is_meant_behind(&self, target: &Type, given: &Type, value: &Expr) -> bool {
+        let Type::Ref { mutable: true, inner } = target else { return false };
+        let is_literal = match &value.kind {
+            ExprKind::Literal(Literal::Int { .. }) => inner.is_int(),
+            ExprKind::Literal(Literal::Float { .. }) => matches!(**inner, Type::Float(_)),
+            _ => false,
+        };
+        let is_text = **inner == Type::Str && *given == Type::StrView;
+        !given.is_error() && (is_literal || is_text || is_assignable(self.registry, inner, given))
+    }
+
+    /// Shows the assignment to `target` with a `*` in front.
+    pub(super) fn with_star(&self, found: Diagnostic, target: &Expr, more: &[(Span, String)]) -> Diagnostic {
+        let copy = if more.is_empty() { "" } else { ", and give it a copy" };
+        let help = format!("to change what {} points at, write a `*` in front{copy}", name_of(target));
+        let change = [&in_front(target, "*")[..], more].concat();
+        let is_shown = self.env.is_empty() && !target.span.is_hidden();
+        Diagnostic { help: Some(help), change: if is_shown { change } else { Vec::new() }, ..found }
+    }
+
+    /// The error for `r = value` that was meant as `*r = value`.
+    pub(super) fn changes_behind(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Diagnostic {
+        let found = Diagnostic::error(format!("type mismatch: expected `{ty}`, found `{given}`"), value.span).with_code("type-mismatch");
+        // A text that is only read becomes a `str` of its own.
+        let is_moved = is_place(value) && *given != Type::StrView && !self.registry.is_auto_copy(given);
+        let is_copied = is_moved && !self.is_last_use(value);
+        self.with_star(found, target, &if is_copied { copied(value) } else { Vec::new() })
+    }
+
+    /// The error for `m[key] = value` with a value where `m` has pointers. The key can be a new one.
+    pub(super) fn points_or_changes(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Diagnostic {
+        let (place, new) = (name_of(target), value.text_before_dot().filter(|_| is_place(value)));
+        let new = new.map_or("let it point at a variable with `&mut`".to_string(), |text| format!("write `&mut {text}` to let it point at `{text}`"));
+        let old = target.text_before_dot().map_or("a `*` in front".to_string(), |text| format!("`*{text} = ...`"));
+        Diagnostic::error(format!("type mismatch: expected `{ty}`, found `{given}`"), value.span)
+            .with_code("type-mismatch")
+            .with_help(format!("{place} is a pointer. To change what it points at, write {old}, or {new}"))
+    }
+
+    /// Whether a `&mut` in front of `value` can mean that somebody wants to change `value` itself there.
+    pub(super) fn can_be_meant(&self, value: &Expr, wanted: Wanted) -> bool {
+        let root = simple_root(value).and_then(|name| self.lookup_var(name));
+        match wanted {
+            // The function has no pointer to it, so it can't change it.
+            Wanted::Param(_) => false,
+            Wanted::Here => true,
+            // What belongs to the function is gone after it.
+            Wanted::Return(_) => root.is_some_and(|id| matches!(self.vars[id].ty, Type::Ref { .. })),
+        }
+    }
+
+    /// The two things that `let u: User = &mut team.lead` can mean.
+    pub(super) fn copy_or_original(&self, expected: &Type, value: &Expr, wanted: Wanted) -> String {
+        let (name, ty) = (name_of(value), Type::make_ref(true, expected.clone()));
+        let copy = match value.text_before_dot() {
+            Some(text) if self.registry.is_auto_copy(expected) => Some(format!("`{text}`")),
+            Some(text) if self.registry.can_explicit_copy(expected) => Some(format!("`{text}.copy()`")),
+            _ => None,
+        };
+        let (gives, original) = match wanted {
+            Wanted::Return(_) => ("give back", format!("make the result a `{ty}` if whoever calls has to change {name} itself")),
+            _ => ("write", format!("use the type `{ty}` here to change {name} itself")),
+        };
+        let start = format!("the type `{expected}` is a value of its own, and `&mut` points at {name} itself");
+        match copy {
+            Some(copy) => format!("{start}. For a copy, {gives} {copy}, or {original}"),
+            None => format!("{start}. So {original}"),
+        }
+    }
+
+    /// How to change what a loop, an `if let` or a `when` takes the variable `id` from, with `value` as a pointer into it, or
+    /// as the target of an assignment. A copy is only meant if something reads it afterwards, and then the help says both.
+    pub(super) fn needs_source(&self, id: VarId, value: &Expr, is_target: bool) -> Option<(String, Edits)> {
+        let var = &self.vars[id];
+        let name = &var.name;
+        let TakenFrom { value: whole, body, origin } = self.taken_from.get(&var.decl_span)?;
+        let from = whole.behind_ref().unwrap_or(whole);
+        let text = from.text_before_dot()?;
+        let root = self.lookup_var(simple_root(from)?).filter(|root| *root != id)?;
+        let source = &self.vars[root];
+        let is_all = matches!(from.kind, ExprKind::Ident(_));
+        let is_own = !matches!(var.ty, Type::Ref { .. });
+        let own = if is_own { format!(". To change only a copy, write `let mut {name} = {name}` first") } else { String::new() };
+        if matches!(source.ty, Type::Ref { mutable: false, .. }) {
+            let help = format!("`{name}` comes from `{text}`, and `{}` is a `{}`, so nothing in it can be changed{own}", source.name, source.ty);
+            return Some((help, Vec::new()));
+        }
+        // A loop or a `when` over a `&mut` needs no other sign.
+        let sign = match is_all && matches!(source.ty, Type::Ref { .. }) {
+            true if matches!(origin, Origin::IfLet) => "&mut *",
+            true => "",
+            false => "&mut ",
+        };
+        let (what, how) = match origin {
+            Origin::Loop(first) => {
+                let first = first.map_or(String::new(), |first| format!("{}, ", first.name));
+                ("the values in", format!("loop with `for {first}{name} in {sign}{text}`"))
+            }
+            Origin::IfLet => ("what is in", format!("write `if let {name} = {sign}{text}`")),
+            Origin::When => ("what is in", format!("write `when {sign}{text}`")),
+        };
+        if self.is_param(root) && !matches!(source.ty, Type::Ref { .. }) {
+            let ty = Type::make_ref(true, source.ty.clone());
+            let how = match origin {
+                Origin::IfLet if is_all => format!(", and write `if let {name} = &mut *{text}`"),
+                _ if is_all => String::new(),
+                _ => format!(", and {how}"),
+            };
+            return Some((format!("to change {what} `{text}`, take `{}: {ty}`{how}{own}", source.name), Vec::new()));
+        }
+        let mut help = format!("to change {what} `{text}`, {how}");
+        let mut change = Vec::new();
+        if !source.is_mut && !matches!(source.ty, Type::Ref { .. }) {
+            if !self.first_values.contains_key(&source.decl_span) {
+                return None;
+            }
+            change.push((at(source.decl_span.start), "mut ".to_string()));
+            help = format!("{help}, and make `{}` with `let mut`", source.name);
+        }
+        let (mut uses, mut others) = (0, 0);
+        in_block(body, &mut |node| {
+            if let Node::Expr(Expr { kind: ExprKind::Ident(used), .. }) = node {
+                uses += usize::from(used == name);
+                others += usize::from(*used == source.name);
+            }
+        });
+        let is_sure = uses == 1 && others == 0 && !matches!(origin, Origin::When) && self.env.is_empty();
+        if !is_sure || self.is_only_read_here(root) || whole.span.is_hidden() || value.span.is_hidden() {
+            let ty = Type::make_ref(true, var.ty.behind_pointers().clone());
+            let is_plain = self.registry.is_auto_copy(var.ty.behind_pointers());
+            let read = if is_plain { format!(", and `*{name}` is its value") } else { String::new() };
+            return Some((format!("{help}. Then `{name}` is a `{ty}`{read}{own}"), Vec::new()));
+        }
+        change.extend(match whole.behind_ref() {
+            Some(from) => with_sign(whole.span, from, sign),
+            None => in_front(whole, sign),
+        });
+        match (value.behind_ref(), &value.behind_ref().unwrap_or(value).kind) {
+            _ if is_target => change.extend(in_front(value, "*")),
+            (None, ExprKind::Ident(_)) => {}
+            (Some(inner), ExprKind::Ident(_)) => change.extend(with_sign(value.span, inner, "")),
+            (Some(inner), _) => change.extend(with_sign(value.span, inner, "&mut ")),
+            (None, _) => change.extend(in_front(value, "&mut ")),
+        }
+        Some((help, change))
+    }
+
+    /// Whether this is a parameter of the function, and not one of a closure in it.
+    pub(super) fn is_param(&self, id: VarId) -> bool {
+        self.vars[id].declared_depth <= 1 && !self.first_values.contains_key(&self.vars[id].decl_span)
     }
 
     /// Adds the `mut` that is missing where the variable is made.
-    fn with_let_mut(&self, why: String, place: &PlaceInfo, mut change: Edits) -> (String, Edits) {
-        let Some(var) = place.root.map(|id| &self.vars[id]) else { return (why, Vec::new()) };
+    fn with_let_mut(&self, why: String, place: &PlaceInfo, value: &Expr, mut change: Edits) -> (String, Edits) {
+        let Some((id, var)) = place.root.map(|id| (id, &self.vars[id])) else { return (why, Vec::new()) };
+        if let Some(help) = self.needs_source(id, value, false) {
+            return help;
+        }
         let name = &var.name;
         if place.through_ref || matches!(var.ty, Type::Ref { .. }) {
             return (format!("{why}. But `{name}` is a `{}`, so nothing behind it can be changed", var.ty), Vec::new());
+        }
+        if self.is_param(id) {
+            let ty = Type::make_ref(true, var.ty.clone());
+            let help = match name.as_str() {
+                "self" => "`self` can't change here. Take `&mut self` for that".to_string(),
+                _ => format!("`{name}` is a parameter, so it can't change. Take `{name}: {ty}` to change the value of whoever calls, or write `let mut {name} = {name}` first to change only this one"),
+            };
+            return (help, Vec::new());
         }
         if !self.first_values.contains_key(&var.decl_span) {
             return (format!("{why}. For that, `{name}` has to be in a variable that can change: `let mut {name} = {name}`"), Vec::new());
@@ -145,6 +331,11 @@ impl FnChecker<'_> {
                 let change = if is_own { [of_result, with_sign(value.span, inner, "")].concat() } else { Vec::new() };
                 return Some((help, change));
             }
+            if !matches!(wanted, Wanted::Return(_))
+                && let Some(help) = self.needs_source(id, value, false)
+            {
+                return Some(help);
+            }
             if self.is_only_read_here(id) {
                 return Some((why, Vec::new()));
             }
@@ -158,7 +349,11 @@ impl FnChecker<'_> {
             });
         }
         let ExprKind::Ident(name) = &value.kind else { return None };
-        let var = &self.vars[self.lookup_var(name)?];
+        let id = self.lookup_var(name)?;
+        if let Some(help) = self.needs_source(id, value, false) {
+            return Some(help);
+        }
+        let var = &self.vars[id];
         let is_let = self.first_values.contains_key(&var.decl_span);
         let first = format!("`{name}` is a `{}`, so what it points at can only be read", var.ty);
         Some((if is_let { first } else { format!("{first}. To change it, take `{name}: {expected}`") }, Vec::new()))

@@ -39,13 +39,13 @@ fn main() { run(|| []) }
 fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
 
 fn main() fails str { print(try run(|| 5)) }
-//> `try` can only be used on a `fails` expression, found `i64`
+//> `try` can only be used on a `fails` expression, found `int`
 
 === else_without_an_error
 fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
 
 fn main() { print(run(|| 5) else err { return }) }
-//> `else` requires an optional (`T?`) or `fails` expression, found `i64`
+//> `else` requires an optional (`T?`) or `fails` expression, found `int`
 
 === nobody_handles_it
 fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
@@ -161,7 +161,7 @@ fn main() { run(|| try unknown(1)) else { return } }
 fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
 
 fn main() { run(|| 1 + "x") }
-//> cannot apply `+` to `i64` and `&str`
+//> cannot apply `+` to `int` and `&str`
 
 === two_kinds_of_errors_in_one_closure
 fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
@@ -214,7 +214,7 @@ fn wrong[T, E](x: T, f: &fn() fails E) fails E {
 }
 
 fn main() { wrong(5, || print("x")) }
-//> `try` can only be used on a `fails` expression, found `i64`
+//> `try` can only be used on a `fails` expression, found `int`
 
 === else_with_a_value_of_the_caller
 fn wrong[T, E](x: T, f: &fn() fails E) fails E {
@@ -223,7 +223,7 @@ fn wrong[T, E](x: T, f: &fn() fails E) fails E {
 }
 
 fn main() { wrong(5, || print("x")) }
-//> `else` requires an optional (`T?`) or `fails` expression, found `i64`
+//> `else` requires an optional (`T?`) or `fails` expression, found `int`
 
 === nothing_and_something
 fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
@@ -235,7 +235,7 @@ fn main() {
         return 5
     })
 }
-//> missing return value: expected `i64`
+//> missing return value: expected `int`
 
 === return_with_nothing
 fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
