@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.

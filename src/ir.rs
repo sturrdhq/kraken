@@ -6057,33 +6057,52 @@ impl<'a> FnLowerer<'a> {
 
             // The names in `A(n) | B(n)` are the same variables, filled in differently for each side. A
             // `_` only stands for a value in one of them, so its flag is off when another one matches.
-            let mut fields: Vec<Vec<BoundField>> = Vec::new();
+            let mut variables: Vec<(&str, Type, bool)> = Vec::new();
+            // The variables close in the reverse of the order in which they are made, also in a crash. So each `_` goes
+            // between the names of its own side: `A(_, n) | B(_, n)` closes `n` before the `_`, like two separate arms.
+            let mut order: Vec<usize> = Vec::new();
+            let mut sides = Vec::new();
             for pattern in arm.patterns() {
                 let Pattern::Variant { name, bindings, .. } = pattern else { continue };
                 let Some(edef) = enum_name.as_ref().and_then(|n| self.registry.enums.get(n)) else { continue };
                 let Some(variant) = edef.variants.iter().position(|v| v.name == name.name) else { continue };
-                let mut bound = Vec::new();
+                let (known, mut next) = (variables.len(), 0);
+                let mut side = Vec::new();
                 for (field, (b, (_, ty, _))) in bindings.iter().zip(&edef.variants[variant].fields).enumerate() {
                     if leaves && b.name == "_" {
                         continue;
                     }
                     let is_borrowed = is_ref && (is_mut_ref || !self.registry.copies_item(ty, b.span));
-                    let known = self.scopes.last().unwrap().vars.get(&b.name).filter(|_| b.name != "_" && !fields.is_empty());
-                    let (local, flag) = known.copied().unwrap_or_else(|| {
+                    let number = variables[..known].iter().position(|(name, ..)| *name == b.name && b.name != "_");
+                    let number = number.unwrap_or_else(|| {
                         let bind_ty = if is_borrowed { Type::make_ref(is_mut_ref, ty.clone()) } else { ty.clone() };
-                        let local = self.new_local(&b.name, bind_ty.clone());
-                        let flag = (!is_borrowed && self.needs_drop(&bind_ty)).then(|| self.new_local(format!("_drop_{}", b.name), Type::Bool));
-                        let scope = self.scopes.last_mut().unwrap();
-                        scope.vars.insert(b.name.clone(), (local, flag));
-                        if flag.is_some() {
-                            scope.drops.push((local, flag));
-                        }
-                        (local, flag)
+                        let closes = !is_borrowed && self.needs_drop(&bind_ty);
+                        variables.push((&b.name, bind_ty, closes));
+                        order.insert(next, variables.len() - 1);
+                        variables.len() - 1
                     });
-                    bound.push(BoundField { variant, field, ty: ty.clone(), is_borrowed, local, flag });
+                    next = order.iter().take_while(|other| **other != number).count() + 1;
+                    side.push((variant, field, ty, is_borrowed, number));
                 }
-                fields.push(bound);
+                sides.push(side);
             }
+            let mut made = vec![(0, None); variables.len()];
+            for number in order {
+                let (name, ty, closes) = &variables[number];
+                let local = self.new_local(*name, ty.clone());
+                let flag = closes.then(|| self.new_local(format!("_drop_{name}"), Type::Bool));
+                let scope = self.scopes.last_mut().unwrap();
+                scope.vars.insert(name.to_string(), (local, flag));
+                if flag.is_some() {
+                    scope.drops.push((local, flag));
+                }
+                made[number] = (local, flag);
+            }
+            let bound = |(variant, field, ty, is_borrowed, number): (usize, usize, &Type, bool, usize)| {
+                let (local, flag) = made[number];
+                BoundField { variant, field, ty: ty.clone(), is_borrowed, local, flag }
+            };
+            let fields: Vec<Vec<BoundField>> = sides.into_iter().map(|side| side.into_iter().map(bound).collect()).collect();
             let flags: Vec<LocalId> = fields.iter().flatten().filter_map(|f| f.flag).collect();
             for (side, &entry) in fields.iter().zip(entries) {
                 self.switch_to(entry);

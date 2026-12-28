@@ -1560,3 +1560,145 @@ fn main() {
 //> close shut
 //> []
 //> no c
+
+=== joined_arms_close_like_separate_ones
+import "std/sync"
+
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum Two {
+    A(str, Log)
+    B(Log, Log)
+    C(Log, Log, Log)
+    D(Log, str, Log)
+    Empty
+}
+
+fn log(name: &str) -> Log { return Log(name: name.copy()) }
+
+fn a() -> Two { return Two.A("text", log("second")) }
+
+fn b() -> Two { return Two.B(log("first"), log("second")) }
+
+fn c() -> Two { return Two.C(log("first"), log("second"), log("third")) }
+
+fn d() -> Two { return Two.D(log("first"), "text", log("third")) }
+
+fn joined(two: Two, how: int) -> int {
+    when two {
+        A(_, x) | B(_, x) {
+            print("arm", x.name)
+            if how == 1 { return 1 }
+            assert(how != 2)
+        }
+        _ { print("other") }
+    }
+    return 0
+}
+
+fn apart(two: Two, how: int) -> int {
+    when two {
+        A(_, x) {
+            print("arm", x.name)
+            if how == 1 { return 1 }
+            assert(how != 2)
+        }
+        B(_, x) {
+            print("arm", x.name)
+            if how == 1 { return 1 }
+            assert(how != 2)
+        }
+        _ { print("other") }
+    }
+    return 0
+}
+
+// A `_` between two names, before them and after them.
+fn between(two: Two) {
+    when two {
+        B(x, y) | C(x, _, y) | D(x, _, y) { print("arm", x.name, y.name) }
+        _ { print("other") }
+    }
+}
+
+fn around(two: Two) {
+    when two {
+        B(x, _) | C(_, x, _) | D(_, _, x) { print("arm", x.name) }
+        _ { print("other") }
+    }
+}
+
+fn main() {
+    print("joined")
+    joined(a(), 0)
+    joined(b(), 0)
+    joined(b(), 1)
+    print("apart")
+    apart(a(), 0)
+    apart(b(), 0)
+    apart(b(), 1)
+    print("a panic")
+    print(sync.catch_panic(|| joined(b(), 2)))
+    print(sync.catch_panic(|| apart(b(), 2)))
+    print("between")
+    between(b())
+    between(c())
+    between(d())
+    print("around")
+    around(b())
+    around(c())
+    around(d())
+}
+//> joined
+//> arm second
+//> close second
+//> arm second
+//> close second
+//> close first
+//> arm second
+//> close second
+//> close first
+//> apart
+//> arm second
+//> close second
+//> arm second
+//> close second
+//> close first
+//> arm second
+//> close second
+//> close first
+//> a panic
+//> arm second
+//> close second
+//> close first
+//> none
+//> arm second
+//> close second
+//> close first
+//> none
+//> between
+//> arm first second
+//> close second
+//> close first
+//> arm first third
+//> close third
+//> close second
+//> close first
+//> arm first third
+//> close third
+//> close first
+//> around
+//> arm first
+//> close second
+//> close first
+//> arm second
+//> close third
+//> close second
+//> close first
+//> arm third
+//> close third
+//> close first
