@@ -19,6 +19,7 @@ mod copies;
 mod lists;
 mod maps;
 mod old_names;
+mod pointers;
 mod recheck;
 mod repair;
 
@@ -126,6 +127,9 @@ pub fn check_again(
     let is_known = project.files.iter().all(|f| f.errors.is_empty())
         && elsewhere.iter().all(|e| body_with(items(), e).is_some());
     let mut lints = with_errors(src, &file.program, analysis, here, is_known);
+    let mut of_pointers = pointers::advice(src, &file.path, analysis);
+    remove_allowed(src, &mut of_pointers);
+    lints.extend(of_pointers);
     lints.extend(
         elsewhere
             .iter()

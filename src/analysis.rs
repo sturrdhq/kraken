@@ -1868,6 +1868,9 @@ pub struct Analysis {
     pub lists: Vec<(Span, &'static str)>,
     /// What the calls in the open file give to each parameter with the type `str`.
     pub text_args: Vec<TextArg>,
+    /// Each `==` and `!=` between two pointers in the open file: the whole comparison and both sides. Not for text and
+    /// parts of lists.
+    pub compared_pointers: Vec<(BinaryOp, Span, [Span; 2])>,
     /// Each `&name` in the open file where a `str` is needed, so the text is copied.
     pub text_copies: Vec<Span>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
@@ -1965,6 +1968,7 @@ impl Analysis {
             lists: walker.lists,
             text_args: walker.text_args,
             text_copies: walker.text_copies,
+            compared_pointers: walker.compared_pointers,
             text_reads: walker.text_reads,
             task_closures: walker.task_closures,
             numbers: walker.numbers,
@@ -2590,12 +2594,15 @@ struct GenericCall {
 fn compared(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::List(item) | Ty::Array(item, _) | Ty::Opt(item) => compared(item),
-        Ty::Ref { mutable, inner } => match &**inner {
-            list @ Ty::List(_) if !mutable => compared(list),
-            _ => None,
-        },
+        Ty::Ref { inner, .. } => compared(inner),
         _ => Some(ty),
     }
+}
+
+/// True for a pointer where `==` compared the places before Kraken 0.6: not for a `&str` and a `&[T]`.
+fn is_place(ty: &Ty) -> bool {
+    let Ty::Ref { mutable, inner } = ty else { return false };
+    *mutable || **inner != Ty::named("str") && !matches!(**inner, Ty::List(_))
 }
 
 /// What a call stands before, as in the checker.
@@ -2833,6 +2840,7 @@ struct Walker {
     lists: Vec<(Span, &'static str)>,
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
+    compared_pointers: Vec<(BinaryOp, Span, [Span; 2])>,
     text_reads: Vec<Span>,
     task_closures: Vec<Span>,
     /// True in `expect_to_read`.
@@ -6078,6 +6086,9 @@ impl Walker {
             }
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+            if self.file == 0 && [&a, &b].into_iter().all(is_place) {
+                self.compared_pointers.push((op, whole.span, [left.span, right.span]));
+            }
             // `a == none` only looks at whether there is a value.
             let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
             if !is_none(left) && !is_none(right) {

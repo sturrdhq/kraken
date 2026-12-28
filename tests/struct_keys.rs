@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{Source, blocks_left, must_be_refused, must_run, programs, wrong_ones};
+use std::fs;
+
+use common::{Source, blocks_left, must_be_refused, must_run, programs, text, wrong_ones};
 
 const RUN: &str = concat!(include_str!("programs/struct_keys_run.txt"), "\n", include_str!("programs/struct_keys_library_run.txt"));
 /// Types with their own `impl Hashable`.
@@ -82,4 +84,37 @@ fn enums_inside_enums_need_little_code() {
     must_run(&format!("=== nested\n{code}//> 200 101 false\n"), 0);
     let made = Source::new("nested", &code).kraken(&["emit-c"]);
     assert!(made.status.success() && made.stdout.len() < 1_500_000, "{} bytes", made.stdout.len());
+}
+
+/// `==` between two pointers asked for the same place before Kraken 0.6. In a project from then, `kraken lint --fix` writes
+/// what keeps this meaning. In one that names 0.6, or none, the values are what somebody wants.
+#[test]
+fn older_projects_get_the_new_form_for_the_same_place() {
+    let code = "struct User { id: int }
+
+fn is_it(a: &User, b: &User, name: &str, items: &[int]) -> bool {
+    return a == b || !(a != b) || name == \"ada\" || items == items[..0]
+}
+
+fn main() {
+    let (ada, ben) = (User(id: 1), User(id: 1))
+    print(is_it(&ada, &ben, \"ben\", &[1]), &ada == &ada)
+}
+";
+    let now = code.replace("a == b || !(a != b)", "same_place(a, b) || !(!same_place(a, b))");
+    let now = now.replace("&ada == &ada", "same_place(&ada, &ada)");
+    for (needed, want, prints) in [("0.5", &*now, "false true\n"), ("0.6", code, "true true\n"), ("", code, "true true\n")] {
+        let source = Source::new("older", code);
+        let needed = if needed.is_empty() { String::new() } else { format!("kraken = \"{needed}\"\n") };
+        let toml = format!("[package]\nname = \"older\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\n{needed}");
+        fs::write(source.0.join("kraken.toml"), toml).expect("the kraken.toml");
+        let said = text(&source.kraken(&["lint"]).stdout);
+        assert_eq!(said.matches("pointer-equality").count(), if want == code { 0 } else { 3 }, "{needed}{said}");
+        source.kraken(&["lint", "--fix"]);
+        assert_eq!(fs::read_to_string(source.0.join("main.kr")).expect("the program"), want, "{needed}");
+        // This compiler can be older than the version that the project names.
+        if needed != "kraken = \"0.6\"\n" {
+            assert_eq!(text(&source.kraken(&["run"]).stdout), prints);
+        }
+    }
 }
