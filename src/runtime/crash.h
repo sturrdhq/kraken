@@ -39,7 +39,9 @@ typedef struct KrCatch {
 /* What a task or a thread has to know about crashes. */
 typedef struct KrCrashes {
     KrCatch* catch; /* the last one, or NULL */
-    size_t off;     /* a crash ends the program, unless this is 0 */
+    unsigned off;   /* a crash ends the program, unless this is 0 */
+    uint16_t after;   /* if it crashes now: after so many others that it comes from, see `kr_join_panic` */
+    uint16_t awaited; /* the same for the last task that this has waited for, and that has crashed */
     struct KrShown* shown; /* the line that it makes, see `kr_show_start` */
 } KrCrashes;
 
@@ -93,7 +95,7 @@ KR_NOINLINE KR_NO_THREAD_CHECK static bool kr_crash_catch(void (*run)(void* arg)
 #endif
     bool crashed = _setjmp(c.back) != 0;
     if (!crashed) {
-        *here = (KrCrashes){&c, 0, NULL};
+        *here = (KrCrashes){&c, 0, 0, 0, NULL};
         /* If clang knew the function, it could make it a part of this one. Then the walk would end
          * before the cleaning code of the function. */
         __asm__("" : "+r"(run));
