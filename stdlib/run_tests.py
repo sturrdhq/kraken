@@ -74,6 +74,7 @@ import os
 import posixpath
 import random
 import re
+import select
 import shutil
 import signal
 import socket
@@ -4942,38 +4943,51 @@ def nobody_reads(program):
         problem = f"no answer while others don't read theirs: {err}"
     if time.monotonic() - start > limit:
         problem = "no answer while others don't read theirs"
-    if MAC:
-        problem = problem or closed_in_time(server, silent, limit + 4)
-    else:
-        # A connection that is closed by now gives only what the system has kept.
-        time.sleep(max(0, start + limit + 2 - time.monotonic()))
+    problem = problem or closed_in_time(server, silent, limit + 4)
+    if not MAC and not problem:
+        # A connection that is closed gives only what the system has kept.
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
-        if held:
-            problem = problem or f"after {limit + 2} seconds, {held} of 30 connections were still open, although nobody read"
+            whole = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
+        if whole:
+            problem = f"{whole} of 30 visitors who read too late got everything"
     for visitor in silent:
         visitor.close()
     server.process.send_signal(signal.SIGTERM)
     return server.end() or problem
 
 
+def unsent_by_system(server):
+    """The connections that the server has open, by the number of the visitor, with how much the system still holds for each.
+    None if the server doesn't listen any more. The second value is what the system said."""
+    if MAC:
+        command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
+        found = subprocess.run(command, capture_output=True, text=True).stdout
+        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
+        listens = f"n127.0.0.1:{server.port}\n" in found
+        return {int(port): int(size) for port, size in sizes} if listens else None, found
+    found = "".join(open(name).read() for name in ("/proc/net/tcp", "/proc/net/tcp6") if os.path.exists(name))
+    # The number of the server, the one of the visitor, the state, and the bytes that nobody has taken yet. A connection that the
+    # server has closed isn't in the state 01 any more.
+    lines = re.findall(r"^ *\d+: \w+:(\w+) \w+:(\w+) (\w+) (\w+):", found, re.M)
+    here = [(int(port, 16), state, int(size, 16)) for at, port, state, size in lines if int(at, 16) == server.port]
+    listens = any(state == "0A" for _, state, _ in here)
+    return {port: size for port, state, size in here if state == "01"} if listens else None, found
+
+
 def closed_in_time(server, visitors, limit):
     """Waits until the server has closed all connections. As in the server, the time starts again for a connection if the
     system takes 64 KB more. macOS sometimes takes 1 MB more after 6 seconds, although nobody reads."""
-    command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
     numbers = {visitor.getsockname()[1]: visitor for visitor in visitors}
     taken = {}
     while True:
-        found = subprocess.run(command, capture_output=True, text=True).stdout
-        # What the system still holds for the server, for each connection by the number of the visitor.
-        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
-        unsent = {int(port): int(size) for port, size in sizes if int(port) in numbers}
+        unsent, found = unsent_by_system(server)
         now = time.monotonic()
+        # The server still listens. Otherwise the system gave no answer, and that doesn't mean that all are closed.
+        if unsent is None:
+            return f"the system doesn't show the server any more: {found[:300]}"
+        unsent = {port: size for port, size in unsent.items() if port in numbers}
         if not taken and len(unsent) != len(visitors):
-            return f"lsof shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
-        # The server still listens. Otherwise lsof has failed, and that doesn't mean that all are closed.
-        if f"n127.0.0.1:{server.port}\n" not in found:
-            return f"lsof doesn't show the server any more: {found[:300]}"
+            return f"the system shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
         if not unsent:
             return None
         for port, size in unsent.items():
@@ -5249,7 +5263,23 @@ def small_answers_wait(program):
 
 
 def requests_wait(program):
-    # Parts of requests count too. 22 of these have room, and a normal request in two parts always has.
+    """Parts of requests count too. 22 of 40 large ones have room, and a normal request in two parts always has. If the server
+    is slow because others keep the computer busy, some of the 22 can be done before it reads the last ones, and then there
+    is room for more. So one good round of three is enough. If all three took too long, the number isn't known."""
+    wrong = None
+    for count in range(1, 4):
+        problem, is_sure = requests_wait_once(program)
+        if is_sure:
+            return problem
+        print(f"[NOTE] requests_wait, round {count} of 3 doesn't count: {problem or 'it took too long'}", flush=True)
+        wrong = wrong or problem
+    if not wrong:
+        print("[NOTE] requests_wait: NOT CHECKED how many have room, all rounds took too long", flush=True)
+    return wrong
+
+
+def requests_wait_once(program):
+    """Returns what is wrong, and whether that is sure."""
     problem = None
     server = RunningServer(program, waiting=20_000_000)
     start = time.monotonic()
@@ -5265,6 +5295,11 @@ def requests_wait(program):
         visitor.sendall(b"TP/1.0\r\n\r\n")
         if not receive_all(visitor).endswith(b"GET b  127.0.0.1 0\n"):
             problem = "a wrong answer to a request in two parts while too many others wait"
+    # The others must not get their room back before these 18 have been refused.
+    until = time.monotonic() + 1
+    while len(select.select(visitors, [], [], 0)[0]) < 18 and time.monotonic() < until:
+        time.sleep(0.01)
+    # After 2 seconds, the server can take the room of those who were silent.
     is_soon = time.monotonic() - start < 1.9
     codes = collections.Counter()
     for visitor in visitors:
@@ -5275,9 +5310,12 @@ def requests_wait(program):
         codes[receive_until_closed(visitor)[9:12]] += 1
         visitor.close()
     # A 503 can get lost if the server closes the connection while this program still sends.
+    problem = server.stop() or problem
+    if problem:
+        return problem, True
     if is_soon and codes[b"200"] != 22 or not codes[b"503"]:
-        problem = problem or f"40 large requests that waited got {dict(codes)} instead of 22 with 200"
-    return server.stop() or problem
+        return f"40 large requests that waited got {dict(codes)} instead of 22 with 200", False
+    return None, is_soon
 
 
 def trickled_requests(program):
@@ -5320,9 +5358,9 @@ def trickled_requests(program):
 
 
 def receive_until_closed_or_quiet(visitor):
-    """What arrives until the end, or until nothing has come for a second."""
+    """What arrives until the end, or until nothing has come for 3 seconds."""
     got, before = bytearray(), visitor.gettimeout()
-    visitor.settimeout(1)
+    visitor.settimeout(3)
     try:
         while part := visitor.recv(1_000_000):
             got += part

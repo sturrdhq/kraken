@@ -8,6 +8,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- The compiler no longer crashes on a closure in a function with a mistake in its declaration, or with a name that is taken. It shows the mistake.
+- After "cannot store a borrow of `x` into `x` itself", the mistakes in other functions are shown too. Some of them were left out until that one was repaired.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.
