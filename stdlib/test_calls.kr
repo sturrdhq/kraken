@@ -436,6 +436,15 @@ fn resets(file: &str) fails str {
     os.exit(0)
 }
 
+/// Runs `resets` in a program of its own, and sends what it says about problems.
+fn run_resets(file: str, said: Sender[str]) {
+    let done = exec.run(&os.args()[0], &["resets", &file], 20000) else err {
+        said.send(err)
+        return
+    }
+    said.send(done.stderr)
+}
+
 fn no_start() fails str {
     let trust = try Trust.from_pem(CERT)
     let listener = try net.TcpListener.bind("127.0.0.1", 0)
@@ -445,10 +454,8 @@ fn no_start() fails str {
         print("a server that closes:", f"{err}".replace(&f":{port}", ":PORT"))
         let folder = try fs.make_temp_dir()
         let file = f"{folder}/port"
-        let own = file.copy()
-        let other = sync.spawn(
-            || (exec.run(&os.args()[0], &["resets", &own], 20000) else err { return err }).stderr,
-        )
+        let said = sync.channel[str](1)
+        sync.spawn2(run_resets, file.copy(), said.sender)
         for _ in 0..2000 {
             if fs.exists(&file) { break }
             sync.sleep_ms(10)
@@ -456,7 +463,7 @@ fn no_start() fails str {
         let its_port = try fs.read_file(&file)
         let reset = Call.get(&f"https://127.0.0.1:{its_port}/").trust(&trust).send() else err {
             print("a server that resets:", f"{err}".replace(&f":{its_port}", ":PORT"))
-            let problem = other.wait()
+            let problem = said.receiver.recv() else str("it said nothing")
             if problem != "" { fail problem }
             try fs.remove_all(&folder)
             return
