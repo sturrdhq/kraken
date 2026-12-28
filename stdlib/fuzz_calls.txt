@@ -18,6 +18,8 @@ pub fn try_calls() fails str {
                 }
                 print(shown)
             }
+            "events" { show_events(&words) }
+            "lines" { show_lines(&words) }
             _ { print(encoding.encode_hex(to_text_always(&bytes_of(words[1])).bytes())) }
         }
     }
@@ -61,7 +63,7 @@ fn show_answer(words: &[&str]) {
         print(whole_answer(&reader))
         return
     }
-    print(f"more {reader.has_started()}")
+    print(f"more {reader.has_started()} {reader.has_head()}")
 }
 
 fn wrong_answer(error: &BadAnswer) -> str {
@@ -106,4 +108,44 @@ fn show_address(words: &[&str]) -> str fails str {
         i += 2
     }
     return f"{address.host} {address.port} {address.full()}"
+}
+
+/// `events PIECE...`
+fn show_events(words: &[&str]) {
+    let mut lines = LineReader.new(true)
+    let mut reader = EventReader.new()
+    let mut out = str("events")
+    for i in 1..words.len() {
+        lines.input.append(bytes_of(words[i]))
+        while true {
+            let line = lines.next() else { break }
+            show_event(&mut out, reader.add(&line))
+        }
+        // An event has to come at once, and not only when the next bytes arrive.
+        out.push_str(" .")
+    }
+    if let line = lines.rest() { show_event(&mut out, reader.add(&line)) }
+    show_event(&mut out, reader.finish())
+    print(out)
+}
+
+fn show_event(out: &mut str, found: Event?) {
+    let event = found else { return }
+    out.push_str(&f" {hex(&event.name)},{hex(&event.data)},{hex(&event.id)}")
+}
+
+/// `lines PIECE...`
+fn show_lines(words: &[&str]) {
+    let mut lines = LineReader.new(false)
+    let mut out = str("lines")
+    for i in 1..words.len() {
+        lines.input.append(bytes_of(words[i]))
+        while true {
+            let line = lines.next() else { break }
+            out.push_str(&f" {hex(&line)};")
+        }
+        out.push_str(&f" {lines.size()}")
+    }
+    if let line = lines.rest() { out.push_str(&f" {hex(&line)}") }
+    print(out)
 }

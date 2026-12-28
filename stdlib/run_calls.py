@@ -1,5 +1,5 @@
-"""The right answers for fuzz_calls.txt, which tests the parts of HTTP calls that need no network: addresses, and the
-reader for answers. `run_tests.py` uses this file."""
+"""The right answers for fuzz_calls.txt, which tests the parts of HTTP calls that need no network: addresses, the
+reader for answers, events and lines. `run_tests.py` uses this file."""
 
 import copy
 import os
@@ -178,6 +178,20 @@ def show(found, rest, stays):
     return f"done {status} {yes(stays)} {body.hex()}, {rest.hex()}{shown}"
 
 
+def has_head(data):
+    """Whether the status and the headers of the real answer are complete."""
+    text = Text(data)
+    while True:
+        line = text.line()
+        if line is None:
+            return False
+        text.used += len(line)
+        if text.header_lines() is None:
+            return False
+        if int(line[9:12]) >= 200:
+            return True
+
+
 def answer_line(pieces, is_head=False, wants_switch=False, most=100000, ends=False, straight=False):
     """Returns a step for the program, and what it has to print."""
     flags = " ".join(str(int(flag)) for flag in (is_head, wants_switch, most, ends, straight))
@@ -197,7 +211,7 @@ def answer_line(pieces, is_head=False, wants_switch=False, most=100000, ends=Fal
         rest = data[found[3] : size]
         return step, [show(found, rest, found[1] and not rest)]
     if not ends:
-        return step, [f"more {yes(data)}"]
+        return step, [f"more {yes(data)} {yes(has_head(data))}"]
     if found:
         return step, [show(found, b"", False)]
     place = "in the middle of it" if data else "before it came"
@@ -422,7 +436,7 @@ def random_addresses(rng):
         yield address_line(random_address(rng), *steps)
 
 
-# Texts -------------------------------------------------------------------------------------------
+# Events, lines and texts -------------------------------------------------------------------------
 
 
 def always(data):
@@ -435,6 +449,76 @@ def always(data):
             out += data[: error.start] + "\ufffd".encode()
             data = data[error.start + 1 :]
     return out
+
+
+def split(data, ends_with_return):
+    """Returns the lines with the place where each one ends, and what comes after the last one."""
+    pattern = rb"\r\n|\r|\n" if ends_with_return else rb"\r?\n"
+    lines, at = [], 0
+    for end in re.finditer(pattern, data):
+        # A `\r` ends a line of events at once, before anybody knows whether a `\n` comes.
+        lines.append((data[at : end.start()], end.start() + 1 if ends_with_return else end.end()))
+        at = end.end()
+    return lines, data[at:]
+
+
+def events_line(pieces):
+    data = b"".join(pieces)
+    lines, rest = split(data, True)
+    found = []  # (how many bytes have to be there, event)
+    fields, last = {}, b""
+
+    def finish(at):
+        nonlocal fields
+        if "data" in fields:
+            found.append((at, f"{(fields.get('event') or b'message').hex()},{b'\n'.join(fields['data']).hex()},{last.hex()}"))
+        fields = {}
+
+    for i, (line, at) in enumerate([*lines, *([(rest, len(data) + 1)] if rest else [])]):
+        line = always(line)
+        if i == 0 and line.startswith(b"\xef\xbb\xbf"):
+            line = line[3:]
+        if not line:
+            finish(at)
+            continue
+        name, _, value = line.partition(b":")
+        value = value[1:] if value.startswith(b" ") else value
+        if name == b"data":
+            fields.setdefault("data", []).append(value)
+        elif name == b"event":
+            fields["event"] = value
+        elif name == b"id" and b"\0" not in value:
+            last = value
+    finish(len(data) + 1)
+    want, size = ["events"], 0
+    for piece in pieces:
+        size += len(piece)
+        want += [event for at, event in found if size - len(piece) < at <= size] + ["."]
+    want += [event for at, event in found if at > size]
+    return " ".join(["events", *(piece.hex() for piece in pieces)]), [" ".join(want)]
+
+
+def lines_line(pieces):
+    want, data, done = ["lines"], b"", 0
+    for piece in pieces:
+        data += piece
+        lines, rest = split(data, False)
+        want += [f"{always(line).hex()};" for line, _ in lines[done:]] + [str(len(rest))]
+        done = len(lines)
+    rest = split(data, False)[1]
+    want += [always(rest).hex()] if rest else []
+    return " ".join(["lines", *(piece.hex() for piece in pieces)]), [" ".join(want)]
+
+
+def random_events(rng):
+    texts = [b"data: a", b"data:b", b"data:  c", b"data", b"data:", b"event: x", b"event:", b"event", b"id: 7", b"id", b"id: \0"]
+    texts += [b": hello", b":", b"retry: 5", b"other: 1", b"Data: 1", "data: ä€".encode(), b"data: \xff\xe4", b"\xef\xbb\xbfdata: m", b""]
+    for _ in range(800):
+        ends = rng.choice([[b"\n"], [b"\r\n"], [b"\r"], [b"\n", b"\r\n", b"\r"]])
+        data = b"".join(rng.choice([*texts, b"", b""]) + rng.choice(ends) for _ in range(rng.randrange(12)))
+        data += rng.choice([b"", b"", b"data: end"])
+        yield events_line(cut(rng, data))
+        yield lines_line(cut(rng, data))
 
 
 def random_texts(rng):
@@ -495,6 +579,13 @@ def odd_characters():
                 yield f"text {data.hex()}", [always(data).hex()]
 
 
+def long_lines():
+    """One line that arrives in many pieces. If the reader looked at all of it each time, this would take seconds."""
+    pieces = [b"x" * 100] * 40000
+    sizes = " ".join(str(100 * (i + 1)) for i in range(len(pieces)))
+    yield " ".join(["lines", *(piece.hex() for piece in pieces)]), [f"lines {sizes} {b''.join(pieces).hex()}"]
+
+
 # For run_tests.py --------------------------------------------------------------------------------
 
 
@@ -507,7 +598,7 @@ def write_calls(folder, seed):
         steps = list(seed())
     else:
         rng = random.Random(seed)
-        steps = [*random_answers(rng), *random_addresses(rng), *random_texts(rng)]
+        steps = [*random_answers(rng), *random_addresses(rng), *random_events(rng), *random_texts(rng)]
     with open(os.path.join(folder, "calls.txt"), "w") as f:
         f.writelines(line + "\n" for line, _ in steps)
     return [line for _, want in steps for line in want]
