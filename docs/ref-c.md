@@ -141,6 +141,7 @@ fn main() {
 | `&x` | `*T` |
 | `&mut x` | `*mut T` |
 | `&list` or `&array` | A pointer to the first item |
+| `x` | A struct of C [without a pointer](ref-c-structs.md#without-a-pointer). C gets a copy |
 | The name of a function, or a closure | A function that [C calls back](ref-c-callbacks.md) |
 | [`c.text(s)`](std-c.md#text) | Text for C, which ends with a zero byte |
 
@@ -167,7 +168,15 @@ fn main() {
 
 ### What C gives back
 
-Kraken can't read through a C pointer. [`c.read_text`](std-c.md#read_text) and [`c.read_bytes`](std-c.md#read_bytes) copy what is there. `==` says if two C pointers lead to the same place.
+Kraken can't read through a C pointer. [`std/c`](std-c.md) copies what is there:
+
+| C gives a pointer to | Copy it with |
+| :--- | :--- |
+| Text that ends with a zero byte | [`c.read_text(p)`](std-c.md#read_text) |
+| Some bytes | [`c.read_bytes(p, count)`](std-c.md#read_bytes) |
+| A struct with fields, or a number | [`c.read(p)`](std-c.md#structs-and-numbers) |
+
+`==` says if two C pointers lead to the same place.
 
 ## Close a C value
 
