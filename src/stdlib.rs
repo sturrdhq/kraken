@@ -542,6 +542,7 @@ pub enum WakeReason {
 }
 
 /// A connected TCP stream. Closed automatically when it goes out of scope.
+/// Two tasks can share one connection via `clone_handle` (one reading and one writing).
 pub struct TcpStream {
     fd: int
     /// The remote peer IP address (e.g. `"127.0.0.1"` or `"::1"`).
@@ -564,14 +565,17 @@ pub struct TcpStream {
     }
 
     /// Writes all bytes of `data` within `timeout_ms`.
+    /// If another task is writing on a cloned handle, waits for that write to finish before the timeout starts.
     pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {}
 
     /// Writes all bytes of `text` within `timeout_ms`.
+    /// Shares the same concurrency behavior as `write_all`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
 
     /// Sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow reader has enough time.
     /// `timeout_ms` must be enough for about 2 MB, however small `part` is, because the system only reports in large
     /// steps what the other side has read. Fails if `part` is `0`.
+    /// Shares the same concurrency behavior as `write_all`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
     /// Sends as much of `first` and then of `rest` as there is room for right now, and never waits. Returns how many
@@ -618,10 +622,22 @@ pub struct TcpStream {
         handler: fn(TcpStream, A, WakeReason),
     ) fails str {}
 
-    /// Drains and closes the connection immediately, waiting up to `timeout_ms`.
+    /// Returns another handle to the same TCP connection so one task can read while another writes.
+    /// The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
+    pub fn clone_handle(&self) -> TcpStream {
+        return TcpStream(fd: -1, peer_ip: str(""), peer_port: 0)
+    }
+
+    /// Ends the connection at once for all handles and in both directions. Whoever waits on it, or has parked it, wakes
+    /// up as if the other side had left: `read` returns `0` or fails, on Linux after the bytes that were already there.
+    /// Writing fails. Bytes that were written before still go out.
+    pub fn shutdown(&self) {}
+
+    /// Releases this handle immediately (safe to call more than once).
+    /// If this is the last handle, drains and closes the connection, waiting up to `timeout_ms`.
     pub fn close_now(&mut self, timeout_ms: int) {}
 
-    /// Closes the connection and frees its resources (also runs automatically at end of scope).
+    /// Releases this handle (also runs automatically at end of scope). The last one closes the connection.
     pub auto fn close(self) {}
 }
 
@@ -1607,6 +1623,11 @@ pub struct TlsStream {
         return str("")
     }
 
+    /// Waits up to `timeout_ms` (negative for no limit) until `read` has something to give, or the other side has ended the
+    /// connection. Part of a message is not enough. Fails after the time, and when the program should stop, see
+    /// `net.TcpStream.wait`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
+
     /// Reads up to `max` decrypted bytes into `buf`, waiting up to `timeout_ms` (negative for no limit).
     /// Returns `0` when the peer cleanly closes the TLS stream with `close_notify`.
     /// Fails if `max` is `0`, or if the peer drops the connection without `close_notify` (possible truncation).
@@ -1678,10 +1699,15 @@ pub struct TlsStream {
     ) fails str {}
 
     /// Returns another handle to the same TLS connection so one task can read while another writes.
-    /// The connection stays open until the last handle is closed.
+    /// The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
     pub fn clone_handle(&self) -> TlsStream {
         return TlsStream(raw: 0, peer_ip: str(""), peer_port: 0)
     }
+
+    /// Ends the connection at once for all handles and in both directions, without a `close_notify`. Whoever waits on it,
+    /// or has parked it, wakes up as if the connection had been cut: `read` fails after what was already there, and
+    /// writing fails.
+    pub fn shutdown(&self) {}
 
     /// Releases this handle immediately (safe to call more than once).
     /// If this is the last handle, sends TLS `close_notify` and drains/closes the TCP socket within `timeout_ms`;

@@ -13,6 +13,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 - On a Mac, a program with `std/tls` starts faster and needs less memory: it only loads the part of macOS that checks certificates when it needs it.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
 - Programs can call web services: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
+- **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
+- A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
 
 ## 0.4.0
 
