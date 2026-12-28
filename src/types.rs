@@ -604,7 +604,7 @@ pub enum TextOp {
     LinesOfBytes,
     /// The opposite of `Bytes`, for what the IR does with bytes as with text. The result can have bytes that aren't text, so
     /// no program gets it.
-    OfBytes,
+    AsText,
 }
 
 impl TextOp {
@@ -717,12 +717,12 @@ impl TextOp {
             Self::Bytes => ("str.bytes", vec![], bytes),
             Self::TrimBytes => ("str.trim", vec![], Type::StrView),
             Self::LinesOfBytes => ("str.lines", vec![], list(Type::StrView)),
-            Self::OfBytes => ("text_of_bytes", vec![("bytes", bytes)], Type::StrView),
+            Self::AsText => ("text_of_bytes", vec![("bytes", bytes)], Type::StrView),
             Self::CharFrom => ("char.from", vec![("n", Type::Int(IntType::U32))], opt(Type::Char)),
             Self::FromUtf8 => ("str.from_utf8", vec![("bytes", bytes)], opt(Type::Str)),
             Self::TakeUtf8 => ("str.from_utf8", vec![("bytes", own_bytes.clone())], Type::Str),
         };
-        let has_self = !matches!(self, Self::OfBytes | Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
+        let has_self = !matches!(self, Self::AsText | Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
         let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
         let mut sig = FnSig::built_in(name, itself.into_iter().chain(params), return_type);
         // Bytes that aren't text come back.

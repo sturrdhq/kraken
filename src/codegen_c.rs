@@ -1446,7 +1446,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::SplitNext { .. }
             | IrInst::PartOf { separator: Some(_), .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => {
-                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8 | TextOp::TrimBytes | TextOp::OfBytes)
+                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8 | TextOp::TrimBytes | TextOp::AsText)
             }
             _ => false,
         };
@@ -8814,7 +8814,7 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    {name}({args});").unwrap();
             return;
         };
-        if op == TextOp::OfBytes {
+        if op == TextOp::AsText {
             writeln!(self.out, "    v{dst} = (KrStrView){{ {args}.data, {args}.len }};").unwrap();
             return;
         }
@@ -8841,7 +8841,7 @@ impl<'a> CGenerator<'a> {
             }
             TextOp::Split => format!("v{dst} = kr_strview_split({args});"),
             TextOp::TrimBytes => format!("v{dst} = kr_bytes_trim({args});"),
-            TextOp::LinesOfBytes | TextOp::OfBytes => unreachable!("they are done elsewhere"),
+            TextOp::LinesOfBytes | TextOp::AsText => unreachable!("they are done elsewhere"),
             TextOp::Replace => format!("v{dst} = kr_text_replace({args});"),
             TextOp::ToLower => format!("v{dst} = kr_text_to_lower({args});"),
             TextOp::ToUpper => format!("v{dst} = kr_text_to_upper({args});"),

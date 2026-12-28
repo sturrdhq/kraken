@@ -7602,7 +7602,7 @@ impl<'a> FnLowerer<'a> {
     fn lower_bytes_as_text(&mut self, bytes: LocalId) -> LocalId {
         let bytes = self.coerce_if_needed(bytes, &bytes_view());
         let dst = self.new_local("_bytes_text", Type::StrView);
-        self.emit(IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::OfBytes), args: vec![bytes], at: Span::default() });
+        self.emit(IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::AsText), args: vec![bytes], at: Span::default() });
         dst
     }
 
