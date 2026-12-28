@@ -100,8 +100,7 @@ fn impl_to_write(registry: &TypeRegistry, ty: &Type, at: Span) -> Option<String>
     let Type::Struct(name) = ty else { return None };
     let place = registry.type_places.get(name).filter(|_| !registry.own_keys.contains_key(name))?;
     let is_here = if at == Span::default() { module_of(name).is_empty() } else { registry.are_in_one_file(*place, at) };
-    let key = key_to_write(registry, ty).filter(|_| is_here)?;
-    Some(format!("say what counts: `impl Hashable for {} {{ {key} }}`", short(name)))
+    key_to_write(registry, ty).filter(|_| is_here)
 }
 
 /// The `key` of a struct for its field `id`, or for the first field that can be a key.
@@ -116,7 +115,10 @@ pub(super) fn key_to_write(registry: &TypeRegistry, ty: &Type) -> Option<String>
         ty if ty.is_made_of_keys() => (format!("&{}", short(&ty.to_string())), format!("&self.{field}")),
         ty => (ty.to_string(), format!("self.{field}")),
     };
-    Some(format!("fn key(&self) -> {gives} {{ return {value} }}"))
+    // Only an `id` surely tells two values apart. Another field is just one of those that can count.
+    let example = if field == "id" { String::new() } else { format!(", for example only `{field}`") };
+    let name = short(name);
+    Some(format!("say what counts{example}: `impl Hashable for {name} {{ fn key(&self) -> {gives} {{ return {value} }} }}`"))
 }
 
 /// The type of the values of a map for the help above, or None if it can't be repeated: another module can have another name for

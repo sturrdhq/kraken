@@ -87,10 +87,11 @@ impl ProgramChecker<'_> {
             (None, _) => format!("not every one of `{owner}` can"),
         };
         let message = format!("an empty `impl Hashable` says that all fields count, but {but}");
-        let example = map_keys::key_to_write(&self.registry, ty).unwrap_or("fn key(&self) -> ... { ... }".to_string());
+        let help = map_keys::key_to_write(&self.registry, ty)
+            .unwrap_or_else(|| format!("say what counts: `impl Hashable for {owner} {{ fn key(&self) -> ... {{ ... }} }}`"));
         with_way(Diagnostic::error(message, at).with_code("own-key"), found, 0)
             .with_note(why_no_key(found))
-            .with_help(format!("say what counts: `impl Hashable for {owner} {{ {example} }}`"))
+            .with_help(help)
     }
 }
 
