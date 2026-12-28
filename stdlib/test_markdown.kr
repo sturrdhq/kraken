@@ -25,6 +25,22 @@ fn repeated(piece: &str, times: int) -> str {
 
 fn how_many(text: &str, piece: &str) -> usize { return text.split(piece).len() - 1 }
 
+/// Puts a piece at each place of a text with 40 letters. The search for special characters looks at 16 at once, so
+/// it could miss one at the edge of those.
+fn at_each_place(piece: &str, shown: &str, escaped: &str) {
+    let mut wrong = 0
+    for place in 0..41 {
+        for letter in ["a", "é", "日"] {
+            let before = repeated(letter, place)
+            let after = repeated("b", 40 - place)
+            let text = f"{before}{piece}{after}"
+            if render(&text).html != f"<p>{before}{shown}{after}</p>\n" { wrong += 1 }
+            if escape_html(&text) != f"{before}{escaped}{after}" { wrong += 1 }
+        }
+    }
+    print(shown, wrong)
+}
+
 fn main() {
     print("- a page")
     let page = render(
@@ -96,6 +112,21 @@ fn main() {
     print(how_many(&wide.html, "<td>"), how_many(&wide.html, "<td>b</td>"))
     let last = wide.html.find("<th>c") else 0
     print(wide.html[last..wide.html.len()])
+
+    print("- a special character at each place")
+    at_each_place("&", "&amp;", "&amp;")
+    at_each_place("<", "&lt;", "&lt;")
+    at_each_place("x>", "x&gt;", "x&gt;")
+    at_each_place("x\"", "x&quot;", "x&quot;")
+    at_each_place("'", "&#39;", "&#39;")
+    at_each_place("\0", "\u{fffd}", "\u{fffd}")
+    at_each_place("!", "!", "!")
+    at_each_place("=", "=", "=")
+    at_each_place("^", "^", "^")
+    at_each_place("]", "]", "]")
+    at_each_place("![c](/d)", "<img src=\"/d\" alt=\"c\">", "![c](/d)")
+    at_each_place("`c`", "<code>c</code>", "`c`")
+    at_each_place("\\*", "*", "\\*")
 }
 
 //> - a page
@@ -164,3 +195,17 @@ fn main() {
 //> </tbody>
 //> </table>
 //>
+//> - a special character at each place
+//> &amp; 0
+//> &lt; 0
+//> x&gt; 0
+//> x&quot; 0
+//> &#39; 0
+//> � 0
+//> ! 0
+//> = 0
+//> ^ 0
+//> ] 0
+//> <img src="/d" alt="c"> 0
+//> <code>c</code> 0
+//> * 0
