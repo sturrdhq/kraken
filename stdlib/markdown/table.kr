@@ -3,8 +3,8 @@ fn read_sides(line: &str) -> [Side]? {
     for i in 0..line.len() {
         if !is_one_of(at(line, i), "|-: \t") { return none }
     }
-    // `- |` is a list.
-    if line[0..1] == "-" && is_space(at(line, 1)) { return none }
+    // `- |` is a list, and so is a `-` alone.
+    if at(line, 0) == '-' && (line.len() == 1 || is_space(at(line, 1))) { return none }
     let mut sides: [Side] = []
     let parts = split_cells(line)
     for i in 0..parts.len() {
@@ -14,10 +14,10 @@ fn read_sides(line: &str) -> [Side]? {
             if i == 0 || i == parts.len() - 1 { continue }
             return none
         }
-        let left = at(part, 0) == ":"
-        let right = part.len() > 1 && at(part, part.len() - 1) == ":"
+        let left = at(part, 0) == ':'
+        let right = part.len() > 1 && at(part, part.len() - 1) == ':'
         let start: usize = left ? 1 : 0
-        let dashes = count(part, start, "-")
+        let dashes = count(part, start, '-')
         if dashes == 0 || start + dashes + (right ? 1 : 0) != part.len() { return none }
         sides.push(
             left && right ? Side.Center : left ? Side.Left : right ? Side.Right : Side.Normal,
@@ -44,8 +44,8 @@ fn split_cells(line: &str) -> [str] {
     let mut part = str("")
     let mut start = 0usize
     for i in 0..line.len() {
-        if at(line, i) != "|" { continue }
-        if i > 0 && at(line, i - 1) == "\\" {
+        if at(line, i) != '|' { continue }
+        if i > 0 && at(line, i - 1) == '\\' {
             part.push_str(line[start..i - 1])
             start = i
             continue
@@ -62,7 +62,7 @@ fn split_cells(line: &str) -> [str] {
 
 fn has_bar(line: &str) -> bool {
     for i in 0..line.len() {
-        if at(line, i) == "|" { return true }
+        if at(line, i) == '|' { return true }
     }
     return false
 }

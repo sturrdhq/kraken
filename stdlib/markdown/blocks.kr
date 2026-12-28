@@ -179,7 +179,7 @@ struct Reader {
                 return Next.Yes
             }
             FencedCode(fence) {
-                let size = count(self.line, self.next, fence.is_tilde ? "~" : "`")
+                let size = count(self.line, self.next, fence.is_tilde ? '~' : '`')
                 let end = after_spaces(self.line, self.next + size)
                 let is_end = self.indent < 4 && size >= fence.size && end == self.line.len()
                 let spaces = self.indent < fence.indent ? self.indent : fence.indent
@@ -202,9 +202,9 @@ struct Reader {
             if self.is_paragraph(self.here) {
                 if self.start_table() || self.make_heading() { return Found.Line }
             }
-            if c == "#" && self.start_heading() { return Found.Line }
-            if (c == "`" || c == "~") && self.start_fence() { return Found.Line }
-            if can_hold && c == ">" {
+            if c == '#' && self.start_heading() { return Found.Line }
+            if (c == '`' || c == '~') && self.start_fence() { return Found.Line }
+            if can_hold && c == '>' {
                 self.close_rest()
                 self.skip_quote_mark()
                 self.add_block(Kind.Quote)
@@ -227,13 +227,13 @@ struct Reader {
 
     /// Reads `## Title`.
     fn start_heading(&mut self) -> bool {
-        let level = count(self.line, self.next, "#")
+        let level = count(self.line, self.next, '#')
         let start = after_spaces(self.line, self.next + level)
         if level > 6 || (start == self.next + level && start < self.line.len()) { return false }
         // There can be more `#` at the end, after a space.
         let mut end = before_spaces(self.line, start, self.line.len())
         let mut title_end = end
-        while title_end > start && at(self.line, title_end - 1) == "#" { title_end -= 1 }
+        while title_end > start && at(self.line, title_end - 1) == '#' { title_end -= 1 }
         let before = before_spaces(self.line, start, title_end)
         if before < title_end || title_end == start { end = before }
         self.close_rest()
@@ -245,30 +245,30 @@ struct Reader {
     /// Makes the paragraph before a line of `=` or `-` into a heading.
     fn make_heading(&mut self) -> bool {
         let c = at(self.line, self.next)
-        if c != "=" && c != "-" { return false }
+        if c != '=' && c != '-' { return false }
         let end = after_spaces(self.line, self.next + count(self.line, self.next, c))
         if end < self.line.len() { return false }
         self.take_links(self.here)
         if self.blocks[self.here].text.is_empty() { return false }
-        self.blocks[self.here].kind = Kind.Heading(c == "=" ? 1 : 2)
+        self.blocks[self.here].kind = Kind.Heading(c == '=' ? 1 : 2)
         self.finish(self.line_number)
         return true
     }
 
     /// Reads the first line of code between fences.
     fn start_fence(&mut self) -> bool {
-        let mark = self.line[self.next..self.next + 1]
+        let mark = at(self.line, self.next)
         let size = count(self.line, self.next, mark)
         if size < 3 { return false }
         let start = after_spaces(self.line, self.next + size)
-        if mark == "`" {
+        if mark == '`' {
             // This is code inside a line.
             for i in start..self.line.len() {
-                if at(self.line, i) == "`" { return false }
+                if at(self.line, i) == '`' { return false }
             }
         }
         let info = self.line[start..before_spaces(self.line, start, self.line.len())].copy()
-        let fence = Fence(is_tilde: mark == "~", size: size, indent: self.indent, info: info)
+        let fence = Fence(is_tilde: mark == '~', size: size, indent: self.indent, info: info)
         self.close_rest()
         self.add_block(Kind.FencedCode(fence))
         return true
@@ -277,7 +277,7 @@ struct Reader {
     /// Tells if the line has only three or more `*`, `-` or `_`.
     fn is_rule(&self) -> bool {
         let mark = at(self.line, self.next)
-        if mark != "*" && mark != "-" && mark != "_" { return false }
+        if mark != '*' && mark != '-' && mark != '_' { return false }
         let mut found = 0
         let mut i = self.next
         while i < self.line.len() {
@@ -293,7 +293,7 @@ struct Reader {
         let mut mark = at(self.line, self.next)
         let mut number: int? = none
         let mut size = 1usize
-        if mark != "-" && mark != "+" && mark != "*" {
+        if mark != '-' && mark != '+' && mark != '*' {
             size = 0
             let mut value = 0
             while size < 10 && is_digit(at(self.line, self.next + size)) {
@@ -302,11 +302,10 @@ struct Reader {
             }
             if size == 0 || size == 10 { return false }
             mark = at(self.line, self.next + size)
-            if mark != "." && mark != ")" { return false }
+            if mark != '.' && mark != ')' { return false }
             number = value
             size += 1
         }
-        let mark_char = (mark.byte(0) else 0) as char
         let after = self.next + size
         let text_start = after_spaces(self.line, after)
         if text_start == after && after < self.line.len() { return false }
@@ -327,11 +326,11 @@ struct Reader {
         let mut same_list = false
         when &self.blocks[self.tip].kind {
             List(list) {
-                same_list = list.mark == mark_char && list.number.is_some() == number.is_some()
+                same_list = list.mark == mark && list.number.is_some() == number.is_some()
             }
             _ {}
         }
-        if !same_list { self.add_block(Kind.List(ListMark(mark: mark_char, number: number))) }
+        if !same_list { self.add_block(Kind.List(ListMark(mark: mark, number: number))) }
         self.add_block(Kind.Item(mark_indent + size + spaces))
         return true
     }
@@ -343,7 +342,7 @@ struct Reader {
         // Each line of a paragraph has a line end after it.
         let end = paragraph.len() - 1
         let mut start = end
-        while start > 0 && at(paragraph, start - 1) != "\n" { start -= 1 }
+        while start > 0 && at(paragraph, start - 1) != '\n' { start -= 1 }
         let header = paragraph[start..end].copy()
         if !has_bar(&header) || read_cells(&header).len() != sides.len() { return false }
         let rest = paragraph[0..start].copy()
@@ -360,10 +359,10 @@ struct Reader {
     }
 
     fn skip_quote_mark(&mut self) -> bool {
-        if self.indent >= 4 || at(self.line, self.next) != ">" { return false }
+        if self.indent >= 4 || at(self.line, self.next) != '>' { return false }
         self.move_to_next()
         self.move_columns(1)
-        if at(self.line, self.used) == " " || at(self.line, self.used) == "\t" {
+        if at(self.line, self.used) == ' ' || at(self.line, self.used) == '\t' {
             self.move_columns(1)
         }
         return true
@@ -396,8 +395,8 @@ struct Reader {
         self.next = self.used
         while true {
             let c = at(self.line, self.next)
-            if c != " " && c != "\t" { break }
-            column += c == " " ? 1 : 4 - column % 4
+            if c != ' ' && c != '\t' { break }
+            column += c == ' ' ? 1 : 4 - column % 4
             self.next += 1
         }
         self.indent = column - self.column
@@ -414,7 +413,7 @@ struct Reader {
     fn move_columns(&mut self, columns: usize) {
         let mut left = columns
         while left > 0 && self.used < self.line.len() {
-            let is_tab = at(self.line, self.used) == "\t"
+            let is_tab = at(self.line, self.used) == '\t'
             let width: usize = is_tab ? 4 - self.column % 4 : 1
             self.in_tab = width > left
             let step = self.in_tab ? left : width
@@ -496,7 +495,7 @@ struct Reader {
                 let mut lines_with_text = 0
                 let mut line_start = 0usize
                 for j in 0..text.len() {
-                    if at(text, j) != "\n" { continue }
+                    if at(text, j) != '\n' { continue }
                     lines += 1
                     if !is_blank(text[line_start..j]) {
                         lines_with_text = lines
@@ -515,7 +514,7 @@ struct Reader {
     /// Takes lines such as `[name]: /address` away from the start of a paragraph, and keeps the links.
     fn take_links(&mut self, i: usize) {
         let mut end = 0usize
-        while at(&self.blocks[i].text, end) == "[" {
+        while at(&self.blocks[i].text, end) == '[' {
             end = read_definition(&self.blocks[i].text, end, &mut self.links) else { break }
         }
         if end > 0 {

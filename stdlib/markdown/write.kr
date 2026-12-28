@@ -96,14 +96,11 @@ struct Writer {
     /// is taken, it gets a number.
     fn new_slug(&mut self, text: &str) -> str {
         let mut slug = str("")
-        let mut i = 0usize
-        while i < text.len() {
-            let c = character_after(text, i)
-            i += c.len()
+        for c in text {
             if is_space(c) {
                 slug.push('-')
-            } else if c == "-" || c == "_" || !(is_punctuation(c) || is_control(c)) {
-                slug.push_str(c)
+            } else if c == '-' || c == '_' || !(is_punctuation(c) || is_control(c)) {
+                slug.push(c)
             }
         }
         slug = slug.to_lower()
@@ -164,7 +161,7 @@ struct Writer {
     /// Goes to a new line, unless this is the start of one.
     fn start_line(&mut self) {
         let html = &self.page.html
-        if !html.is_empty() && at(html, html.len() - 1) != "\n" { self.add("\n") }
+        if !html.is_empty() && at(html, html.len() - 1) != '\n' { self.add("\n") }
     }
 
     fn add(&mut self, piece: &str) { self.page.html.push_str(piece) }
@@ -189,6 +186,6 @@ fn has_gap(blocks: &[Block], i: usize) -> bool {
 
 fn first_word(text: &str) -> &str {
     let mut end = 0usize
-    while end < text.len() && at(text, end) != " " && at(text, end) != "\t" { end += 1 }
+    while end < text.len() && at(text, end) != ' ' && at(text, end) != '\t' { end += 1 }
     return text[0..end]
 }
