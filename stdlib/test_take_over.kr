@@ -70,6 +70,17 @@ fn next_message(conn: Connection, reason: WakeReason) {
     conn.park(-1, next_message)
 }
 
+/// Waits a little between two pieces, and ends.
+fn short(_app: &App, _request: &Request) -> Response {
+    return Response.take_over("echo", |conn| {
+        let mut conn = conn
+        for number in 1..3 {
+            conn.write_str(&f"{number}", 5000) else _ { return }
+            sync.sleep_ms(5)
+        }
+    })
+}
+
 /// Keeps a second handle, although the function ends at once.
 fn keeper(app: &App, _request: &Request) -> Response {
     let kept = app.kept.clone_handle()
@@ -122,6 +133,7 @@ fn new_server(config: ServerConfig, app: App) -> ServerWith[App] fails str {
     try server.get("/echo", echo)
     try server.post("/echo", echo)
     try server.get("/quiet", quiet)
+    try server.get("/short", short)
     try server.get("/keeper", keeper)
     try server.get("/closer", closer)
     try server.get("/crasher", crasher)
@@ -360,6 +372,42 @@ fn crash(port: u16) fails str {
     try net.stop()
 }
 
+/// The program can only have two tasks at once, and one of them takes the connections. So a connection has to get its
+/// task without keeping the one of its request.
+fn many_with_few_tasks() fails str {
+    sync.set_task_limit(2)
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    sync.spawn_os1(visit_at_once, listener.port())
+    try (try new_server(ServerConfig.standard(), new_app())).listen_on(listener)
+    print("the server has ended")
+}
+
+fn visit_at_once(port: u16) {
+    print(what_they_get(port))
+    net.stop() else _ { return }
+}
+
+fn what_they_get(port: u16) -> str {
+    return all_get_an_answer(port) else err { return f"failed: {err}" }
+}
+
+fn all_get_an_answer(port: u16) -> str fails str {
+    let mut visitors: [Visitor] = []
+    for _ in 0..20 {
+        let mut visitor = try Visitor.new(port)
+        try visitor.send(&f"GET /short HTTP/1.1\r\n{ASKS}")
+        visitors.push(visitor)
+    }
+    let mut answers = 0
+    for i in 0..visitors.len() {
+        let _ = try visitors[i].response()
+        if (try visitors[i].take(100)) == "12" { answers += 1 }
+    }
+    let mut last = try Visitor.new(port)
+    try last.send("GET / HTTP/1.0\r\n\r\n")
+    return f"{answers} of {visitors.len()}, then {try last.response()}"
+}
+
 fn visit(port: u16, app: App, crashes: bool) {
     visit_all(port, &app, crashes) else err {
         print("failed:", err)
@@ -396,6 +444,10 @@ fn without_a_server() fails str {
 
 fn main() fails str {
     let args = os.args()
+    if args.len() > 1 && args[1] == "few" {
+        try many_with_few_tasks()
+        return
+    }
     let app = new_app()
     let mine = App(runs: app.runs.clone_handle(), kept: app.kept.clone_handle())
     let server = try new_server(small_config(), app)
@@ -404,6 +456,8 @@ fn main() fails str {
     let crashes = args.len() > 1
     if !crashes {
         try without_a_server()
+        let few = try exec.run(&args[0], &["few"], 60000)
+        print(f"{few.stdout}exit {few.code}{few.stderr}")
         let out = try exec.run(&args[0], &["crash"], 60000)
         print(f"{out.stdout}exit {out.code}, {out.stderr.contains("list index out of bounds")}")
         print(out.stderr.contains("the status `SwitchingProtocols` only works with"))
@@ -418,6 +472,9 @@ fn main() fails str {
 //> SwitchingProtocols Echo 0
 //> HTTP/1.1 101 Switching Protocols|upgrade: Echo|connection: Upgrade||
 //> `max_taken_connections` can't be less than 0
+//> 20 of 20, then HTTP/1.1 200 OK | connection: close > hello
+//> the server has ended
+//> exit 0
 //> HTTP/1.1 500 Internal Server Error | connection: close > 500 Internal Server Error
 //> HTTP/1.1 500 Internal Server Error | connection: close > 500 Internal Server Error
 //> true
