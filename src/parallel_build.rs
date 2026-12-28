@@ -601,8 +601,9 @@ const MAX_SHARED_FN: usize = 800;
 const MAX_SHARED_CALLS: usize = 8;
 
 /// The same for a function that only calculates, without a jump or a call. Its code is long in C and short for the
-/// processor: `fe_mul` of `std/crypto` has 6,600 bytes, and clang still puts it into the function that calls it.
-const MAX_SHARED_CALCULATION: usize = 8000;
+/// processor: `fe_sq` of `std/crypto` has 4,900 bytes, and `x25519` takes 18 % longer if it is in another file. `fe_mul` has
+/// 6,600. With a copy of that one too, `sign` is 10 % faster, but the program is 49 KB larger on Linux.
+const MAX_SHARED_CALCULATION: usize = 6000;
 
 /// True if the function only calculates, from its start to its end.
 fn is_calculation(function: &str) -> bool {
