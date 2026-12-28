@@ -58,7 +58,7 @@ def kind(ty): return zlib.crc32(ty.encode()) % KINDS
 
 def counted(c):
     """The C code, but it counts the structs of the program that close themselves, and knows if a task is in a `close` that runs by itself, or has a lock."""
-    types = {}; lines = c.split('\n')
+    types = {}; own = {}; lines = c.split('\n')
     for i, l in enumerate(lines):
         # A piece only knows the functions that it calls. So each one counts what it makes, and the one with the `close` says that this kind closes.
         if (m := CLOSE.match(l)) and l.endswith('{') and 'std_F' not in l:
@@ -75,6 +75,9 @@ def counted(c):
         # The lists of the tasks that wait with a time limit stay until the program ends.
         elif 'size_t room = l->room == 0 ?' in l: lines[i] += ' if (!l->room) kr_live -= 2;'
         elif l == '}': types = {}
+        # A function with many values to close has them in a struct of its own, `kr_own`, and a value can be made right there.
+        elif m := re.match(r'typedef struct \{ bool done\b[^;]*;(.*) \} KrOwn_(\w+);$', l): own[m.group(2)] = {v: ty for ty, v in re.findall(r' (\w+) (v\d+);', m.group(1))}
+        elif m := re.search(r' KrOwn_(\w+) kr_own;$', l): types |= own[m.group(1)]
         elif m := re.match(r'\s+KR_UNUSED (\w+) (v\d+=.*);', l): types |= {v: m.group(1) for v in re.findall(r'v\d+', m.group(2))}
         # Each struct of the programs that are counted has the fields `a` and `b`.
         elif (m := re.match(r'\s+(v\d+)\.f_b = .*;$', l)) and 'std_F' not in types.get(m.group(1), 'std_F'): lines[i] += f' kr_made[{kind(types[m.group(1)])}]++;'
