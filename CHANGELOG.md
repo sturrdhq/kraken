@@ -11,6 +11,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Faster
 
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
+- **`kraken check` needs a quarter to a half less time for most larger programs**, and so do the first part of `kraken build` and the errors in the editor. On Linux, the server of the playground takes 160 ms instead of 221, and a program with 15,000 lines 133 ms instead of 214. One with 1,000 `if` in a row takes 34 ms instead of 485. The messages are the same, and the memory differs by less than 1 MB.
 
 ### Repaired
 
