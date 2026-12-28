@@ -557,7 +557,7 @@ impl<'a> FnChecker<'a> {
         let types = self.registry.type_places.iter().map(|(key, span)| (key.as_str(), *span));
         let structs = types.filter(|(key, _)| is_struct(key));
         let own = in_module_of(name, ordinary.chain(generic).filter(is_plain).chain(structs));
-        let built_in = ["print", "str", "read_file", "assert", "replace"].map(|name| (name, Span::default()));
+        let built_in = ["print", "str", "read_file", "assert", "replace", "same_place"].map(|name| (name, Span::default()));
         or_in_docs(or_similar(found, name, built_in.into_iter().chain(own), "defined here"), name)
     }
 

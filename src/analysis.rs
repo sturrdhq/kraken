@@ -27,7 +27,7 @@ pub const PRIMITIVES: [&str; 19] = [
     "float", "f32", "f64", "char", "bool", "str",
 ];
 
-pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
+pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 6] = [
     (
         "assert",
         "assert(cond: bool, msg?: &str)",
@@ -43,6 +43,11 @@ pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
         "replace",
         "replace(place: &mut T, value: T) -> T",
         "Puts a new value in a place, like a variable or a field, and returns the old one.",
+    ),
+    (
+        "same_place",
+        "same_place(a: &T, b: &T) -> bool",
+        "Whether two pointers lead to the same place in memory. `==` compares the values there.",
     ),
     (
         "str",
@@ -6697,6 +6702,7 @@ impl Walker {
                         "read_file" => Ty::Fails(Box::new(Ty::named("str")), Box::new(Ty::view())),
                         "print" => Ty::Void,
                         "replace" => self.replaced(args, &actual),
+                        "same_place" => Ty::named("bool"),
                         "assert" => {
                             if let Some(msg) = args.get(1) {
                                 self.expect(&msg.value, &Ty::view());
@@ -9322,6 +9328,8 @@ pub(crate) mod tests {
         };
         let replace = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == "replace").unwrap();
         assert_eq!(replace.1, written("replace", FnSig::replace(item())));
+        let same_place = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == "same_place").unwrap();
+        assert_eq!(same_place.1, written("same_place", FnSig::same_place(item())));
         let key = Type::Struct("K".to_string());
         let next = METHODS.iter().find(|m| m.name == "next_key").unwrap();
         assert_eq!(

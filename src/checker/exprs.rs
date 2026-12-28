@@ -967,14 +967,15 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// True for `*self == *other` inside `equals(&self, other)`.
+    /// True for `self == other` and `*self == *other` inside `equals(&self, other)`.
     fn compares_itself(&self, left: &Expr, right: &Expr) -> bool {
-        let is_param = |e: &Expr| match &e.kind {
-            ExprKind::Unary { op: UnaryOp::Deref, expr } => match &expr.kind {
-                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some()),
-                _ => false,
-            },
-            _ => false,
+        let is_param = |e: &Expr| {
+            let pointer = match &e.kind {
+                ExprKind::Unary { op: UnaryOp::Deref, expr } => expr,
+                _ => e,
+            };
+            let ExprKind::Ident(name) = &pointer.kind else { return false };
+            self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some())
         };
         let owner = self.fn_name.strip_suffix(".equals");
         owner.is_some_and(|owner| self.registry.has_equals(owner)) && is_param(left) && is_param(right)
@@ -1122,7 +1123,11 @@ impl<'a> FnChecker<'a> {
                         let message = "`equals` calls itself directly, which would loop forever";
                         let found = Diagnostic::error(message, span)
                             .with_code("endless-equals")
-                            .with_help("compare the fields directly instead");
+                            .with_note("`==` between two pointers compares the values that they point at")
+                            .with_help(
+                                "compare the fields instead. To ask whether both are the same value in memory, write \
+                                 `same_place(self, other)`",
+                            );
                         self.report(found);
                         return ExprInfo::error();
                     }

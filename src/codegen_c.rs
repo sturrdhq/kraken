@@ -9291,6 +9291,15 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    v{dst} = ({ct})({op_str}({v}));").unwrap();
                 }
             }
+            IrInst::SamePlace { dst, left, right } => {
+                let ty = &f.locals[*left].ty;
+                let same = match (is_view(ty), ty) {
+                    (true, _) => format!("v{left}.data == v{right}.data && v{left}.len == v{right}.len"),
+                    (_, Type::StrView) => format!("v{left}.ptr == v{right}.ptr && v{left}.len == v{right}.len"),
+                    _ => format!("(void const*)v{left} == (void const*)v{right}"),
+                };
+                writeln!(self.out, "    v{dst} = {same};").unwrap();
+            }
             IrInst::EqBehind {
                 dst,
                 negated,
@@ -15616,6 +15625,7 @@ fn classify_inst_for_hoist(
         | IrInst::EqBehind {
             dst, left, right, ..
         }
+        | IrInst::SamePlace { dst, left, right }
         | IrInst::FloatMathBinary {
             dst, left, right, ..
         }
@@ -15900,6 +15910,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::Unary { dst, .. }
         | IrInst::Binary { dst, .. }
         | IrInst::EqBehind { dst, .. }
+        | IrInst::SamePlace { dst, .. }
         | IrInst::Cast { dst, .. }
         | IrInst::AddrOf { dst, .. }
         | IrInst::LoadPlace { dst, .. }
@@ -17122,6 +17133,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         IrInst::Clamp { val, low, high, .. } => [val, low, high].into_iter().for_each(|id| on_read(*id)),
         IrInst::Binary { left, right, .. }
         | IrInst::EqBehind { left, right, .. }
+        | IrInst::SamePlace { left, right, .. }
         | IrInst::FloatMathBinary { left, right, .. }
         | IrInst::IntMath { left, right, .. } => {
             on_read(*left);

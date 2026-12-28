@@ -275,6 +275,9 @@ impl<'a> FnChecker<'a> {
         if fname == REPLACE || fname == "replace" && !is_declared {
             return self.check_replace(args, span);
         }
+        if fname == SAME_PLACE || fname == "same_place" && !is_declared {
+            return self.check_same_place(args, span);
+        }
 
         // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
@@ -505,6 +508,31 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// `same_place(a, b)`: whether two pointers lead to the same place in memory.
+    fn check_same_place(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
+        if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+            self.mistake("argument-form", "`same_place(a, b)` takes two pointers", span);
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        let first = &args[0].value;
+        match self.type_of(first).0 {
+            Type::Ref { inner, .. } => self.check_user_fn_call(&FnSig::same_place(*inner), None, args, span),
+            Type::StrView => self.check_user_fn_call(&FnSig::same_place(Type::Str), None, args, span),
+            ty => {
+                let is_wrong = self.check_args(args);
+                if !is_wrong && !ty.is_error() {
+                    let found = Diagnostic::error(format!("`same_place` takes two pointers, found `{ty}`"), first.span)
+                        .with_code("operand-type")
+                        .with_note("a copy of a value has a place of its own, so only a pointer can say where a value is")
+                        .with_help("write `&` in front of both");
+                    self.report(found);
+                }
+                ExprInfo::error()
+            }
+        }
+    }
+
     /// What the result of `replace` borrows: what the old value held. Unlike the result of a declared
     /// function, it is known to be moved out, so the place itself isn't locked any longer.
     fn replaced_borrows(&mut self, sig: &FnSig, place: &Expr, infos: &[ExprInfo], span: Span) -> ResultBorrows {
@@ -668,8 +696,7 @@ impl<'a> FnChecker<'a> {
                 if !is_builtin_function(name)
                     && name != "assert"
                     && name != BUILTIN_ASSERT
-                    && name != "replace"
-                    && name != REPLACE
+                    && !["replace", REPLACE, "same_place", SAME_PLACE].contains(&&**name)
                     && !self.registry.functions.contains_key(name) =>
             {
                 let found = self.unknown_function(name, inner.span);

@@ -918,6 +918,8 @@ impl ListOp {
 // The checker relies on what these built-in functions do. No declared function can have such a name, also not a method of
 // a type that is called `map`.
 pub const REPLACE: &str = "::replace";
+/// The same for the built-in `same_place`.
+pub const SAME_PLACE: &str = "::same_place";
 const EXTEND: &str = "::list.extend";
 pub const GET_OR_INSERT: &str = "::map.get_or_insert";
 
@@ -1050,6 +1052,12 @@ impl FnSig {
         sig.param_from[0] = whole(1);
         sig.return_from = Some(whole(0));
         sig
+    }
+
+    /// `fn same_place(a: &T, b: &T) -> bool`
+    pub fn same_place(ty: Type) -> Self {
+        let pointer = Type::make_ref(false, ty);
+        Self::built_in(SAME_PLACE, [("a", pointer.clone()), ("b", pointer)], Type::Bool)
     }
 
     /// Every parameter a result can borrow from: the ones in its `from`, `self` for a method that has
