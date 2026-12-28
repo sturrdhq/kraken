@@ -240,6 +240,19 @@ fn utf8_cases(cases: &mut Cases, random: &mut Random) {
         bytes.extend(vec![b'z'; random.below(20)]);
         add(&bytes);
     }
+    // A longer text is looked at in steps of 8 bytes, then of 32, and its last 8 bytes are looked at twice.
+    for _ in 0..20_000 {
+        let mut bytes = Vec::new();
+        for _ in 0..=random.below(3) {
+            bytes.extend(vec![b'a'; random.below(150)]);
+            let good = ["ä", "€", "🦀", "z", ""];
+            match random.below(4) {
+                0 => bytes.push(random.pick(&edges)),
+                _ => bytes.extend(random.pick(&good).as_bytes()),
+            }
+        }
+        add(&bytes);
+    }
     for _ in 0..10_000 {
         let text = random_text(random, 30);
         add(text.as_bytes());

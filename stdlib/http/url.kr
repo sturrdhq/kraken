@@ -96,5 +96,5 @@ fn decode(text: &str, plus_is_space: bool) -> str? {
             out.push(byte)
         }
     }
-    return to_text(&out)
+    return str.from_utf8(out) else _ { return none }
 }
