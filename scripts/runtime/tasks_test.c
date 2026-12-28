@@ -17,6 +17,7 @@
  *   tasks_test turns       tasks that take turns do not keep the watcher busy
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test order       tasks that have begun go on before new ones start, but nobody waits forever
+ *   tasks_test put_back    the tasks of a worker that has to sleep go before the shared ones, and nobody waits forever
  *   tasks_test news        whoever has got news goes before those that yield, and nobody waits forever
  *   tasks_test reuse       a new task gets the stack of one that has just been woken up
  *   tasks_test race        a mistake that ThreadSanitizer has to find
@@ -1566,6 +1567,100 @@ static void news(void) {
     CHECK(atomic_load(&yield_turns) < 120 * many, "each of many that yield gets its turns");
 }
 
+/* ---- What a worker gives back ---- */
+
+#define BACK 32 /* so many are ready on the worker, and after them so many in the shared list */
+
+static _Atomic(KrWait*) back_waits[2 * BACK];
+static int back_order[2 * BACK];
+static atomic_int back_next;
+static atomic_int back_step; /* 1: those on the worker are ready, 2: the others too */
+
+static void wakes_one(int i) {
+    KrWait* w = atomic_load(&back_waits[i]);
+    KrReady ready = {{NULL, NULL, 0}};
+    CHECK(kr_wait_win(w, 7), "nobody else wakes it");
+    kr_wait_wake_with(w, &ready);
+    kr_ready_end(&ready);
+}
+
+static void waits_its_turn(void* args) {
+    int me;
+    memcpy(&me, args, sizeof(me));
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&back_waits[me], &w);
+    atomic_fetch_add(&arrived, 1);
+    kr_wait(&w, KR_TIME_NEVER);
+    back_order[atomic_fetch_add(&back_next, 1)] = me;
+    atomic_fetch_add(&ended, 1);
+}
+
+static void wakes_them_here(void* args) {
+    (void)args;
+    for (int i = 0; i < BACK; i++) wakes_one(i);
+    atomic_store(&back_step, 1);
+    while (atomic_load(&back_step) != 2) sched_yield();
+    atomic_fetch_add(&ended, 1);
+}
+
+static void workers_for(size_t processors) {
+    kr_tasks_lock();
+    kr_tasks.processors = processors;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+static void* changes_room(void* unused) {
+    while (atomic_load(&back_step) != 3) {
+        workers_for(2);
+        kr_time_sleep_ms(1);
+        workers_for(1);
+        kr_time_sleep_ms(1);
+    }
+    return unused;
+}
+
+/* A worker that has to sleep gives its tasks to the others. They were ready first, so they also go first. */
+static void put_back(void) {
+    one_worker();
+    atomic_store(&kr_tasks.look_helps, false);
+    for (int round = 0; round < 20; round++) {
+        atomic_store(&back_next, 0);
+        atomic_store(&back_step, 0);
+        for (int i = 0; i < 2 * BACK; i++) kr_spawn(waits_its_turn, &i, sizeof(i));
+        wait_for(&arrived, 2 * BACK);
+        atomic_store(&arrived, 0);
+        kr_spawn(wakes_them_here, NULL, 0);
+        while (atomic_load(&back_step) != 1) kr_time_sleep_ms(1);
+        workers_for(0); /* so this worker has to sleep after its task */
+        for (int i = BACK; i < 2 * BACK; i++) wakes_one(i);
+        atomic_store(&back_step, 2);
+        while (atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1);
+        CHECK(atomic_load(&back_next) == 0, "nobody has had a turn yet");
+        one_worker();
+        kr_tasks_look();
+        all_end(2 * BACK + 1);
+        int wrong = 0;
+        for (int i = 0, late = 0; i < 2 * BACK; i++) {
+            if (back_order[i] >= BACK) late++;
+            else wrong += late;
+        }
+        if (getenv("SHOW") != NULL) printf("%d of %d pairs are in the wrong order\n", wrong, BACK * BACK);
+        /* Now and then a worker takes from the shared list although it has tasks of its own. */
+        CHECK(wrong < BACK * BACK / 2, "those that were ready first go first");
+    }
+    /* A second worker wakes up and has to sleep again all the time, with tasks that are always ready. Those in
+     * the shared list still get their turns. */
+    pthread_t changes;
+    CHECK(pthread_create(&changes, NULL, changes_room, NULL) == 0, "start a thread");
+    int middle;
+    busy(0, 8, 20, &middle);
+    atomic_store(&back_step, 3);
+    pthread_join(changes, NULL);
+    CHECK(middle <= 64, "nobody waits forever at the end of the list");
+}
+
 /* ---- Mistakes ---- */
 
 static int raced;
@@ -1676,6 +1771,8 @@ int main(int argc, char** argv) {
         quiet();
     } else if (strcmp(mode, "order") == 0) {
         order();
+    } else if (strcmp(mode, "put_back") == 0) {
+        put_back();
     } else if (strcmp(mode, "news") == 0) {
         news();
     } else if (strcmp(mode, "reuse") == 0) {

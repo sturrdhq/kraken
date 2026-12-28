@@ -1473,11 +1473,17 @@ KR_UNUSED static void kr_worker_stop_searching(KrWorker* w) {
 KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
     KrTasks* p = &kr_tasks;
     kr_sys_lock(&p->lock);
-    /* If too many are awake, it can have tasks left. */
+    /* If too many are awake, it can have tasks left. They were ready before those in the shared list, so they
+     * go to its front. */
     for (int kind = 0; kind < KR_QUEUES; kind++) {
-        for (KrTask* t; (t = kr_queue_pop(&w->ready[kind])) != NULL;) {
-            kr_list_push_task(&p->shared[kind], t);
-        }
+        KrTaskList mine = {NULL, NULL, 0};
+        for (KrTask* t; (t = kr_queue_pop(&w->ready[kind])) != NULL;) kr_list_push_task(&mine, t);
+        if (mine.first == NULL) continue;
+        KrTaskList* to = &p->shared[kind];
+        mine.last->next = to->first;
+        if (to->first == NULL) to->last = mine.last;
+        to->first = mine.first;
+        atomic_fetch_add(&to->len, atomic_load(&mine.len));
     }
     atomic_fetch_sub(&p->awake, 1u);
     if (w->searching) atomic_fetch_sub(&p->searching, 1u);
