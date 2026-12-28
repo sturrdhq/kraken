@@ -405,7 +405,13 @@ fn main() {
     let same = Set.of(&[user(2, "b"), user(3, "b")])
     let larger = Set.of(&[user(2, "c"), user(3, "c"), user(4, "c")])
     print(names(&a.union(&same)), "|", names(&a.union(&larger)), "|", names(&larger.union(&a)))
-    print(names(&a.intersection(&same)), "|", names(&a.intersection(&larger)), "|", names(&larger.intersection(&a)))
+    print(
+        names(&a.intersection(&same)),
+        "|",
+        names(&a.intersection(&larger)),
+        "|",
+        names(&larger.intersection(&a)),
+    )
     print(names(&a.difference(&same)), "|", names(&larger.difference(&a)))
     print(a.contains(&user(2, "other")), a == Set.of(&[user(2, "x"), user(1, "y")]))
 
@@ -449,7 +455,10 @@ fn main() {
     print(counts["a long word that is on the heap"], counts["b"], counts.len())
 
     let mut m: [str: usize] = [:]
-    print(put(&mut m, f"{"first"} text that is long enough for the heap"), put(&mut m, f"{"first"} text that is long enough for the heap"))
+    print(
+        put(&mut m, f"{"first"} text that is long enough for the heap"),
+        put(&mut m, f"{"first"} text that is long enough for the heap"),
+    )
 
     // Read later: in the value, in the next statement, through a pointer.
     let a = f"{"a"} text that is long enough for the heap"
@@ -466,15 +475,15 @@ fn main() {
     let mut d = f"{"d"} text that is long enough for the heap"
     let e = f"{"e"} text that is long enough for the heap"
     for i in 0..3 {
-        m.get_or_insert(d, i)
+        m.get_or_insert(d, i as usize)
         d = f"{i} is a text that is long enough for the heap"
-        *m.get_or_insert(e, 0) += i
+        *m.get_or_insert(e, 0) += i as usize
     }
 
     // Only on one way.
     for i in 0..4 {
         let f = f"{i % 2} is another text, long enough for the heap"
-        if i > 0 { m.get_or_insert(f, i) } else { print(f) }
+        if i > 0 { m.get_or_insert(f, i as usize) } else { print(f) }
     }
     let row = Row(name: f"{"r"} text that is long enough for the heap", n: 3)
     m.get_or_insert(row.name, 7)
@@ -482,14 +491,21 @@ fn main() {
 
     // In a closure, which can run again.
     let g = f"{"g"} text that is long enough for the heap"
-    let mut add = || { *m.get_or_insert(g, 0) += 1 }
-    add()
-    add()
+    let add = |m: &mut [str: usize]| { *m.get_or_insert(g, 0) += 1 }
+    add(&mut m)
+    add(&mut m)
 
-    let mut all: [str] = []
-    for name, n in &m { all.push(f"{name[..1]} {n}") }
-    all.sort()
-    print(all.join(", "))
+    for letter in ["a", "b", "c", "d", "e", "g", "r", "0", "1", "2"] {
+        let mut found = 0
+        let mut sum: usize = 0
+        for name, n in &m {
+            if name.starts_with(letter) {
+                found += 1
+                sum += n
+            }
+        }
+        print(letter, found, sum)
+    }
 }
 //> 2 1 2
 //> 1 0
@@ -497,4 +513,13 @@ fn main() {
 //> c text that is long enough for the heap
 //> 0 is another text, long enough for the heap
 //> r text that is long enough for the heap 3
-//> x
+//> a 1 39
+//> b 1 1
+//> c 1 2
+//> d 1 0
+//> e 1 3
+//> g 1 2
+//> r 1 7
+//> 0 2 3
+//> 1 2 3
+//> 2 0 0
