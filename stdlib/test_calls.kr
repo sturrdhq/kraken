@@ -294,8 +294,7 @@ fn time_and_json() fails str {
 fn echo(listener: net.TcpListener, server: TlsServer) {
     while true {
         let stream = listener.accept(300) else _ { return }
-        let own = server.clone_handle()
-        sync.spawn(|| echo_one(stream, own))
+        sync.spawn2(echo_one, stream, server.clone_handle())
     }
 }
 
