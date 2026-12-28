@@ -2362,18 +2362,22 @@ impl<'a> Parser<'a> {
     /// `xs[..3]` and `xs[..]`.
     fn parse_index(&mut self) -> Result<Expr, ()> {
         let start = match self.peek_kind() {
-            TokenKind::DotDot => None,
+            TokenKind::DotDot | TokenKind::DotDotEq => None,
             _ => {
                 let index = self.parse_expr()?;
-                if !matches!(self.peek_kind(), TokenKind::DotDot) {
+                if !matches!(self.peek_kind(), TokenKind::DotDot | TokenKind::DotDotEq) {
                     return Ok(index);
                 }
                 Some(Box::new(index))
             }
         };
         let mut height = if start.is_some() { self.expr_height } else { 0 };
-        let dots = self.expect(&TokenKind::DotDot, "`..`")?.span;
+        let (dots, with_last) = self.eat_dots().expect("they were there");
         let end = match self.peek_kind() {
+            TokenKind::RBracket if with_last => {
+                self.error_with_help("`..=` needs an end", dots, "write `..` to go on until the last one");
+                None
+            }
             TokenKind::RBracket => None,
             _ => {
                 let end = self.parse_expr_bp(8, true)?;
@@ -2384,7 +2388,39 @@ impl<'a> Parser<'a> {
         self.expr_height = height + 1;
         self.check_expr_height(self.expr_height)?;
         let span = start.as_ref().map_or(dots, |start| start.span).merge(end.as_ref().map_or(dots, |end| end.span));
-        Ok(Expr { kind: ExprKind::Range { start, end }, span })
+        Ok(Expr { kind: ExprKind::Range { start, end, with_last }, span })
+    }
+
+    /// Reads `..` or `..=`, and says if it was `..=`.
+    fn eat_dots(&mut self) -> Option<(Span, bool)> {
+        let with_last = match self.peek_kind() {
+            TokenKind::DotDot => false,
+            TokenKind::DotDotEq => true,
+            _ => return None,
+        };
+        let dots = self.bump().span;
+        let next = self.peek().clone();
+        if next.span.start != dots.end || with_last {
+            return Some((dots, with_last));
+        }
+        // As other languages write it: `0...9` has the 9, and `0..<9` doesn't.
+        let help = match next.kind {
+            TokenKind::Dot => "write `..=` for a range with its end, or `..` for one without it",
+            TokenKind::Lt => "write `..`, which leaves out the end",
+            _ => return Some((dots, with_last)),
+        };
+        let sign = if next.kind == TokenKind::Dot { "..." } else { "..<" };
+        self.bump();
+        self.error_with_help(format!("there is no `{sign}`"), dots.merge(next.span), help);
+        Some((dots, next.kind == TokenKind::Dot))
+    }
+
+    /// Reports `'0'..'9'`, which has no `9` in it. Nobody means that.
+    fn check_letters(&mut self, start: &Literal, end: &Literal, with_last: bool, span: Span) {
+        if let (Literal::Char(a), Literal::Char(b), false) = (start, end, with_last) {
+            let help = format!("write `{a:?}..={b:?}`");
+            self.error_with_help(format!("`..` leaves out the end, so `{b:?}` isn't in `{a:?}..{b:?}`"), span, help);
+        }
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8, allow_else_block: bool) -> Result<Expr, ()> {
@@ -2516,21 +2552,25 @@ impl<'a> Parser<'a> {
             }
 
             // Range `a..b` — bp = 7..8
-            if matches!(self.peek_kind(), TokenKind::DotDot) {
+            if matches!(self.peek_kind(), TokenKind::DotDot | TokenKind::DotDotEq) {
                 // The `..` of `xs[1..]` is for `parse_index`.
                 if 7 < min_bp || matches!(self.peek_at(1).kind, TokenKind::RBracket) {
                     break;
                 }
-                self.bump();
+                let (_, with_last) = self.eat_dots().expect("they were there");
                 self.skip_newlines();
                 let rhs = self.parse_expr_bp(8, allow_else_block)?;
                 lhs_h = lhs_h.max(self.expr_height) + 1;
                 self.check_expr_height(lhs_h)?;
                 let span = lhs.span.merge(rhs.span);
+                if let (ExprKind::Literal(a), ExprKind::Literal(b)) = (&lhs.kind, &rhs.kind) {
+                    self.check_letters(a, b, with_last, span);
+                }
                 lhs = Expr {
                     kind: ExprKind::Range {
                         start: Some(Box::new(lhs)),
                         end: Some(Box::new(rhs)),
+                        with_last,
                     },
                     span,
                 };
@@ -2917,7 +2957,7 @@ impl<'a> Parser<'a> {
                 && matches!(self.peek_at(1).kind, TokenKind::Comma | TokenKind::RParen)
             {
                 let span = self.bump().span;
-                let value = Expr { kind: ExprKind::Range { start: None, end: None }, span };
+                let value = Expr { kind: ExprKind::Range { start: None, end: None, with_last: false }, span };
                 CallArg { name: None, value, span }
             } else {
                 let value = self.parse_expr()?;
@@ -3300,7 +3340,38 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses a value in an arm of a `when`, or a range such as `'0'..='9'`.
     fn parse_pattern(&mut self) -> Result<Pattern, ()> {
+        const HELP: &str = "write `_` for all other values";
+        if let Some((dots, _)) = self.eat_dots() {
+            self.error_with_help("a range in a `when` needs both ends", dots, HELP);
+            return Err(());
+        }
+        let start = self.parse_pattern_value()?;
+        let Some((dots, with_last)) = self.eat_dots() else {
+            return Ok(start);
+        };
+        if matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Pipe) {
+            self.error_with_help("a range in a `when` needs both ends", start.span().merge(dots), HELP);
+            return Err(());
+        }
+        let end = self.parse_pattern_value()?;
+        let span = start.span().merge(end.span());
+        for end in [&start, &end] {
+            if !matches!(end, Pattern::Literal { lit, .. } if *lit != Literal::None) && end.constant().is_none_or(|name| name == "_")
+                && !matches!(end, Pattern::Variant { bindings, .. } if bindings.is_empty())
+            {
+                self.error_with_help("the end of a range is a number, a letter or a constant", end.span(), HELP);
+                return Err(());
+            }
+        }
+        if let (Pattern::Literal { lit: a, .. }, Pattern::Literal { lit: b, .. }) = (&start, &end) {
+            self.check_letters(a, b, with_last, span);
+        }
+        Ok(Pattern::Range { start: Box::new(start), end: Box::new(end), with_last, span })
+    }
+
+    fn parse_pattern_value(&mut self) -> Result<Pattern, ()> {
         match self.peek_kind().clone() {
             TokenKind::Ident(s) if s == "_" => {
                 let span = self.bump().span;
@@ -4496,6 +4567,41 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         assert!(matches!(&cond.kind, ExprKind::Let { name, .. } if name.name == "x"));
         let start = "fn main() {\n".len();
         assert_eq!(&src[cond.span.start - start..cond.span.end - start], "let x = f(1)");
+    }
+
+    #[test]
+    fn ranges_with_their_end() {
+        let tree = |body: &str| parse_src(&format!("fn main() {{\n{body}\n}}")).format_tree();
+        assert_ne!(tree("for i in 0..=n { }"), tree("for i in 0..n { }"));
+        for (short, long) in [
+            ("for i in a + 1..=b * 2 { }", "for i in (a + 1)..=(b * 2) { }"),
+            ("for i in 0 ..=\n 9 { }", "for i in 0..=9 { }"),
+            ("f(xs[a..=b + 1])", "f(xs[a..=(b + 1)])"),
+            ("f(xs[..=b])", "f(xs[..= b])"),
+            ("when n { -5..=-1 | 3..4 { } _ { } }", "when n { -5 ..= -1 | 3 .. 4 { } _ { } }"),
+        ] {
+            assert_eq!(tree(short), tree(long), "{short}");
+        }
+        let both = "a range in a `when` needs both ends";
+        let end = "the end of a range is a number, a letter or a constant";
+        for (body, want, help) in [
+            ("for c in 'a'..'z' { }", "`..` leaves out the end, so `'z'` isn't in `'a'..'z'`", "write `'a'..='z'`"),
+            ("when c { '0'..'9' { } _ { } }", "`..` leaves out the end, so `'9'` isn't in `'0'..'9'`", "write `'0'..='9'`"),
+            ("when c { 3.. { } _ { } }", both, "write `_` for all other values"),
+            ("when c { 1 | ..=3 { } _ { } }", both, "write `_` for all other values"),
+            ("when c { 3..=_ { } _ { } }", end, "write `_` for all other values"),
+            ("when c { A(n)..=3 { } _ { } }", end, "write `_` for all other values"),
+            ("when c { 1..=none { } _ { } }", end, "write `_` for all other values"),
+            ("f(xs[1..=])", "`..=` needs an end", "write `..` to go on until the last one"),
+            ("f(xs[..=])", "`..=` needs an end", "write `..` to go on until the last one"),
+            ("for i in 0...9 { }", "there is no `...`", "write `..=` for a range with its end, or `..` for one without it"),
+            ("for i in 0..<9 { }", "there is no `..<`", "write `..`, which leaves out the end"),
+        ] {
+            let src = format!("fn main() {{ {body} }}");
+            let (_, errors) = parse_with_recovery(&lexer::lex(&src).expect("lexes"));
+            assert_eq!((&*errors[0].message, errors[0].help.as_deref()), (want, Some(help)), "{body}");
+            assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+        }
     }
 
     /// The value in front of the block of an `if`, `while`, `for` or `when` can have an `else` with a block of its own.

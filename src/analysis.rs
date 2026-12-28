@@ -4529,7 +4529,7 @@ impl Walker {
                 self.add_places(expr, found);
             }
             ExprKind::Field { object, .. } => self.add_places(object, found),
-            ExprKind::Range { start, end } => {
+            ExprKind::Range { start, end, .. } => {
                 start
                     .iter()
                     .chain(end)
@@ -4617,17 +4617,20 @@ impl Walker {
         };
         self.add_places(index, &mut places);
         let last = match &index.kind {
-            ExprKind::Range { end, .. } => end.as_ref().map(|end| split_number(end).1 - 1),
+            ExprKind::Range { end, with_last, .. } => {
+                end.as_ref().map(|end| split_number(end).1 - i128::from(!with_last))
+            }
             _ => Some(split_number(index).1),
         };
         self.positions.calls.push((places, last));
     }
 
-    /// Remembers `text[i..i + 1]` if nothing so far can know which character is at `i`.
+    /// Remembers `text[i..i + 1]` or `text[i..=i]` if nothing so far can know which character is at `i`.
     fn remember_slice(&mut self, span: Span, text: &Expr, index: &Expr) {
         let ExprKind::Range {
             start: Some(start),
             end: Some(end),
+            with_last,
         } = &index.kind
         else {
             return;
@@ -4642,6 +4645,8 @@ impl Walker {
             wanted.iter().any(has)
         };
         let ((base, _), (end_base, after)) = (split_number(start), split_number(end));
+        // `text[i..=i]` is `text[i..i + 1]`.
+        let after = after + i128::from(*with_last);
         let is_fixed = same_value(base, end_base);
         let can_look = |(call, last): &(Vec<Place>, Option<i128>)| {
             let is_too_short = last.is_some_and(|last| is_fixed && last < after - 1);
@@ -4650,6 +4655,17 @@ impl Walker {
         if given(&self.positions.checked, &texts) || self.positions.calls.iter().any(can_look) {
             return;
         }
+        // `.slice` leaves out its end.
+        let is_simple = matches!(
+            end.kind,
+            ExprKind::Ident(_) | ExprKind::Literal(_) | ExprKind::Field { .. } | ExprKind::Call { .. } | ExprKind::Index { .. }
+                | ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Sub, .. }
+        );
+        let (open, one_more) = match (with_last, is_simple) {
+            (false, _) => ("", ""),
+            (true, true) => ("", " + 1"),
+            (true, false) => ("(", ") + 1"),
+        };
         let is_param = |&(id, _): &Place| self.symbols[id].kind == Kind::Param;
         let param = self.place(text).filter(|place| place.1.is_empty());
         self.positions.slices.push(Slice {
@@ -4662,10 +4678,10 @@ impl Walker {
                     Span::new(text.span.end, start.span.start),
                     ".slice(".to_string(),
                 ),
-                (Span::new(start.span.end, end.span.start), ", ".to_string()),
+                (Span::new(start.span.end, end.span.start), format!(", {open}")),
                 (
                     Span::new(end.span.end, span.end),
-                    ") else \"\")".to_string(),
+                    format!("{one_more}) else \"\")"),
                 ),
             ],
         });
@@ -4704,7 +4720,7 @@ impl Walker {
             }
             ExprKind::When { arms, .. } => arms.iter().all(|arm| self.gives_ascii(&arm.body)),
             ExprKind::ElseBlock { expr, block, .. } => self.is_ascii(expr) && self.gives_ascii(block),
-            ExprKind::Range { start, end } => start.iter().chain(end).all(|e| self.is_ascii(e)),
+            ExprKind::Range { start, end, .. } => start.iter().chain(end).all(|e| self.is_ascii(e)),
             ExprKind::Index {
                 object: a,
                 index: b,
@@ -5109,7 +5125,7 @@ impl Walker {
                 self.type_expr(ty);
                 self.ty(ty)
             }
-            ExprKind::Range { start, end } => {
+            ExprKind::Range { start, end, .. } => {
                 let start = start.as_ref().map(|start| self.expr(start));
                 let end = end.as_ref().map(|end| match &start {
                     Some(start) => self.expr_like(end, start),
@@ -7146,6 +7162,11 @@ impl Walker {
     }
 
     fn pattern(&mut self, pattern: &Pattern, parent: Option<SymbolId>, ty: &Ty, body: Span) {
+        if let Pattern::Range { start, end, .. } = pattern {
+            self.pattern(start, parent, ty, body);
+            self.pattern(end, parent, ty, body);
+            return;
+        }
         let Pattern::Variant {
             module,
             qualifier,
@@ -7922,8 +7943,11 @@ fn same_place(a: &Expr, b: &Expr) -> bool {
             };
             let same_index = match (&x.kind, &y.kind) {
                 (ExprKind::Literal(x), ExprKind::Literal(y)) => x == y,
-                (ExprKind::Range { start, end }, ExprKind::Range { start: a, end: b }) => {
-                    same_end(start, a) && same_end(end, b)
+                (
+                    ExprKind::Range { start, end, with_last },
+                    ExprKind::Range { start: a, end: b, with_last: last },
+                ) => {
+                    with_last == last && same_end(start, a) && same_end(end, b)
                 }
                 _ => same_place(x, y),
             };
@@ -8009,6 +8033,10 @@ fn pattern_label(pattern: &Pattern) -> String {
     match pattern {
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Variant { name, .. } => name.name.clone(),
+        Pattern::Range { start, end, with_last, .. } => {
+            let dots = if *with_last { "..=" } else { ".." };
+            format!("{}{dots}{}", pattern_label(start), pattern_label(end))
+        }
         Pattern::Literal { neg, lit, .. } => {
             let is_zero = match lit {
                 Literal::Int { value, .. } => *value == 0,
@@ -8549,6 +8577,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -8855,6 +8884,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
@@ -9606,6 +9636,7 @@ fn main() {
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -10003,6 +10034,7 @@ fn main() {
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),

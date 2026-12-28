@@ -15,12 +15,12 @@ use super::compare::{CConst, CError, CFile, Guesses, Lines, OneStruct, Place, re
 use super::layouts::{RULES, SHOWN, Texts};
 use super::unions::changes_over_pointers;
 use super::{Answered, FilesRead, Object, Problem, Settings, Temporary, flags, in_parallel, settings_of};
-use crate::checker::duplicate_arm;
 use crate::json::Json;
 use crate::modules::Project;
 use crate::names::without_modules;
 use crate::parallel_build::not_written;
-use crate::span::{Diagnostic, Span};
+use crate::span::Diagnostic;
+use crate::arm_numbers::{Seen, order_of};
 use crate::types::{ArmValue, CLayout, CPlace, ConstVal, FloatType, IntType, Type, TypeRegistry, literal_value};
 
 /// What each answer starts with in the object file. After it comes the number of the question.
@@ -102,30 +102,31 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Res
 fn useless_arms(registry: &TypeRegistry) -> Vec<Diagnostic> {
     let mut found: Vec<Diagnostic> = Vec::new();
     for arms in &registry.c_arms {
-        let mut seen: HashMap<String, Span> = HashMap::new();
+        let mut seen = Seen::default();
+        // All arms of a `when` have the same type.
+        let constants = || arms.iter().filter_map(|arm| match &arm.value {
+            ArmValue::InC(name) => registry.consts.get(name),
+            _ => None,
+        });
+        let Some(ty) = constants().next().map(|constant| &constant.ty) else { continue };
         for arm in arms {
-            let (value, name) = match &arm.value {
-                ArmValue::Known(value) => (value.clone(), None),
-                ArmValue::InC(name) => {
-                    let Some(constant) = registry.consts.get(name) else { continue };
-                    let Some((neg, value)) = constant.value.as_literal() else { continue };
-                    let name = without_modules(name);
-                    if matches!(constant.value, ConstVal::Float(value, _) if value.is_nan()) {
-                        let message =
-                            format!("`{name}` is NaN, and no value is equal to that, so this arm never matches");
-                        found.push(
-                            Diagnostic::error(message, arm.span)
-                                .with_code("pattern-type")
-                                .with_help("ask with `is_nan()` before the `when`"),
-                        );
-                    }
-                    (literal_value(neg, &value), Some(name))
-                }
+            let ArmValue::InC(name) = &arm.value else {
+                found.extend(seen.add(&arm.value, ty, arm.span));
+                continue;
             };
-            if let Some(first) = seen.get(&value) {
-                found.push(duplicate_arm(&value, name.as_deref(), arm.span, *first));
+            let Some(constant) = registry.consts.get(name) else { continue };
+            let Some((neg, value)) = constant.value.as_literal() else { continue };
+            let name = without_modules(name);
+            if matches!(constant.value, ConstVal::Float(value, _) if value.is_nan()) {
+                let message = format!("`{name}` is NaN, and no value is equal to that, so this arm never matches");
+                let mistake = Diagnostic::error(message, arm.span).with_code("pattern-type");
+                found.push(mistake.with_help("ask with `is_nan()` before the `when`"));
             }
-            seen.entry(value).or_insert(arm.span);
+            let value = match order_of(neg, &value, ty) {
+                Some(order) => ArmValue::Numbers((order, order), name),
+                None => ArmValue::Known(literal_value(neg, &value), Some(name)),
+            };
+            found.extend(seen.add(&value, ty, arm.span));
         }
     }
     found.sort_by_key(|mistake| mistake.span.start);

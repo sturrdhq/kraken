@@ -1,30 +1,17 @@
-use std::collections::hash_map::Entry;
-
 use super::generics::is_known;
 use super::*;
+use crate::arm_numbers::{self, Seen};
 use crate::names::{module_of, without_modules};
-use crate::types::{ArmValue, ConstArm, ConstVal, literal_value};
+use crate::types::{ArmValue, ConstArm, ConstVal};
 
 /// What the arms of a `when` are, unless it is about an enum.
 #[derive(Default)]
 struct ConstArms {
-    /// The first arm with each value that is known here.
-    first: HashMap<String, Span>,
-    /// The arms with a constant of C.
-    in_c: Vec<ConstArm>,
-}
-
-impl ConstArms {
-    /// All of them in their order, if one is a constant of C. Only its header tells whether two are the same.
-    fn into_arms(self) -> Option<Vec<ConstArm>> {
-        let mut arms = self.in_c;
-        if arms.is_empty() {
-            return None;
-        }
-        arms.extend(self.first.into_iter().map(|(value, span)| ConstArm { value: ArmValue::Known(value), span }));
-        arms.sort_unstable_by_key(|arm| arm.span.start);
-        Some(arms)
-    }
+    seen: Seen,
+    /// All of them in their order, if `has_c`.
+    all: Vec<ConstArm>,
+    /// Whether one is a constant of C. Only its header tells whether two arms are the same.
+    has_c: bool,
 }
 
 /// The type to expect of a second branch: the one that is wanted, or the type of the first branch. A
@@ -35,15 +22,6 @@ fn first_known<'t>(wanted: Option<&'t Type>, first: &'t Type, second: Option<&Ex
         None if !first.is_error() && !first.is_never() => known_so_far(first, second),
         _ => wanted,
     }
-}
-
-/// The error for a second arm with the same value. `name` is there if it is a constant.
-pub(crate) fn duplicate_arm(value: &str, name: Option<&str>, span: Span, first: Span) -> Diagnostic {
-    let message = match name {
-        Some(name) => format!("duplicate `when` arm: `{name}` is `{value}`, and so is an earlier arm"),
-        None => format!("duplicate `when` arm for `{value}`"),
-    };
-    Diagnostic::error(message, span).with_code("duplicate").with_label(first, "first arm here")
 }
 
 impl<'a> FnChecker<'a> {
@@ -176,7 +154,7 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::primitive(dst)
             }
 
-            ExprKind::Range { start: None, end: None } => {
+            ExprKind::Range { start: None, end: None, .. } => {
                 let found = Diagnostic::error("`..` can only be in a new value of a C struct", expr.span);
                 self.report(found.with_code("range-value").with_help("write all of the values here"));
                 ExprInfo::error()
@@ -1446,14 +1424,7 @@ impl<'a> FnChecker<'a> {
                         span: pspan,
                     } => {
                         let pat_target = scr_info.ty.compared_in_when();
-                        // `'a'` and `97` are the same `u8`.
-                        let (value, letter) = match lit {
-                            Literal::Char(c) if *pat_target == Type::Int(IntType::U8) => {
-                                (u32::from(*c).to_string(), Some(format!("{c:?}")))
-                            }
-                            _ => (literal_value(*neg, lit), None),
-                        };
-                        self.note_arm_value(&mut values, value, letter.as_deref(), *pspan);
+                        self.note_arm(&mut values, pattern, pat_target);
                         if matches!(lit, Literal::None) {
                             if !matches!(scr_info.ty, Type::Optional(_)) {
                                 let message =
@@ -1479,6 +1450,10 @@ impl<'a> FnChecker<'a> {
                                 }
                             }
                         }
+                    }
+                    Pattern::Range { .. } => {
+                        // One mistake is enough.
+                        has_wildcard |= !self.check_range_arm(pattern, &scr_info.ty, &mut values);
                     }
                     Pattern::Variant { bindings, .. } if enum_name.is_none() => {
                         if let Some(value) = self.check_const_arm(pattern, &scr_info.ty, &mut values) {
@@ -1719,9 +1694,13 @@ impl<'a> FnChecker<'a> {
         }
 
         // Exhaustiveness check.
-        let has_none = values.first.contains_key("none");
+        let has_none = values.seen.has_none();
+        let has_all_numbers = values.seen.has_all_of(scr_info.ty.compared_in_when());
+        has_wildcard |= has_all_numbers && (has_none || !matches!(scr_info.ty, Type::Optional(_)));
         let covers_optional = covered_bools == (true, true) && has_none;
-        self.findings.c_arms.extend(values.into_arms());
+        if values.has_c {
+            self.findings.c_arms.push(values.all);
+        }
         if let Some(ename) = &enum_name
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1763,7 +1742,11 @@ impl<'a> FnChecker<'a> {
             let found = Diagnostic::error(format!("`when` on `{}` is not exhaustive", scr_info.ty), span)
                 .with_code("missing-cases")
                 .with_help("add a `_` arm to match the rest");
-            self.report(found);
+            let is_none_missing = matches!(scr_info.ty, Type::Optional(_)) && !has_none;
+            self.report(match values.seen.few_missing(scr_info.ty.compared_in_when(), is_none_missing) {
+                Some(missing) => found.with_primary_label(format!("missing {}", listed(&missing.iter().map(String::as_str).collect::<Vec<_>>()))),
+                None => found,
+            });
         }
 
         let left = leaves.iter().flatten().filter(|left| moved_scrutinee && left.variable.is_none());
@@ -1785,15 +1768,83 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Notes the value of an arm, and reports it if an earlier arm has the same one. `name` is there for a constant.
-    fn note_arm_value(&mut self, values: &mut ConstArms, value: String, name: Option<&str>, span: Span) {
-        match values.first.entry(value) {
-            Entry::Occupied(first) => {
-                let found = duplicate_arm(first.key(), name, span, *first.get());
-                self.report(found);
-            }
-            Entry::Vacant(first) => _ = first.insert(span),
+    /// Notes the value or the range of an arm in a `when` over a `ty`, and reports it if earlier arms have all of it.
+    fn note_arm(&mut self, values: &mut ConstArms, pattern: &Pattern, ty: &Type) {
+        let span = pattern.span();
+        let Some(value) = arm_numbers::value_of(pattern, ty, &self.registry.consts) else { return };
+        if let Some(found) = values.seen.add(&value, ty, span) {
+            self.report(found);
         }
+        values.all.push(ConstArm { value, span });
+    }
+
+    /// Checks an arm such as `'0'..='9'` in a `when` over a value of the type `ty`. False if there is a mistake in it.
+    fn check_range_arm(&mut self, pattern: &Pattern, ty: &Type, values: &mut ConstArms) -> bool {
+        let Pattern::Range { start, end, with_last, span } = pattern else { return true };
+        let wanted = ty.compared_in_when();
+        if wanted.is_error() {
+            return false;
+        }
+        if arm_numbers::all_of(wanted).is_none() {
+            let message = format!("a range in a `when` is for whole numbers and letters, but this one is about `{ty}`");
+            let found = Diagnostic::error(message, *span).with_code("pattern-type");
+            let help = matches!(wanted, Type::Float(_)).then_some("compare with `>=` and `<=` in an `if`");
+            self.report(match help {
+                Some(help) => found.with_help(help),
+                None => found,
+            });
+            return false;
+        }
+        let before = self.diagnostics.len();
+        for end in [&**start, &**end] {
+            match end {
+                Pattern::Literal { neg, lit, span } => {
+                    let info = self.check_literal(lit, *neg, Some(wanted), *span);
+                    if !info.ty.is_error() && info.ty != *wanted {
+                        let message = format!("pattern type `{}` does not match `when` scrutinee `{ty}`", info.ty);
+                        self.report(Diagnostic::error(message, *span).with_code("pattern-type"));
+                    }
+                }
+                _ => {
+                    let mut only_this = ConstArms::default();
+                    self.check_const_arm(end, ty, &mut only_this);
+                    if only_this.has_c {
+                        let span = end.span();
+                        let message = "the value of this constant comes from C, so it can't be the end of a range";
+                        let found = Diagnostic::error(message, span).with_code("pattern-type");
+                        self.report(found.with_help("compare with `>=` and `<=` in an `if`"));
+                    }
+                }
+            }
+        }
+        if self.diagnostics.len() > before {
+            return false;
+        }
+        if *wanted == Type::Char && !with_last {
+            let (from, to) = (arm_numbers::shown(start, &self.registry.consts), arm_numbers::shown(end, &self.registry.consts));
+            self.letters_need_last(&from, &to, *span);
+            return false;
+        }
+        if arm_numbers::ends_of(pattern, wanted, &self.registry.consts).is_some() {
+            self.note_arm(values, pattern, wanted);
+            return true;
+        }
+        let consts = &self.registry.consts;
+        let ends = (arm_numbers::one_of(start, wanted, consts), arm_numbers::one_of(end, wanted, consts));
+        let (Some(first), Some(last)) = ends else { return false };
+        let (from, to, all) = (arm_numbers::shown(start, consts), arm_numbers::shown(end, consts), arm_numbers::shown(pattern, consts));
+        let found = Diagnostic::error(format!("there is nothing in the range `{all}`"), *span).with_code("pattern-type");
+        self.report(match first == last {
+            true => found.with_help(format!("`..` leaves out the end: write `{from}` for this one value")),
+            false => found.with_help(format!("the smaller end comes first: `{to}..={from}`")),
+        });
+        false
+    }
+
+    /// Reports `..` between two letters. The parser has reported it if both of them are written there.
+    fn letters_need_last(&mut self, from: &str, to: &str, span: Span) {
+        let found = Diagnostic::error(format!("`..` leaves out the end, so `{to}` isn't in `{from}..{to}`"), span);
+        self.report(found.with_code("letter-range").with_help(format!("write `{from}..={to}`")));
     }
 
     /// Whether there is a constant with the name in this arm. A variable with the same name hides it.
@@ -1823,11 +1874,12 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         if constant.value == ConstVal::InC {
-            values.in_c.push(ConstArm { value: ArmValue::InC(name.to_string()), span });
+            values.all.push(ConstArm { value: ArmValue::InC(name.to_string()), span });
+            values.has_c = true;
             return None;
         }
-        let (neg, literal) = constant.value.as_literal()?;
-        self.note_arm_value(values, literal_value(neg, &literal), Some(&short), span);
+        let (_, literal) = constant.value.as_literal()?;
+        self.note_arm(values, pattern, wanted);
         if let Literal::Bool(value) = literal { Some(value) } else { None }
     }
 
@@ -2203,7 +2255,23 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Checks the range in `for i in a..b` or `xs[a..b]`, and gives its type.
+    /// Checks the range in `for i in a..b`, and gives its type. It can also go from letter to letter.
+    pub(super) fn check_counted(&mut self, start: &'a Expr, end: &'a Expr, with_last: bool, span: Span) -> ExprInfo {
+        let (a, b) = self.check_ends(start, end);
+        if a.ty != Type::Char || b.ty != Type::Char {
+            return self.range_of(&a, &b, (start, end), span);
+        }
+        if !with_last {
+            let written = |end: &Expr| match &end.kind {
+                ExprKind::Literal(Literal::Char(letter)) => format!("{letter:?}"),
+                _ => end.text_before_dot().unwrap_or_else(|| "last".to_string()),
+            };
+            self.letters_need_last(&written(start), &written(end), span);
+        }
+        ExprInfo::primitive(Type::Range(Box::new(Type::Char)))
+    }
+
+    /// Checks the range in `xs[a..b]`, and gives its type.
     pub(super) fn check_range(
         &mut self,
         start: Option<&'a Expr>,
@@ -2221,6 +2289,11 @@ impl<'a> FnChecker<'a> {
                 false => ExprInfo::error(),
             };
         };
+        let (a, b) = self.check_ends(start, end);
+        self.range_of(&a, &b, (start, end), span)
+    }
+
+    fn check_ends(&mut self, start: &'a Expr, end: &'a Expr) -> (ExprInfo, ExprInfo) {
         let (mut a, mut b) = if takes_other_type(start) {
             let b = self.check_expr(end, None);
             let a = self.check_expr(start, b.ty.is_int().then_some(&b.ty));
@@ -2233,6 +2306,10 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut a, start);
         self.needs_value(&mut b, end);
         self.fit_numbers(start, &mut a, &b.ty);
+        (a, b)
+    }
+
+    fn range_of(&mut self, a: &ExprInfo, b: &ExprInfo, (start, end): (&Expr, &Expr), span: Span) -> ExprInfo {
         if !self.is_range_end(&a.ty, "start", start.span) || !self.is_range_end(&b.ty, "end", end.span) {
             return ExprInfo::error();
         }
@@ -2244,7 +2321,7 @@ impl<'a> FnChecker<'a> {
             );
             return ExprInfo::error();
         }
-        ExprInfo::primitive(Type::Range(Box::new(a.ty)))
+        ExprInfo::primitive(Type::Range(Box::new(a.ty.clone())))
     }
 
     fn is_range_end(&mut self, ty: &Type, which: &str, span: Span) -> bool {
@@ -2302,7 +2379,7 @@ impl<'a> FnChecker<'a> {
 
         let result = match cur_ty {
             Type::List(ref item) | Type::Array(ref item, _) if matches!(index.kind, ExprKind::Range { .. }) => {
-                let ExprKind::Range { start, end } = &index.kind else {
+                let ExprKind::Range { start, end, with_last } = &index.kind else {
                     unreachable!("the arm is only for ranges");
                 };
                 if let Some(p) = &place {
@@ -2310,7 +2387,8 @@ impl<'a> FnChecker<'a> {
                 }
                 self.check_range(start.as_deref(), end.as_deref(), index.span);
                 if let Type::Array(_, len) = cur_ty {
-                    start.iter().chain(end).for_each(|e| self.check_const_range_end(e, len));
+                    start.iter().for_each(|start| self.check_const_range_end(start, false, len));
+                    end.iter().for_each(|end| self.check_const_range_end(end, *with_last, len));
                 }
                 self.part_of(&obj, &place, (**item).clone(), span)
             }
@@ -2456,7 +2534,7 @@ impl<'a> FnChecker<'a> {
                     self.check_place_not_locked(p, false, "use", object.span);
                 }
                 let mut idx = match &index.kind {
-                    ExprKind::Range { start, end } => {
+                    ExprKind::Range { start, end, .. } => {
                         self.check_range(start.as_deref(), end.as_deref(), index.span)
                     }
                     _ => self.check_expr(index, None),

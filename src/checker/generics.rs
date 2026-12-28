@@ -309,7 +309,7 @@ pub(super) fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
             walk_expr(a, r);
             walk_expr(b, r);
         }
-        ExprKind::Range { start, end } => start.iter_mut().chain(end).for_each(|e| walk_expr(e, r)),
+        ExprKind::Range { start, end, .. } => start.iter_mut().chain(end).for_each(|e| walk_expr(e, r)),
         ExprKind::TypeArgs { object, args } => {
             walk_expr(object, r);
             args.iter_mut().for_each(|a| walk_type(a, r));

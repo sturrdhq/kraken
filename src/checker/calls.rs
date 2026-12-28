@@ -2282,9 +2282,10 @@ impl<'a> FnChecker<'a> {
     }
 
     /// `fixed[1..9]` of a `[T; 3]` can never work.
-    pub(super) fn check_const_range_end(&mut self, end: &Expr, len: usize) {
+    /// Checks one end of `xs[a..b]`. With `with_last`, as in `xs[a..=b]`, there has to be an item `b`.
+    pub(super) fn check_const_range_end(&mut self, end: &Expr, with_last: bool, len: usize) {
         if let ExprKind::Literal(Literal::Int { value, .. }) = end.kind
-            && value > len as u128
+            && (value > len as u128 || with_last && value == len as u128)
         {
             self.mistake("out-of-range", format!("{value} is past the end of a fixed array of length {len}"), end.span);
         }

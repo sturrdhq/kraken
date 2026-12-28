@@ -335,6 +335,15 @@ fn letters_where_they_do_not_fit_are_refused() {
 }
 
 #[test]
+fn ranges_that_cannot_be_right_are_refused() {
+    let all = programs(include_str!("../../tests/programs/ranges_refused.txt"));
+    assert!(all.len() > 34);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
 fn blocks_after_else_that_go_on_are_checked() {
     let all = programs(include_str!("../../tests/programs/else_refused.txt"));
     assert!(all.len() > 39);

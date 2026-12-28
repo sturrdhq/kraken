@@ -3930,7 +3930,7 @@ impl Doc {
                     depth = depth.saturating_sub(1);
                 }
                 TokenKind::LBrace if depth == 0 => return false,
-                TokenKind::DotDot if depth == 0 => return true,
+                TokenKind::DotDot | TokenKind::DotDotEq if depth == 0 => return true,
                 _ => {}
             }
         }
@@ -6034,7 +6034,7 @@ impl Around<'_> {
                 self.expr(left);
                 self.expr(right);
             }
-            ExprKind::Range { start, end } => start.iter().chain(end).for_each(|e| self.expr(e)),
+            ExprKind::Range { start, end, .. } => start.iter().chain(end).for_each(|e| self.expr(e)),
             ExprKind::Index { object, index } => {
                 self.expr(object);
                 self.expr(index);
@@ -8498,6 +8498,7 @@ fn main() {
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
@@ -9592,6 +9593,7 @@ fn main() {
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),

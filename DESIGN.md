@@ -83,7 +83,7 @@ let ratio: f64 = 0.5
   - Pointer equality (`&a == &b` / `pa == pb` on other `&T` or `&mut T` types) compares memory addresses; dereference (`*pa == *pb`) to compare the pointed-to values.
 - Boolean: `&&`, `||`, `!`
 - Ternary: `cond ? then_expr : else_expr` (right-associative; both branches must match type; short-circuiting)
-- Range: `0..5` (half-open: `0, 1, 2, 3, 4`)
+- Range: `0..5` leaves out its end (`0, 1, 2, 3, 4`), and `0..=5` has it. Both work in a `for`, in an index such as `xs[1..=3]` and in an arm of a `when`. Between two letters only `..=` is allowed, because in `'0'..'9'` the `9` would be missing without a word.
 
 ---
 
@@ -147,6 +147,27 @@ when key {
     _ {}
 }
 ```
+
+An arm can be a range, for whole numbers and letters:
+
+```kraken
+let kind = when byte {
+    '0'..='9' { "digit" }
+    'a'..='z' | 'A'..='Z' | '_' { "letter" }
+    _ { "something else" }
+}
+let what = when status {
+    200..300 { "fine" }
+    404 { "not found" }
+    400..=499 { "their mistake" }
+    _ { "our mistake" }
+}
+```
+
+- The first arm that fits counts, so `404` can come before `400..=499`. An arm that never runs, because the ones before it have all of its values, is an error. So is a range without a value in it, such as `9..=0`.
+- Each end is a value or a constant, but not one of C, whose value the compiler doesn't have here.
+- If the arms have every value of the type, there is no `_` to write: `0..=127 { .. } 128..=255 { .. }` for a `u8`. If only a few are missing, the message names them.
+- In C, a range is two comparisons in the order of the arms, and single values that follow each other are a `switch`. `case 48 ... 57` was up to 7 times slower: with comparisons, clang can look at many bytes of a list at once.
 
 The name has to be a constant that exists. A wrong name is an error, and never a new variable that takes every value. Over an enum, a name is a variant of it.
 
@@ -268,7 +289,7 @@ struct Tree {
 
 ### Owned `str` vs Zero-Copy `&str` View
 - **`str`**: Owns its UTF-8 bytes and frees them automatically when the owning variable's block ends. Borrows cleanly as `&str` via `&s`.
-- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[5..]` and `s[..5]`, or `&owned_str`).
+- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[0..=4]`, `s[5..]` and `s[..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
 ### A `&str` Where a `str` Is Needed
@@ -1786,7 +1807,8 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 
 | Loop | What each round gives |
 | --- | --- |
-| `for i in 0..n` | the next number |
+| `for i in 0..n`, `for i in 1..=n` | the next number. With `..=`, `n` is the last one |
+| `for c in 'a'..='z'` | the next letter, as a `char` |
 | `for x in &list`, `for x in list` | a `&T`, or a copy if `T` is a small value like `int` |
 | `for x in &mut list` | a `&mut T` |
 | `for i, x in list` | the number of the item, from 0, and the item |
@@ -1796,6 +1818,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 | `for c in &text`, `for c in "abc"` | the next character, as a `char` |
 | `for x in walk`, `for x in &mut walk` | what `walk.next()` gives, until that is `none` |
 
+- **`for b in 0u8..=255` ends,** although no `u8` comes after 255: the loop asks after each round whether that was the last one. This costs nothing. `1..=n` is as fast as `1..n + 1`, and in many loops faster than `1..=n` in Rust, which keeps a flag for it. If the end is a number that is written there, the C code is the same as for `1..n + 1`. For `xs[i]`, one check in front of the loop is enough, as with `..`.
 - **The collection stays locked while the loop runs.** Nothing can be added to a map or removed from it inside its own loop.
 - **The items of a `&mut` loop can be kept.** Each round gives a pointer to another item, so `for x in &mut xs { kept.push(x) }` is fine, and `xs` stays locked for as long as `kept` is used. A part of each item works too: `kept.push(&mut x.name)`. Within one round, `x` or the same part of it can only be kept once.
 - **Map entries come in random order,** see Section 3.

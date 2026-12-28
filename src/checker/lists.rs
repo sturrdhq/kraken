@@ -43,8 +43,11 @@ impl<'a> FnChecker<'a> {
                 n => format!("`.{name}({})` expects {n} positional arguments", names.join(", ")),
             };
             let found = Diagnostic::error(message, span).with_code("argument-form");
-            if let (ListOp::RemoveRange, [CallArg { value: Expr { kind: ExprKind::Range { .. }, .. }, .. }]) = (op, args) {
-                self.report(found.with_help("write a comma in place of the `..`"));
+            if let (ListOp::RemoveRange, [CallArg { value: Expr { kind: ExprKind::Range { with_last, .. }, .. }, .. }]) = (op, args) {
+                self.report(found.with_help(match with_last {
+                    true => "write a comma in place of the `..=`, and a larger end: it isn't removed itself",
+                    false => "write a comma in place of the `..`",
+                }));
                 return ExprInfo::void();
             }
             self.report(found);

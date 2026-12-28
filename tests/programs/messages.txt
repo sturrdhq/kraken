@@ -2994,3 +2994,84 @@ fn main() {
 //> 5 |     print(out, out[0] == c)
 //>   |                ^^^^^^^^^^^
 //>   = help: convert one side explicitly with `as`
+
+=== a range: two arms have it all
+fn f(x: int) -> int {
+    return when x {
+        0..=5 { 1 }
+        6..=9 { 2 }
+        3..=7 { 3 }
+        _ { 4 }
+    }
+}
+
+fn main() {}
+//> error: earlier arms already cover `3..=7`, so this one never runs
+//>  --> main.kr:5:9
+//>   |
+//> 3 |         0..=5 { 1 }
+//>   |         ----- one of them
+//> 4 |         6..=9 { 2 }
+//>   |         ----- one of them
+//> 5 |         3..=7 { 3 }
+//>   |         ^^^^^
+
+=== a range: one byte is missing
+fn f(x: u8) -> int {
+    return when x {
+        0..=100 { 1 }
+        102..=255 { 2 }
+    }
+}
+
+fn main() {}
+//> error: `when` on `u8` is not exhaustive
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     return when x {
+//>   |            ^^^^^^^^ missing `101`
+//>   = help: add a `_` arm to match the rest
+
+=== a range: letters without the end in a loop
+fn f(a: char, z: char) {
+    for c in a..z { print(c) }
+}
+
+fn main() {}
+//> error: `..` leaves out the end, so `z` isn't in `a..z`
+//>  --> main.kr:2:14
+//>   |
+//> 2 |     for c in a..z { print(c) }
+//>   |              ^^^^
+//>   = help: write `a..=z`
+
+=== a range: the wrong way round
+fn f(x: int) -> int {
+    return when x {
+        9..=0 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> error: there is nothing in the range `9..=0`
+//>  --> main.kr:3:9
+//>   |
+//> 3 |         9..=0 { 1 }
+//>   |         ^^^^^
+//>   = help: the smaller end comes first: `0..=9`
+
+=== a range: none is missing
+fn f(x: u8?) -> int {
+    return when x {
+        0..=255 { 1 }
+    }
+}
+
+fn main() {}
+//> error: `when` on `u8?` is not exhaustive
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     return when x {
+//>   |            ^^^^^^^^ missing `none`
+//>   = help: add a `_` arm to match the rest

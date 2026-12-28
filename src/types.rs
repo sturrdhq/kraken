@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::arm_numbers::Ends;
 use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
@@ -1312,8 +1313,10 @@ pub struct ConstArm {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArmValue {
-    /// Written so that equal values are the same text, see `literal_value`.
-    Known(String),
+    /// Written so that equal values are the same text, see `literal_value`. The name of the constant comes after it.
+    Known(String, Option<String>),
+    /// The whole numbers or letters that the arm stands for, and how it is written.
+    Numbers(Ends, String),
     /// The full name of a constant of C.
     InC(String),
 }

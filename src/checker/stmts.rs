@@ -809,7 +809,9 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn check_for_stmt(&mut self, names: &[&Ident], iter: &'a Expr, body: &'a Block) -> bool {
         let mut iter_info = match &iter.kind {
-            ExprKind::Range { start, end } => self.check_range(start.as_deref(), end.as_deref(), iter.span),
+            ExprKind::Range { start: Some(start), end: Some(end), with_last } => {
+                self.check_counted(start, end, *with_last, iter.span)
+            }
             _ => self.check_place_no_lock(iter),
         };
         self.needs_value(&mut iter_info, iter);

@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::arm_numbers;
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
 use crate::cache::{self, Needed};
@@ -24,7 +25,7 @@ use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
-    BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
+    BlockId, Case, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
     Printed, SHOW, is_way_from_c,
 };
@@ -10324,8 +10325,37 @@ impl<'a> CGenerator<'a> {
     fn has_all_cases(&self, bb: &IrBlock) -> bool {
         let IrTerm::SwitchTag { cases, .. } = &bb.term else { return false };
         let Some(IrInst::EnumTag { enum_name, .. }) = bb.insts.last() else { return false };
-        let names: HashSet<i128> = cases.iter().map(|(case, _)| *case).collect();
+        let names: HashSet<i128> = cases.iter().map(|(case, _)| case.first).collect();
         self.enums_by_name.get(enum_name).is_some_and(|e| e.variants.len() == names.len())
+    }
+
+    /// Goes to the block of the first case that has `value`, if one has it. clang makes faster code of two comparisons than of `case 48 ... 57`: it can do them for
+    /// many items of a list at once.
+    fn emit_ranges(&mut self, value: &str, ty: &Type, cases: &[(Case, BlockId)]) {
+        let (smallest, largest) = arm_numbers::all_of(ty).expect("only whole numbers and letters have ranges");
+        let ends = [smallest, largest].map(|end| arm_numbers::as_number(end, ty));
+        let is_large = matches!(ty, Type::Int(IntType::I128 | IntType::U128));
+        writeln!(self.out, "    {{ const {} of = {value};", self.c_type(ty)).unwrap();
+        for group in cases.chunk_by(|(a, _), (b, _)| !is_large && a.first == a.last && b.first == b.last) {
+            if let [(case, bb)] = group {
+                let (lbl, first, last) = (self.target_label(*bb), case_number(case.first, ty), case_number(case.last, ty));
+                let is_in = match case {
+                    case if case.first == case.last => format!("of == {first}"),
+                    case if case.first == ends[0] => format!("of <= {last}"),
+                    case if case.last == ends[1] => format!("of >= {first}"),
+                    _ => format!("of >= {first} && of <= {last}"),
+                };
+                writeln!(self.out, "    if ({is_in}) goto {lbl};").unwrap();
+                continue;
+            }
+            writeln!(self.out, "    switch (of) {{").unwrap();
+            for (case, bb) in group {
+                let lbl = self.target_label(*bb);
+                writeln!(self.out, "        case {}: goto {lbl};", case_number(case.first, ty)).unwrap();
+            }
+            writeln!(self.out, "        default: break;\n    }}").unwrap();
+        }
+        writeln!(self.out, "    }}").unwrap();
     }
 
     fn emit_term(&mut self, f: &IrFunction, bb: &IrBlock, next_bb: Option<BlockId>) {
@@ -10387,7 +10417,7 @@ impl<'a> CGenerator<'a> {
                 {
                     // Only the largest case has no number of its own, so it is faster to ask for that one first.
                     let value = if *is_ref { format!("(*v{value})") } else { format!("v{value}") };
-                    let found = cases.iter().position(|(case, _)| *case == *large as i128);
+                    let found = cases.iter().position(|(case, _)| case.first == *large as i128);
                     let bb = found.map_or(*default_bb, |i| cases.remove(i).1);
                     let (number, lbl) = (place.number_of(&value), self.target_label(bb));
                     writeln!(self.out, "    if ({number} >= {count}u) goto {lbl};").unwrap();
@@ -10398,7 +10428,7 @@ impl<'a> CGenerator<'a> {
                 if *scr_ty == Type::Bool {
                     for (val, bb) in &cases {
                         let lbl = self.target_label(*bb);
-                        if *val != 0 {
+                        if val.first != 0 {
                             writeln!(self.out, "    if (v{scrutinee}) goto {lbl};").unwrap();
                         } else {
                             writeln!(self.out, "    if (!v{scrutinee}) goto {lbl};").unwrap();
@@ -10407,43 +10437,26 @@ impl<'a> CGenerator<'a> {
                     if !def_fall {
                         writeln!(self.out, "    goto {def_lbl};").unwrap();
                     }
+                } else if cases.iter().any(|(case, _)| case.first != case.last) {
+                    let (value, ty) = (self.val_expr(*scrutinee), scr_ty.clone());
+                    self.emit_ranges(&value, &ty, &cases);
+                    if !def_fall {
+                        writeln!(self.out, "    goto {def_lbl};").unwrap();
+                    }
                 } else if matches!(scr_ty, Type::Int(IntType::I128 | IntType::U128)) {
-                    for (val, bb) in &cases {
+                    for (case, bb) in &cases {
                         let lbl = self.target_label(*bb);
-                        let c = if *val < 0 {
-                            emit_int_const(val.unsigned_abs(), true, IntType::I128)
-                        } else if *scr_ty == Type::Int(IntType::U128) {
-                            emit_int_const(*val as u128, false, IntType::U128)
-                        } else {
-                            emit_int_const(*val as u128, false, IntType::I128)
-                        };
-                        writeln!(self.out, "    if (v{scrutinee} == {c}) goto {lbl};").unwrap();
+                        writeln!(self.out, "    if (v{scrutinee} == {}) goto {lbl};", case_number(case.first, scr_ty)).unwrap();
                     }
                     if !def_fall {
                         writeln!(self.out, "    goto {def_lbl};").unwrap();
                     }
                 } else {
-                    let is_unsigned = matches!(
-                        scr_ty,
-                        Type::Int(
-                            IntType::U8
-                                | IntType::U16
-                                | IntType::U32
-                                | IntType::U64
-                                | IntType::Usize
-                        ) | Type::Char
-                    );
                     let scr = self.val_expr(*scrutinee);
                     writeln!(self.out, "    switch ({scr}) {{").unwrap();
-                    for (val, bb) in &cases {
+                    for (case, bb) in &cases {
                         let lbl = self.target_label(*bb);
-                        if is_unsigned {
-                            writeln!(self.out, "        case {val}ULL: goto {lbl};").unwrap();
-                        } else if *val == i64::MIN as i128 {
-                            writeln!(self.out, "        case INT64_MIN: goto {lbl};").unwrap();
-                        } else {
-                            writeln!(self.out, "        case {val}LL: goto {lbl};").unwrap();
-                        }
+                        writeln!(self.out, "        case {}: goto {lbl};", case_number(case.first, scr_ty)).unwrap();
                     }
                     if self.has_all_cases(bb) {
                         writeln!(self.out, "        default: KR_NEVER;").unwrap();
@@ -13760,6 +13773,18 @@ fn str_to_view_expr(id: LocalId, is_owned: bool, is_ref: bool) -> String {
     }
 }
 
+/// The number of a `Case` in C.
+fn case_number(number: i128, ty: &Type) -> String {
+    match ty {
+        Type::Int(IntType::U128) => emit_int_const(number as u128, false, IntType::U128),
+        Type::Int(IntType::I128) => emit_int_const(number.unsigned_abs(), number < 0, IntType::I128),
+        Type::Int(int) if int.is_signed() && number == i64::MIN as i128 => "INT64_MIN".to_string(),
+        Type::Int(int) if !int.is_signed() => format!("{number}ULL"),
+        Type::Char => format!("{number}ULL"),
+        _ => format!("{number}LL"),
+    }
+}
+
 fn emit_int_const(mag: u128, neg: bool, it: IntType) -> String {
     match it {
         IntType::I8 => {
@@ -16755,6 +16780,11 @@ fn main() {
     #[test]
     fn letters_where_a_u8_is_needed_run() {
         run_programs(include_str!("../tests/programs/letters_run.txt"), 5);
+    }
+
+    #[test]
+    fn ranges_in_arms_and_loops_run() {
+        run_programs(include_str!("../tests/programs/ranges_run.txt"), 7);
     }
 
     #[test]
