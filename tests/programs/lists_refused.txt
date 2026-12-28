@@ -140,6 +140,62 @@ xs.truncate(0)
 print(x) }
 //> cannot truncate `xs` while it is borrowed
 
+=== remove_range_while_an_item_is_borrowed
+fn main() { let mut xs = [str("a")]
+let x = &xs[0]
+xs.remove_range(0, 1)
+print(x) }
+//> cannot remove a range from `xs` while it is borrowed
+
+=== remove_range_keeps_borrows
+fn main() { let mut s = str("a")
+let mut xs: [&str] = [&s]
+xs.remove_range(0, 1)
+s.push('b')
+print(xs.len()) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== remove_range_of_a_list_that_is_only_read
+fn cut(xs: &[int]) { xs.remove_range(0, 1) }
+fn main() { cut(&[1]) }
+//> cannot call `.remove_range()` through a read-only `&` borrow
+
+=== remove_range_in_a_loop_over_the_list
+fn main() { let mut xs = [1, 2]
+for x in &xs { xs.remove_range(0, 1)
+print(x) } }
+//> cannot remove a range from `xs` while it is borrowed
+
+=== remove_range_with_one_position
+fn main() { let mut xs = [1, 2]
+xs.remove_range(1)
+print(xs) }
+//> `.remove_range(start, end)` expects 2 positional arguments
+
+=== remove_range_with_a_range
+fn main() { let mut xs = [1, 2]
+xs.remove_range(0..1)
+print(xs) }
+//> `.remove_range(start, end)` expects 2 positional arguments
+
+=== remove_range_with_a_text
+fn main() { let mut xs = [1, 2]
+xs.remove_range(0, "a")
+print(xs) }
+//> list index must be an integer, found `&str`
+
+=== remove_range_gives_nothing
+fn main() { let mut xs = [1, 2]
+let gone = xs.remove_range(0, 1)
+print(gone) }
+//> `remove_range` does not return a value
+
+=== remove_range_of_an_array
+fn main() { let mut xs = [1; 3]
+xs.remove_range(0, 1)
+print(xs) }
+//> `[i64; 3]` has no method `remove_range`
+
 === reverse_while_an_item_is_borrowed
 fn main() { let mut xs = [str("a")]
 let x = &xs[0]
@@ -186,6 +242,13 @@ fn cut(xs: &mut [int]) -> usize { xs.clear()
 return 0 }
 fn main() { let mut xs = [1]
 xs.truncate(cut(&mut xs)) }
+//> cannot mutably borrow `xs` while it is borrowed
+
+=== argument_changes_the_list_in_remove_range
+fn cut(xs: &mut [int]) -> usize { xs.clear()
+return 0 }
+fn main() { let mut xs = [1]
+xs.remove_range(0, cut(&mut xs)) }
 //> cannot mutably borrow `xs` while it is borrowed
 
 === removed_item_keeps_its_borrows
