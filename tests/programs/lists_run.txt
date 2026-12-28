@@ -854,3 +854,6 @@ fn main() {
     print(reader.read(), reader.found, reader.key)
 }
 //> 3 [1, 3, 0, 5] 5 letters
+//> 3 0 7 70
+//> true 0 [4] 9 letters
+//> 0 {"9 letters": [14, 2]} 9 letters
