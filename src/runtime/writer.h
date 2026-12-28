@@ -5,15 +5,17 @@
  * Output that is collected, for `os.output()`
  * ============================================================================
  *
- * A write only copies its bytes and then tells the new length. It needs no lock, because nobody
- * else changes the text or the length. Whoever hands the text over to the system holds the lock.
- * So another thread that ends the program can read what is there, while the owner goes on.
+ * A write only copies its bytes and then tells the new length. It needs no lock, because only the
+ * owner ever changes the text or the length. Another task can hand over what is there: for the end
+ * of the program, or for a `print` if it had the writer before. It holds the lock, changes nothing
+ * but `sent`, and the owner goes on behind it. The owner needs the lock to move the text.
  *
  * Locks are always taken in this order: the output, the error output, the list, one writer. */
 
 #include <poll.h>
 #include <signal.h>
 #include <sys/uio.h>
+#include <time.h>
 
 /* A writer that gets more than the first number of bytes gets a larger room, once. */
 #ifndef KR_WRITER_ROOM
@@ -24,17 +26,18 @@
 typedef struct KrWriter {
     uint8_t* text;            /* NULL until the first write */
     size_t cap;
-    size_t room;              /* the same as `cap`, or 0 after an error, so that no write is quick then. Only for the owner */
-    _Atomic(size_t) len;
-    _Atomic(const void*) task; /* the one that has written last */
+    size_t room;              /* the same as `cap`, or 0 after an error, so that no write is quick then */
+    size_t used;              /* the length, only for the owner. Reading `len` again right after a write is slow on ARM */
+    _Atomic(size_t) len;      /* the same for all others */
+    _Atomic(uintptr_t) place; /* where on a stack the last write was, see `kr_writer_is_mine` */
+    size_t sent;              /* so many bytes are out already, but still in the text */
     int fd;
     int err;                  /* the first error. After it, nothing more is written */
     bool told;                /* the program knows about the error */
-    bool held;                /* the end of the program has the lock, and has written the first `sent` bytes */
-    size_t sent;
+    bool held;                /* the end of the program has the lock */
     struct KrWriter* before;
     struct KrWriter* next;
-    pthread_mutex_t lock;     /* for all fields, but the owner can read them without it */
+    pthread_mutex_t lock;     /* for `text`, `sent` and `err`, and whenever the length gets smaller */
 } KrWriter;
 
 /* All open writers, the oldest one first. */
@@ -47,23 +50,38 @@ static struct {
     atomic_bool over;   /* the end of the program has written everything */
 } kr_writers = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
-/* The task that runs this code, or the thread if it isn't one. */
+/* Whether the last write was on the stack that runs this code, so in this task. That costs a write nothing but storing an
+ * address. If the writer has gone to another task that hasn't written yet, it still seems to be mine, which does no harm. */
 #if defined(KR_TASKS)
-static _Thread_local char kr_writer_thread;
+KR_UNUSED static inline void kr_writer_used(KrWriter* w) {
+    atomic_store_explicit(&w->place, (uintptr_t)__builtin_frame_address(0), memory_order_relaxed);
+}
 
-KR_UNUSED KR_HANDOVER static const void* kr_writer_task(void) {
+typedef struct KrWriterStack {
+    uintptr_t low, high;
+} KrWriterStack;
+
+KR_UNUSED static KrWriterStack kr_writer_stack(void) {
+    KrWriterStack s;
+    kr_stack_guard_own(&s.low, &s.high);
+    if (s.low != 0) return s;
+    /* A sanitizer finds a full stack by itself, so nobody knows where the stack of a thread is. */
     const KrTask* t = kr_task_here();
     if (t == NULL) t = kr_task_below();
-    return t != NULL ? (const void*)t : (const void*)&kr_writer_thread;
+    if (t != NULL) return (KrWriterStack){(uintptr_t)t->low, (uintptr_t)t->low + KR_TASK_STACK};
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    return (KrWriterStack){here - KR_TASK_STACK / 2u, here + KR_TASK_STACK / 2u};
 }
 
-KR_UNUSED static inline void kr_writer_used(KrWriter* w) {
-    const void* task = kr_writer_task();
-    if (atomic_load_explicit(&w->task, memory_order_relaxed) != task) atomic_store_explicit(&w->task, task, memory_order_relaxed);
+KR_UNUSED static bool kr_writer_is_mine(KrWriter* w, KrWriterStack s) {
+    uintptr_t place = atomic_load_explicit(&w->place, memory_order_relaxed);
+    return place >= s.low && place < s.high;
 }
 #else
-#define kr_writer_task() ((const void*)NULL)
+typedef int KrWriterStack;
 #define kr_writer_used(w) ((void)0)
+#define kr_writer_stack() 0
+#define kr_writer_is_mine(w, s) ((void)(s), true)
 #endif
 
 /* The length up to the end of the last line. It looks at 64 bytes at a time, because bytes that are no text can have a
@@ -109,11 +127,15 @@ KR_UNUSED static int kr_writer_send(int fd, KrStrView first, KrStrView second) {
             if (err == EAGAIN || err == EWOULDBLOCK) {
                 /* Somebody has set the pipe so that it never waits. */
                 struct pollfd room = {fd, POLLOUT, 0};
-                if (poll(&room, 1, 1000) < 0 && errno != EINTR) return errno;
+                /* A few files can't be asked. */
+                if (poll(&room, 1, -1) > 0 && (room.revents & POLLNVAL) != 0) nanosleep(&(struct timespec){0, 1000000}, NULL);
                 continue;
             }
+            /* There never was an output, so nobody misses anything. The same for `print`. */
+            if (err == EBADF && (fd == STDOUT_FILENO || fd == STDERR_FILENO)) return 0;
             return err;
         }
+        if (n == 0) return EIO; /* it would never end */
         size_t sent = (size_t)n;
         size_t of_first = sent < first.len ? sent : first.len;
         first.ptr += of_first;
@@ -143,22 +165,24 @@ KR_UNUSED static void kr_writer_let_go(KrWriter* w) {
     else if (w->fd == STDERR_FILENO) funlockfile(stderr);
 }
 
-/* Hands over the first `len` bytes of what is collected, and `more` after them. The rest stays. */
+/* Hands over the first `len` bytes of what is collected, and `more` after them. The rest stays. Only for the owner. */
 KR_UNUSED static void kr_writer_hand_over(KrWriter* w, size_t len, KrStrView more) {
-    size_t all = atomic_load_explicit(&w->len, memory_order_relaxed);
-    if (w->err == 0) w->err = kr_writer_send(w->fd, (KrStrView){w->text, len}, more);
+    if (len < w->sent) len = w->sent;
+    if (w->err == 0) w->err = kr_writer_send(w->fd, (KrStrView){w->text + w->sent, len - w->sent}, more);
     if (w->err != 0) {
         w->room = 0;
-        all = len = 0;
+        len = w->used;
     }
-    if (len > 0 && len < all) memmove(w->text, w->text + len, all - len);
-    atomic_store_explicit(&w->len, all - len, memory_order_release);
+    w->used -= len;
+    if (len > 0 && w->used > 0) memmove(w->text, w->text + len, w->used);
+    w->sent = 0;
+    atomic_store_explicit(&w->len, w->used, memory_order_release);
 }
 
 KR_UNUSED static inline void kr_writer_copy(KrWriter* w, KrStrView data) {
-    size_t len = atomic_load_explicit(&w->len, memory_order_relaxed);
-    if (data.len > 0) memcpy(w->text + len, data.ptr, data.len);
-    atomic_store_explicit(&w->len, len + data.len, memory_order_release);
+    if (data.len > 0) memcpy(w->text + w->used, data.ptr, data.len);
+    w->used += data.len;
+    atomic_store_explicit(&w->len, w->used, memory_order_release);
 }
 
 /* For a text that doesn't fit. Only whole lines go out, unless one is longer than the room. */
@@ -168,24 +192,21 @@ KR_UNUSED KR_NOINLINE static void kr_writer_add_more(KrWriter* w, KrStrView data
     /* Before the lock, because a crash needs that. */
     uint8_t* text = w->cap < KR_WRITER_ROOM ? (uint8_t*)kr_xmalloc(cap) : NULL;
     kr_writer_hold(w);
-    size_t len = atomic_load_explicit(&w->len, memory_order_relaxed);
     if (text != NULL) {
-        if (len > 0) memcpy(text, w->text, len);
+        if (w->used > 0) memcpy(text, w->text, w->used);
         if (w->text != NULL) kr_free(w->text, w->cap);
         w->text = text;
         w->cap = w->room = cap;
     }
-    if (len > 0 && data.len > w->room - len && data.len < w->room) {
-        size_t lines = kr_writer_lines(w->text, len);
-        if (lines > 0) kr_writer_hand_over(w, lines, (KrStrView){NULL, 0});
-        len -= lines;
+    if (w->used > 0 && data.len > w->room - w->used && data.len < w->room) {
+        kr_writer_hand_over(w, kr_writer_lines(w->text, w->used), (KrStrView){NULL, 0});
     }
-    if (w->err == 0 && data.len <= w->room - len) {
+    if (w->err == 0 && data.len <= w->room - w->used) {
         kr_writer_copy(w, data);
     } else if (w->err == 0) {
         size_t lines = kr_writer_lines(data.ptr, data.len);
         if (lines == 0 || data.len - lines > w->room) lines = data.len;
-        kr_writer_hand_over(w, len, (KrStrView){data.ptr, lines});
+        kr_writer_hand_over(w, w->used, (KrStrView){data.ptr, lines});
         if (w->err == 0) kr_writer_copy(w, (KrStrView){data.ptr + lines, data.len - lines});
     }
     kr_writer_let_go(w);
@@ -193,7 +214,7 @@ KR_UNUSED KR_NOINLINE static void kr_writer_add_more(KrWriter* w, KrStrView data
 
 KR_UNUSED static inline void kr_writer_add(KrWriter* w, KrStrView data) {
     kr_writer_used(w);
-    if (KR_UNLIKELY(data.len > w->room - atomic_load_explicit(&w->len, memory_order_relaxed))) {
+    if (KR_UNLIKELY(data.len > w->room - w->used)) {
         kr_writer_add_more(w, data);
     } else {
         kr_writer_copy(w, data);
@@ -215,8 +236,7 @@ KR_UNUSED KR_COLD static void kr_writers_complain(int err) {
 
 KR_UNUSED static int kr_writer_flush(KrWriter* w) {
     kr_writer_hold(w);
-    size_t len = atomic_load_explicit(&w->len, memory_order_relaxed);
-    if (len > 0) kr_writer_hand_over(w, len, (KrStrView){NULL, 0});
+    kr_writer_hand_over(w, w->used, (KrStrView){NULL, 0});
     int err = w->err;
     if (err != 0) w->told = true;
     kr_writer_let_go(w);
@@ -238,6 +258,13 @@ static bool kr_writers_get(FILE* file, pthread_mutex_t* lock, int* waits) {
     return true;
 }
 
+/* What another task than the owner can do: the first `to` bytes go out, and stay in the text. */
+static void kr_writer_send_up_to(KrWriter* w, size_t to) {
+    if (to <= w->sent) return;
+    if (w->err == 0) w->err = kr_writer_send(w->fd, (KrStrView){w->text + w->sent, to - w->sent}, (KrStrView){NULL, 0});
+    w->sent = to;
+}
+
 /* At the end of the program, writes what is in all of them: first the whole lines, then what comes after them. It keeps the
  * locks, so nobody writes anything after that, and nothing twice. Returns the first error that the program doesn't know. */
 static int kr_writers_all(int* waits) {
@@ -252,9 +279,7 @@ static int kr_writers_all(int* waits) {
             if (!w->held) continue;
             /* The owner can go on, but it only writes behind this. */
             size_t len = atomic_load_explicit(&w->len, memory_order_acquire);
-            size_t to = rest == 0 ? kr_writer_lines(w->text, len) : len;
-            if (w->err == 0) w->err = kr_writer_send(w->fd, (KrStrView){w->text + w->sent, to - w->sent}, (KrStrView){NULL, 0});
-            w->sent = to;
+            kr_writer_send_up_to(w, rest == 0 ? kr_writer_lines(w->text, len) : len);
             if (first == 0 && !w->told) first = w->err;
         }
     }
@@ -265,18 +290,16 @@ static int kr_writers_all(int* waits) {
 /* Before this task prints, or shows the message of a crash: what it has collected for the two outputs comes first. */
 void kr_writers_here(void) {
     if (atomic_load_explicit(&kr_writers.count, memory_order_relaxed) == 0 || atomic_load(&kr_writers.over)) return;
-    const void* task = kr_writer_task();
+    KrWriterStack stack = kr_writer_stack();
     flockfile(stdout);
     flockfile(stderr);
     pthread_mutex_lock(&kr_writers.lock);
     for (KrWriter* w = kr_writers.first; w != NULL; w = w->next) {
-        if (atomic_load_explicit(&w->task, memory_order_relaxed) != task) continue;
         if (w->fd != STDOUT_FILENO && w->fd != STDERR_FILENO) continue;
-        size_t len = atomic_load_explicit(&w->len, memory_order_relaxed);
-        if (len == 0) continue;
+        if (atomic_load_explicit(&w->len, memory_order_relaxed) == 0 || !kr_writer_is_mine(w, stack)) continue;
         if (w->fd == STDOUT_FILENO) fflush(stdout);
         pthread_mutex_lock(&w->lock);
-        kr_writer_hand_over(w, len, (KrStrView){NULL, 0});
+        kr_writer_send_up_to(w, atomic_load_explicit(&w->len, memory_order_acquire));
         pthread_mutex_unlock(&w->lock);
     }
     pthread_mutex_unlock(&kr_writers.lock);
@@ -307,7 +330,6 @@ KR_UNUSED static KrWriter* kr_writer_open(int fd) {
     pthread_once(&once, kr_writers_start);
     KrWriter* w = (KrWriter*)kr_xcalloc(1, sizeof(KrWriter));
     w->fd = fd;
-    atomic_init(&w->task, kr_writer_task());
     pthread_mutex_init(&w->lock, NULL);
     pthread_mutex_lock(&kr_writers.lock);
     w->before = kr_writers.last;

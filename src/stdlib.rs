@@ -111,7 +111,7 @@ pub fn exit(code: int) {}
 /// Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`.
 /// ```
 /// let mut out = os.output()
-/// for n in 0..400000 { out.write_str(&f"{n}\n") }
+/// for n in 0..400000 { out.write_str(f"{n}\n") }
 /// ```
 pub fn output() -> Writer {
     return Writer(raw: 0)
@@ -122,10 +122,13 @@ pub fn errors() -> Writer {
     return Writer(raw: 0)
 }
 
-/// Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, and at the end of its scope.
+/// Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when
+/// the program ends, also through `exit` or a panic. If somebody stops the program from outside, such as with
+/// ctrl-C or `kill`, what is still collected is lost.
 ///
 /// When it is full, it only writes whole lines, so lines of several tasks don't mix, unless one is longer than 64 KB.
-/// A program that you start in between writes before what is still collected. Call `flush` first to avoid that.
+/// `print`, `eprint` and `read_line` first write what the same task has collected, so everything comes in the right order.
+/// C code that writes by itself doesn't do that, so call `flush` before it.
 pub struct Writer {
     raw: usize
 

@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **`os.output()`** gives a writer that collects the output and writes it in large pieces, for programs that print a lot: `let mut out = os.output()`, and then `out.write_str(f"{n}\n")` or `out.write_all(&bytes)`. Nothing gets lost when the program ends, also not through `os.exit` or a panic, and a `print` in between comes in the right place. Lines of several tasks don't mix. `out.flush()` writes at once and says if something went wrong, such as a full disk. If nobody calls it, there is a message at the end, and the exit code isn't 0. `os.errors()` is the same for the error output.
+
 ## 0.4.2
 
 Only two security repairs. Nothing else is different from 0.4.1.
