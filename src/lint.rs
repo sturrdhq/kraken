@@ -21,6 +21,7 @@ mod maps;
 mod old_names;
 mod recheck;
 mod repair;
+mod senders;
 
 pub use recheck::Checked;
 use repair::Repair;
@@ -376,6 +377,7 @@ fn with_errors(
     lints.extend(lists::advice(program, analysis));
     lints.extend(copies::advice(program, analysis));
     lints.extend(maps::advice(src, program, analysis));
+    lints.extend(senders::advice(program, analysis));
     lints.extend(old_names::advice(src, analysis));
     remove_allowed(src, &mut lints);
     let lines = lexer::lex_with_recovery(src).0;

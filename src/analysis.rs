@@ -4539,6 +4539,15 @@ impl Walker {
             all.for_each(|s| s.reads += 1);
             self.loops.push((None, iter.span));
         }
+        // A loop over the receiver of a channel calls `recv`.
+        if let Some(id) = self.method_of(ty, "recv")
+            && self.symbols[id].parent.is_some_and(|owner| self.is_from(owner, "std/sync", "Receiver"))
+        {
+            return match &self.symbols[id].ty {
+                Ty::Opt(item) => item.fill(&self.types_in(ty)),
+                _ => Ty::Unknown,
+            };
+        }
         let Some(id) = self.method_of(ty, "next") else {
             return Ty::Unknown;
         };
