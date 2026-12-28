@@ -39,6 +39,8 @@ mod traits;
 mod uses;
 mod wording;
 #[cfg(test)]
+mod stored_views;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
