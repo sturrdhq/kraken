@@ -19,6 +19,8 @@ const LONG: [&str; 3] = [file!("long.kr"), file!("long.txt"), file!("long.messag
 /// These have hundreds of crashes, so `crashes.txt` only says how often each one happens.
 const HARD: [&str; 3] = [file!("hard.kr"), file!("hard.txt"), file!("hard.crashes.txt")];
 const HARD_2: [&str; 3] = [file!("hard2.kr"), file!("hard2.txt"), file!("hard2.crashes.txt")];
+const HARD_3: [&str; 3] = [file!("hard3.kr"), file!("hard3.txt"), file!("hard3.crashes.txt")];
+const HARD_4: [&str; 3] = [file!("hard4.kr"), file!("hard4.txt"), file!("hard4.crashes.txt")];
 const NAMES: [&str; 2] = [file!("names.kr"), file!("names.txt")];
 
 /// What a program prints, and its messages.
@@ -48,7 +50,7 @@ fn a_loop_does_the_same_as_without_a_lookup_before_it() {
         }
     }
     // In a debug build, a few of these crash because a number overflows.
-    for [code, prints, crash] in [HARD, HARD_2] {
+    for [code, prints, crash] in [HARD, HARD_2, HARD_3, HARD_4] {
         let (printed, said) = run(code, "--release");
         assert_eq!((printed, crashes(&said)), (prints.to_string(), crash.to_string()));
     }
@@ -69,7 +71,8 @@ fn names_and_small_numbers() {
 
 #[test]
 fn nothing_outside_of_a_list_is_used() {
-    for [code, prints] in [[CASES[0], CASES[1]], [LONG[0], LONG[1]], [HARD[0], HARD[1]], [HARD_2[0], HARD_2[1]], NAMES] {
+    for [code, prints, _] in [CASES, LONG, HARD, HARD_2, HARD_3, HARD_4] {
         assert_eq!(blocks_left(code), (prints.to_string(), 0));
     }
+    assert_eq!(blocks_left(NAMES[0]), (NAMES[1].to_string(), 0));
 }
