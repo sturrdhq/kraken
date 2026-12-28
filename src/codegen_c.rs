@@ -17920,7 +17920,7 @@ fn main() {
 
     #[test]
     fn list_changes_run() {
-        run_programs(include_str!("../tests/programs/lists_run.txt"), 17);
+        run_programs(include_str!("../tests/programs/lists_run.txt"), 18);
     }
 
     /// A position is checked, also in a loop over the positions of a list that gets shorter.

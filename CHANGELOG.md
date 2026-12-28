@@ -67,6 +67,7 @@ fn two(parser: &mut Parser) -> bool {
 
 ### Repaired
 
+- **A memory error with a `&mut str` as the key of a map** is refused now: in `m[key].push(change(key))` and `m[key][change(key)]`, the map looked for the key after the call, and read freed memory if the call had changed the text. This was possible since 0.2.0 at least. Now `m[key]` follows the same rule as `m[*key]`: the key can't change in the same statement. So `m[key] += change(key)` is refused too. Write `let n = change(key)` before it.
 - **A loop from a negative number has the type of its end**: with `c: i8`, `x` in `for x in -100..c` is an `i8`, as with a variable at the start. Before, it was an `int`.
 - `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
 - If a computer is short of memory for connections, a server of `std/http` could cut off a large answer although the visitor was reading, and `write_parts` of `std/net` could give up too early. Now it counts what has arrived at the other side. So nobody has to read 2 MB within `write_timeout_ms` any more. 500 KB are enough.
