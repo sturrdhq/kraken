@@ -60,8 +60,8 @@ fn every_key_is_freed_once() {
 fn a_set_takes_the_new_value_only_where_nobody_can_tell() {
     let swaps = |types: &str, value: &str| {
         let code = format!(
-            "import {{ Set }} from \"std/collections\"\n\n{types}\n\nfn main() {{\n    let mut set = Set.of(&[{value}])\n    \
-             print(set.insert({value}))\n}}\n"
+            "import {{ Set }} from \"std/collections\"\n\n{types}\n\nfn main() {{\n    let first = {value}\n    let second = {value}\n    \
+             let mut set = Set.new()\n    print(set.insert(first), set.insert(second))\n}}\n"
         );
         let made = Source::new("swaps", &code).kraken(&["emit-c"]);
         assert!(made.status.success(), "{code}{}", text(&made.stderr));

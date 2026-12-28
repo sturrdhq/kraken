@@ -496,17 +496,16 @@ fn main() {
     )
     for k in pairs.iter() { print("own rule in an array:", which(&k[0].note), which(&k[1].note)) }
     let mut seats: Set[Seat] = Set.new()
-    print(
-        seats.insert(Seat.Of(user("first"))),
-        add(&mut seats, Seat.Of(user("second"))),
-        seats.insert(Seat.Named("x", &one)),
-        seats.insert(Seat.Named("x", &two)),
-    )
-    for k in seats.iter() {
-        when k {
-            Of(u) { print("own rule in an enum:", which(&u.note)) }
-            Named(_, at) { print("&str in an enum:", place(at, &one)) }
-            Free {}
+    print(seats.insert(Seat.Of(user("first"))), add(&mut seats, Seat.Of(user("second"))))
+    let mut named: Set[Seat] = Set.new()
+    print(named.insert(Seat.Named("x", &one)), named.insert(Seat.Named("x", &two)))
+    for k in [&seats, &named] {
+        for seat in k.iter() {
+            when seat {
+                Of(u) { print("own rule in an enum:", which(&u.note)) }
+                Named(_, at) { print("&str in an enum:", place(at, &one)) }
+                Free {}
+            }
         }
     }
     let mut boxes: Set[Box[User]] = Set.new()
@@ -534,7 +533,8 @@ fn main() {
 //> own rule in an optional: first
 //> true false
 //> own rule in an array: first first
-//> true false true false
+//> true false
+//> true false
 //> own rule in an enum: first
 //> &str in an enum: first
 //> true false
