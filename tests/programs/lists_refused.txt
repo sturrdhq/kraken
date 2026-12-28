@@ -145,7 +145,7 @@ fn main() { let mut xs = [str("a")]
 let x = &xs[0]
 xs.remove_range(0, 1)
 print(x) }
-//> cannot remove from `xs` while it is borrowed
+//> cannot remove a range from `xs` while it is borrowed
 
 === remove_range_keeps_borrows
 fn main() { let mut s = str("a")
@@ -164,7 +164,7 @@ fn main() { cut(&[1]) }
 fn main() { let mut xs = [1, 2]
 for x in &xs { xs.remove_range(0, 1)
 print(x) } }
-//> cannot remove from `xs` while it is borrowed
+//> cannot remove a range from `xs` while it is borrowed
 
 === remove_range_with_one_position
 fn main() { let mut xs = [1, 2]

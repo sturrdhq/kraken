@@ -2831,3 +2831,12 @@ pub struct Page {
 //> 9 |     text: &str
 //>   |     ---- private field defined here
 //>   = help: use `answer.Page.empty(...)` instead
+
+=== a range is removed while an item is borrowed
+fn main() {
+    let mut xs = [str("a"), str("b")]
+    let last = &xs[1]
+    xs.remove_range(0, 1)
+    print(last)
+}
+//>

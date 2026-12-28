@@ -25,7 +25,8 @@ impl<'a> FnChecker<'a> {
         if let Some(p) = &place {
             let verb = match op {
                 ListOp::Insert => "insert into",
-                ListOp::Remove | ListOp::RemoveRange => "remove from",
+                ListOp::Remove => "remove from",
+                ListOp::RemoveRange => "remove a range from",
                 ListOp::Append | ListOp::Extend => "append to",
                 ListOp::Truncate => "truncate",
                 ListOp::Clear => "clear",
