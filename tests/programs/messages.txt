@@ -2016,7 +2016,7 @@ fn main() {
 //>    |
 //> 10 |     let old: [u8] = r.body
 //>    |                     ^^^^^^
-//>    = help: many responses can share a body now, and `.bytes().copy()` gives what is in it
+//>    = help: many responses can share a body now: `r.body.bytes().copy()`
 //>
 //> error: type mismatch: expected `std/http.Body`, found `&[u8]`
 //>   --> main.kr:11:14
