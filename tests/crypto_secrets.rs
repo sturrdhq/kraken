@@ -6,6 +6,7 @@
 //! `argon2id` isn't here: it reads memory in an order that depends on the password, as RFC 9106 wants it.
 #![cfg(target_os = "linux")]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,6 +55,11 @@ const CASES: &[Case] = &[
     case("ed25519_public_key", 0, "let out = crypto.ed25519_public_key(key)\n    mark_public(&out, 32)"),
     case("ed25519_sign", 0, "let out = crypto.ed25519_sign(key, &TEXT)\n    mark_public(&out, 64)"),
     case("sha512", 0, "let out = crypto.sha512(key[..])\n    mark_public(&out, 64)"),
+    // Four blocks go side by side, and then the two that are left.
+    case("sha512_long", 0, "let mut text = [0u8; 760]
+    for i in 0..760 { text[i] = key[i % 32] }
+    let out = crypto.sha512(&text)
+    mark_public(&out, 64)"),
     case("sha256", 0, "let out = hash.sha256(key[..])\n    mark_public(&out, 32)"),
     case("hmac_sha512", 0, "let out = crypto.hmac_sha512(key[..], &TEXT)\n    mark_public(&out, 64)"),
     case("hmac_sha256", 0, "let out = hash.hmac_sha256(key[..], &TEXT)\n    mark_public(&out, 32)"),
@@ -67,6 +73,19 @@ const CASES: &[Case] = &[
     print(\"a wrong tag was right\")"),
     case("open_right", 1, "let sealed = crypto.chacha20_poly1305_seal(key, &[9u8; 12], &[1u8; 21], &[3u8; 300])
     mark_public(&sealed, 316)
+    let _ = crypto.chacha20_poly1305_open(key, &[9u8; 12], &[1u8; 21], &sealed) else { print(\"a right tag was wrong\"); return }"),
+    // From 512 bytes on, eight blocks go side by side.
+    case("seal_long", 0, "let mut text = [0u8; 1100]
+    for i in 0..1100 { text[i] = key[i % 32] }
+    let out = crypto.chacha20_poly1305_seal(key, &[9u8; 12], &[1u8; 21], &text)
+    mark_public(&out, 1116)"),
+    case("open_long", 1, "let mut sealed = crypto.chacha20_poly1305_seal(key, &[9u8; 12], &[1u8; 21], &[3u8; 1100])
+    mark_public(&sealed, 1116)
+    sealed[1100 + place % 16] ^= 1
+    let _ = crypto.chacha20_poly1305_open(key, &[9u8; 12], &[1u8; 21], &sealed) else { return }
+    print(\"a wrong tag was right\")"),
+    case("open_long_right", 1, "let sealed = crypto.chacha20_poly1305_seal(key, &[9u8; 12], &[1u8; 21], &[3u8; 1100])
+    mark_public(&sealed, 1116)
     let _ = crypto.chacha20_poly1305_open(key, &[9u8; 12], &[1u8; 21], &sealed) else { print(\"a right tag was wrong\"); return }"),
     case("hmac_sha512_verify", 1, "let mut tag = crypto.hmac_sha512(key[..], &TEXT)
     mark_public(&tag, 64)
@@ -114,9 +133,13 @@ impl Project {
     }
 
     fn build(&self, flags: &[&str]) -> PathBuf {
+        self.build_with(flags, &[])
+    }
+
+    fn build_with(&self, flags: &[&str], settings: &[(&str, &OsStr)]) -> PathBuf {
         let out = self.0.join(format!("program{}", flags.concat()));
         let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
-        kraken.current_dir(&self.0).arg("build").args(flags).arg("-o").arg(&out);
+        kraken.current_dir(&self.0).arg("build").args(flags).arg("-o").arg(&out).envs(settings.iter().copied());
         let built = kraken.output().expect("run kraken");
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
         out
@@ -208,6 +231,28 @@ fn a_secret_takes_the_same_time_with_checks_too() {
         let program = all.build(flags);
         let wrong = wrong_ones(|case| is_always_the_same(&program, case.name));
         assert!(wrong.is_empty(), "{flags:?}\n{}", wrong.join("\n"));
+    }
+}
+
+/// The program chooses when it runs whether it uses AVX2, see `runtime/crypto.h`. The tests above take the way of this
+/// processor, and this one the other.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_secret_decides_nothing_without_avx2() {
+    let is_long = |case: &&Case| case.name.contains("long");
+    let cases: Vec<Case> = CASES.iter().filter(is_long).map(|c| Case { ..*c }).collect();
+    let project = Project::new(&source(&cases));
+    // `xgetbv`, which is only in the function that looks for AVX2.
+    let can_choose = |program: &Path| fs::read(program).expect("the program").windows(3).any(|code| code == [0x0f, 0x01, 0xd0]);
+    assert!(can_choose(&project.build(&["--release"])));
+    // clang adds this to its arguments. Another cache, because the files in it are for a clang without it.
+    let cache = project.0.join("cache");
+    let settings = [("CCC_OVERRIDE_OPTIONS", OsStr::new("# +-DKR_CRYPTO_PLAIN")), ("XDG_CACHE_HOME", cache.as_os_str())];
+    let program = project.build_with(&["--release"], &settings);
+    assert!(!can_choose(&program));
+    for case in &cases {
+        check_reports(&program, case).unwrap_or_else(|wrong| panic!("{wrong}"));
+        is_always_the_same(&program, case.name).unwrap_or_else(|wrong| panic!("{wrong}"));
     }
 }
 

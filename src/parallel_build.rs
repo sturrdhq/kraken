@@ -1505,8 +1505,13 @@ KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
 }
 /* `trim` for bytes, where only the white space of ASCII counts. */
 KR_UNUSED static inline KrStrView kr_bytes_trim(KrStrView s) {
-    while (s.len > 0 && kr_is_ascii_space(s.ptr[0])) s.ptr++, s.len--;
-    while (s.len > 0 && kr_is_ascii_space(s.ptr[s.len - 1])) s.len--;
+    const uint8_t* p = s.ptr;
+    const uint8_t* end = p + s.len;
+    /* Most ends are letters, and one comparison is enough for those. */
+    while (p != end && *p <= ' ' && kr_is_ascii_space(*p)) p++;
+    while (end != p && end[-1] <= ' ' && kr_is_ascii_space(end[-1])) end--;
+    s.ptr = p;
+    s.len = (size_t)(end - p);
     return s;
 }
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
@@ -1963,8 +1968,8 @@ mod tests {
     use crate::limit::InTime;
     use crate::placement::generated_names;
     use crate::runtime::{
-        KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H,
-        KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
+        KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H,
+        KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
         KRAKEN_WRITER_H,
     };
 
@@ -2083,7 +2088,7 @@ mod tests {
         let std = [
             KRAKEN_MAP_H, KRAKEN_BYTES_H, KRAKEN_SYS_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_CLOCK_H, KRAKEN_EXEC_H,
             KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H, KRAKEN_RANDOM_H,
-            KRAKEN_WRITER_H,
+            KRAKEN_WRITER_H, KRAKEN_CRYPTO_H,
         ];
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();

@@ -366,6 +366,18 @@ static void sha256(void) {
         kr_sha256_blocks_fast(got, data + i % 9u, blocks);
         CHECK(memcmp(want, got, sizeof(want)) == 0, "both ways give the same state");
     }
+    if (!can) return;
+    for (size_t i = 0; i < 3000; i++) {
+        /* The states after the key, and then the hash of the round before and the sum until now, in both ways. */
+        uint32_t keys[2][8], want[2][8], got[2][8];
+        for (size_t k = 0; k < 16; k++) {
+            keys[k / 8u][k % 8u] = next_number();
+            want[k / 8u][k % 8u] = got[k / 8u][k % 8u] = next_number();
+        }
+        kr_pbkdf2_plain(keys[0], keys[1], want[0], want[1], i % 20u);
+        kr_pbkdf2_fast(keys[0], keys[1], got[0], got[1], i % 20u);
+        CHECK(memcmp(want, got, sizeof(want)) == 0, "both ways give the same rounds of PBKDF2");
+    }
 #else
     printf("SHA-256 instructions: not for this kind of processor\n");
 #endif
