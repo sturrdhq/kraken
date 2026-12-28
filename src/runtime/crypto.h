@@ -57,7 +57,7 @@ KR_UNUSED static bool kr_crypto_has_avx2(void) {
 /* ---- ChaCha20 ----
  *
  * Eight blocks side by side: `v[i]` has word `i` of each of them. x86-64 without AVX2 has room for only four, and on ARM
- * four take half as long, for a short text. */
+ * four are faster for a short text. */
 
 #define KR_FOUR_TIMES _Pragma("clang loop unroll(full)") for (size_t i = 0; i < 4; i++)
 /* A quarter of a step, for the four columns or diagonals. `x`, `y` and `z` are rows, and `dx`, `dy` and `dz` where they start. */
@@ -450,9 +450,9 @@ KR_CRYPTO_PART void kr_argon2_block(uint64_t to[128], const uint64_t a[128], con
 
 #if defined(__aarch64__) && !defined(__APPLE__)
 /* ARM processors in servers are faster with one number after the other: they turn it and add twice a product in one
- * instruction each. On a Neoverse-V2, argon2 with 1 MB takes 735 microseconds with vectors and 352 like this. */
+ * instruction each. On a Neoverse-V2, argon2 with 1 MB takes 732 microseconds with vectors and 350 like this. */
 KR_CRYPTO_PART void kr_argon2_add_one(uint64_t* a, uint64_t b) {
-    /* The sum doesn't wait for the product: that alone is 10 % of the time. */
+    /* The sum doesn't wait for the product: that alone is 9 % of the time. */
     uint64_t product = (uint64_t)(uint32_t)*a * (uint32_t)b, sum = *a + b;
     KR_IN_ORDER(product);
     KR_IN_ORDER(sum);
