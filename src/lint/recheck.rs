@@ -349,6 +349,9 @@ impl Moved {
         for label in &mut new.labels {
             label.span = self.span(label.span)?;
         }
+        for (place, _) in &mut new.change {
+            *place = self.span(*place)?;
+        }
         Some(new)
     }
 }

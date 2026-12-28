@@ -7289,7 +7289,7 @@ fn main() {
         let problems = sent[0].get("params").get("diagnostics").as_arr();
         assert_eq!(problems.len(), 1);
         let message = problems[0].get("message").as_str().unwrap_or_default();
-        assert!(message.contains("[i64; 2]") && message.contains("[i64; 3]"), "{message}");
+        assert!(message.contains("[int; 2]") && message.contains("[int; 3]"), "{message}");
 
         // A click on the hint must not write a constant that this file may not have.
         let hint = |src: &str| {

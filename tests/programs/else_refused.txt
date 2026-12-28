@@ -56,7 +56,7 @@ fn main() {
     let n = load(false) else err { print(err) }
     print(n)
 }
-//> this block has to give a value of type `i64`, or leave
+//> this block has to give a value of type `int`, or leave
 === value_missing_after_a_semicolon
 fn load(ok: bool) -> int fails str {
     if !ok { fail str("gone") }
@@ -67,7 +67,7 @@ fn main() {
     let n = load(false) else err { print(err); 0; }
     print(n)
 }
-//> this block has to give a value of type `i64`, or leave
+//> this block has to give a value of type `int`, or leave
 === value_missing_empty_block
 fn find(n: int) -> int? {
     if n > 1 { return n }
@@ -78,7 +78,7 @@ fn main() {
     let n = find(1) else {}
     print(n)
 }
-//> this block has to give a value of type `i64`, or leave
+//> this block has to give a value of type `int`, or leave
 === value_missing_text
 fn name(ok: bool) -> str fails str {
     if !ok { fail str("no name") }
@@ -110,7 +110,7 @@ fn main() {
     let n = load(false) else err { print(err); "x" }
     print(n)
 }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 === an_if_without_else_as_last_line
 fn load(ok: bool) -> int fails str {
     if !ok { fail str("gone") }
@@ -275,7 +275,7 @@ fn main() {
     let n = load(false) else err { print(err); 3; }
     print(n)
 }
-//> this block has to give a value of type `i64`, or leave
+//> this block has to give a value of type `int`, or leave
 === the_error_is_used_after_its_list_changes
 fn first(xs: &[str]) -> usize fails &str {
     if xs.len() > 1 { return xs.len() }
@@ -344,7 +344,7 @@ fn main() {
     let n = load(false) else _ { none }
     print(n)
 }
-//> type mismatch: expected `i64`, found `_?`
+//> type mismatch: expected `int`, found `_?`
 === a_value_for_a_pointer
 fn main() {
     let xs = [str("a")]

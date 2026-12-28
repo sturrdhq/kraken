@@ -454,7 +454,7 @@ fn list_join_rejects_non_string_lists() {
          }\n",
     );
     assert!(
-        err.contains("`.join()` can only be called on `[str]` or `[&str]`, found `[i64]`"),
+        err.contains("`.join()` can only be called on `[str]` or `[&str]`, found `[int]`"),
         "unexpected error:\n{err}"
     );
 

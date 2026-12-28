@@ -3493,6 +3493,11 @@ impl TypeRegistry {
         self.functions.keys().any(named)
     }
 
+    pub fn are_in_one_file(&self, a: Span, b: Span) -> bool {
+        let file = |at: Span| self.file_starts.partition_point(|start| *start <= at.start);
+        file(a) == file(b)
+    }
+
     /// True if only the module of `owner` can use this field or method of it, and `user` is a function
     /// of another one.
     pub fn is_private(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> bool {
