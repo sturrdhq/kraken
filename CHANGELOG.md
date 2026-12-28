@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- **Security, for servers with `TlsServer`:** if a visitor said goodbye before TLS had started, the server used a whole processor core for them until the time limit of `accept`. So a few visitors could slow down a server. It was the same for a client whose server did that. Now the connection ends at once, with `The connection was cut off before its end`.
+
 ## 0.4.1
 
 ### Also new
