@@ -29,7 +29,7 @@ use crate::ir::{
     Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
-use crate::names::module_of;
+use crate::names::{module_of, outermost};
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
@@ -12706,14 +12706,6 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             write!(self.out, "int main({params}) {{\n{lines}{start}{call}}}\n").unwrap();
         }
     }
-}
-
-/// The function that a closure is in: `main` for `closure 1 in closure 2 in main`.
-fn outermost(mut name: &str) -> &str {
-    while let Some((_, rest)) = name.split_once(" in ").filter(|_| name.starts_with("closure ")) {
-        name = rest;
-    }
-    name
 }
 
 /// Writes a name such as `Stack[i64]` with only letters, digits and `_`. Different names always give

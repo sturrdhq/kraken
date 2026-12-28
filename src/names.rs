@@ -280,6 +280,14 @@ fn shown_names(text: &str, show: impl Fn(&str, &str) -> Option<String>) -> Strin
     out + rest
 }
 
+/// The function that a closure is in: `main` for `closure 1 in closure 2 in main`.
+pub fn outermost(mut name: &str) -> &str {
+    while let Some((_, rest)) = name.split_once(" in ").filter(|_| name.starts_with("closure ")) {
+        name = rest;
+    }
+    name
+}
+
 /// True for something that is written in the standard library.
 pub fn is_std(full: &str) -> bool {
     module_of(full).starts_with("std/")
