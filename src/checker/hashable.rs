@@ -81,10 +81,12 @@ impl ProgramChecker<'_> {
     /// The error for an empty `impl Hashable` although not every field can count.
     fn wrong_field(&self, owner: &str, ty: &Type, found: &NoKey, at: Span) -> Diagnostic {
         let owner = short(owner);
-        let message = match found.fields.first() {
-            Some(field) => format!("an empty `impl Hashable` says that all fields count, but `{}` can't", field.name),
-            None => format!("an empty `impl Hashable` says that all fields count, but a `{owner}` can't be a key that way"),
+        let but = match (found.fields.first(), found.why) {
+            (Some(field), _) => format!("`{}` can't", field.name),
+            (None, WhyNoKey::OwnEquals) => format!("the `equals` of `{owner}` may look at only some"),
+            (None, _) => format!("not every one of `{owner}` can"),
         };
+        let message = format!("an empty `impl Hashable` says that all fields count, but {but}");
         let example = map_keys::key_to_write(&self.registry, ty).unwrap_or("fn key(&self) -> ... { ... }".to_string());
         with_way(Diagnostic::error(message, at).with_code("own-key"), found, 0)
             .with_note(why_no_key(found))
@@ -121,8 +123,11 @@ impl FnChecker<'_> {
             && let Some(found) = self.registry.no_key(key)
             && found.why == WhyNoKey::Limit
         {
-            let help = TypeRegistry::named(&found.ty).map(|param| limits::one_more(param, HASHABLE, self.limits));
-            self.report(wrong_map_key(self.registry, key, None, at).with_some_help(help));
+            // The type of a variable is checked where it is written.
+            let error = wrong_map_key(self.registry, key, None, at);
+            if !self.diagnostics.iter().any(|other| other.code == error.code && other.message == error.message) {
+                self.report(error);
+            }
         }
         self.use_keys(self.registry.by_key(key), at);
     }

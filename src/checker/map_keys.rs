@@ -87,11 +87,11 @@ pub(super) fn with_way(error: Diagnostic, found: &NoKey, known: usize) -> Diagno
     let Some([.., last]) = found.fields.get(known..) else { return error };
     let way: Vec<&str> = found.fields[known..].iter().map(|field| field.name.as_str()).collect();
     let does = match last.part {
-        PartOfKey::Field => "is",
-        PartOfKey::Variant => "has",
+        PartOfKey::Field => "is a",
+        PartOfKey::Variant => "has a",
         PartOfKey::Key => "gives",
     };
-    error.with_label(last.at, format!("`{}` {does} a `{}`", way.join("."), last.ty))
+    error.with_label(last.at, format!("`{}` {does} `{}`", way.join("."), last.ty))
 }
 
 /// The help with an `impl Hashable` for the struct `ty`. It has to stand next to the type, so this is only for a type in the

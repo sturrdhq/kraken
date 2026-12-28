@@ -280,8 +280,10 @@ impl<'p> ProgramChecker<'p> {
                 let known: Vec<&str> = about.iter().filter_map(|limit| limit.of_trait.as_deref()).map(short).collect();
                 d = d.with_label(first.at, format!("only what {} has can be used here", listed(&known)));
             }
-            if d.code == Some("map-key-type") && limits.iter().any(|limit| d.mentions(&format!("`{}`", limit.name))) {
-                d.help = Some("no limit allows this yet, so only a type parameter without one can be a key".into());
+            if d.code == Some("map-key-type")
+                && let Some(limit) = limits.iter().find(|limit| d.mentions(&format!("`{}`", limit.name)))
+            {
+                d.help = Some(one_more(&limit.name, HASHABLE, limits));
             }
             found.push(d);
         }
@@ -658,6 +660,19 @@ pub(super) fn lacks_trait(
                 None => found,
             });
         }
+    }
+    if needs == HASHABLE && !is_param {
+        // `inner` can be a part that no `impl` can change, so this is about the type itself.
+        let value = if *ty == Type::StrView { &Type::Str } else { ty.behind_pointers() };
+        if registry.no_key(value).is_none() {
+            return Some(found.with_help(format!("`{value}` has it: use the value itself here, not a pointer to it")));
+        }
+        let of_key = wrong_map_key(registry, value, None, at);
+        let mut found = Diagnostic::error(format!("`{ty}` can't be a key, so it doesn't have the trait `{of_trait}`"), at);
+        found = found.with_code("lacks-trait").with_some_help(of_key.help);
+        found.labels = of_key.labels;
+        found.notes = of_key.notes;
+        return Some(found);
     }
     if needs == EQUATABLE && !is_param && registry.compared(&inner).has_function {
         found = found.with_note("there is a function in it, and functions cannot be compared");
