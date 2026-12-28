@@ -31,6 +31,8 @@ pub fn get(address: &str) -> Answer fails CallError { return try Call.get(addres
 /// - An answer such as 404 or 500 is an error, `CallError.Status`, with the whole answer in it. See `any_status`.
 /// - `GET` and `HEAD` follow up to 10 redirects. To another server, no headers go along that you have set, apart from
 ///   `accept`, `accept-language` and `user-agent`.
+/// - After a call, its connection stays open for a while, and the next call to the same server uses it. All of the program
+///   shares these connections, also the libraries in it. A call with `trust` only gets one that was made with the same list.
 /// - If something is wrong with the address or a header, `send` says so, and nothing is sent.
 pub struct Call {
     method: Method
