@@ -197,6 +197,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`cosh`](std-math.md#cosh) | `std/math` · Computes the hyperbolic cosine of `x`. |
 | [`.count`](ref-lists.md#count) | How many items f says yes to. |
 | [`cpu_count`](std-os.md#cpu_count) | `std/os` · Returns the number of CPU cores available to this process (at least 1), respecting Linux CPU affinity and cgroup CPU limits (rounded down). |
+| [`create`](std-fs.md#create) | `std/fs` · Creates the file at `path` for writing, and keeps it open. |
 | [`cwd`](std-os.md#cwd) | `std/os` · Returns the current working directory as an absolute path. |
 
 ## D
@@ -308,9 +309,13 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`fails`](ref-errors.md#syntax) |  |
 | [`false`](ref-bool-and-char.md#bool) | The two values are true and false. |
 | [`Field`](std-json.md#field) | `std/json` · What is different about a field in JSON. |
-| [`File`](std-fs.md#file) | `std/fs` · A file that is open for reading. |
+| [`File`](std-fs.md#file) | `std/fs` · An open file, from `open` (for reading), `create` (for writing) or `open_append` (for both). |
 | [`File.close`](std-fs.md#fileclose) | `std/fs` · Closes the file (also runs automatically at end of scope). |
 | [`File.read`](std-fs.md#fileread) | `std/fs` · Adds the next bytes of the file to the end of `buf`, at most `max`, and returns how many. |
+| [`File.sync`](std-fs.md#filesync) | `std/fs` · Waits until everything that was written to the file is on the disk. |
+| [`File.truncate`](std-fs.md#filetruncate) | `std/fs` · Cuts off the end, so that the file has `size` bytes. |
+| [`File.write_all`](std-fs.md#filewrite_all) | `std/fs` · Writes all bytes of `data` to the end of the file. |
+| [`File.write_str`](std-fs.md#filewrite_str) | `std/fs` · Writes all bytes of `text` to the end of the file. |
 | [`FileInfo`](std-fs.md#fileinfo) | `std/fs` · Metadata about a file, directory, or symbolic link. |
 | [`FileKind`](std-fs.md#filekind) | `std/fs` · The kind of entry at a filesystem path. |
 | [`fill`](std-template.md#fill) | `std/template` · Puts the values into the places of a template. |
@@ -516,6 +521,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | :--- | :--- |
 | [`ObjectOf`](std-json.md#objectof) | `std/json` · The same for a type that is an object in JSON. |
 | [`open`](std-fs.md#open) | `std/fs` · Opens the file at `path` to read it in pieces. |
+| [`open_append`](std-fs.md#open_append) | `std/fs` · Opens the file at `path` for reading and for adding to its end, and creates it if it does not exist. |
 | [`Output`](std-exec.md#output) | `std/exec` · The captured result of running a child process. |
 | [`output`](std-os.md#output) | `std/os` · Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`. |
 
