@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- `f"{value}"` is faster for a type with its own `string`: it takes the text that `string` made, and no longer copies it. For a `Uuid`, that is 17 instead of 20 ns on Linux.
+
 ## 0.4.0
 
 ### Libraries
