@@ -121,6 +121,21 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`close`](ref-closing.md) | `auto fn close`. |
 | [`Codable`](std-json.md#codable) | `std/json` · How a type becomes JSON, where the names or some of the fields are different from the struct. |
 | [`Codable.fields`](std-json.md#codablefields) | `std/json` · What is different, by the name of the field. |
+| [`Connection`](std-http.md#connection) | `std/http` · A connection that has left HTTP, such as for WebSockets. |
+| [`Connection.close_now`](std-http.md#connectionclose_now) | `std/http` · Closes the connection now, and waits up to `timeout_ms` until the other side has got everything. |
+| [`Connection.new`](std-http.md#connectionnew) | `std/http` · `input` is what somebody has already read from `stream`, but not used. |
+| [`Connection.park`](std-http.md#connectionpark) | `std/http` · Does the same as `park_with` without a `state`. |
+| [`Connection.park_with`](std-http.md#connectionpark_with) | `std/http` · Lets the connection wait without a task until there is something to read. |
+| [`Connection.park_writing_with`](std-http.md#connectionpark_writing_with) | `std/http` · Lets the connection wait without a task until there is room to write. |
+| [`Connection.peer_ip`](std-http.md#connectionpeer_ip) | `std/http` · The address of the other side, such as `127.0.0.1`. |
+| [`Connection.peer_port`](std-http.md#connectionpeer_port) | `std/http` · . |
+| [`Connection.read`](std-http.md#connectionread) | `std/http` · Adds the next bytes to the end of `buf`, at most `max`, and returns how many. |
+| [`Connection.shutdown_write`](std-http.md#connectionshutdown_write) | `std/http` · Says that no more will be written. |
+| [`Connection.wait`](std-http.md#connectionwait) | `std/http` · Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended. |
+| [`Connection.write_all`](std-http.md#connectionwrite_all) | `std/http` · Writes all of `data` within `timeout_ms` (negative for no limit). |
+| [`Connection.write_parts`](std-http.md#connectionwrite_parts) | `std/http` · See `net.TcpStream.write_parts`. |
+| [`Connection.write_some`](std-http.md#connectionwrite_some) | `std/http` · See `net.TcpStream.write_some`. |
+| [`Connection.write_str`](std-http.md#connectionwrite_str) | `std/http` · Writes all of `text` within `timeout_ms` (negative for no limit). |
 | [`const`](ref-variables.md#const) | A constant is a value that the compiler works out while it builds the program. |
 | [`constant_time_eq`](std-crypto.md#constant_time_eq) | `std/crypto` · Compares two byte slices in constant time with respect to their contents. |
 | [`constant_time_eq`](std-hash.md#constant_time_eq) | `std/hash` · Returns whether the bytes are the same. |

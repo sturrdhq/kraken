@@ -1,0 +1,11 @@
+2 2 4 6 -4
+-237
+114 -1
+kinds 5
+kinds 11
+true true
+false
+1 2
+2 3
+3 1
+2042 ["typed", "10 true", "typed", "30 true"]

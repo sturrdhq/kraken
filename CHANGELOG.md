@@ -13,6 +13,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - Programs can call web services: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
 - On Linux, a server or a program with many TLS connections at once needs about half as much memory.
 - A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
+- A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
 
 ## 0.4.1
 
@@ -32,7 +33,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 - Changing a list directly in a `test` block works, with `clear`, `append`, `extend`, `insert`, `remove`, `truncate` and `reverse`, and so does a loop over `lines()`. Before, `kraken test` stopped with a message of clang such as `call to undeclared function 'kr_list_i64_truncate'`, if no function of the program did the same.
 - **Linter and editor**: code after a `while true` is no longer "this code can never run" if the `break` is inside an expression, as in `all.push(next() else { break })`.
 - `kraken reach` shows C code also for a module that uses the `pub` functions, structs or constants of C from another module. In 0.4.0, the C code is missing for such a module. Libraries can't use C, so none could hide something this way.
-- `kraken reach` also shows a `test` that uses nothing but a built-in function such as `read_file`. And there is a note when a folder in `examples/` or `tests/` has the name of the library.
+- `kraken reach` also shows a `test` that uses nothing but a built-in function such as `read_file`.
+- If an import in `examples/` or `tests/` of a library isn't found because a folder there has the name of the library, the error says so.
 - The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
 - The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
 
