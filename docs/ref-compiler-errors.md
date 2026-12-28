@@ -3323,6 +3323,8 @@ help: close other programs, then build again
 
 **Fix:** Close other programs, or build on a computer with more memory.
 
+Where programs only get so much memory or processor time, as in the [playground](../playground.html) or with `ulimit`, the message says which limit `clang` reached. Then make the program smaller, or build it on your own computer.
+
 ### stopped
 
 Your program was stopped during [`kraken run`](tool-cli.md#kraken-run).
