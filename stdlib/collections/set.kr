@@ -56,12 +56,14 @@ pub struct Set[T] {
 
     /// The values that are in either set. Of two equal values, the one of this set is kept.
     pub fn union(&self, other: &Set[T]) -> Set[T] from self, other {
-        // The smaller one goes into a copy of the larger one.
-        let is_smaller = self.len() < other.len()
-        let large = is_smaller ? other : self
-        let small = is_smaller ? self : other
-        let mut out = large.copy()
-        for value in small.iter() { out.insert(value.copy()) }
+        // The smaller one goes into a copy of the larger one, and the values of this set always win.
+        if self.len() < other.len() {
+            let mut out = other.copy()
+            for value in self.iter() { out.values[value.copy()] = Nothing() }
+            return out
+        }
+        let mut out = self.copy()
+        for value in other.iter() { out.insert(value.copy()) }
         return out
     }
 
