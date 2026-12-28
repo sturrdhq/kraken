@@ -169,7 +169,8 @@ pub struct Call {
     /// limit.
     pub fn timeout_ms(self, ms: int) -> Call {
         let mut call = self
-        call.limit_ms = ms
+        // Somebody can also write the largest number for no limit. Adding that to the time would be too much.
+        call.limit_ms = ms > 1000000000000000 ? -1 : ms
         return call
     }
 
@@ -554,9 +555,13 @@ enum Wire {
 
     /// Reads what the server sends next. A large body goes straight to its place.
     fn receive(&mut self, reader: &mut AnswerReader, ends_at: int) fails BadAnswer {
+        // A read without any time left still gets what is there. So a server that never stops sending could go on for as
+        // long as it likes.
+        let left = left_ms(ends_at)
+        if left == 0 { fail BadAnswer.Broken(str("it took too long")) }
         let straight = reader.straight()
         let into = straight > 0 ? &mut reader.body : &mut reader.input
-        let size = self.read(into, straight > 0 ? straight : 65536, left_ms(ends_at)) else err {
+        let size = self.read(into, straight > 0 ? straight : 65536, left) else err {
             fail BadAnswer.Broken(err)
         }
         if straight > 0 { reader.add_body(size) }
