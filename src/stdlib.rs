@@ -1951,8 +1951,12 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() { return false }
     let mut difference = 0u8
     for i in 0..a.len() { difference |= a[i] ^ b[i] }
-    return difference == 0
+    return hidden(difference as u64) == 0
 }
+
+/// The same number, but clang doesn't know that. Without this, it could stop at the first byte that is different. The
+/// compiler writes the body, see `HIDDEN` in `codegen_c.rs`.
+fn hidden(n: u64) -> u64 { return n }
 "#;
 
 static RUNTIME_FILES: &[(&str, &str, &str)] = &[
