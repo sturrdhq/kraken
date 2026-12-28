@@ -151,7 +151,6 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Codable`](std-json.md#codable) | `std/json` · How a type becomes JSON, where the names or some of the fields are different from the struct. |
 | [`Codable.fields`](std-json.md#codablefields) | `std/json` · What is different, by the name of the field. |
 | [`Connection`](std-http.md#connection) | `std/http` · A connection that has left HTTP, such as for WebSockets. |
-| [`Connection.clone_handle`](std-http.md#connectionclone_handle) | `std/http` · Returns another handle for the same connection, so that one task can read while others write. |
 | [`Connection.close_now`](std-http.md#connectionclose_now) | `std/http` · Gives back this handle now. |
 | [`Connection.new`](std-http.md#connectionnew) | `std/http` · `input` is what somebody has already read from `stream`, but not used. |
 | [`Connection.park`](std-http.md#connectionpark) | `std/http` · Does the same as `park_with` without a `state`. |
@@ -160,6 +159,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Connection.peer_ip`](std-http.md#connectionpeer_ip) | `std/http` · The address of the other side, such as `127.0.0.1`. |
 | [`Connection.peer_port`](std-http.md#connectionpeer_port) | `std/http` · The port of the other side. |
 | [`Connection.read`](std-http.md#connectionread) | `std/http` · Adds the next bytes to the end of `buf`, at most `max`, and returns how many. |
+| [`Connection.share`](std-http.md#connectionshare) | `std/http` · Returns another handle for the same connection, so that one task can read while others write. |
 | [`Connection.shutdown`](std-http.md#connectionshutdown) | `std/http` · Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. |
 | [`Connection.shutdown_write`](std-http.md#connectionshutdown_write) | `std/http` · Says that no more will be written. |
 | [`Connection.wait`](std-http.md#connectionwait) | `std/http` · Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended. |
@@ -473,10 +473,10 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`mut`](ref-variables.md#let-mut) | let mut makes a variable that can change. |
 | [`Mutex`](std-sync.md#mutex-1) | `std/sync` · A task-aware mutex protecting an owned value of type `T`. |
 | [`mutex`](std-sync.md#mutex) | `std/sync` · Creates a new mutex guarding `val` (inferring `T` from `val`). |
-| [`Mutex.clone_handle`](std-sync.md#mutexclone_handle) | `std/sync` · Creates another handle referring to the same underlying mutex. |
 | [`Mutex.close`](std-sync.md#mutexclose) | `std/sync` · Releases this handle (also runs automatically at end of scope). |
 | [`Mutex.new`](std-sync.md#mutexnew) | `std/sync` · Creates a new mutex guarding `val`. |
 | [`Mutex.set`](std-sync.md#mutexset) | `std/sync` · Replaces the guarded value with `val` and drops the previous value after unlocking. |
+| [`Mutex.share`](std-sync.md#mutexshare) | `std/sync` · Creates another handle referring to the same underlying mutex. |
 | [`Mutex.swap`](std-sync.md#mutexswap) | `std/sync` · Replaces the guarded value with `val` and returns the previous value. |
 | [`Mutex.update`](std-sync.md#mutexupdate) | `std/sync` · Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(\|all\| all.push(user))`. |
 | [`Mutex.update_with`](std-sync.md#mutexupdate_with) | `std/sync` · Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks. |
@@ -600,11 +600,11 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`read_u64_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`real_path`](std-fs.md#real_path) | `std/fs` · Returns the canonical absolute path of `path`, resolving symbolic links. |
 | [`Receiver`](std-sync.md#receiver) | `std/sync` · The end of a channel that values come out of. |
-| [`Receiver.clone_handle`](std-sync.md#receiverclone_handle) | `std/sync` · Returns another receiver for the same channel, for another task. |
 | [`Receiver.close`](std-sync.md#receiverclose) | `std/sync` · Closes this receiver. |
 | [`Receiver.has_ended`](std-sync.md#receiverhas_ended) | `std/sync` · Whether all senders are gone and nothing is left. |
 | [`Receiver.recv`](std-sync.md#receiverrecv) | `std/sync` · Takes the next value, waiting if there is none. |
 | [`Receiver.recv_timeout`](std-sync.md#receiverrecv_timeout) | `std/sync` · Takes the next value, waiting up to `timeout_ms` (negative for no limit). |
+| [`Receiver.share`](std-sync.md#receivershare) | `std/sync` · Returns another receiver for the same channel, for another task. |
 | [`Receiver.try_recv`](std-sync.md#receivertry_recv) | `std/sync` · Takes the next value if there is one now. |
 | [`Regex`](std-regex.md#regex) | `std/regex` · A pattern to find something in a text, such as `\d+` for a number. |
 | [`Regex.find`](std-regex.md#regexfind) | `std/regex` · Finds the first match. |
@@ -677,10 +677,10 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Self`](ref-traits.md#self) | Self is the type that an impl is for. |
 | [`self`](ref-methods.md#self) | The first parameter says how the method uses the value. |
 | [`Sender`](std-sync.md#sender) | `std/sync` · The end of a channel that values go into. |
-| [`Sender.clone_handle`](std-sync.md#senderclone_handle) | `std/sync` · Returns another sender for the same channel, for another task. |
 | [`Sender.close`](std-sync.md#senderclose) | `std/sync` · Closes this sender. |
 | [`Sender.send`](std-sync.md#sendersend) | `std/sync` · Sends `val`, waiting while there is no room. |
 | [`Sender.send_timeout`](std-sync.md#sendersend_timeout) | `std/sync` · Sends `val`, waiting up to `timeout_ms` for room (negative for no limit). |
+| [`Sender.share`](std-sync.md#sendershare) | `std/sync` · Returns another sender for the same channel, for another task. |
 | [`Sender.try_send`](std-sync.md#sendertry_send) | `std/sync` · Sends `val` if there is room now. |
 | [`Sending`](std-net.md#sending) | `std/net` · What a connection still has to send, from `TcpStream.sending`. |
 | [`Sending.unconfirmed`](std-net.md#sendingunconfirmed) | `std/net` · How many bytes the other side hasn't confirmed yet, or `none` if the system can't tell. |
@@ -744,10 +744,10 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`sha512_hex`](std-crypto.md#sha512_hex) | `std/crypto` · Computes the FIPS 180-4 SHA-512 digest of `data` formatted as 128 lowercase hexadecimal digits. |
 | [`Shared`](std-sync.md#shared-1) | `std/sync` · An atomically reference-counted immutable value shared across tasks without copying. |
 | [`shared`](std-sync.md#shared) | `std/sync` · Creates a new shared immutable value (inferring `T` from `val`). |
-| [`Shared.clone_handle`](std-sync.md#sharedclone_handle) | `std/sync` · Creates another handle referring to the same underlying shared value. |
 | [`Shared.close`](std-sync.md#sharedclose) | `std/sync` · Releases this handle, dropping the value when the last owner closes (also runs automatically at end of scope). |
 | [`Shared.get`](std-sync.md#sharedget) | `std/sync` · Borrows the shared value without copying. |
 | [`Shared.new`](std-sync.md#sharednew) | `std/sync` · Moves `val` into a new shared allocation. |
+| [`Shared.share`](std-sync.md#sharedshare) | `std/sync` · Creates another handle referring to the same underlying shared value. |
 | [`shuffle`](std-random.md#shuffle) | `std/random` · Puts the items of a list in a random order. |
 | [`shuffled`](std-random.md#shuffled) | `std/random` · Gives a list back in a random order: `let cards = random.shuffled([1, 2, 3])`. |
 | [`signum`](std-math.md#signum) | `std/math` · Returns `-1.0` if `x < 0.0`, `1.0` if `x > 0.0`, or `x` (`0.0`, `-0.0`, or `NaN`). |
@@ -842,7 +842,6 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TcpListener.close_now`](std-net.md#tcplistenerclose_now) | `std/net` · Closes the listening socket immediately (safe to call more than once). |
 | [`TcpListener.port`](std-net.md#tcplistenerport) | `std/net` · Returns the local port this listener is bound to (useful after binding port `0`). |
 | [`TcpStream`](std-net.md#tcpstream) | `std/net` · A connected TCP stream. |
-| [`TcpStream.clone_handle`](std-net.md#tcpstreamclone_handle) | `std/net` · Returns another handle to the same TCP connection so one task can read while others write. |
 | [`TcpStream.close`](std-net.md#tcpstreamclose) | `std/net` · Releases this handle (also runs automatically at end of scope). |
 | [`TcpStream.close_now`](std-net.md#tcpstreamclose_now) | `std/net` · Releases this handle immediately (safe to call more than once). |
 | [`TcpStream.connect`](std-net.md#tcpstreamconnect) | `std/net` · Connects to `host` and `port` within `timeout_ms` (negative for no limit). |
@@ -851,6 +850,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TcpStream.park_writing_with`](std-net.md#tcpstreampark_writing_with) | `std/net` · Parks a connection until there is room to write, without holding a task stack while waiting. |
 | [`TcpStream.read`](std-net.md#tcpstreamread) | `std/net` · Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. |
 | [`TcpStream.sending`](std-net.md#tcpstreamsending) | `std/net` · Tells how much of what was sent hasn't arrived yet, also later, while the stream is parked. |
+| [`TcpStream.share`](std-net.md#tcpstreamshare) | `std/net` · Returns another handle to the same TCP connection so one task can read while others write. |
 | [`TcpStream.shutdown`](std-net.md#tcpstreamshutdown) | `std/net` · Ends the connection at once for all handles and in both directions. |
 | [`TcpStream.shutdown_write`](std-net.md#tcpstreamshutdown_write) | `std/net` · Half-closes the write side of the TCP connection (reading still works). |
 | [`TcpStream.wait`](std-net.md#tcpstreamwait) | `std/net` · Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives, or graceful shutdown is requested via `stop()` / `stop_on_signals()`. |
@@ -864,12 +864,11 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TlsCert`](std-tls.md#tlscert) | `std/tls` · A PEM-encoded certificate chain and matching unencrypted private key for a TLS server. |
 | [`TlsServer`](std-tls.md#tlsserver) | `std/tls` · Server-side TLS configuration holding one or more certificates and an optional ALPN protocol. |
 | [`TlsServer.accept`](std-tls.md#tlsserveraccept) | `std/tls` · Completes a server-side TLS handshake on an accepted `TcpStream` within `timeout_ms` (negative for no limit). |
-| [`TlsServer.clone_handle`](std-tls.md#tlsserverclone_handle) | `std/tls` · Returns another handle to the same TLS server so multiple tasks can accept connections concurrently. |
 | [`TlsServer.close`](std-tls.md#tlsserverclose) | `std/tls` · Releases this handle (also runs automatically at end of scope). |
 | [`TlsServer.new`](std-tls.md#tlsservernew) | `std/tls` · Creates a TLS server from one or more certificates and an optional ALPN `protocol` (such as `"http/1.1"`, or `""` to skip ALPN). |
 | [`TlsServer.set_certs`](std-tls.md#tlsserverset_certs) | `std/tls` · Replaces all certificates atomically (for example, during certificate renewal). |
+| [`TlsServer.share`](std-tls.md#tlsservershare) | `std/tls` · Returns another handle to the same TLS server so multiple tasks can accept connections concurrently. |
 | [`TlsStream`](std-tls.md#tlsstream) | `std/tls` · An encrypted TLS 1.2 or 1.3 connection over TCP. |
-| [`TlsStream.clone_handle`](std-tls.md#tlsstreamclone_handle) | `std/tls` · Returns another handle to the same TLS connection so one task can read while another writes. |
 | [`TlsStream.close`](std-tls.md#tlsstreamclose) | `std/tls` · Releases this handle (also runs automatically at end of scope). |
 | [`TlsStream.close_now`](std-tls.md#tlsstreamclose_now) | `std/tls` · Releases this handle immediately (safe to call more than once). |
 | [`TlsStream.connect`](std-tls.md#tlsstreamconnect) | `std/tls` · Connects to `host` and `port` over TCP and completes a client TLS handshake using `Trust.system()`. |
@@ -879,6 +878,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TlsStream.park_writing_with`](std-tls.md#tlsstreampark_writing_with) | `std/tls` · Parks a connection until there is room to write, without holding a task stack while waiting. |
 | [`TlsStream.protocol`](std-tls.md#tlsstreamprotocol) | `std/tls` · Returns the ALPN protocol negotiated during the handshake, or `""` if none was chosen. |
 | [`TlsStream.read`](std-tls.md#tlsstreamread) | `std/tls` · Reads up to `max` decrypted bytes into `buf`, waiting up to `timeout_ms` (negative for no limit). |
+| [`TlsStream.share`](std-tls.md#tlsstreamshare) | `std/tls` · Returns another handle to the same TLS connection so one task can read while another writes. |
 | [`TlsStream.shutdown`](std-tls.md#tlsstreamshutdown) | `std/tls` · Ends the connection at once for all handles and in both directions, without a `close_notify`. |
 | [`TlsStream.shutdown_write`](std-tls.md#tlsstreamshutdown_write) | `std/tls` · Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent. |
 | [`TlsStream.upgrade`](std-tls.md#tlsstreamupgrade) | `std/tls` · Upgrades an already-open `TcpStream` to client TLS (for protocols such as PostgreSQL or SMTP STARTTLS). |
@@ -913,10 +913,10 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`trunc`](std-math.md#trunc) | `std/math` · Returns the integer part of `x`, truncating toward zero. |
 | [`.truncate`](ref-lists.md#truncate) | Keeps the first len items and frees the others. |
 | [`Trust`](std-tls.md#trust) | `std/tls` · A set of trusted certificate authorities used by TLS clients to verify servers. |
-| [`Trust.clone_handle`](std-tls.md#trustclone_handle) | `std/tls` · Returns another handle to the same trust store so multiple tasks can share it. |
 | [`Trust.close`](std-tls.md#trustclose) | `std/tls` · Releases this handle (also runs automatically at end of scope). |
 | [`Trust.from_pem`](std-tls.md#trustfrom_pem) | `std/tls` · Trusts only the PEM-encoded certificates in `pem` and certificates signed by them (including self-signed or leaf certificates directly). |
 | [`Trust.is_same`](std-tls.md#trustis_same) | `std/tls` · Whether both are handles of the same list. |
+| [`Trust.share`](std-tls.md#trustshare) | `std/tls` · Returns another handle to the same trust store so multiple tasks can share it. |
 | [`Trust.system`](std-tls.md#trustsystem) | `std/tls` · Returns the operating system's trusted certificate authorities (the default used by `TlsStream.connect`). |
 | [`try`](ref-errors.md#try) | try gives the result, or passes the error on to the caller. |
 

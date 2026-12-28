@@ -259,7 +259,7 @@ struct TcpStream
 ```
 
 A connected TCP stream. Closed automatically when it goes out of scope.
-Two tasks can share one connection via `clone_handle` (one reading and one writing).
+Two tasks can share one connection via `share` (one reading and one writing).
 
 | Field | Meaning |
 | :--- | :--- |
@@ -392,10 +392,10 @@ more before you give up.
 After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
 then, instead of parking again.
 
-### TcpStream.clone_handle
+### TcpStream.share
 
 ```api
-fn clone_handle(&self) -> TcpStream
+fn share(&self) -> TcpStream
 ```
 
 Returns another handle to the same TCP connection so one task can read while others write. Two that write at

@@ -879,10 +879,10 @@ Says that no more will be written. Reading still works. `timeout_ms` is for an e
 has to send something for that. If another handle is writing, this first waits for its end, which can take
 longer than `timeout_ms`.
 
-### Connection.clone_handle
+### Connection.share
 
 ```api
-fn clone_handle(&self) -> Connection
+fn share(&self) -> Connection
 ```
 
 Returns another handle for the same connection, so that one task can read while others write. Two that write at
@@ -1650,7 +1650,7 @@ If the request didn't ask for this protocol, the visitor gets `426 Upgrade Requi
 too many connections are taken over already, it is `503 Service Unavailable`, see
 `ServerConfig.max_taken_connections`.
 
-A panic in `run` ends only this visitor. If you have made more handles with `Connection.clone_handle`, the
+A panic in `run` ends only this visitor. If you have made more handles with `Connection.share`, the
 connection stays open until the last one is gone or calls `shutdown`.
 
 The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who

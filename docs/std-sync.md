@@ -458,10 +458,10 @@ fn send_timeout(&self, val: T, timeout_ms: int) fails NotSent[T]
 Sends `val`, waiting up to `timeout_ms` for room (negative for no limit). If it can't, the error has the
 value: see `NotSent`.
 
-### Sender.clone_handle
+### Sender.share
 
 ```api
-fn clone_handle(&self) -> Sender[T]
+fn share(&self) -> Sender[T]
 ```
 
 Returns another sender for the same channel, for another task. The receivers only get `none` when all
@@ -518,10 +518,10 @@ fn has_ended(&self) -> bool
 
 Whether all senders are gone and nothing is left. Once this is true, it stays true.
 
-### Receiver.clone_handle
+### Receiver.share
 
 ```api
-fn clone_handle(&self) -> Receiver[T]
+fn share(&self) -> Receiver[T]
 ```
 
 Returns another receiver for the same channel, for another task.
@@ -542,7 +542,7 @@ struct Mutex[T]
 
 A task-aware mutex protecting an owned value of type `T`.
 
-Use `clone_handle` to share the mutex across tasks. When the last handle closes,
+Use `share` to share the mutex across tasks. When the last handle closes,
 the inner value is dropped and the mutex is freed.
 
 ### Mutex.new
@@ -602,10 +602,10 @@ fn swap(&self, val: T) -> T
 
 Replaces the guarded value with `val` and returns the previous value.
 
-### Mutex.clone_handle
+### Mutex.share
 
 ```api
-fn clone_handle(&self) -> Mutex[T]
+fn share(&self) -> Mutex[T]
 ```
 
 Creates another handle referring to the same underlying mutex.
@@ -634,10 +634,10 @@ fn new(val: T) -> Shared[T]
 
 Moves `val` into a new shared allocation.
 
-### Shared.clone_handle
+### Shared.share
 
 ```api
-fn clone_handle(&self) -> Shared[T]
+fn share(&self) -> Shared[T]
 ```
 
 Creates another handle referring to the same underlying shared value.
