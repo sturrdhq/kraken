@@ -2430,7 +2430,8 @@ impl KnownClosure {
     }
 }
 
-/// What the body of a closure has said so far. The first type that is known counts, as in the checker.
+/// What the body of a closure has said so far. The first type that is known counts, as in the checker. But a text in quotes
+/// becomes a `str` if another place in the closure gives one.
 #[derive(Default)]
 struct SaidByClosure {
     /// The type of a `return` with a value.
@@ -2439,9 +2440,18 @@ struct SaidByClosure {
     fails: Option<Ty>,
 }
 
+/// Whether a closure that has given the type `found` in one place gives a `str` because of the type `ty` in another one. The
+/// checker has the same function.
+fn becomes_own_text(found: &Ty, ty: &Ty) -> bool {
+    *found == Ty::view() && *ty == Ty::named("str")
+}
+
 /// Writes down a type, unless there is one that is known already.
 fn note_first(place: &mut Option<Ty>, ty: &Ty) {
-    if !place.as_ref().is_some_and(Ty::is_known) {
+    if !place
+        .as_ref()
+        .is_some_and(|found| found.is_known() && !becomes_own_text(found, ty))
+    {
         *place = Some(ty.settled());
     }
 }
@@ -5612,7 +5622,7 @@ impl Walker {
             })
         );
         known.gives = match body.gives {
-            Some(ty) if ty.is_known() || !has_value => ty,
+            Some(ty) if !has_value || ty.is_known() && !becomes_own_text(&ty, &last) => ty,
             _ if has_value => last,
             _ => Ty::Void,
         };
