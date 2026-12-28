@@ -1859,7 +1859,7 @@ error: `equals` has the wrong signature for `==`
 struct Point {
     x: int
 
-    fn equals(&self, other: &Point) -> bool { return *self == *other }
+    fn equals(&self, other: &Point) -> bool { return self == other }
 }
 
 fn main() { print(Point(x: 1) == Point(x: 1)) }
@@ -1867,10 +1867,10 @@ fn main() { print(Point(x: 1) == Point(x: 1)) }
 
 ```text
 error: `equals` calls itself directly, which would loop forever
-  = help: compare the fields directly instead
+  = help: compare the fields instead. To ask whether both are the same value in memory, write `same_place(self, other)`
 ```
 
-**Fix:** Compare the fields.
+**Fix:** Compare the fields: `return self.x == other.x`.
 
 ### next-signature
 
