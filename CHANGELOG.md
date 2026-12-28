@@ -8,9 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it.
+- A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it. It is smaller, and its first build is much faster.
 - The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
 - On a Mac, a program with `std/tls` starts faster and needs less memory: it only loads the part of macOS that checks certificates when it needs it.
+- On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
 
 ## 0.4.0
 

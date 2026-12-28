@@ -2192,7 +2192,8 @@ fn encrypted_connections_work() {
         all.extend(["system_many", "system_late"]);
     } else {
         all.extend(["list_file", "list_folder", "list_none", "list_bad"]);
-        all.push("list_empty");
+        all.extend(["list_empty", "list_long", "list_other", "list_refuses", "list_at_once"]);
+        all.extend(["list_spelling", "list_reader"]);
     }
     check_tls(dir, "tls", TLS_TEST, &all);
 
