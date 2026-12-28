@@ -92,7 +92,7 @@ fn main() fails str {
 
 - **Each write goes to the end** that the file has at that moment. So two programs can write to the same log, and neither overwrites the other.
 - **Read first, then write.** After a write, [`read`](#fileread) goes on at the end of the file.
-- **After `write_str`, the text is safe** if the program crashes. Only [`sync`](#filesync) also makes it safe if the computer loses its power. It takes milliseconds, so call it when something is complete, and not after each line.
+- **After `write_str`, the text is safe** if the program crashes. Only [`sync`](#filesync), which other languages call `fsync`, also makes it safe if the computer loses its power. It takes milliseconds, so call it when something is complete, and not after each line.
 - **An error comes from the call that writes.** If the file is a pipe and its reader has gone, that is `Broken pipe`.
 
 [`create`](#create) keeps a file open too, but it starts with an empty file and can only write.
