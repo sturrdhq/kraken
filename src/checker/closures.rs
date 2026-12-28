@@ -179,6 +179,9 @@ impl<'a> FnChecker<'a> {
             let same = |(old, _, _): &&mut UsedPlace| {
                 old.root == place.root && old.fields == place.fields && old.deep == place.deep && old.kind == place.kind
             };
+            // Its own variables are gone after it, and that a pointer outside still leads to one is reported there.
+            let first_var = closure.first_var;
+            let is_outside = |b: &&BorrowEntry| b.target < first_var;
             match closure.used.iter_mut().find(same) {
                 Some((old, changed, at)) => {
                     if changes && !*changed {
@@ -186,14 +189,19 @@ impl<'a> FnChecker<'a> {
                     }
                     old.place_depth = old.place_depth.max(place.place_depth);
                     old.write_depth = old.write_depth.min(place.write_depth);
-                    for b in &place.ref_targets {
+                    for b in place.ref_targets.iter().filter(is_outside) {
                         push_borrow_unique(&mut old.ref_targets, b.clone());
                     }
-                    for b in &place.passed {
+                    for b in place.passed.iter().filter(is_outside) {
                         push_borrow_unique(&mut old.passed, b.clone());
                     }
                 }
-                None => closure.used.push((place.clone(), changes, span)),
+                None => {
+                    let mut place = place.clone();
+                    place.ref_targets.retain(|b| is_outside(&b));
+                    place.passed.retain(|b| is_outside(&b));
+                    closure.used.push((place, changes, span));
+                }
             }
         }
         if let Some((head, true)) = refused {

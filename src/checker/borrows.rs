@@ -458,14 +458,22 @@ impl<'a> FnChecker<'a> {
         if risky.peek().is_none() {
             return false;
         }
-        if !new {
-            let kept = self.registry.types_at(ty, &from.fields[..last_hop]);
-            let kept: Vec<(bool, Type)> = kept.iter().flat_map(|t| self.registry.aims(t)).collect();
-            if cut_off || risky.all(|pointer| kept.contains(pointer)) {
-                return false;
-            }
+        if new {
+            return true;
         }
-        true
+        let at = self.registry.types_at(ty, &from.fields[..last_hop]);
+        if !cut_off {
+            let kept: Vec<(bool, Type)> = at.iter().flat_map(|t| self.registry.aims(t)).collect();
+            return !risky.all(|pointer| kept.contains(pointer));
+        }
+        // The path stands for everything from there on, so any pointer further in can be the one that was moved. But one that
+        // can also have been made out of another `&mut` there counts as new.
+        let kept = self.registry.aims_further_in(&at);
+        let is_made = |(mutable, aim): &(bool, Type)| {
+            let others = kept.iter().filter(|(can_change, t)| *can_change && !(*mutable && t == aim));
+            others.into_iter().any(|(_, t)| self.registry.holds_inline(t, aim))
+        };
+        !risky.all(|pointer| kept.contains(pointer) && !is_made(pointer))
     }
 
     /// The struct or enum that has the pointer to `b`, if a parameter leads to a list, a map or an optional of them. A

@@ -2930,6 +2930,22 @@ impl TypeRegistry {
         out
     }
 
+    /// The same for every pointer that is further in, behind any number of pointers.
+    pub fn aims_further_in(&self, holders: &[Type]) -> Vec<(bool, Type)> {
+        let mut out: Vec<(bool, Type)> = Vec::new();
+        let mut waiting = holders.to_vec();
+        while let Some(holder) = waiting.pop() {
+            for found in self.direct_pointees(&holder) {
+                if !out.contains(&found) {
+                    waiting.push(found.1.clone());
+                    out.push(found);
+                }
+            }
+        }
+        add_text(&mut out);
+        out
+    }
+
     fn direct_pointees_rec(
         &self,
         ty: &Type,

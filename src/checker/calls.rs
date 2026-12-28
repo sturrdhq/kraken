@@ -1238,12 +1238,10 @@ impl<'a> FnChecker<'a> {
     ) -> Option<(usize, Vec<BorrowEntry>)> {
         let Source { param_ty, path, info, is_taken, .. } = *source;
         // The function can also give the closure itself back.
-        if let Some(gives) = info.gives.as_ref().filter(|_| !self.registry.holds_closure(holder)) {
-            let several = self.registry.keeps_several_pointers(holder);
-            let of = |b: &BorrowEntry| BorrowEntry { several: b.several || several, only_mut: false, ..b.clone() };
-            let mut borrows = gives.borrows.iter().map(of).collect();
-            self.add_views(holder, &mut borrows);
-            return Some((gives.depth, borrows));
+        if let Some(gives) = info.gives.as_ref().filter(|_| !self.registry.holds_closure(holder))
+            && let Some((_, f)) = param_ty.as_closure()
+        {
+            return self.borrows_given(holder, gives, f, span);
         }
         let at_path = self.registry.types_at(param_ty, path);
         let possible = |t: &Type| {
@@ -1328,6 +1326,31 @@ impl<'a> FnChecker<'a> {
         }
         self.add_views(holder, &mut out);
         Some((depth, out))
+    }
+
+    /// The same for an argument that is a new closure of the type `f`. For the function, it is as if it had the values that the
+    /// closure `gives`, and more than once.
+    fn borrows_given(&self, holder: &Type, gives: &closures::Gives, f: &FnType, span: Span) -> Option<(usize, Vec<BorrowEntry>)> {
+        let value = ExprInfo {
+            value_depth: gives.depth,
+            write_depth: gives.write_depth,
+            borrowed_vars: gives.borrows.clone(),
+            ..ExprInfo::error()
+        };
+        let mut found: Option<(usize, Vec<BorrowEntry>)> = None;
+        for ty in [Some(&f.return_type), f.error_type.as_ref()].into_iter().flatten() {
+            let source = Source { param_ty: ty, path: &[], info: &value, is_taken: false, reach: OnceCell::new() };
+            // Without the types of all sources, no `&mut` in the result counts as the only pointer to its data.
+            if let Some((depth, borrows)) = self.borrows_through(holder, &source, &[], span) {
+                let (known_depth, known) = found.get_or_insert_default();
+                *known_depth = depth.max(*known_depth);
+                borrows.into_iter().for_each(|b| push_borrow_unique(known, b));
+            }
+        }
+        if let Some((_, borrows)) = found.as_mut().filter(|_| self.registry.keeps_several_pointers(holder)) {
+            borrows.iter_mut().for_each(|b| b.several = true);
+        }
+        found
     }
 
     /// True if a pointer kept in a `holder` could point at a value with pointers in it, somewhere on the way
@@ -1762,7 +1785,13 @@ impl<'a> FnChecker<'a> {
             // A function can't keep a view of data that its parameter can still change. So a `&mut` behind the parameter
             // can only end up where a `&mut` fits.
             if reached.is_new && !is_direct && !reached.is_view && !keeps_mut {
-                return None;
+                // If the function got a struct by value, only its own check says so. So here, the data has to live long
+                // enough for a `&` that it could store after all.
+                let is_checked_here = are_direct.contains(&true) && can_store && self.stand_in_param(borrow.target).is_none();
+                let entry = self.borrow_or_lock_in(holders, borrow).filter(|_| is_checked_here && keeps_view)?;
+                let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
+                let entry = BorrowEntry { mutable: false, several: false, only_mut: false, ..entry };
+                return Some(Moved { from, entry, is_new: false, only_lock, is_view: true, points_back: OnceCell::new() });
             }
             let is_new = reached.is_new && can_store && (borrow.mutable || keeps_view);
             // The same for a lock on the way there. But `mutable` alone doesn't say that a `&mut` is kept: the result of a
