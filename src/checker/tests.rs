@@ -587,10 +587,54 @@ fn with_bytes(src: &str) -> Option<(String, Vec<Diagnostic>)> {
     None
 }
 
-/// The bytes of a text are a pointer into it, just like a `&str`. So a program that is refused with a `&str`
-/// must also be refused with a `&[u8]`, and one that is fine must stay fine.
-#[test]
-fn bytes_follow_the_rules_of_text() {
+/// Rewrites a program so that its texts are bytes, and a `&str` points into them with `.text()`, and checks it. `None` if
+/// adding that where a `&str` is missing isn't enough.
+fn with_text(src: &str) -> Option<(String, Vec<Diagnostic>)> {
+    let mut out = String::new();
+    let mut rest = src;
+    // `str(x)` becomes `str(x).bytes().copy()`, and the type `str` becomes `[u8]`. A `&str` stays.
+    while let Some(at) = rest.find("str") {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let (before, after) = (&rest[..at], &rest[at + 3..]);
+        out.push_str(before);
+        rest = after;
+        if before.ends_with(|c: char| is_word(c) || c == '&' || c == '"') || after.starts_with(|c: char| is_word(c) || c == '.') {
+            out.push_str("str");
+        } else if after.starts_with('(') {
+            let mut open = 0;
+            let end = after.find(|c| {
+                open += i32::from(c == '(') - i32::from(c == ')');
+                open == 0
+            })?;
+            out.push_str(&format!("str{}.bytes().copy()", &after[..=end]));
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("[u8]");
+        }
+    }
+    let mut src = out + rest;
+    // Every round adds one.
+    for _ in 0..40 {
+        let tokens = lexer::lex(&src).ok()?;
+        let errs = check(&parser::parse(&tokens).ok()?).err().unwrap_or_default();
+        // An error about borrowing never names the type.
+        let Some(wrong) = errs.iter().find(|d| d.message.contains("u8")) else {
+            return src.contains(".text()").then_some((src, errs));
+        };
+        let found = wrong.message.strip_prefix("type mismatch: expected `&str")?.trim_start_matches('?');
+        if !["`, found `[u8]`", "`, found `&[u8]`", "`, found `&mut [u8]`"].contains(&found) {
+            return None;
+        }
+        let (start, end) = (wrong.span.start, wrong.span.end);
+        let bytes = &src[start..end];
+        let bytes = bytes.strip_prefix("&*").or(bytes.strip_prefix('&')).unwrap_or(bytes);
+        src = format!("{}(({bytes}).text() else \"\"){}", &src[..start], &src[end..]);
+    }
+    None
+}
+
+/// Programs that are refused, and ones that are fine. In most of them, a `&str` points into a `str`.
+fn programs_with_texts() -> ([&'static str; 17], [&'static str; 12]) {
     let refused = [
         include_str!("../../tests/programs/borrows_refused.txt"),
         include_str!("../../tests/programs/closing_refused.txt"),
@@ -624,18 +668,51 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/taken_run.txt"),
         include_str!("../../tests/programs/moved_run.txt"),
     ];
-    let translated = |files: &[&'static str]| -> Vec<_> {
-        let all = files.iter().flat_map(|file| programs(file)).filter(|(_, src, _)| src.contains("&str"));
-        all.filter_map(|(name, src, _)| Some((name, with_bytes(&src)?))).collect()
-    };
-    let refused = translated(&refused);
+    (refused, fine)
+}
+
+/// The name of a program, its new source, the messages that its file wants, and what the checker says to the new one.
+type Translated = (&'static str, String, String, Vec<Diagnostic>);
+
+/// Another form of a program and what the checker says to it, or `None` if there is no such form.
+type OtherForm = fn(&str) -> Option<(String, Vec<Diagnostic>)>;
+
+fn translated(files: &[&'static str], with: OtherForm) -> Vec<Translated> {
+    let all = files.iter().flat_map(|file| programs(file)).filter(|(_, src, _)| src.contains("&str"));
+    all.filter_map(|(name, src, want)| with(&src).map(|(src, errs)| (name, src, want, errs))).collect()
+}
+
+/// The bytes of a text are a pointer into it, just like a `&str`. So a program that is refused with a `&str`
+/// must also be refused with a `&[u8]`, and one that is fine must stay fine.
+#[test]
+fn bytes_follow_the_rules_of_text() {
+    let (refused, fine) = programs_with_texts();
+    let refused = translated(&refused, with_bytes);
     assert!(refused.len() > 300, "{}", refused.len());
-    for (name, (src, errs)) in refused {
+    for (name, src, _, errs) in refused {
         assert!(!errs.is_empty(), "{name}: this program must be refused:\n{src}");
     }
-    let fine = translated(&fine);
+    let fine = translated(&fine, with_bytes);
     assert!(fine.len() > 80, "{}", fine.len());
-    for (name, (src, errs)) in fine {
+    for (name, src, _, errs) in fine {
+        assert!(errs.is_empty(), "{name}: {errs:?}\n{src}");
+    }
+}
+
+/// The other way round: a `&str` from `bytes.text()` is a pointer into the bytes, with the same rules.
+#[test]
+fn text_of_bytes_follows_the_rules_of_text() {
+    let (refused, fine) = programs_with_texts();
+    let mut refused = translated(&refused, with_text);
+    // `.text()` repairs a `str` where a `&str` belongs.
+    refused.retain(|(_, _, want, _)| !want.starts_with("type mismatch"));
+    assert!(refused.len() > 400, "{}", refused.len());
+    for (name, src, _, errs) in refused {
+        assert!(!errs.is_empty(), "{name}: this program must be refused:\n{src}");
+    }
+    let fine = translated(&fine, with_text);
+    assert!(fine.len() > 80, "{}", fine.len());
+    for (name, src, _, errs) in fine {
         assert!(errs.is_empty(), "{name}: {errs:?}\n{src}");
     }
 }

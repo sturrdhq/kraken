@@ -514,6 +514,13 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Bytes,
+        "text",
+        "text() -> &str?",
+        false,
+        "The same bytes as text, without copying them, or `none` if they aren't valid UTF-8.",
+    ),
+    method(
+        On::Bytes,
         "starts_with",
         "starts_with(bytes: &[u8]) -> bool",
         false,
@@ -2263,7 +2270,9 @@ impl Analysis {
 
     /// The function called `name` that is written inside this type.
     pub fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
-        method_of(&self.symbols, &self.types, &self.built_in, ty, name)
+        let found = method_of(&self.symbols, &self.types, &self.built_in, ty, name)?;
+        let of_trait = self.symbols[found].of_trait;
+        (!is_method_of_letter(ty, name) || of_trait.is_none_or(|id| self.can_name(id))).then_some(found)
     }
 
     /// True if a value of this type closes itself when its owner goes away.
@@ -2858,7 +2867,26 @@ impl Walker {
                 .copied()
                 .find_map(|of_trait| self.member_function(of_trait, name));
         }
-        method_of(&self.symbols, &self.types, &self.built_in, ty, name)
+        let found = method_of(&self.symbols, &self.types, &self.built_in, ty, name)?;
+        (!is_method_of_letter(ty, name) || self.sees_trait_of(found)).then_some(found)
+    }
+
+    /// True if this file has the trait that a function comes from.
+    fn sees_trait_of(&self, function: SymbolId) -> bool {
+        let Some(of_trait) = self.symbols[function].of_trait else {
+            return true;
+        };
+        let module = self.symbols[of_trait].module;
+        module == self.module
+            || self.imported.get(self.file).is_some_and(|imported| {
+                imported.values().any(|&id| {
+                    let origin = self.symbols[id].origin.as_ref();
+                    origin.is_some_and(|origin| match origin.item {
+                        Some(_) => origin.target == Some(of_trait),
+                        None => origin.module == Some(module),
+                    })
+                })
+            })
     }
 
     /// The function in `User.new`. A trait can have one with the name of a variant, and `Light.Red` is the variant. And
@@ -5246,14 +5274,16 @@ impl Walker {
                 self.type_expr(ty);
                 self.ty(ty)
             }
-            ExprKind::Range { start, end, .. } => {
-                let start = start.as_ref().map(|start| self.expr(start));
+            ExprKind::Range { start: first, end, .. } => {
+                let start = first.as_ref().map(|start| self.expr(start));
                 let end = end.as_ref().map(|end| match &start {
                     Some(start) => self.expr_like(end, start),
                     None => self.expr(end),
                 });
                 let ty = match (start, end) {
                     (Some(Ty::AnyInt), Some(end)) => end,
+                    // `'a'..end`, where the letter is a `u8`.
+                    (_, Some(end)) if end == Ty::named("u8") && first.as_deref().is_some_and(is_letter) => end,
                     (Some(ty), _) | (None, Some(ty)) => ty,
                     (None, None) => Ty::named("usize"),
                 };
@@ -6991,6 +7021,7 @@ impl Walker {
             ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
             ("byte", _) => Ty::opt(Ty::named("u8")),
             ("bytes", _) => bytes(),
+            ("text", _) => Ty::opt(Ty::view()),
             ("find" | "index_of", _) => Ty::opt(Ty::named("usize")),
             ("parse_int", _) => Ty::opt(Ty::named("int")),
             ("parse_float", _) => Ty::opt(Ty::named("float")),
@@ -7736,6 +7767,12 @@ fn method_of(
     // The old name of an own function comes before one from an `impl`, as for the compiler.
     let own = by_name.filter(|&id| symbols[id].of_trait.is_none());
     own.or_else(|| methods().find(|&id| symbols[id].old_name == Some(name))).or(by_name)
+}
+
+/// True for `is_letter` of a `char` and the like. In a file that has a trait with this name for `char`, that one comes first,
+/// and in every other file this is the one of the language.
+fn is_method_of_letter(ty: &Ty, name: &str) -> bool {
+    methods_on(ty.target()).any(|m| m.name == name && m.on == On::Letter)
 }
 
 /// The name of a type like `int`, which is the same as `i64`.
@@ -8592,7 +8629,7 @@ pub(crate) mod tests {
             assert_eq!(m.changes, op.changes(), "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 23);
+        assert_eq!(found, 24);
     }
 
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
@@ -9812,7 +9849,11 @@ fn main() {
                     if ours.contains('?') && OF_CLOSURES.contains(&&name[..]) {
                         continue;
                     }
-                    assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
+                    // Inside the compiler, a loop over letters counts their numbers, and the parts of bytes are texts.
+                    let is_kept_as = matches!((&ours[..], &real[..]), ("char", "u32") | ("&[u8]", "&str") | ("[&[u8]]", "[&str]"));
+                    let is_loop_or_part = ["loops over letters", "parts of bytes"].contains(&&name[..]);
+                    let is_right = is_same(&ours, &real) || (is_loop_or_part && is_kept_as);
+                    assert!(is_right, "{var} in {name}: {ours} and {real}");
                     checked.fetch_add(1, Relaxed);
                 }
             }

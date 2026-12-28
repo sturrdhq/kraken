@@ -7617,6 +7617,9 @@ impl<'a> FnLowerer<'a> {
     fn lower_bytes_op(&mut self, op: TextOp, object: &Expr, (place, ty): (IrPlace, Type), args: &[CallArg], at: Span) -> Option<LocalId> {
         let sig = op.sig_of_bytes();
         let bytes = self.lower_receiver(&sig, object, place, ty)?;
+        if op == TextOp::OfBytes {
+            return self.lower_text_op(op, Some(bytes), args, at);
+        }
         let mut call_args = vec![self.lower_bytes_as_text(bytes)];
         for CallArg { value, .. } in args {
             call_args.push(match &value.kind {
@@ -10265,7 +10268,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             let keeps_length = |name: &str| {
                 matches!(
                     name,
-                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
+                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes" | "text"
                 ) || NumberOp::method(name).is_some()
             };
             if let ExprKind::Field { object, field } = &callee.kind

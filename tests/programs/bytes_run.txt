@@ -573,3 +573,50 @@ fn main() {
 //> [255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255] 33283 -2012772859 92669832
 //> 8807860584038201 182038405860788
 //> [128, 0, 0, 0] 24
+
+=== bytes as text without a copy
+struct Request {
+    body: [u8]
+}
+
+fn new_bytes() -> [u8] { return [104, 105] }
+
+fn main() {
+    let bytes = str("hello Grüße").bytes().copy()
+    let text = bytes.text() else { return }
+    print(text, text.len(), bytes[..5].text(), bytes[6..].text(), bytes[..9].text())
+    let empty: [u8] = []
+    print(
+        empty.text(),
+        empty.text().is_some(),
+        (empty.text() else "?").len(),
+        bytes[3..3].text().is_some(),
+    )
+    let fixed: [u8; 3] = [97, 98, 99]
+    print(fixed.text(), (&fixed).text())
+    let request = Request(body: [123, 125])
+    print(request.body.text() else "?", new_bytes().text() else "?")
+    let wrong: [u8] = [0xC3]
+    print(wrong.text(), wrong.text() else "not text")
+    let mut more = [104u8]
+    if let t = more.text() { print(t) }
+    more.push(105)
+    let p = &mut more
+    print(p.text())
+    let none_yet: [u8; 0] = []
+    print(none_yet.text())
+    print("x".bytes().text())
+    let mut out = str("")
+    for part in [[97u8], [98u8]] { out.push_str(part.text() else "?") }
+    print(out)
+}
+//> hello Grüße 13 "hello" "Grüße" none
+//> "" true 0 true
+//> "abc" "abc"
+//> {} hi
+//> none not text
+//> h
+//> "hi"
+//> ""
+//> "x"
+//> ab

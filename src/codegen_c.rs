@@ -1470,7 +1470,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::SplitNext { .. }
             | IrInst::PartOf { separator: Some(_), .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => {
-                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8 | TextOp::TrimBytes | TextOp::AsText)
+                !matches!(op, TextOp::Bytes | TextOp::OfBytes | TextOp::AsText | TextOp::TrimBytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8)
             }
             _ => false,
         };
@@ -9007,6 +9007,11 @@ impl<'a> CGenerator<'a> {
                 self.put_none(&opt, &format!("v{dst}"))
             ),
             TextOp::Bytes => format!("v{dst} = ({}){{ {args}.ptr, {args}.len }};", self.c_type(&opt)),
+            TextOp::OfBytes => format!(
+                "{{ KrStrView text = {{ {args}.data, {args}.len }}; if (kr_utf8_valid(text)) {{ {} }} else {{ {} }} }}",
+                self.put_some(&opt, &format!("v{dst}"), "text"),
+                self.put_none(&opt, &format!("v{dst}"))
+            ),
             TextOp::FromUtf8 => format!(
                 "{{ KrStrView text = {{ {args}.data, {args}.len }}; if (kr_utf8_valid(text)) {{ {} }} else {{ {} }} }}",
                 self.put_some(&opt, &format!("v{dst}"), "kr_str_from_view(text)"),

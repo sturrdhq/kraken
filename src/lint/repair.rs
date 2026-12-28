@@ -1485,11 +1485,12 @@ mod tests {
         };
         let (repaired, failed) = repair_all(places, "`when` on", "Add ");
         assert!(repaired > 15, "{repaired}");
-        // Nobody can make up a pointer, or a value that does something when it closes. In the last two,
-        // nothing says what type is needed.
+        // Nobody can make up a pointer, or a value that does something when it closes, or what a function returns in a new
+        // arm. In the last two, nothing says what type is needed.
         let is_known = |text: &String| {
             let reasons = [
                 "vs `void`",
+                "does not return a value on every path",
                 "does not produce a value",
                 "t_as_bool_and_number",
             ];

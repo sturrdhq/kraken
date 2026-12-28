@@ -266,9 +266,17 @@ fn add_slot(ty: &Type, slots: &mut HashSet<Type>) {
     slots.insert(ty.clone());
 }
 
-/// Adds the text that the bytes among `pointees` can be.
+fn byte_list() -> Type {
+    Type::List(Box::new(Type::Int(IntType::U8)))
+}
+
+/// Adds the text that the bytes among `pointees` can be, and the bytes that the text can be.
 fn add_text(pointees: &mut Vec<(bool, Type)>) {
     let text = (false, Type::Str);
+    let bytes = (false, byte_list());
+    if pointees.contains(&text) && !pointees.contains(&bytes) {
+        pointees.push(bytes);
+    }
     if pointees.iter().any(|(mutable, data)| can_be_text(*mutable, data)) && !pointees.contains(&text) {
         pointees.push(text);
     }
@@ -592,6 +600,8 @@ pub enum TextOp {
     ParseFloat,
     /// The bytes of a text, without copying them.
     Bytes,
+    /// `bytes.text()`, the other way round: `none` if they aren't valid UTF-8.
+    OfBytes,
     /// `char.from(n)`
     CharFrom,
     /// `str.from_utf8(&bytes)`, which copies the bytes.
@@ -640,6 +650,7 @@ impl TextOp {
             "split" => Self::Split,
             "trim" => Self::TrimBytes,
             "lines" => Self::LinesOfBytes,
+            "text" => Self::OfBytes,
             _ => return None,
         })
     }
@@ -659,6 +670,9 @@ impl TextOp {
                 Type::Optional(inner) => Type::Optional(Box::new(of_bytes(*inner))),
                 ty => ty,
             }
+        }
+        if self == Self::OfBytes {
+            return self.sig();
         }
         let sig = self.sig();
         let name = match self {
@@ -715,6 +729,7 @@ impl TextOp {
             Self::ParseInt => ("str.parse_int", vec![], opt(Type::Int(IntType::I64))),
             Self::ParseFloat => ("str.parse_float", vec![], opt(Type::Float(FloatType::F64))),
             Self::Bytes => ("str.bytes", vec![], bytes),
+            Self::OfBytes => ("[u8].text", vec![], opt(Type::StrView)),
             Self::TrimBytes => ("str.trim", vec![], Type::StrView),
             Self::LinesOfBytes => ("str.lines", vec![], list(Type::StrView)),
             Self::AsText => ("text_of_bytes", vec![("bytes", bytes)], Type::StrView),
@@ -723,7 +738,8 @@ impl TextOp {
             Self::TakeUtf8 => ("str.from_utf8", vec![("bytes", own_bytes.clone())], Type::Str),
         };
         let has_self = !matches!(self, Self::AsText | Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
-        let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
+        let data = if self == Self::OfBytes { own_bytes.clone() } else { Type::Str };
+        let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), data)));
         let mut sig = FnSig::built_in(name, itself.into_iter().chain(params), return_type);
         // Bytes that aren't text come back.
         sig.error_type = (self == Self::TakeUtf8).then_some(own_bytes);
@@ -2528,6 +2544,7 @@ impl TypeRegistry {
         match ty {
             Type::StrView => {
                 out.insert(Type::StrView);
+                out.insert(byte_list());
             }
             Type::Ref { mutable, inner } => {
                 if can_be_text(*mutable, inner) {
@@ -2621,10 +2638,12 @@ impl TypeRegistry {
         match ty {
             Type::StrView => {
                 out.insert(Type::Str);
+                out.insert(byte_list());
             }
             Type::Ref { mutable, inner } => {
                 if can_be_text(*mutable, inner) {
                     out.insert(Type::Str);
+                    out.insert(byte_list());
                 }
                 out.insert((**inner).clone());
                 self.pointees(inner, out, visited);
