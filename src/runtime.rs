@@ -3003,6 +3003,7 @@ mod std_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limit::InTime;
     use std::fs;
     use std::hash::{DefaultHasher, Hasher};
     use std::os::unix::process::ExitStatusExt;
@@ -3060,7 +3061,7 @@ mod tests {
                 .arg(&c_path)
                 .args(flags) // on Linux, a library has to come after what needs it
                 .arg("-lm")
-                .output()
+                .output_in_time()
                 .expect("clang failed to start");
             assert!(
                 out.status.success(),
@@ -3082,11 +3083,11 @@ mod tests {
     pub(super) fn thread_sanitizer(dir: &TempDir) -> Option<&'static [&'static str]> {
         let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
         let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
-        Command::new(&empty).output().unwrap().status.success().then_some(threads)
+        Command::new(&empty).output_in_time().unwrap().status.success().then_some(threads)
     }
 
     pub(super) fn run(bin: &PathBuf, args: &[&str]) -> String {
-        let out = Command::new(bin).args(args).output().unwrap();
+        let out = Command::new(bin).args(args).output_in_time().unwrap();
         assert!(
             out.status.success(),
             "{} {args:?} failed:\n{}",
@@ -3110,7 +3111,7 @@ mod tests {
 
     /// The largest stack in KB, up to `wanted`, that this system lets a program ask for.
     fn largest_stack(wanted: u32) -> u32 {
-        let out = Command::new("/bin/sh").args(["-c", "ulimit -H -s"]).output().unwrap();
+        let out = Command::new("/bin/sh").args(["-c", "ulimit -H -s"]).output_in_time().unwrap();
         // It is a number or `unlimited`.
         let most = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(wanted);
         if most < wanted {
@@ -3126,7 +3127,7 @@ mod tests {
             .args(["-c", &format!("ulimit -s {stack_kb} && exec \"$0\" \"$@\"")])
             .arg(bin)
             .args(args)
-            .output()
+            .output_in_time()
             .unwrap();
         (out.status.signal(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
@@ -3294,7 +3295,7 @@ fn main() {
         fs::write(dir.0.join("cut_off.txt"), &"caf\u{e9}".as_bytes()[..4]).unwrap();
         for (name, flags) in [("read_fast", &["-O3"][..]), ("read_checked", SANITIZE)] {
             let bin = dir.build(name, &source, flags);
-            let out = Command::new(&bin).current_dir(&dir.0).output().unwrap();
+            let out = Command::new(&bin).current_dir(&dir.0).output_in_time().unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{name}");
             assert_eq!(
                 String::from_utf8(out.stdout).unwrap(),
@@ -3375,7 +3376,7 @@ fn main() {
                     s.spawn(move || run(bin, &[mode]));
                 }
             });
-            let out = Command::new(&bin).arg("full").arg(dir.0.join("full.txt")).output().unwrap();
+            let out = Command::new(&bin).arg("full").arg(dir.0.join("full.txt")).output_in_time().unwrap();
             let error = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success(), "{name}");
             assert_eq!(error, "kraken panic: can't write the output: File too large\n", "{name}");

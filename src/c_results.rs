@@ -194,6 +194,7 @@ mod tests {
             loop_regions: Vec::new(),
             closure: None,
             with_next: false,
+            declared_at: None,
             starts: None,
         };
         write_straight(&mut f, |name| name == "turn");
