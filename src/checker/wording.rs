@@ -63,7 +63,7 @@ pub(super) fn or_in_library(found: Diagnostic, name: &str) -> Diagnostic {
             false => found,
         };
     }
-    match &stdlib::modules_with(name)[..] {
+    match stdlib::modules_with(name) {
         [] => found,
         [module] => {
             found.with_help(format!("it is in a library: write `import \"std/{module}\"` at the top of the file, and `{module}.{name}(...)`"))

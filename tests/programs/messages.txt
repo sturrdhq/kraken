@@ -2959,6 +2959,7 @@ fn main() {
 //> 10 |     print(word)
 //>    |           ---- borrow is still used here
 //>    = note: without a `from`, the result of `read` can point into `out`
+//>    = note: `out` can get another place in memory then, and `word` would point at the old one
 //>    = help: finish using `word` before calling `out.push`, or write `-> &str from line` if the result of `read` only comes from there
 
 === a parser with a text and a buffer of its own
