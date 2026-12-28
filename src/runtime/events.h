@@ -571,11 +571,16 @@ KR_UNUSED static int kr_poll_peek(int fd, unsigned what) {
 #if !defined(__linux__)
     /* On macOS, `poll` can take a quarter of a millisecond to find nothing. This is fast, and
      * the next read still gets the same bytes, or the same error. On Linux the error would be
-     * gone, but there `poll` is fast. */
+     * gone, but there `poll` is fast.
+     *
+     * MSG_DONTWAIT must not be added here. Only one thread at a time can read from a connection or look into it. With
+     * that flag, macOS doesn't wait for the other one, and says EAGAIN although there is something. Then a task would
+     * sleep, and nobody would wake it up, because the report came before. Without it, this waits a microsecond for the
+     * other one, and never for bytes, because every connection has O_NONBLOCK, see `kr_net_prepare`. */
     if (what == KR_POLL_IN) {
         char c;
         ssize_t got;
-        do got = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        do got = recv(fd, &c, 1, MSG_PEEK);
         while (got < 0 && errno == EINTR);
         if (got >= 0) return KR_POLL_LOOK;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
