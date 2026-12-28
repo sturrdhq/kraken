@@ -87,7 +87,7 @@ impl FnChecker<'_> {
             return self.needs_mut(expected, value, wanted);
         }
         if let ExprKind::Unary { op: UnaryOp::Deref, expr: pointer } = &value.kind
-            && !mutable
+            && (!mutable || actual.place.as_ref().is_some_and(|place| place.mutable))
         {
             let help = "the `*` reads the value, and a pointer to it is needed here, so leave out the `*`";
             return Some((help.to_string(), with_sign(value.span, pointer, "")));
@@ -171,7 +171,48 @@ impl FnChecker<'_> {
     /// The error for `r = value` that was meant as `*r = value`.
     pub(super) fn changes_behind(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Diagnostic {
         let found = Diagnostic::error(format!("type mismatch: expected `{ty}`, found `{given}`"), value.span).with_code("type-mismatch");
-        self.with_star(found, target, ty, given, value)
+        match self.points_elsewhere(target, ty, given, value) {
+            Some(help) => found.with_help(help),
+            None => self.with_star(found, target, ty, given, value),
+        }
+    }
+
+    /// What `p = &b` can mean if `p` is a `&mut`: that `p` has to point at `b`, or that a copy of `b` has to go where it points.
+    fn points_elsewhere(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Option<String> {
+        // With `q: &mut &int`, the `&b` in `q = &b` is what is needed.
+        if matches!(ty, Type::Ref { inner, .. } if **inner == *given) {
+            return None;
+        }
+        let mut all = Vec::new();
+        choices(value, &mut all);
+        let places: Vec<&Expr> = all.into_iter().filter_map(Expr::behind_ref).collect();
+        // Nothing can be changed through a pointer to a part of a list, and nobody keeps a new value.
+        if places.is_empty() || places.iter().any(|place| place.is_part() || !is_place(place)) {
+            return None;
+        }
+        let name = target.text_before_dot()?;
+        let var = match &target.kind {
+            ExprKind::Ident(name) => self.lookup_var(name).map(|id| &self.vars[id]).filter(|var| !var.is_mut),
+            _ => None,
+        };
+        let first = match var {
+            Some(var) if self.first_values.contains_key(&var.decl_span) => format!(", and make `{name}` with `let mut`"),
+            Some(_) => format!(", and `let mut {name} = {name}` before it"),
+            None => String::new(),
+        };
+        let own = given.behind_pointers();
+        let place = places[0].text_before_dot().filter(|_| places.len() == 1);
+        let (at, new) = match &place {
+            Some(place) => (format!("`{place}`, write `&mut {place}`"), place.clone()),
+            None => ("one of these, write `&mut` for each `&`".to_string(), "...".to_string()),
+        };
+        let change = match self.registry.is_auto_copy(own) {
+            true => format!("write `*{name} = {new}`"),
+            false if !self.registry.can_explicit_copy(own) => format!("write a `*` in front of `{name}`, and give a value away there"),
+            false if place.is_none() => format!("write `*{name} = {new}`, with a copy"),
+            false => format!("write `*{name} = {new}.copy()`"),
+        };
+        Some(format!("to let `{name}` point at {at}{first}. To change what `{name}` points at, {change}"))
     }
 
     /// What `a = b` can mean if both are a `&mut`, and what `r = 5` needs if `r` is a `&mut int?`.

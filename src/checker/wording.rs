@@ -17,6 +17,9 @@ use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
 
+/// The label at a variable that changes and has no `mut`.
+pub(super) const NEEDS_MUT: &str = "made without `mut`";
+
 /// How a message ends if a `let mut` is missing. The editor offers that then.
 pub(crate) const WITHOUT_MUT: [&str; 3] = ["was made without `mut`", "is a parameter", "was not made with `let mut`"];
 
@@ -834,12 +837,15 @@ impl<'a> FnChecker<'a> {
         };
         let found = Diagnostic::error(message, span).with_code("not-mutable");
         if let Some((help, change)) = self.needs_source(id, None, false) {
-            let label = if is_let { "made without `mut`" } else { "made here" };
+            let label = if is_let { NEEDS_MUT } else { "made here" };
             return Diagnostic { help: Some(help), change, ..found.with_label(*decl_span, label) };
         }
         if is_let {
+            if let Some(help) = self.copy_or_itself(name, ty, *decl_span) {
+                return found.with_label(*decl_span, NEEDS_MUT).with_help(help);
+            }
             let before = Span::new(decl_span.start, decl_span.start);
-            return found.with_label(*decl_span, "made without `mut`").with_help("write `let mut`").with_change(before, "mut ");
+            return found.with_label(*decl_span, NEEDS_MUT).with_help("write `let mut`").with_change(before, "mut ");
         }
         let found = found.with_label(*decl_span, "made here");
         let own = if name == "self" { "new" } else { name };
@@ -890,6 +896,15 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Notes that the program asks whether `value` is `none`.
+    pub(super) fn asks_for_none(&mut self, value: &Expr) {
+        if let ExprKind::Ident(name) = &value.kind
+            && let Some(id) = self.lookup_var(name)
+        {
+            self.asked_for_none.insert(self.vars[id].decl_span);
+        }
+    }
+
     /// The error for using the optional `object` before the `none` has been handled.
     pub(super) fn optional_used(&self, used: OptionalUse, object: &Expr, ty: &Type, span: Span) -> Diagnostic {
         let variable = match &object.kind {
@@ -912,6 +927,10 @@ impl<'a> FnChecker<'a> {
         let found = found
             .with_label(*decl_span, format!("has type `{ty}` (may be `none`)"))
             .with_primary_label(format!("`{name}` can be `none` here"));
+        if self.asked_for_none.contains(decl_span) {
+            let both = format!("`if let {name} = {name} {{ ... }}`, or `let {name} = {name} else {{ return }}`");
+            return found.with_help(format!("ask for the `none` and get the value in one step: {both}"));
+        }
         let help = "say what happens if it is `none`";
         // There, a `return` would leave out all the rounds that come after this one.
         let is_in_loop = |scope: &RemainingScope| scope.loop_depth.is_some_and(|depth| depth <= *declared_depth);
@@ -1133,7 +1152,12 @@ impl<'a> FnChecker<'a> {
         if self.registry.is_auto_copy(ty) || is_read || is_new(inner) || self.is_last_use(inner) {
             return Diagnostic { change: with_sign(span, inner, ""), ..found.with_help(help) };
         }
-        match is_kept && is_place(inner) && self.registry.can_explicit_copy(ty) {
+        let is_copied = is_kept && is_place(inner) && self.registry.can_explicit_copy(ty);
+        if is_copied && expected.is_none() {
+            let text = inner.text_before_dot().unwrap_or_default();
+            return found.with_help(format!("{name} is the `{ty}` itself. To only read it, write `&{text}`. For a copy of its own, write `{text}.copy()`"));
+        }
+        match is_copied {
             true => Diagnostic { change: copy_without_sign(span, inner), ..found.with_help(format!("{help}, and give a copy of it")) },
             false => found.with_help(help),
         }

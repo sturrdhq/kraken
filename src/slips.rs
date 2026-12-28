@@ -361,7 +361,10 @@ impl<'a> Place<'a> {
         let whole = Span::new(self.tokens[start].span.start, self.tokens[end].span.start);
         if is_count {
             let help = "a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`";
-            let found = slip(help, self.counting(first, end, has_brackets).unwrap_or_default());
+            let found = match self.counting(first, end, has_brackets) {
+                Ok(change) => slip(help, change),
+                Err(why) => slip(format!("{help}. {why}"), Vec::new()),
+            };
             // The `)` in `i--)` is a mistake of its own for the parser.
             let until = whole.end + usize::from(has_brackets);
             return Some(Slip { until, ..found }.at(whole, "a `for` can't count like this"));
@@ -407,38 +410,134 @@ impl<'a> Place<'a> {
         Some(slip("a `for` is written without brackets and with `in`: `for x in list { ... }`", change))
     }
 
-    /// The change for a loop that counts up by one.
-    fn counting(&self, first: usize, end: usize, has_brackets: bool) -> Option<Change> {
+    /// The change for a loop that counts up by one, or why it has to be a `while`.
+    fn counting(&self, first: usize, end: usize, has_brackets: bool) -> Result<Change, &'static str> {
+        let (change, count, limit) = self.counting_up(first, end, has_brackets).ok_or("For any other loop, use a `while`")?;
+        // Without a type or a `let`, this is the variable from before the loop.
+        if count == first && self.tokens[count + 1].kind == TokenKind::Eq {
+            return Err("It makes a new variable for that. To go on with the one from before the loop, use a `while`");
+        }
+        let block = self.block_after(end);
+        if self.is_changed(count, block.clone()) {
+            return Err("Each round gets the next number, so if the loop changes it itself, use a `while`");
+        }
+        // `len` in `xs.len()` belongs to `xs`.
+        let names = |i: &usize| matches!(self.tokens[*i].kind, TokenKind::Ident(_)) && self.tokens[i - 1].kind != TokenKind::Dot;
+        if limit.filter(names).any(|i| self.is_changed(i, block.clone())) {
+            return Err("The end is worked out once, before the first round, so if it changes, use a `while`");
+        }
+        Ok(change)
+    }
+
+    /// The tokens of the block after the `)` or in front of the `{` at `end`.
+    fn block_after(&self, end: usize) -> std::ops::Range<usize> {
+        let open = end + usize::from(self.tokens[end].kind == TokenKind::RParen);
+        let close = match self.tokens.get(open).map(|token| &token.kind) {
+            Some(TokenKind::LBrace) => self.closing(open),
+            _ => (open..self.tokens.len()).find(|i| self.tokens[*i].kind == TokenKind::Newline),
+        };
+        open..close.unwrap_or(self.tokens.len())
+    }
+
+    /// The parts behind the name at `i`, the token after them, and the method that is called with it: `all`, `[` and `push` for
+    /// `team.all[0].push(1)`.
+    fn parts(&self, i: usize) -> (Vec<&str>, usize, Option<&str>) {
         let kind = |i: usize| self.tokens.get(i).map(|token| &token.kind);
-        let give = (first..end).find(|i| kind(*i) == Some(&TokenKind::Eq))?;
+        let (mut parts, mut at) = (Vec::new(), i + 1);
+        loop {
+            match (kind(at), kind(at + 1), kind(at + 2)) {
+                (Some(TokenKind::Dot), Some(TokenKind::Ident(method)), Some(TokenKind::LParen)) => return (parts, at + 2, Some(method)),
+                (Some(TokenKind::Dot), Some(TokenKind::Ident(part)), _) => {
+                    parts.push(part.as_str());
+                    at += 2;
+                }
+                (Some(TokenKind::LBracket), ..) => {
+                    let Some(close) = self.closing(at) else { return (parts, at, None) };
+                    parts.push("[");
+                    at = close + 1;
+                }
+                _ => return (parts, at, None),
+            }
+        }
+    }
+
+    /// Whether something in there can change the value at `of`, such as the `xs` in `xs.len()`. If that is more than a number,
+    /// each method that isn't known to only read, and each function that gets it, can do that in other languages.
+    fn is_changed(&self, of: usize, mut block: std::ops::Range<usize>) -> bool {
+        use TokenKind::{Amp, Comma, Eq, LParen, Minus, MinusEq, Mut, PercentEq, Plus, PlusEq, RParen, SlashEq, StarEq};
+        const READS: [&str; 16] = [
+            "contains", "copy", "count", "ends_with", "find", "first", "get", "has", "index_of", "indexOf", "is_empty", "last", "len", "length", "size",
+            "starts_with",
+        ];
+        let kind = |i: usize| self.tokens.get(i).map(|token| &token.kind);
+        let (own, after, read) = self.parts(of);
+        // `xs.len()`, `team.size` or `len(xs)`.
+        let has_parts = after > of + 1 || read.is_some() || kind(of - 1) == Some(&LParen);
+        block.any(|i| {
+            if kind(i) != kind(of) || i.checked_sub(1).and_then(kind) == Some(&TokenKind::Dot) {
+                return false;
+            }
+            let (parts, at, method) = self.parts(i);
+            // A new `xs[0]` or `xs[0].name` leaves `xs.len()` as it is.
+            if !own.starts_with(&parts) {
+                return false;
+            }
+            let (before, first) = (i.checked_sub(1).and_then(kind), i.checked_sub(2).and_then(kind));
+            let is_borrowed = before == Some(&Mut) && first == Some(&Amp);
+            let is_doubled = |a: Option<&TokenKind>, b: Option<&TokenKind>| matches!((a, b), (Some(Plus), Some(Plus)) | (Some(Minus), Some(Minus)));
+            let gets_new = matches!(kind(at), Some(Eq | PlusEq | MinusEq | StarEq | SlashEq | PercentEq)) || is_doubled(kind(at), kind(at + 1));
+            let calls = method.is_some_and(|method| !READS.contains(&method));
+            let is_given = matches!((before, kind(at)), (Some(LParen | Comma), Some(Comma | RParen))) && !self.is_printed(i);
+            is_borrowed || gets_new || is_doubled(first, before) || has_parts && (calls || is_given)
+        })
+    }
+
+    /// True for a value in `print(...)`.
+    fn is_printed(&self, i: usize) -> bool {
+        let open = self.opening(i).filter(|open| self.tokens[*open].kind == TokenKind::LParen);
+        let call = open.and_then(|open| open.checked_sub(1)).map(|i| &self.tokens[i].kind);
+        matches!(call, Some(TokenKind::Ident(word)) if word == "print")
+    }
+
+    /// The change for `let i = 0; i < 3; i++`, the token with the name, and the ones of the end.
+    fn counting_up(&self, first: usize, end: usize, has_brackets: bool) -> Option<(Change, usize, std::ops::Range<usize>)> {
+        use TokenKind::{AmpAmp, BangEq, Comma, Eq, EqEq, Float, Gt, GtEq, Lt, LtEq, PipePipe, Question};
+        let kind = |i: usize| self.tokens.get(i).map(|token| &token.kind);
+        let give = (first..end).find(|i| kind(*i) == Some(&Eq))?;
         let is_go = kind(give - 1) == Some(&TokenKind::Colon);
-        let name = give.checked_sub(1 + usize::from(is_go))?;
+        let name = give.checked_sub(1 + usize::from(is_go)).filter(|name| *name >= first)?;
         let TokenKind::Ident(count) = kind(name)? else { return None };
         let same = |i: usize| matches!(kind(i), Some(TokenKind::Ident(word)) if word == count);
         let ends = |i: &usize| kind(*i) == Some(&TokenKind::Semicolon);
         let (one, two) = ((give..end).find(ends)?, (give..end).filter(|i| ends(i)).nth(1)?);
         let range = match kind(one + 2)? {
-            TokenKind::Lt => "..",
-            TokenKind::LtEq => "..=",
+            Lt => "..",
+            LtEq => "..=",
             _ => return None,
         };
-        let is_step = same(two + 1)
-            && match (kind(two + 2)?, kind(two + 3)?) {
-                (TokenKind::Plus, TokenKind::Plus) => two + 4 == end,
-                (TokenKind::PlusEq, TokenKind::Int { value: 1, .. }) => two + 4 == end,
-                _ => false,
-            };
+        let is_step = match self.tokens.get(two + 1..end)?.iter().map(|token| &token.kind).collect::<Vec<_>>()[..] {
+            [_, TokenKind::Plus, TokenKind::Plus] | [_, TokenKind::PlusEq, TokenKind::Int { value: 1, .. }] => same(two + 1),
+            [TokenKind::Plus, TokenKind::Plus, _] => same(two + 3),
+            [_, Eq, _, TokenKind::Plus, TokenKind::Int { value: 1, .. }] => same(two + 1) && same(two + 3),
+            _ => false,
+        };
         if !same(one + 1) || !is_step || two < one + 4 || one < give + 2 {
+            return None;
+        }
+        // Both have to be one whole number, and the end has to be the only condition.
+        let is_more = |i: usize| matches!(kind(i), Some(AmpAmp | PipePipe | Comma | Question | Eq | EqEq | BangEq | Lt | LtEq | Gt | GtEq | Float { .. }));
+        if (give + 1..one).chain(one + 3..two).any(is_more) {
             return None;
         }
         let span = |i: usize| self.tokens[i].span;
         let last = if has_brackets { span(end).end } else { span(end - 1).end };
-        Some(vec![
+        let change = vec![
             (Span::new(span(first - 1 - usize::from(has_brackets)).end, span(name).start), " ".to_string()),
             (Span::new(span(name).end, span(give + 1).start), " in ".to_string()),
             (Span::new(span(one - 1).end, span(one + 3).start), range.to_string()),
             (Span::new(span(two - 1).end, last), String::new()),
-        ])
+        ];
+        Some((change, name, one + 3..two))
     }
 
     fn after_statement(&self) -> Option<Slip> {

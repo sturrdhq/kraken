@@ -1376,8 +1376,6 @@ fn work(team: &Team, users: &[User], user: &User) {
     take(*users[0])
     take(**user)
     print(*users[0].name, (*team.lead).name)
-    let last = *users[0]
-    print(last.name)
 }
 
 fn main() {
@@ -1427,26 +1425,18 @@ fn main() {
 //>    = help: `team.lead` is the `User` itself, so leave out the `*`:
 //>                print(*users[0].name, team.lead.name)
 //>
-//> error: cannot use `*` on `users[0]`, because it isn't a pointer
-//>   --> main.kr:14:16
-//>    |
-//> 14 |     let last = *users[0]
-//>    |                ^^^^^^^^^
-//>    = help: `users[0]` is the `User` itself, so leave out the `*`, and give a copy of it:
-//>                let last = users[0].copy()
-//>
 //> error: cannot use `*` on `text`, because it isn't a pointer
-//>   --> main.kr:21:10
+//>   --> main.kr:19:10
 //>    |
-//> 21 |     look(*text)
+//> 19 |     look(*text)
 //>    |          ^^^^^
 //>    = help: `text` is the `str` itself, and a `&str` points at it, so write a `&` and not a `*`:
 //>                look(&text)
 //>
 //> error: cannot use `*` on `ada`, because it isn't a pointer
-//>   --> main.kr:23:10
+//>   --> main.kr:21:10
 //>    |
-//> 23 |     take(*ada)
+//> 21 |     take(*ada)
 //>    |          ^^^^
 //>    = help: `ada` is the `User` itself, so leave out the `*`:
 //>                take(ada)
@@ -4715,3 +4705,273 @@ fn main() {
 //>   |           ^^^^^^^^^
 //>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
 //>               print(f"ab{b}c")
+
+=== a value that moved into a variable without mut, which changes
+struct User { name: str, age: int }
+
+fn main() {
+    let kai = User(name: "kai", age: 1)
+    let old = kai
+    old.age = 5
+    print(kai.age)
+    let list = [1]
+    let more = list
+    print(list)
+    more.push(2)
+    let words = [str("a")]
+    let others = words
+    others.push("b")
+    print(words)
+}
+//> error: cannot change `old`, because it was made without `mut`
+//>  --> main.kr:6:5
+//>   |
+//> 5 |     let old = kai
+//>   |         --- made without `mut`
+//> 6 |     old.age = 5
+//>   |     ^^^^^^^
+//>   = help: write `let mut`:
+//>               let mut old = kai
+//>
+//> error: `kai` was already moved
+//>  --> main.kr:7:11
+//>   |
+//> 5 |     let old = kai
+//>   |               --- moved here
+//> 6 |     old.age = 5
+//> 7 |     print(kai.age)
+//>   |           ^^^ used here after move
+//>   = note: each `User` has one owner at a time, and since then that isn't `kai` any more
+//>   = help: to change `kai` itself through `old`, write `&mut kai` there, and make `kai` with `let mut`. To change only a copy, write `kai.copy()` there
+//>
+//> error: `list` was already moved
+//>   --> main.kr:10:11
+//>    |
+//>  9 |     let more = list
+//>    |                ---- moved here
+//> 10 |     print(list)
+//>    |           ^^^^ used here after move
+//>    = note: each `[int]` has one owner at a time, and since then that isn't `list` any more
+//>    = help: write `&list` there if it only has to be read, or give a copy away:
+//>                let more = list.copy()
+//>
+//> error: cannot change `more` with `.push()`, because `more` was made without `mut`
+//>   --> main.kr:11:5
+//>    |
+//>  9 |     let more = list
+//>    |         ---- made without `mut`
+//> 10 |     print(list)
+//> 11 |     more.push(2)
+//>    |     ^^^^
+//>    = help: to change `list` itself through `more`, write `&mut list` there, and make `list` with `let mut`. To change only a copy, write `let mut` and `list.copy()`
+//>
+//> error: cannot change `others` with `.push()`, because `others` was made without `mut`
+//>   --> main.kr:14:5
+//>    |
+//> 13 |     let others = words
+//>    |         ------ made without `mut`
+//> 14 |     others.push("b")
+//>    |     ^^^^^^
+//>    = help: write `let mut`:
+//>                let mut others = words
+//>
+//> error: `words` was already moved
+//>   --> main.kr:15:11
+//>    |
+//> 13 |     let others = words
+//>    |                  ----- moved here
+//> 14 |     others.push("b")
+//> 15 |     print(words)
+//>    |           ^^^^^ used here after move
+//>    = note: each `[str]` has one owner at a time, and since then that isn't `words` any more
+//>    = help: to change `words` itself through `others`, write `&mut words` there, and make `words` with `let mut`. To change only a copy, write `words.copy()` there
+//=
+struct User { name: str, age: int }
+
+fn main() {
+    let mut kai = User(name: "kai", age: 1)
+    let mut old = kai.copy()
+    old.age = 5
+    let same = &mut kai
+    same.age = 6
+    print(kai.age, old.age)
+    let mut list = [1]
+    let more = list.copy()
+    let same = &list
+    print(more, same)
+    let all = &mut list
+    all.push(2)
+    print(list)
+    let mut words = [str("a")]
+    let mut others = words.copy()
+    others.push("b")
+    let these = &mut words
+    these.push("c")
+    print(words, others)
+}
+
+=== a pointer that should point at something else
+fn main() {
+    let mut a = [1]
+    let mut b = [2]
+    let mut p = &mut a
+    p = &b
+    p.push(9)
+    print(a, b)
+    let mut n = 1
+    let mut m = 2
+    let small = &mut n
+    small = &m
+    print(n, m)
+}
+//> error: type mismatch: expected `&mut [int]`, found `&[int]`
+//>  --> main.kr:5:9
+//>   |
+//> 5 |     p = &b
+//>   |         ^^
+//>   = help: to let `p` point at `b`, write `&mut b`. To change what `p` points at, write `*p = b.copy()`
+//>
+//> error: type mismatch: expected `&mut int`, found `&int`
+//>   --> main.kr:11:13
+//>    |
+//> 11 |     small = &m
+//>    |             ^^
+//>    = help: to let `small` point at `m`, write `&mut m`, and make `small` with `let mut`. To change what `small` points at, write `*small = m`
+//=
+fn main() {
+    let mut a = [1]
+    let mut b = [2]
+    let mut p = &mut a
+    p = &mut b
+    p.push(9)
+    p = &mut a
+    *p = b.copy()
+    print(a, b)
+    let mut n = 1
+    let mut m = 2
+    let mut small = &mut n
+    small = &mut m
+    *small = 3
+    small = &mut n
+    *small = m
+    print(n, m)
+}
+
+=== a star on something that can be none
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let o = find(2)
+    if let x = *o { print(x) }
+    let y = *o else 0
+    if o != none { print(*o, y) }
+}
+//> error: cannot dereference optional `int?` directly
+//>  --> main.kr:8:16
+//>   |
+//> 7 |     let o = find(2)
+//>   |         - has type `int?` (may be `none`)
+//> 8 |     if let x = *o { print(x) }
+//>   |                ^^ `o` can be `none` here
+//>   = help: `o` is the `int?` itself, so leave out the `*`:
+//>               if let x = o { print(x) }
+//>
+//> error: cannot dereference optional `int?` directly
+//>  --> main.kr:9:13
+//>   |
+//> 7 |     let o = find(2)
+//>   |         - has type `int?` (may be `none`)
+//> 8 |     if let x = *o { print(x) }
+//> 9 |     let y = *o else 0
+//>   |             ^^ `o` can be `none` here
+//>   = help: `o` is the `int?` itself, so leave out the `*`:
+//>               let y = o else 0
+//>
+//> error: cannot dereference optional `int?` directly
+//>   --> main.kr:10:26
+//>    |
+//>  7 |     let o = find(2)
+//>    |         - has type `int?` (may be `none`)
+//> ...
+//> 10 |     if o != none { print(*o, y) }
+//>    |                          ^^ `o` can be `none` here
+//>    = help: ask for the `none` and get the value in one step: `if let o = o { ... }`, or `let o = o else { return }`
+//=
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let o = find(2)
+    if let x = o { print(x) }
+    let y = o else 0
+    if let o = o { print(o, y) }
+    let o = o else { return }
+    print(o * 2)
+}
+
+=== a star on a list
+fn main() {
+    let a = [1, 2]
+    let p = *a
+    let users = [User(name: "kai")]
+    let last = *users[0]
+    print(p, a, last.name)
+}
+
+struct User { name: str }
+//> error: cannot use `*` on `a`, because it isn't a pointer
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     let p = *a
+//>   |             ^^
+//>   = help: `a` is the `[int]` itself. To only read it, write `&a`. For a copy of its own, write `a.copy()`
+//>
+//> error: cannot use `*` on `users[0]`, because it isn't a pointer
+//>  --> main.kr:5:16
+//>   |
+//> 5 |     let last = *users[0]
+//>   |                ^^^^^^^^^
+//>   = help: `users[0]` is the `User` itself. To only read it, write `&users[0]`. For a copy of its own, write `users[0].copy()`
+//=
+fn main() {
+    let a = [1, 2]
+    let p = &a
+    let own: [int] = a.copy()
+    let users = [User(name: "kai")]
+    let last = &users[0]
+    let user = users[0].copy()
+    print(p, own, a, last.name, user.name)
+}
+
+struct User { name: str }
+
+=== a star on a pointer that is given on
+struct User { name: str, age: int }
+
+fn older(user: &mut User) { user.age += 1 }
+
+fn twice(user: &mut User) {
+    older(*user)
+    older(user)
+}
+
+fn main() {
+    let mut kai = User(name: "kai", age: 1)
+    twice(&mut kai)
+    print(kai.age)
+}
+//> error: type mismatch: expected `&mut User`, found `User`
+//>  --> main.kr:6:11
+//>   |
+//> 3 | fn older(user: &mut User) { user.age += 1 }
+//>   |          --------------- parameter takes `&mut User`
+//> ...
+//> 6 |     older(*user)
+//>   |           ^^^^^ expected `&mut User`, found `User`
+//>   = help: the `*` reads the value, and a pointer to it is needed here, so leave out the `*`:
+//>               older(user)

@@ -1,3 +1,4 @@
+use super::written::{name_of, with_sign};
 use super::generics::is_known;
 use super::*;
 use crate::arm_numbers::{self, Seen};
@@ -830,7 +831,12 @@ impl<'a> FnChecker<'a> {
                     }
                     Type::Optional(_) => {
                         let used = OptionalUse::Itself("dereference");
-                        let found = self.optional_used(used, inner, &info.ty, span);
+                        let mut found = self.optional_used(used, inner, &info.ty, span);
+                        if self.unwraps == Some(span) {
+                            // The `if let` or the `else` around it asks for the `none`.
+                            let help = format!("{} is the `{}` itself, so leave out the `*`", name_of(inner), info.ty);
+                            (found.help, found.change) = (Some(help), with_sign(span, inner, ""));
+                        }
                         self.report(found);
                         ExprInfo::error()
                     }
@@ -1108,6 +1114,11 @@ impl<'a> FnChecker<'a> {
                     return ExprInfo::error();
                 }
                 let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
+                for (side, other) in [(left, right), (right, left)] {
+                    if is_none(other) {
+                        self.asks_for_none(side);
+                    }
+                }
                 if !is_none(left) && !is_none(right) {
                     let compared = self.registry.compared(&l.ty);
                     if let Some(name) = &compared.unknown {
@@ -2922,6 +2933,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> (ExprInfo, Option<ErrMeta>, bool) {
         let has_err_binding = matches!(way, Unwrap::Else { has_name: true });
+        self.unwraps = Some(inner.span);
         // Special form: `&mut n1.next else { ... }` borrows `&mut Node` when `n1.next: Node?` (or `&mut Node?`).
         if let ExprKind::Unary {
             op: UnaryOp::RefMut,
