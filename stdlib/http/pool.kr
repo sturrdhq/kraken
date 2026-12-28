@@ -6,7 +6,8 @@ import { Trust } from "std/tls"
 /// Many servers close a connection after 60 or 75 seconds without a call.
 const KEPT_MS: int = 50000
 
-/// As many as many programs open at once, so that a second round of calls doesn't have to open them again.
+/// As many as many programs open at once, so that a second round of calls doesn't have to open them again. It's less if
+/// the system allows only a few open files, see `new_pool`.
 const MOST_KEPT: usize = 1000
 
 /// The connections that wait for the next call. All parts of the program share them, also its libraries. So nothing of
@@ -14,6 +15,7 @@ const MOST_KEPT: usize = 1000
 struct Pool {
     // The one that was used last is at the end.
     kept: [Kept]
+    most: usize
 
     /// Takes out the connection to this server that was used last. If the first one is too old, it also takes out all
     /// that are.
@@ -42,7 +44,7 @@ struct Pool {
     /// Returns the one that has waited longest, if there are too many.
     fn add(&mut self, kept: Kept) -> Kept? {
         self.kept.push(kept)
-        return self.kept.len() > MOST_KEPT ? self.kept.remove(0) : none
+        return self.kept.len() > self.most ? self.kept.remove(0) : none
     }
 }
 
@@ -72,7 +74,14 @@ struct Picked {
 /// always gives the same. The code here only counts if this folder is a part of a program. Then nothing is kept.
 fn the_pool(make: fn() -> Mutex[Pool]) -> Mutex[Pool] { return make() }
 
-fn new_pool() -> Mutex[Pool] { return sync.mutex(Pool(kept: [])) }
+/// Returns how many files and connections the system allows this program. The compiler writes this function too.
+fn most_files() -> usize { return 4000 }
+
+/// At most a quarter of them wait for a call, so that the rest of the program can always open some.
+fn new_pool() -> Mutex[Pool] {
+    let quarter = most_files() / 4
+    return sync.mutex(Pool(kept: [], most: quarter < MOST_KEPT ? quarter : MOST_KEPT))
+}
 
 fn now_ms() -> int { return clock.monotonic_ns() / 1000000 }
 
@@ -106,6 +115,8 @@ fn kept_ms(answer: &Headers) -> int {
         if !word.starts_with("timeout=") { continue }
         // One second less, because the next call needs some time to get there.
         let seconds = word[8..word.len()].parse_int() else 0
+        // A very large negative number has no room as milliseconds.
+        if seconds <= 0 { return 0 }
         if seconds < 60 && seconds * 1000 - 1000 < most { most = seconds * 1000 - 1000 }
     }
     return most
