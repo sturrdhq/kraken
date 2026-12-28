@@ -297,7 +297,7 @@ fn duplicates(project: &Project) -> Vec<Lint> {
     own.filter_map(|(kind, name)| {
         let is_same = |other: &&(&str, Ident)| other.0 == kind && other.1.name == name.name;
         let (_, other) = others.iter().find(is_same)?;
-        let message = format!("duplicate {kind} `{}`", name.name);
+        let message = format!("there are two {kind}s called `{}`", name.name);
         let error = Diagnostic::error(message, name.span)
             .with_code("duplicate-declaration")
             .with_label(other.span, "also defined here");
