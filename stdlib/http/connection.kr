@@ -1,6 +1,6 @@
 import "std/clock"
 import "std/net"
-import { WakeReason } from "std/net"
+import { WakeReason, park_to_try, read_now } from "std/net"
 import "std/sync"
 import { Mutex, Shared } from "std/sync"
 
@@ -35,7 +35,7 @@ pub struct Connection {
     }
 
     fn with_place(stream: net.TcpStream, input: [u8], place: Shared[TakenPlace]?) -> Connection {
-        let early = input.is_empty() ? none : Mutex.new(Early(data: input, given: 0))
+        let early = input.is_empty() ? none : Mutex.new(Early(data: input, given: 0, failed: none))
         return Connection(
             stream: stream,
             common: Common(early: early, place: place),
@@ -74,6 +74,8 @@ pub struct Connection {
     /// them (negative for no limit). `0` is the end of the connection.
     pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
         if let early = &self.common.early {
+            let failed: str? = early.with_lock(|bytes| bytes.failed.take())
+            if let err = failed { fail err }
             let size: usize = early.with_lock(|bytes| bytes.give(buf, max))
             if !self.has_early() { self.common.early = none }
             if size > 0 { return size }
@@ -165,12 +167,24 @@ pub struct Connection {
     /// Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
     /// arrived in the meantime needs no new task.
     pub fn park_with[A](self, timeout_ms: int, state: A, handler: fn(Connection, A, WakeReason)) {
-        // A limit of 0 also starts a new task. Calling the handler here instead could go deeper and deeper, if it
-        // reads only a little each time.
-        let is_ready = self.has_early()
-        let common = is_ready ? self.common : self.common.without_early()
-        let parked = Parked(common: common, is_ready: is_ready, state: state, handler: handler)
-        self.stream.park_with(is_ready ? 0 : timeout_ms, parked, wake[A])
+        if self.has_early() {
+            // This also starts a new task. Calling the handler here instead could go deeper and deeper, if it reads only
+            // a little each time.
+            self.stream.park_with(
+                0,
+                Parked(common: self.common, ends_at: 0, state: state, handler: handler),
+                wake_early[A],
+            )
+            return
+        }
+        let has_limit = timeout_ms >= 0 && timeout_ms < LONGEST_MS
+        let parked = Parked(
+            common: self.common.without_early(),
+            ends_at: has_limit ? clock.monotonic_ns() + timeout_ms * 1000000 : -1,
+            state: state,
+            handler: handler,
+        )
+        park_to_try(self.stream, timeout_ms, parked, wake_to_read[A])
     }
 
     /// Lets the connection wait without a task until there is room to write. See `net.TcpStream.park_writing_with`.
@@ -181,19 +195,24 @@ pub struct Connection {
         handler: fn(Connection, A, WakeReason),
     ) {
         let common = self.has_early() ? self.common : self.common.without_early()
-        let parked = Parked(common: common, is_ready: false, state: state, handler: handler)
+        let parked = Parked(common: common, ends_at: -1, state: state, handler: handler)
         self.stream.park_writing_with(timeout_ms, parked, wake[A])
     }
 
     fn has_early(&self) -> bool {
         let early = &self.common.early else { return false }
-        return early.with_lock(|bytes| !bytes.data.is_empty())
+        return early.with_lock(|bytes| !bytes.data.is_empty() || bytes.failed.is_some())
     }
 }
 
 impl Debug for Connection {
     fn string(&self) -> str { return f"Connection({self.peer_ip()}, port {self.peer_port()})" }
 }
+
+// The most that `net.TcpStream.read` gives at once.
+const FIRST_BYTES: usize = 16384
+// 31 years. A longer limit is as good as none, and in nanoseconds it wouldn't fit into an `int`.
+const LONGEST_MS: int = 1000000000000
 
 /// What belongs to the connection, so that all handles have the same.
 struct Common {
@@ -227,6 +246,8 @@ struct Early {
     data: [u8]
     // How much of it `read` has given already.
     given: usize
+    // What the first read after waiting said. The system says it only once.
+    failed: str?
 
     /// Adds at most `max` bytes to `buf`, and returns how many.
     fn give(&mut self, buf: &mut [u8], max: usize) -> usize {
@@ -245,8 +266,8 @@ struct Early {
 /// What a connection keeps while it waits without a task.
 struct Parked[A] {
     common: Common
-    // There were early bytes, so the limit was 0 and says nothing.
-    is_ready: bool
+    // On the clock of `monotonic_ns`, or -1 for no limit.
+    ends_at: int
     state: A
     handler: fn(Connection, A, WakeReason)
 }
@@ -256,9 +277,46 @@ fn call(conn: Connection, handler: fn(Connection, WakeReason), reason: WakeReaso
 }
 
 fn wake[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
-    let is_closed = reason == WakeReason.Closed
-    let conn = Connection(stream: stream, common: parked.common, is_closed: is_closed)
-    (parked.handler)(conn, parked.state, parked.is_ready && !is_closed ? WakeReason.Ready : reason)
+    let conn = Connection(
+        stream: stream,
+        common: parked.common,
+        is_closed: reason == WakeReason.Closed,
+    )
+    (parked.handler)(conn, parked.state, reason)
+}
+
+/// There were early bytes, so the limit was 0 and says nothing.
+fn wake_early[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
+    wake(stream, parked, reason == WakeReason.Closed ? reason : WakeReason.Ready)
+}
+
+/// Reads before the handler starts. So the handler never starts for nothing, and nobody has to ask the system twice.
+fn wake_to_read[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
+    let mut stream = stream
+    let mut parked = parked
+    if reason == WakeReason.Ready {
+        let first = first_bytes(&mut stream) else {
+            let left_ns = parked.ends_at - clock.monotonic_ns()
+            let left_ms = parked.ends_at < 0 ? -1 : left_ns > 0 ? (left_ns + 999999) / 1000000 : 0
+            park_to_try(stream, left_ms, parked, wake_to_read[A])
+            return
+        }
+        // At the end of the connection there is nothing, and `read` finds that by itself.
+        if !first.data.is_empty() || first.failed.is_some() {
+            parked.common.early = Mutex.new(first)
+        }
+    }
+    wake(stream, parked, reason)
+}
+
+/// Returns what has arrived, or `none` if nothing is there. A report of the system can come late, when somebody has
+/// already read what it was about.
+fn first_bytes(stream: &mut net.TcpStream) -> Early? {
+    let mut data: [u8] = []
+    let size = read_now(stream, &mut data, FIRST_BYTES) else err {
+        return Early(data: data, given: 0, failed: err)
+    }
+    return size < 0 ? none : Early(data: data, given: 0, failed: none)
 }
 
 /// What a page wants to do with the connection instead of the next request. The server only calls these two functions. So

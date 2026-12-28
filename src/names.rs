@@ -780,6 +780,10 @@ impl Names<'_> {
                 let full = if found.kind == ItemKind::Fn { self.full_fn(module, text) } else { self.full(module, text) };
                 return Some((full, found));
             }
+            // The modules of the library share functions that nobody else sees.
+            Some(found) if found.kind == ItemKind::Fn && path.starts_with("std/") && self.is_in_std() => {
+                return Some((self.full_fn(module, text), found));
+            }
             Some(found) => {
                 let kind = found.kind.name();
                 let keyword = match found.kind {

@@ -147,6 +147,78 @@ fn give_back(conn: Connection, to: Sender[Woken], reason: WakeReason) {
     let _ = to.send(Woken(conn: conn, reason: reason))
 }
 
+/// The handler has the first bytes already, and gets them in pieces of any size. The rest counts as something to read.
+fn it_has_the_first_bytes() fails str {
+    let mut ends = try connect("")
+    let back = sync.channel[Woken](1)
+    ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    try ends.other.write_str("abcde", 5000)
+    let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+    print(woken.reason, next(&mut woken.conn, 2), woken.conn.wait(0))
+    let mut second = woken.conn.clone_handle()
+    print(next(&mut second, 1), next(&mut woken.conn, 1), second.wait(0))
+    woken.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+    print(woken.reason, next(&mut woken.conn, 100), woken.conn.wait(0), second.wait(0))
+
+    try ends.other.shutdown_write()
+    woken.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+    print(woken.reason, next(&mut woken.conn, 100), next(&mut woken.conn, 100))
+}
+
+/// Two answers to `read`, after the other side has left without reading what it got.
+fn after_leaving(parks: bool) -> str fails str {
+    let mut ends = try connect("")
+    try ends.conn.write_str("never read", 5000)
+    try ends.other.wait(5000)
+    if !parks {
+        ends.other.close_now(0)
+        print(ends.conn.wait(5000))
+        return f"{next(&mut ends.conn, 100)}, {next(&mut ends.conn, 100)}"
+    }
+    let back = sync.channel[Woken](1)
+    ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    ends.other.close_now(0)
+    let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+    print(woken.reason)
+    return f"{next(&mut woken.conn, 100)}, {next(&mut woken.conn, 100)}"
+}
+
+/// Some systems reset such a connection. They say that only once, and the first `read` of the handler still hears it.
+fn it_keeps_an_error() fails str {
+    let plain = try after_leaving(false)
+    let parked = try after_leaving(true)
+    print(plain == parked)
+}
+
+/// Another handle reads at the same time. Whoever comes too late goes on waiting, and hears of nothing.
+fn it_never_wakes_for_nothing() fails str {
+    let back = sync.channel[Woken](1)
+    let mut wrong = 0
+    for i in 0..100 {
+        let mut ends = try connect("")
+        let mut reader = ends.conn.clone_handle()
+        let has_limit = i % 2 == 0
+        ends.conn.park_with(has_limit ? 5 : -1, back.sender.clone_handle(), give_back)
+        try ends.other.write_str("one", 5000)
+        let mut data: [u8] = []
+        let mut early: Woken? = none
+        while data.is_empty() && early.is_none() {
+            early = back.receiver.try_recv()
+            let _ = reader.read(&mut data, 100, 0) else _ { continue }
+        }
+        if !data.is_empty() && !has_limit { try ends.other.write_str("two", 5000) }
+        let mut woken = early else (back.receiver.recv() else { fail str("nothing came back") })
+        let is_late = !data.is_empty() && has_limit
+        if woken.reason != (is_late ? WakeReason.TimedOut : WakeReason.Ready) { wrong += 1 }
+        if !is_late && next(&mut woken.conn, 100) != (data.is_empty() ? "one" : "two") {
+            wrong += 1
+        }
+    }
+    print(wrong, "wrong")
+}
+
 /// The early bytes stay there while a connection waits until it can write, and they don't end that wait.
 fn it_waits_until_it_can_write() fails str {
     let mut ends = try connect("early")
@@ -205,12 +277,18 @@ fn it_hears_of_the_end() fails str {
 fn without_files() fails str {
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     let conn = Connection.new(try net.TcpStream.connect("127.0.0.1", listener.port(), 5000), [])
+    let parked = Connection.new(try net.TcpStream.connect("127.0.0.1", listener.port(), 5000), [])
     let mut open: [net.TcpListener] = []
     while true {
         let one = net.TcpListener.bind("127.0.0.1", 0u16) else _ { break }
         open.push(one)
     }
     print(open.len() > 5, conn.wait(60000), conn.wait(60000), conn.wait(-1))
+    // Here the handler runs too, because it can have something to clean up.
+    let back = sync.channel[Woken](1)
+    parked.park_with(-1, back.sender.clone_handle(), give_back)
+    let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+    print(woken.reason, woken.conn.wait(-1), woken.conn.wait(0), next(&mut woken.conn, 100))
     open = []
     print(conn.wait(20))
 }
@@ -235,12 +313,16 @@ fn main() fails str {
     try it_can_be_closed()
     try it_waits_without_a_task()
     try it_waits_without_a_state()
+    try it_has_the_first_bytes()
+    try it_keeps_an_error()
+    try it_never_wakes_for_nothing()
     try it_waits_until_it_can_write()
     try it_hears_of_the_end()
     print(sync.wait_all(5000))
 }
 
 //> true Closed Closed Closed
+//> Closed Closed Closed an error
 //> TimedOut
 //> exit 0
 //> Ready Ready
@@ -260,6 +342,14 @@ fn main() fails str {
 //> Ready: early, TimedOut
 //> Ready: late, TimedOut
 //> a closure, TimedOut
+//> Ready ab Ready
+//> c d Ready
+//> Ready e TimedOut TimedOut
+//> Ready the end the end
+//> Ready
+//> Ready
+//> true
+//> 0 wrong
 //> TimedOut
 //> true Ready early
 //> Ready

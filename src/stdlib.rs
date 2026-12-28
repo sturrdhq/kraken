@@ -542,6 +542,14 @@ pub enum WakeReason {
     Closed
 }
 
+/// Adds what is there to the end of `buf`, at most `max` bytes, and returns how many. `0` is the end of the connection, and
+/// `-1` says that nothing is there yet. It never waits.
+fn read_now(stream: &mut TcpStream, buf: &mut [u8], max: usize) -> int fails str { return -1 }
+
+/// `TcpStream.park_with` for a `handler` that first reads without waiting, and parks again if nothing is there. So nobody asks
+/// the system before the task starts. A report can come late, when somebody has already read what it was about.
+fn park_to_try[A](stream: TcpStream, timeout_ms: int, state: A, handler: fn(TcpStream, A, WakeReason)) {}
+
 /// A connected TCP stream. Closed automatically when it goes out of scope.
 /// Two tasks can share one connection via `clone_handle` (one reading and one writing).
 pub struct TcpStream {
