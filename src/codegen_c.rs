@@ -19,6 +19,7 @@ use crate::c_code::CParts;
 use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
+use crate::closure_versions::names_in;
 use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
@@ -28,6 +29,7 @@ use crate::ir::{
     Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
+use crate::names::module_of;
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
@@ -668,6 +670,8 @@ struct CGenerator<'a> {
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// If the C code goes into several files, the functions that only one of them uses.
     in_one_file: HashSet<String>,
+    /// See `crashes::has_tls`.
+    has_tls: bool,
     /// The structs of C that are a part of a union.
     in_unions: HashSet<String>,
     /// The functions that C calls and that can wait, in a program with tasks. True for one that C keeps.
@@ -860,6 +864,7 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
+            has_tls: crashes::has_tls(module, registry),
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
@@ -956,10 +961,6 @@ impl<'a> CGenerator<'a> {
 
     fn uses_std_sqlite(&self) -> bool {
         self.uses_std_module("std/sqlite::")
-    }
-
-    fn uses_std_tls(&self) -> bool {
-        self.uses_std_module("std/tls::")
     }
 
     fn uses_std_compress(&self) -> bool {
@@ -1133,7 +1134,7 @@ impl<'a> CGenerator<'a> {
         let uses_clock_mod = self.uses_std_clock();
         let uses_fs = self.uses_std_fs();
         let uses_exec = self.uses_std_exec();
-        let uses_tls = self.uses_std_tls();
+        let uses_tls = self.has_tls;
         let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_compress = self.uses_std_compress();
@@ -1336,7 +1337,7 @@ impl<'a> CGenerator<'a> {
         let uses_clock_mod = self.uses_std_clock();
         let uses_fs = self.uses_std_fs();
         let uses_exec = self.uses_std_exec();
-        let uses_tls = self.uses_std_tls();
+        let uses_tls = self.has_tls;
         let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_compress = self.uses_std_compress();
@@ -3079,7 +3080,7 @@ impl<'a> CGenerator<'a> {
         }
 
         let mut changes: Vec<(ListOp, Type)> = Vec::new();
-        for inst in self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+        for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
             if let IrInst::ListChange { op, elem_ty, .. } = inst {
                 let op = if *op == ListOp::Clear { ListOp::Truncate } else { *op };
                 if !changes.iter().any(|(o, ty)| *o == op && ty == elem_ty) {
@@ -3104,7 +3105,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(TEXT_NEXT);
         }
 
-        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let has_lines_next =
             insts.any(|inst| matches!(inst, IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. }));
         if has_lines_next || self.list_set.contains(&Type::StrView) {
@@ -10086,9 +10087,7 @@ impl<'a> CGenerator<'a> {
             if is_there(&second) {
                 writeln!(self.out, "    {}(v, to, prints);", c_fn_name(&second)).unwrap();
             } else if is_there(&key) {
-                writeln!(self.out, "    KrStr text = {}(v);", c_fn_name(&key)).unwrap();
-                writeln!(self.out, "    kr_show_str(to, kr_str_as_view(&text), prints);\n    kr_str_drop(&text);")
-                    .unwrap();
+                writeln!(self.out, "    kr_show_own(to, {}(v), prints);", c_fn_name(&key)).unwrap();
             } else {
                 // The program never shows a value of this type, so the function was never written out.
                 writeln!(self.out, "    (void)v; (void)to; (void)prints; kr_fatal(\"`{key}` is missing\");").unwrap();
@@ -10538,6 +10537,13 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
     }
 
+    /// Whether nobody but the library uses this function. `std/http` goes on after a panic in the function of a visitor,
+    /// but that is a mistake in the function all the same.
+    fn is_only_for_library(&self, f: &IrFunction) -> bool {
+        let users: Vec<_> = self.all_functions().filter(|user| names_in(user).any(|name| f.name == name)).collect();
+        !users.is_empty() && users.iter().all(|user| module_of(outermost(&user.name)).starts_with("std/"))
+    }
+
     /// Writes a function that does `call` and gives its result, or `none` if there was a panic in it. Without a result, it
     /// gives `false` for that. `fields` are the parameters that the call finds in `_c`. `own` closes what this function owns
     /// itself. `calls` has the call without a result, and the one that puts it into `_c->result`.
@@ -10546,13 +10552,18 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         let ret_ct = self.c_type(&ret_ty);
         let types: Vec<String> = fields.iter().map(|(name, id)| format!("{} {name};", self.c_type(&f.locals[*id].ty))).collect();
         let types = types.join(" ");
+        // Without this, a test couldn't have a panic on purpose.
+        let expected = match self.test_mode && !self.is_only_for_library(f) {
+            true => "    kr_crash_is_expected();\n",
+            false => "",
+        };
         let Type::Optional(result) = &ret_ty else {
             let values: Vec<String> = fields.iter().map(|(_, id)| format!("v{id}")).collect();
             writeln!(
                 self.out,
                 "typedef struct {{ {types} }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+{expected}    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
     {call}
 }}
 {sig} {{
@@ -10588,7 +10599,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             self.out,
             "typedef struct {{ {types} {result_ct} result; }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+{expected}    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
     {put}
 }}
 {sig} {{
@@ -10859,6 +10870,14 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         }
         let template = self.template_of(f);
 
+        // A program can add functions of its own to a type of the library. Those are in another module.
+        let is_tls = crate::names::module_of(template) == "std/tls";
+        if is_tls && !self.has_tls {
+            // See `crashes::has_tls`. If it is ever wrong, the program must not go on with a value that means nothing.
+            let body = "kr_fatal(\"std/tls was left out of this program, which is a mistake in Kraken\");";
+            writeln!(self.out, "{} {{ {body} }}\n", self.fn_sig_string(f)).unwrap();
+            return true;
+        }
         if let Some(call) = in_text_h(template) {
             writeln!(self.out, "{} {{ {call}(v{}, v{}); }}\n", self.fn_sig_string(f), p(0), p(1)).unwrap();
             return true;
@@ -11828,7 +11847,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             "std/net::stopping" => "    return kr_net_stopping();".to_string(),
 
             // ---- std/tls ----
-            name if name.starts_with("std/tls::") => {
+            name if is_tls => {
                 let body = std_tls_body(&name["std/tls::".len()..], &ret_ct, &p);
                 let Some(body) = body else {
                     return false;
@@ -12626,6 +12645,14 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     }
 }
 
+/// The function that a closure is in: `main` for `closure 1 in closure 2 in main`.
+fn outermost(mut name: &str) -> &str {
+    while let Some((_, rest)) = name.split_once(" in ").filter(|_| name.starts_with("closure ")) {
+        name = rest;
+    }
+    name
+}
+
 /// Writes a name such as `Stack[i64]` with only letters, digits and `_`. Different names always give
 /// different results, because every `_` starts a pair that stands for one character.
 fn escape(name: &str) -> String {
@@ -13196,6 +13223,18 @@ KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {
         return;
     }
     kr_text_add(to, s);
+}
+
+/* Shows the text that a value made of itself. `f"{value}"` is this text, so it takes it over, and only makes a copy if that
+ * needs less memory. A copy has room for the text and for no more, but for at least 16 bytes. */
+KR_UNUSED static inline void kr_show_own(KrStr* to, KrStr text, bool prints) {
+    size_t copy = text.len < 16u ? 16u : text.len;
+    if (!prints && to->ptr == NULL && text.len > 0 && text.cap <= copy) {
+        *to = text;
+        return;
+    }
+    kr_show_str(to, kr_str_as_view(&text), prints);
+    kr_str_drop(&text);
 }
 
 /* What stands in the text for a character that can't be there as it is, or NULL. */
@@ -17059,6 +17098,37 @@ fn main() {
         });
     }
 
+    /// The functions of the runtime that the C code has with `fn main()`, but not if the same lines are in a `test`.
+    fn missing_in_a_test(src: &str) -> Vec<String> {
+        let functions = |src: &str, in_test: bool, in_parts: bool| -> HashSet<String> {
+            let prog = parser::parse(&lexer::lex(src).unwrap()).unwrap();
+            let reg = checker::check(&prog).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            let mut module = if in_test { ir::lower_tests(&prog, &reg) } else { ir::lower(&prog, &reg) };
+            crate::closures_here::keep_here(&mut module, &reg);
+            crate::closure_versions::write_out(&mut module);
+            let code = if in_parts {
+                let c = emit_c_sharded(&module, &reg, false, in_test, "", "");
+                [c.shared_header, c.helpers_shard, c.std_main_shard.unwrap_or_default()].concat()
+            } else {
+                emit_program(&module, &reg, false, in_test).0
+            };
+            let starts = code.lines().filter(|line| line.ends_with('{') && line.starts_with(|c: char| c.is_alphabetic()));
+            let words = starts.flat_map(|line| line.split_inclusive('(').filter_map(|part| part.strip_suffix('(')));
+            let names = words.filter_map(|part| part.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next());
+            // `kr_fn_main` and its loops, sorts and closures have another name in a test.
+            names.filter(|name| name.starts_with("kr_") && !name.contains("main")).map(str::to_string).collect()
+        };
+        let test = src.replacen("fn main() {", "test \"main\" {", 1);
+        if test == src {
+            return Vec::new();
+        }
+        let missing = |in_parts: bool| {
+            let there = functions(&test, true, in_parts);
+            functions(src, false, in_parts).into_iter().filter(|name| !there.contains(name)).collect::<Vec<_>>()
+        };
+        [missing(false), missing(true)].concat()
+    }
+
     fn run_programs(file: &str, at_least: usize) {
         let all = checker::tests::programs(file);
         assert!(all.len() > at_least);
@@ -17067,6 +17137,7 @@ fn main() {
                 s.spawn(move || {
                     for (name, src, want) in part {
                         assert_eq!(run_stdout(src).trim_end(), want, "{name}:\n{src}");
+                        assert_eq!(missing_in_a_test(src), Vec::<String>::new(), "{name}");
                     }
                 });
             }

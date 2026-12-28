@@ -32,6 +32,7 @@ use crate::lexer;
 use crate::lint::{self, Checked, Fix, Lint, Severity};
 use crate::lsp_update::{self, News, Updates};
 use crate::libraries::{self, Words};
+use crate::lock;
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -248,6 +249,7 @@ struct Server {
     unchecked: BTreeSet<String>,
     /// The mistakes that the editor shows in the `kraken.toml` of each folder.
     manifests: BTreeMap<PathBuf, Vec<Json>>,
+    compared: Compared,
     /// True when the editor can tell which files changed on the disk.
     watches: bool,
     /// True when the editor understands `$1` placeholders in completions.
@@ -595,10 +597,16 @@ fn manifest_problems(folder: &Path) -> Vec<Json> {
     }
 }
 
-/// Asks the editor to tell when a `kraken.toml` changes, because it is not open as Kraken code.
+/// What `Project::more_than_in_lock` found, by the files of the libraries from git and what the lock says about them. The
+/// folder of each has its checksum in the name, so the same path always has the same text.
+type Compared = HashMap<String, Vec<(usize, Diagnostic)>>;
+
+const MAX_COMPARED: usize = 50;
+
+/// Asks the editor to tell when a `kraken.toml` or a `kraken.lock` changes, because they are not open as Kraken code.
 fn watch_manifests() -> Json {
-    let pattern = format!("**/{}", MANIFEST);
-    let watchers = vec![Json::obj([("globPattern", pattern.as_str().into())])];
+    let watcher = |name: &str| Json::obj([("globPattern", format!("**/{name}").as_str().into())]);
+    let watchers = vec![watcher(MANIFEST), watcher(lock::FILE)];
     let registration = Json::obj([
         ("id", "manifests".into()),
         ("method", "workspace/didChangeWatchedFiles".into()),
@@ -797,7 +805,7 @@ impl Server {
         let changed = changes.filter_map(|change| path_of(change.get("uri").as_str()?));
         // Both can be written in another way, such as `/tmp` and `/private/tmp`.
         let folders: Vec<PathBuf> = changed
-            .filter(|path| path.ends_with(MANIFEST))
+            .filter(|path| path.ends_with(MANIFEST) || path.ends_with(lock::FILE))
             .filter_map(|path| Some(real_path(path.parent()?)))
             .collect();
         let is_inside = |uri: &&String| {
@@ -852,7 +860,7 @@ impl Server {
             doc.earlier = self.docs.get(uri).and_then(Doc::last_check);
             let problems = match open.is_library(uri) {
                 true => Vec::new(),
-                false => doc.problems(),
+                false => [doc.problems(), doc.hidden_by_lock(&mut self.compared)].concat(),
             };
             (doc, problems)
         }));
@@ -1895,6 +1903,38 @@ impl Doc {
         problems.extend(errors("import", &self.import_errors));
         problems.extend(self.lints().iter().map(|l| self.problem(l)));
         problems
+    }
+
+    /// What the libraries of this program can reach without a word about it in `kraken.lock`, at the first import that
+    /// leads there. Every build stops at this too.
+    fn hidden_by_lock(&self, compared: &mut Compared) -> Vec<Json> {
+        let Some(project) = &self.project else { return Vec::new() };
+        let is_from_git = |module: usize| project.modules[module].library.is_some_and(|library| project.libraries[library].uses.is_some());
+        let files = project.files.iter().filter(|file| is_from_git(file.module)).map(|file| &file.path);
+        let files: Vec<&PathBuf> = files.collect();
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let libraries = project.libraries.iter().map(|library| (&library.name, &library.version, &library.uses));
+        let key = format!("{files:?} {:?}", libraries.collect::<Vec<_>>());
+        if !compared.contains_key(&key) {
+            // While somebody types, there is often a mistake. The next check without one finds out.
+            let Some(found) = project.more_than_in_lock() else { return Vec::new() };
+            // Every new import makes another key.
+            if compared.len() >= MAX_COMPARED {
+                compared.clear();
+            }
+            compared.insert(key.clone(), found);
+        }
+        let file = &project.files[0];
+        let shown = compared[&key].iter().filter_map(|(library, mistake)| {
+            let is_there = |module: usize| project.modules[module].library == Some(*library);
+            let mut imports = file.program.imports.iter().zip(&file.imports);
+            let (import, _) = imports.find(|(_, module)| module.is_some_and(|module| lint::leads_to(project, module, is_there)))?;
+            let mistake = Diagnostic { span: import.path.span, ..mistake.clone() };
+            Some(self.problem(&Lint::error("import", mistake)))
+        });
+        shown.collect()
     }
 
     fn problem(&self, lint: &Lint) -> Json {
@@ -11682,6 +11722,7 @@ test \"second\" {
         let watchers = registration.get("registerOptions").get("watchers");
         let pattern = watchers.as_arr()[0].get("globPattern").as_str();
         assert_eq!(pattern, Some("**/kraken.toml"));
+        assert_eq!(watchers.as_arr()[1].get("globPattern").as_str(), Some("**/kraken.lock"));
     }
 
     #[test]

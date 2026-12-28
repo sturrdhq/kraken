@@ -869,6 +869,23 @@ fn numbers_in_bytes_in_a_large_program() {
     }
 }
 
+/// The same program as in `debug_run.txt`, but with so many functions that it is built in parts.
+#[test]
+fn a_type_with_its_own_string_in_a_large_program() {
+    let dir = TempDir::new("own_string");
+    let programs = include_str!("programs/debug_run.txt");
+    let (_, program) = programs.split_once("=== a_text_that_is_taken_over\n--- main.kr\n").expect("the program");
+    let (program, wanted) = program.split_once("\n//> ").expect("what it prints");
+    let many: String = (0..80).map(|i| format!("fn pad_{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+    let path = dir.path().join("own_string.kr");
+    fs::write(&path, format!("{program}\n{many}")).expect("write own_string.kr");
+    for flag in ["--debug", "--release"] {
+        let bin = dir.path().join(format!("own_string_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &path, &bin, &[flag]);
+        assert_eq!(run_bin(&bin, &[]).trim_end(), wanted.lines().next().unwrap_or_default(), "{flag}");
+    }
+}
+
 /// Libraries can come with the compiler, in `lib/kraken` next to its `bin` folder.
 #[test]
 fn a_finished_library_is_not_made_again() {
