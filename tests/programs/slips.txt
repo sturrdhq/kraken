@@ -647,6 +647,7 @@ fn main() {
     for (let i = 0; i < xs.len(); i++) { if xs.len() < 5 { xs.push(2) } }
     let mut n = 2
     for (let i = 0; i < n; i++) { n = 4 }
+    for (let i = 0; i < n; i++) { if n < 9 { n <<= 1 } }
     for (let i = 0; i < n; i++) { if i == 1 { i++ } }
     for (let i = 0; i < xs.len(); i++) { print(xs[i], xs.len()) }
 }
@@ -667,14 +668,21 @@ fn main() {
 //> error: a `for` can't count like this
 //>  --> main.kr:6:5
 //>   |
-//> 6 |     for (let i = 0; i < n; i++) { if i == 1 { i++ } }
+//> 6 |     for (let i = 0; i < n; i++) { if n < 9 { n <<= 1 } }
 //>   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
-//>   = help: a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`. Each round gets the next number, so if the loop changes it itself, use a `while`
+//>   = help: a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`. The end is worked out once, before the first round, so if it changes, use a `while`
 //>
 //> error: a `for` can't count like this
 //>  --> main.kr:7:5
 //>   |
-//> 7 |     for (let i = 0; i < xs.len(); i++) { print(xs[i], xs.len()) }
+//> 7 |     for (let i = 0; i < n; i++) { if i == 1 { i++ } }
+//>   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`. Each round gets the next number, so if the loop changes it itself, use a `while`
+//>
+//> error: a `for` can't count like this
+//>  --> main.kr:8:5
+//>   |
+//> 8 |     for (let i = 0; i < xs.len(); i++) { print(xs[i], xs.len()) }
 //>   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 //>   = help: a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`:
 //>               for i in 0..xs.len() { print(xs[i], xs.len()) }
@@ -737,6 +745,10 @@ fn main() {
     if not ready { print("wait") }
     let n = 2
     if not n > 3 and not ready { print("small") }
+    if ready { print(1) } else { let low = not n > 3 }
+    let few = not n > 3; print(few)
+    let size = not n > 3 ? "small" : "large"
+    print(size)
 }
 //> error: there is no `not` in Kraken
 //>  --> main.kr:3:8
@@ -753,3 +765,27 @@ fn main() {
 //>   |        ^^^
 //>   = help: `and` is written `&&`, `or` is `||`, and `not` is `!`:
 //>               if !(n > 3) && !ready { print("small") }
+//>
+//> error: there is no `not` in Kraken
+//>  --> main.kr:6:44
+//>   |
+//> 6 |     if ready { print(1) } else { let low = not n > 3 }
+//>   |                                            ^^^
+//>   = help: `and` is written `&&`, `or` is `||`, and `not` is `!`:
+//>               if ready { print(1) } else { let low = !(n > 3) }
+//>
+//> error: there is no `not` in Kraken
+//>  --> main.kr:7:15
+//>   |
+//> 7 |     let few = not n > 3; print(few)
+//>   |               ^^^
+//>   = help: `and` is written `&&`, `or` is `||`, and `not` is `!`:
+//>               let few = !(n > 3); print(few)
+//>
+//> error: there is no `not` in Kraken
+//>  --> main.kr:8:16
+//>   |
+//> 8 |     let size = not n > 3 ? "small" : "large"
+//>   |                ^^^
+//>   = help: `and` is written `&&`, `or` is `||`, and `not` is `!`:
+//>               let size = !(n > 3) ? "small" : "large"
