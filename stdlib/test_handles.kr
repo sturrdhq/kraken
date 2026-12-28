@@ -47,6 +47,12 @@ fn can_write_some(conn: &mut Connection, text: &str) -> bool {
     return true
 }
 
+/// The error of `write_some`, or that there was none.
+fn write_some_error(conn: &mut Connection, text: &str) -> str {
+    let _ = conn.write_some(text.bytes(), &[]) else e { return e }
+    return str("none")
+}
+
 fn is_silent(stream: &net.TcpStream) -> bool {
     stream.wait(50) else _ { return true }
     return false
@@ -139,7 +145,7 @@ fn the_last_one_closes_it() fails str {
     ends.conn.close_now(100)
     let of_a_closed_one = ends.conn.clone_handle()
     of_a_closed_one.shutdown()
-    print(ends.conn.wait(-1), of_a_closed_one.wait(-1))
+    print(ends.conn.wait(-1), of_a_closed_one.wait(-1), of_a_closed_one.wait(0))
     try second.write_str("still open", 5000)
     print(next(&mut ends.other))
     second.close_now(100)
@@ -429,7 +435,7 @@ fn after_a_failed_write_nothing_follows() fails str {
     let second = ends.conn.clone_handle()
     let writing = sync.spawn(|| write_much(&second, 300))
     sync.sleep_ms(100)
-    print(can_write_some(&mut third, "in between"), writing.wait())
+    print(write_some_error(&mut third, "in between"), writing.wait())
     let mut data: [u8] = []
     let _ = try ends.other.read(&mut data, 1000000, 5000)
     print(can_write(&mut third, "after it"), can_write_some(&mut third, "after it"))
@@ -503,7 +509,7 @@ fn main() fails str {
 //> again
 //> ["one", "two"] 127.0.0.1
 //> Ready still here
-//> Closed Closed
+//> Closed Closed Closed
 //> still open
 //> true
 //> the last word
@@ -526,7 +532,7 @@ fn main() fails str {
 //> Ready end | Ready end | false
 //> ["reader Ready end", "writer Ready false"]
 //> 4800000 16
-//> false false
+//> Another handle is writing false
 //> false false
 //> all the end
 //> false

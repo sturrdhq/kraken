@@ -65,7 +65,7 @@ typedef struct KrPollFile {
     unsigned version;    /* another one after each opening and closing of this number */
     atomic_ullong state; /* see below */
     atomic_bool local;   /* a Unix socket */
-    /* What several handles for one connection share, see `kr_net_share`. NULL if there is only one. */
+    /* What several handles for one connection share, see `kr_net_share`. NULL if it was never cloned. */
     _Atomic(void*) shared;
 } KrPollFile;
 

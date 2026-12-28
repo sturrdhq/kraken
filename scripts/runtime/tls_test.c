@@ -2513,7 +2513,7 @@ static void some_busy(void) {
     KrTls* second = kr_tls_share(ours);
     kr_spawn(some_blocks, &second, sizeof(second));
     while (atomic_load(&ours->turn.holder) == 0) kr_time_sleep_ms(1);
-    IS(kr_tls_write_some(ours, lit("x"), lit(""), &sent), EBUSY, "another task is writing");
+    IS(kr_tls_write_some(ours, lit("x"), lit(""), &sent), KR_ERR_WRITING, "another task is writing");
     CHECK(sent == 0, "nothing");
     kr_tls_close(&ours);
     kr_tls_close(&theirs);
