@@ -846,6 +846,10 @@ mod tests {
             ("std/net::UnixListener", Kind::Files),
             // Only what is in BY_FUNCTION, and that counts by itself.
             ("std/http::Response", Kind::Network),
+            // They close what they hold, such as the open connections of `std/http`. Whoever puts a connection in has it
+            // from a module that counts by itself.
+            ("std/sync::Mutex", Kind::Network),
+            ("std/sync::Shared", Kind::Network),
         ];
         // What the list has although the C code calls nothing for it.
         let more_in_list = [
