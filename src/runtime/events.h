@@ -424,7 +424,8 @@ KR_UNUSED static void kr_worker_poll(KrWorker* w) {
         atomic_store(&p->polled, now);
         /* Another worker finds nothing to do, and becomes a poller. */
         bool can = p->idle != NULL || p->threads < p->most_threads;
-        bool room = atomic_load(&p->awake) < atomic_load(&p->allowed); /* or it could not run what it hears */
+        size_t awake = atomic_load(&p->awake), allowed = atomic_load(&p->allowed);
+        bool room = allowed > KR_POLL_FEW ? awake <= allowed : awake < allowed; /* see `kr_worker_sleep` */
         if (atomic_load(&p->poll_calm) && can && room) kr_tasks_wake_worker();
     }
     /* Somebody who has been called does not wait any more. */

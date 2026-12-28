@@ -351,9 +351,10 @@ typedef struct KrWorker {
  *   lot to do, every worker gets its own tasks, and none has to sleep and wake up.
  * - A worker that has nothing else to do, the poller. If something arrives, it runs that task
  *   itself, so no other thread has to wake up.
- * - While as many are awake as may be, nobody becomes a poller. That one would hear everything, could run
- *   nothing, and would give it all to those who are awake. They would never run out of work, so it would never
- *   end, and each request would need two switches between threads.
+ * - With one or two processors, nobody becomes a poller while as many are awake as may be. That one would
+ *   hear everything, could run nothing, and would give it all to those who are awake. They would never run out
+ *   of work, so it would never end, and each request would need two switches between threads. With more
+ *   processors that ends by itself, and without a poller all of them would sleep and wake up all the time.
  * - A worker that has run many tasks in a row also looks, if nobody has for a while.
  * - If nobody has looked for 1 ms, the watcher wakes up a worker to become the poller. If all are
  *   busy, it looks at the connections itself, at least every 10 ms. It does that until there is a
@@ -381,6 +382,7 @@ typedef struct KrWorker {
 #define KR_TASKS_RUSH_NS 25000
 #endif
 #define KR_TASKS_PAUSES 3u
+#define KR_POLL_FEW 2u /* so many processors are few, see "Who waits for connections" */
 #define KR_TASKS_POLL_NS 200000 /* after this long, a busy worker looks at the connections */
 #define KR_STACKS_KEPT ((size_t)256)
 
@@ -1505,7 +1507,7 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
     }
     if (kr_watcher_has_to_look()) kr_watcher_ask();
     /* If the others keep all processors busy, it could not run what it hears. */
-    bool can_run = atomic_load(&p->awake) < atomic_load(&p->allowed);
+    bool can_run = atomic_load(&p->allowed) > KR_POLL_FEW || atomic_load(&p->awake) < atomic_load(&p->allowed);
     if (stay && can_run && kr_poll_is_open() && p->pollers < (atomic_load(&p->poll_calm) ? 2u : 1u)) {
         kr_worker_poll(w);
         return true;
