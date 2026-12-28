@@ -232,6 +232,9 @@ fn main() {
             return
         }
     }
+    // The servers that still wait for a visitor end now.
+    net.stop() else _ { return }
+    print("all have ended:", sync.wait_all(5000))
 }
 
 //> ["event: ab\nid: 7data: x\ndata: 1\ndata: 2\ndata: 3\ndata: \ndata: 4\ndata: \n\n", "data: \n\n", "data: ä b\n\n"]
@@ -293,3 +296,4 @@ fn main() {
 //>   file has 0 bytes ``
 //> a folder: can't write `FOLDER/taken`: Is a directory
 //>   file has 0 bytes ``
+//> all have ended: true
