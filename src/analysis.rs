@@ -2317,11 +2317,33 @@ pub fn params_text(params: &[(Option<String>, Ty)]) -> String {
 struct KnownClosure {
     gets: Vec<Ty>,
     gives: Ty,
+    /// Its own type, after it has been read. A part of it can be unknown.
+    ty: Ty,
 }
 
-impl Default for KnownClosure {
-    fn default() -> Self {
-        Self { gets: Vec::new(), gives: Ty::Unknown }
+impl KnownClosure {
+    fn new(gets: Vec<Ty>, gives: Ty) -> Self {
+        Self {
+            gets,
+            gives,
+            ty: Ty::Unknown,
+        }
+    }
+}
+
+/// What the body of a closure has said so far. The first type that is known counts, as in the checker.
+#[derive(Default)]
+struct SaidByClosure {
+    /// The type of a `return` with a value.
+    gives: Option<Ty>,
+    /// The type of a `fail`, or the error of a `try`.
+    fails: Option<Ty>,
+}
+
+/// Writes down a type, unless there is one that is known already.
+fn note_first(place: &mut Option<Ty>, ty: &Ty) {
+    if !place.as_ref().is_some_and(Ty::is_known) {
+        *place = Some(ty.settled());
     }
 }
 
@@ -2383,61 +2405,51 @@ struct Arg {
     guess: bool,
     /// For the name of a generic function: its type parameters, and its type with those in it.
     function: Option<(Vec<String>, Ty)>,
-    /// True for a function or a closure that can't fail.
-    never_fails: bool,
+    is_closure: bool,
 }
 
 impl Arg {
-    /// The type of the function that this argument has to be.
-    fn wanted_function(&self) -> Option<&FnTy> {
-        let mut written = &self.written;
-        while let Ty::Ref { inner, .. } | Ty::Opt(inner) = written {
-            written = inner;
-        }
-        match written {
-            Ty::Fn(f) => Some(f),
-            _ => None,
-        }
-    }
-
     /// True if this is a closure that decides what the type parameter `param` is, but its type isn't known here.
     fn hides(&self, param: &str) -> bool {
         let is_unknown =
             |ty: &Ty| matches!(ty, Ty::Named(name) if name == param).then_some(Ty::Unknown);
-        self.wanted_function().is_some()
+        wanted_function(&self.written).is_some()
             && !self.actual.is_known()
             && self.written.map(&is_unknown) != self.written
             && !self.says_nothing(param)
     }
 
-    /// True if this is a function that says that the type parameter `param` is nothing: it never fails, or gives nothing.
-    /// This follows `nothing` in the checker.
+    /// True if this is a function that says that the type parameter `param` is nothing: it never fails, or gives nothing. A
+    /// list of functions says it too. This follows `nothing` in the checker.
     fn says_nothing(&self, param: &str) -> bool {
-        let Some(f) = self.wanted_function() else {
-            return false;
-        };
-        let gives_nothing = match self.actual.target() {
-            Ty::Fn(f) => match f.result() {
-                Ty::Fails(ok, _) => *ok == Ty::Void,
-                gives => gives == Ty::Void,
-            },
-            _ => false,
-        };
-        let is_param = |ty: &Ty| matches!(ty, Ty::Named(name) if name == param);
-        f.results.iter().any(|(word, ty, _)| {
-            is_param(ty)
-                && if *word == "fails" {
-                    self.never_fails
-                } else {
-                    gives_nothing
-                }
-        })
+        fn is_said(written: &Ty, actual: &Ty, param: &str) -> bool {
+            match (written, actual) {
+                (
+                    Ty::Ref { inner, .. } | Ty::Opt(inner),
+                    Ty::Ref { inner: actual, .. } | Ty::Opt(actual),
+                )
+                | (
+                    Ty::List(inner) | Ty::Array(inner, _),
+                    Ty::List(actual) | Ty::Array(actual, _),
+                ) => is_said(inner, actual, param),
+                (Ty::Ref { inner, .. } | Ty::Opt(inner), _) => is_said(inner, actual, param),
+                (Ty::Fn(written), Ty::Fn(actual)) => written.results.iter().any(|(word, ty, _)| {
+                    let has = actual.results.iter().any(|(other, _, _)| other == word);
+                    matches!(ty, Ty::Named(name) if name == param) && !has
+                }),
+                _ => false,
+            }
+        }
+        is_said(&self.written, &self.actual, param)
     }
 
     /// Goes on with an argument that is a generic function itself: `map(&xs, first)`. What is known
     /// of the type it needs tells which version it is, and that version tells the rest. This follows
     /// `solve_with_function` in the checker. `all` also has the type parameters that aren't found.
     fn fit_function(&self, params: &[String], all: &Types, found: &mut Types) {
+        if self.is_closure {
+            self.written.fit(&self.actual, params, found);
+        }
         let (Some((own, given)), Ty::Fn(wanted)) = (&self.function, &self.written) else {
             return;
         };
@@ -2494,8 +2506,11 @@ impl GenericCall {
     /// is the same as in `solve` in the checker: arguments, then the expected type, then literals.
     fn solve(&self, known: &Types, expected: Option<&Ty>) -> (Types, bool) {
         let mut found = known.clone();
-        let (literals, others): (Vec<&Arg>, Vec<&Arg>) =
-            self.args.iter().partition(|a| a.literal || a.guess);
+        let (literals, others): (Vec<&Arg>, Vec<&Arg>) = self
+            .args
+            .iter()
+            .filter(|a| !a.is_closure)
+            .partition(|a| a.literal || a.guess);
         for arg in others {
             arg.written.fit(&arg.actual, &self.params, &mut found);
         }
@@ -2680,8 +2695,8 @@ struct Walker {
     function: FnContext,
     /// What the calls around them know of the closures, by their places.
     closures: HashMap<Span, KnownClosure>,
-    /// In a closure, the type of the first `return` so far.
-    returned: Option<Ty>,
+    /// In a closure, what its body has said so far.
+    said: Option<SaidByClosure>,
     /// The calls of `map`, and of `filter` after them, which give new values.
     new_items: HashSet<Span>,
     /// Variables that an enclosing `for` loop is reading.
@@ -4281,6 +4296,9 @@ impl Walker {
                 ty,
                 value,
             } => {
+                if let Some(ty) = ty {
+                    self.tell_closures(value, &self.ty(ty));
+                }
                 let found = self.expr(value);
                 self.check_handled(value, &found);
                 self.check_else_exits(value);
@@ -4297,6 +4315,13 @@ impl Walker {
                 self.declare_with(name, *mutable, value, stmt.span, found);
             }
             StmtKind::Assign { target, op, value } => {
+                // The type of the place comes first if it says what a closure gets.
+                let mut wanted = None;
+                if has_closure(value) {
+                    let ty = self.assign_to(target);
+                    self.tell_closures(value, &ty);
+                    wanted = Some(ty);
+                }
                 let found = self.expr(value);
                 self.check_handled(value, &found);
                 self.check_else_exits(value);
@@ -4313,7 +4338,7 @@ impl Walker {
                 if is_step(target, *op, value) {
                     self.positions.steps.extend(self.place(target));
                 }
-                let wanted = self.assign_to(target);
+                let wanted = wanted.unwrap_or_else(|| self.assign_to(target));
                 self.expect(value, &wanted);
                 if *op == AssignOp::Assign {
                     self.expect_new_key(target);
@@ -4321,11 +4346,12 @@ impl Walker {
             }
             StmtKind::Return(value) => {
                 if let Some(value) = value {
+                    self.tell_closures(value, &self.function.result.clone());
                     let ty = self.expr(value);
-                    if let Some(returned) = self.returned.as_mut().filter(|ty| **ty == Ty::Unknown) {
-                        *returned = ty;
+                    if let Some(said) = &mut self.said {
+                        note_first(&mut said.gives, &ty);
                     }
-                    self.expect(value, &self.function.result.clone());
+                    self.expect_at_exit(value, self.function.result.clone());
                     if !self.function.returns_value {
                         self.error(
                             "wrong-return",
@@ -4343,8 +4369,11 @@ impl Walker {
                 }
             }
             StmtKind::Fail(value) => {
-                self.expr(value);
-                self.expect(value, &self.function.error.clone());
+                let ty = self.expr(value);
+                if let Some(said) = &mut self.said {
+                    note_first(&mut said.fails, &ty);
+                }
+                self.expect_at_exit(value, self.function.error.clone());
                 if !self.function.can_fail {
                     let word = Span::new(stmt.span.start, stmt.span.start + 4);
                     self.error(
@@ -4874,42 +4903,6 @@ impl Walker {
         value.map_or(Ty::Unknown, |(_, ty)| ty.clone())
     }
 
-    /// The type of a closure that says what it takes: `|x: int| x + n`. It is unknown if more than its last statement tells
-    /// what the closure gives.
-    fn type_of_closure(&self, closure: &Closure) -> Ty {
-        let last = closure.body.stmts.last().map(|stmt| &stmt.kind);
-        let mut exits = 0;
-        in_block(&closure.body, &mut |node| {
-            exits += usize::from(match node {
-                Node::Stmt(stmt) => matches!(stmt.kind, StmtKind::Return(_) | StmtKind::Fail(_)),
-                Node::Expr(expr) => matches!(expr.kind, ExprKind::Try(_)),
-            })
-        });
-        let (gives, own_exits) = match last {
-            Some(StmtKind::Return(Some(value))) => (self.type_of_value(value), 1),
-            Some(StmtKind::Expr {
-                expr,
-                has_semi: false,
-            }) => (self.type_of_value(expr), 0),
-            _ => (Ty::Void, 0),
-        };
-        let gives = gives.settled();
-        let param = |param: &ClosureParam| {
-            let ty = param.ty.as_ref().map_or(Ty::Unknown, |ty| self.ty(ty));
-            (None, ty, String::new())
-        };
-        let params: Vec<_> = closure.params.iter().map(param).collect();
-        let is_open = params.iter().any(|(_, ty, _)| !ty.is_known());
-        if exits > own_exits || is_open || !(gives == Ty::Void || gives.is_known()) {
-            return Ty::Unknown;
-        }
-        Ty::function(FnTy {
-            params,
-            results: vec![("->", gives, String::new())],
-            is_closure: false,
-        })
-    }
-
     fn report_slices(&mut self) {
         for slice in std::mem::take(&mut self.slices) {
             // Only this module can call a function without `pub`, so all of its texts are known.
@@ -5302,10 +5295,14 @@ impl Walker {
                         Span::new(expr.span.start, expr.span.start + 3),
                     );
                 }
-                match ty {
-                    Ty::Fails(ok, _) => *ok,
-                    _ => Ty::Unknown,
+                let (ok, err) = match ty {
+                    Ty::Fails(ok, err) => (*ok, *err),
+                    _ => (Ty::Unknown, Ty::Unknown),
+                };
+                if let Some(said) = &mut self.said {
+                    note_first(&mut said.fails, &err);
                 }
+                ok
             }
             ExprKind::ElseValue { expr, fallback } => {
                 let ty = self.expr(expr);
@@ -5354,10 +5351,15 @@ impl Walker {
         }
     }
 
-    /// The types of its parameters and of what it gives are in `closures`, if the call around it knows them.
+    /// The types of its parameters and of what it gives are in `closures`, if the call around it knows them. Its type is
+    /// unknown if a part of it is, and then `closures` has the rest.
     fn closure(&mut self, closure: &Closure, span: Span) -> Ty {
-        let known = self.closures.get(&span).cloned().unwrap_or_default();
+        let mut known = self
+            .closures
+            .remove(&span)
+            .unwrap_or(KnownClosure::new(Vec::new(), Ty::Unknown));
         self.scopes.push(HashMap::new());
+        let mut params = Vec::new();
         for (i, param) in closure.params.iter().enumerate() {
             let ty = match &param.ty {
                 Some(ty) => {
@@ -5366,6 +5368,7 @@ impl Walker {
                 }
                 None => known.gets.get(i).cloned().unwrap_or(Ty::Unknown),
             };
+            params.push((None, ty.clone(), String::new()));
             let id = self.declare_local(&param.name, Kind::Param, param.name.span, ty);
             self.symbols[id].visible = closure.body.span;
         }
@@ -5375,20 +5378,155 @@ impl Walker {
         (function.returns_value, function.can_fail) = (true, true);
         let result = std::mem::replace(&mut function.result, known.gives);
         let error = std::mem::replace(&mut function.error, Ty::Unknown);
-        let returned = self.returned.replace(Ty::Unknown);
-        let last = self.block(&closure.body, true);
-        let given = std::mem::replace(&mut self.returned, returned).unwrap_or(Ty::Unknown);
+        let said = self.said.replace(SaidByClosure::default());
+        self.tell_last(&closure.body, &self.function.result.clone());
+        let last = self.block(&closure.body, true).settled();
+        let body = std::mem::replace(&mut self.said, said).unwrap_or_default();
         let function = &mut self.function;
         (function.returns_value, function.can_fail) = outside;
         (function.result, function.error) = (result, error);
         self.scopes.pop();
-        let gives = if given == Ty::Unknown { last } else { given };
-        self.closures.entry(span).or_default().gives = gives;
-        self.type_of_closure(closure)
+        let has_value = matches!(
+            closure.body.stmts.last(),
+            Some(Stmt {
+                kind: StmtKind::Expr {
+                    has_semi: false,
+                    ..
+                },
+                ..
+            })
+        );
+        known.gives = match body.gives {
+            Some(ty) if ty.is_known() || !has_value => ty,
+            _ if has_value => last,
+            _ => Ty::Void,
+        };
+        let part = |ty: &Ty| {
+            if *ty == Ty::Void || ty.is_known() {
+                ty.clone()
+            } else {
+                Ty::Unknown
+            }
+        };
+        let mut results = vec![("->", part(&known.gives), String::new())];
+        results.extend(body.fails.map(|ty| ("fails", part(&ty), String::new())));
+        known.ty = Ty::function(FnTy {
+            params,
+            results,
+            is_closure: false,
+        });
+        let ty = part(&known.ty);
+        self.closures.insert(span, known);
+        ty
+    }
+
+    /// Writes down what the closures in a value get, before it is read. `ty` is what is expected of the value, so this looks
+    /// in the same places as `expect`.
+    fn tell_closures(&mut self, value: &Expr, ty: &Ty) {
+        match &value.kind {
+            ExprKind::Closure(_) => {
+                if let Some(f) = wanted_function(ty) {
+                    let gets = f.params.iter().map(|param| param.1.clone()).collect();
+                    let gives = f
+                        .results
+                        .iter()
+                        .find(|r| r.0 == "->")
+                        .map_or(Ty::Void, |r| r.1.clone());
+                    self.closures
+                        .insert(value.span, KnownClosure::new(gets, gives));
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Ref | UnaryOp::RefMut,
+                expr,
+            } => self.tell_closures(expr, ty.target()),
+            ExprKind::List(items) => {
+                if let Some(item) = ty.item() {
+                    items
+                        .iter()
+                        .for_each(|value| self.tell_closures(value, &item));
+                }
+            }
+            ExprKind::ArrayRepeat { value, .. } => {
+                if let Some(item) = ty.item() {
+                    self.tell_closures(value, &item);
+                }
+            }
+            ExprKind::Map(entries) => {
+                let map = if let Ty::Opt(inner) = ty {
+                    &**inner
+                } else {
+                    ty
+                };
+                if let Ty::Map(_, item) = map {
+                    entries
+                        .iter()
+                        .for_each(|(_, value)| self.tell_closures(value, item));
+                }
+            }
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.tell_closures(then_expr, ty);
+                self.tell_closures(else_expr, ty);
+            }
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.tell_last(then_branch, ty);
+                match else_branch.as_deref() {
+                    Some(ElseBranch::If(nested)) => self.tell_closures(nested, ty),
+                    Some(ElseBranch::Block(block)) => self.tell_last(block, ty),
+                    None => {}
+                }
+            }
+            ExprKind::When { arms, .. } => {
+                arms.iter().for_each(|arm| self.tell_last(&arm.body, ty))
+            }
+            ExprKind::Block(block) => self.tell_last(block, ty),
+            // `let adders: [fn(int) -> int] = numbers.map(|n| |m| n + m)`: this closure gives closures.
+            ExprKind::Call { callee, args } => {
+                if let (ExprKind::Field { field, .. }, [arg], Some(item)) =
+                    (&callee.kind, &args[..], ty.item())
+                    && field.name == "map"
+                    && wanted_function(&item).is_some()
+                {
+                    self.closures
+                        .insert(arg.value.span, KnownClosure::new(Vec::new(), item));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tell_last(&mut self, block: &Block, ty: &Ty) {
+        if let Some(Stmt {
+            kind:
+                StmtKind::Expr {
+                    expr,
+                    has_semi: false,
+                },
+            ..
+        }) = block.stmts.last()
+        {
+            self.tell_closures(expr, ty);
+        }
+    }
+
+    /// What a `return` or a `fail` has to be. In a closure, that may be for its body to say.
+    fn expect_at_exit(&mut self, value: &Expr, ty: Ty) {
+        if self.said.is_none() || ty.is_known() {
+            self.expect(value, &ty);
+        }
     }
 
     /// Reads a value that has to have the same type as `other`.
     fn expr_like(&mut self, expr: &Expr, other: &Ty) -> Ty {
+        self.tell_closures(expr, other);
         let ty = self.expr(expr);
         if other.decides() {
             self.expect(expr, other);
@@ -5483,6 +5621,22 @@ impl Walker {
             }
             ExprKind::Ident(_) | ExprKind::Field { .. } => {
                 self.expect_result(expr, &[], ty, Before::Nothing);
+            }
+            ExprKind::Closure(closure) => {
+                let Some(f) = wanted_function(ty) else { return };
+                let (gives, fails) = match f.result() {
+                    Ty::Fails(ok, err) => (*ok, *err),
+                    ok => (ok, Ty::Void),
+                };
+                for (value, is_error) in exits_of(&closure.body) {
+                    let ty = if is_error { &fails } else { &gives };
+                    if ty.is_known() {
+                        self.expect(value, ty)
+                    }
+                }
+                if gives.is_known() {
+                    self.expect_last(&closure.body, &gives)
+                }
             }
             ExprKind::Unary { op: UnaryOp::Ref, expr: text } => {
                 if self.file == 0 && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text() {
@@ -5812,6 +5966,20 @@ impl Walker {
     /// Works out what the type parameters of a call are, and passes the types of the parameters down
     /// to the arguments.
     fn solve(&mut self, name: Span, mut call: GenericCall, values: &[CallArg]) -> Types {
+        self.note_functions(&mut call, values);
+        let (types, guessed) = call.types(None, Before::Nothing);
+        self.guessed |= guessed;
+        let types = call.all(&types);
+        self.expect_args(values, &call.args, &types);
+        if !types.is_empty() {
+            self.filled.insert(name.start, types.clone());
+            self.calls.insert(name.start, call);
+        }
+        types
+    }
+
+    /// Writes down which arguments are names of generic functions.
+    fn note_functions(&self, call: &mut GenericCall, values: &[CallArg]) {
         for (arg, value) in call.args.iter_mut().zip(values) {
             let id = match &value.value.kind {
                 ExprKind::Ident(_) | ExprKind::Field { .. } => self.item_named(&value.value),
@@ -5822,15 +5990,6 @@ impl Walker {
                 .filter(|s| s.kind == Kind::Fn && !s.type_params.is_empty())
                 .map(|s| (s.type_params.clone(), s.value.clone()));
         }
-        let (types, guessed) = call.types(None, Before::Nothing);
-        self.guessed |= guessed;
-        let types = call.all(&types);
-        self.expect_args(values, &call.args, &types);
-        if !types.is_empty() {
-            self.filled.insert(name.start, types.clone());
-            self.calls.insert(name.start, call);
-        }
-        types
     }
 
     /// The type parameters of a function or variant, and what is known of them already: from the
@@ -6220,7 +6379,7 @@ impl Walker {
             }
             ExprKind::Ident(name) if self.is_variable(name) => {
                 let ty = self.name(name, callee.span);
-                self.args(args);
+                self.args_for_value(&ty, args);
                 return self.value_call(callee, &ty, args);
             }
             ExprKind::Ident(name) => {
@@ -6295,7 +6454,7 @@ impl Walker {
                     self.use_symbol(id, field.span);
                     self.use_trait_of(id);
                     self.called.push((id, field.span));
-                    let actual = self.args(args);
+                    let actual = self.args_of(id, &owner, &given, args);
                     self.check_aliases(args);
                     if self.symbols[id].receiver.is_some() {
                         self.error(
@@ -6319,35 +6478,45 @@ impl Walker {
             }
             _ => {
                 let ty = self.expr(callee);
-                self.args(args);
+                self.args_for_value(&ty, args);
                 return self.value_call(callee, &ty, args);
             }
         };
 
-        let actual = self.args(args);
-        self.check_aliases(args);
         let Some(id) = target else {
+            self.args(args);
+            self.check_aliases(args);
             return Ty::Unknown;
         };
         let symbol = self.symbols[id].clone();
+        let fields = self.fields_given(id, args);
+        let of_type = || {
+            symbol
+                .type_params
+                .iter()
+                .cloned()
+                .zip(given.iter().flatten().cloned())
+                .collect::<Types>()
+        };
+        let actual = match symbol.kind {
+            Kind::Struct => self.args_for(
+                fields.clone(),
+                (symbol.type_params.clone(), of_type()),
+                args,
+            ),
+            _ => self.args_of(id, &owner, &given, args),
+        };
+        self.check_aliases(args);
         match symbol.kind {
             Kind::Struct => {
                 self.check_struct_args(id, name_span, args);
-                let fields = self.members(id);
-                let written = |(i, arg): (usize, &CallArg)| {
-                    let field = match &arg.name {
-                        Some(name) => self.member(id, &name.name),
-                        None => fields.get(i).copied(),
-                    };
-                    field.map_or(Ty::Unknown, |f| self.symbols[f].ty.clone())
-                };
-                let written: Vec<Ty> = args.iter().enumerate().map(written).collect();
+                let written = fields;
+                let known = of_type();
                 let params = symbol.type_params;
                 let itself = params.iter().map(|p| Ty::named(p)).collect();
                 let result = version(&symbol.shown, itself);
-                let given = given.into_iter().flatten();
                 let call = GenericCall {
-                    known: params.iter().cloned().zip(given).collect(),
+                    known,
                     defaults: Types::new(),
                     params,
                     args: arguments(written, args, actual),
@@ -6475,6 +6644,15 @@ impl Walker {
         method.flatten()
     }
 
+    /// The arguments of a call to a function value of this type.
+    fn args_for_value(&mut self, ty: &Ty, args: &[CallArg]) -> Vec<(Ty, bool)> {
+        let written = match ty.target() {
+            Ty::Fn(f) => f.params.iter().map(|(_, ty, _)| ty.clone()).collect(),
+            _ => Vec::new(),
+        };
+        self.args_for(written, Default::default(), args)
+    }
+
     /// The type of a call to a function value, such as `f(2)`, `route.handler(&req)` or
     /// `handlers[0](2)`. The arguments have been read already.
     fn value_call(&mut self, callee: &Expr, ty: &Ty, args: &[CallArg]) -> Ty {
@@ -6574,14 +6752,87 @@ impl Walker {
 
     /// The type of each argument, and whether that is only a guess because of a literal.
     fn args(&mut self, args: &[CallArg]) -> Vec<(Ty, bool)> {
-        let mut types = Vec::new();
-        for arg in args {
-            let outer = std::mem::take(&mut self.guessed);
-            let ty = self.expr(&arg.value);
-            self.check_handled(&arg.value, &ty);
-            types.push((ty, std::mem::replace(&mut self.guessed, outer)));
+        args.iter().map(|arg| self.arg(arg)).collect()
+    }
+
+    fn arg(&mut self, arg: &CallArg) -> (Ty, bool) {
+        let outer = std::mem::take(&mut self.guessed);
+        let mut ty = self.expr(&arg.value);
+        self.check_handled(&arg.value, &ty);
+        if let ExprKind::Closure(_) = &arg.value.kind
+            && let Some(known) = self.closures.get(&arg.value.span)
+        {
+            ty = known.ty.clone();
         }
-        types
+        (ty, std::mem::replace(&mut self.guessed, outer))
+    }
+
+    /// The same for a call to something that takes these types. The closures come after the other arguments, because
+    /// those tell what a closure gets. What one closure gives can be what the next one gets, as in the checker.
+    fn args_for(
+        &mut self,
+        written: Vec<Ty>,
+        (params, known): (Vec<String>, Types),
+        args: &[CallArg],
+    ) -> Vec<(Ty, bool)> {
+        if written.is_empty() || !args.iter().any(|arg| has_closure(&arg.value)) {
+            return self.args(args);
+        }
+        let mut actual = Vec::new();
+        for arg in args {
+            actual.push(if has_closure(&arg.value) {
+                (Ty::Unknown, false)
+            } else {
+                self.arg(arg)
+            });
+        }
+        let mut left: Vec<usize> = (0..args.len())
+            .filter(|&i| has_closure(&args[i].value))
+            .collect();
+        while !left.is_empty() {
+            let mut call = GenericCall {
+                params: params.clone(),
+                known: known.clone(),
+                defaults: Types::new(),
+                args: arguments(written.clone(), args, actual.clone()),
+                result: Ty::Unknown,
+            };
+            self.note_functions(&mut call, args);
+            let types = call.all(&call.solve(&call.known, None).0);
+            let wanted = |i: usize| written.get(i).map_or(Ty::Unknown, |ty| ty.fill(&types));
+            let is_ready = |i: usize| {
+                let ExprKind::Closure(closure) = &args[i].value.kind else {
+                    return true;
+                };
+                let ty = wanted(i);
+                let gets = wanted_function(&ty).into_iter().flat_map(|f| &f.params);
+                closure
+                    .params
+                    .iter()
+                    .zip(gets)
+                    .all(|(param, (_, ty, _))| param.ty.is_some() || ty.is_known())
+            };
+            let next = left.remove(left.iter().position(|&i| is_ready(i)).unwrap_or(0));
+            self.tell_closures(&args[next].value, &wanted(next));
+            actual[next] = self.arg(&args[next]);
+        }
+        actual
+    }
+
+    /// The arguments of a call to the function or variant `id`.
+    fn args_of(
+        &mut self,
+        id: SymbolId,
+        owner: &Ty,
+        given: &Option<Vec<Ty>>,
+        args: &[CallArg],
+    ) -> Vec<(Ty, bool)> {
+        let written = self.symbols[id]
+            .params
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect();
+        self.args_for(written, self.params_of_call(id, owner, given.clone()), args)
     }
 
     /// The arguments of a call to something that only the type behind a `T` has, such as `T(x: 1)`.
@@ -6589,6 +6840,22 @@ impl Walker {
         for arg in args {
             self.expect(&arg.value, &Ty::Unknown);
         }
+    }
+
+    /// The types of the fields that these arguments fill, if `id` is a struct.
+    fn fields_given(&self, id: SymbolId, args: &[CallArg]) -> Vec<Ty> {
+        if self.symbols[id].kind != Kind::Struct {
+            return Vec::new();
+        }
+        let fields = self.members(id);
+        let field = |(i, arg): (usize, &CallArg)| match &arg.name {
+            Some(name) => self.member(id, &name.name),
+            None => fields.get(i).copied(),
+        };
+        args.iter()
+            .enumerate()
+            .map(|at| field(at).map_or(Ty::Unknown, |f| self.symbols[f].ty.clone()))
+            .collect()
     }
 
     fn check_struct_args(&mut self, id: SymbolId, span: Span, args: &[CallArg]) {
@@ -6689,14 +6956,38 @@ impl Walker {
         given: Option<Vec<Ty>>,
         args: &[CallArg],
     ) -> Ty {
-        let of_item = self.item_fn(&ty, object, method, args);
-        let actual = self.args(args);
+        let mut of_item = None;
+        let own = self.method_of(ty.target(), &method.name);
+        let actual = match own {
+            Some(id) => {
+                let owner = if matches!(ty, Ty::TypeName(..)) {
+                    &ty
+                } else {
+                    ty.target()
+                };
+                self.args_of(id, owner, &given, args)
+            }
+            None => match self.function_field(&ty, &method.name) {
+                Some((_, function)) if method.name != "copy" => {
+                    self.args_for_value(&function, args)
+                }
+                _ => {
+                    // `handlers.push(|request| ..)`
+                    if let Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item) = ty.target() {
+                        let functions = args.iter().filter(|_| wanted_function(item).is_some());
+                        functions.for_each(|arg| self.tell_closures(&arg.value, item));
+                    }
+                    of_item = self.item_fn(&ty, object, method, args);
+                    self.args(args)
+                }
+            },
+        };
         if method.name == PROBE {
             self.probe_value(object, ty);
             return Ty::Unknown;
         }
         self.check_handled(object, &ty);
-        if let Some(id) = self.method_of(ty.target(), &method.name) {
+        if let Some(id) = own {
             self.use_symbol(id, method.span);
             self.use_trait_of(id);
             self.called.push((id, method.span));
@@ -6917,10 +7208,24 @@ impl Walker {
         }
         let item = (**item).clone();
         let gets = item.clone().borrowed(false);
-        for arg in args.iter().filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_))) {
-            let gives = if method.name == "map" { Ty::Unknown } else { Ty::named("bool") };
+        for arg in args
+            .iter()
+            .filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_)))
+        {
+            let told = self
+                .closures
+                .remove(&arg.value.span)
+                .map_or(Ty::Unknown, |known| known.gives);
+            let gives = if method.name == "map" {
+                told
+            } else {
+                Ty::named("bool")
+            };
             let count = if method.name == "sort_by" { 2 } else { 1 };
-            self.closures.insert(arg.value.span, KnownClosure { gets: vec![gets.clone(); count], gives });
+            self.closures.insert(
+                arg.value.span,
+                KnownClosure::new(vec![gets.clone(); count], gives),
+            );
         }
         // `map` makes new values, and `filter` and `find` give those as they are.
         Some(if self.new_items.contains(&object.span) { item } else { gets })
@@ -7463,6 +7768,52 @@ fn names(params: &[Ident]) -> Vec<String> {
     params.iter().map(|p| p.name.clone()).collect()
 }
 
+/// The type of the function that a value of this type is, also behind a `&` or with a `?`.
+fn wanted_function(mut ty: &Ty) -> Option<&FnTy> {
+    while let Ty::Ref { inner, .. } | Ty::Opt(inner) = ty {
+        ty = inner;
+    }
+    match ty {
+        Ty::Fn(f) => Some(f),
+        _ => None,
+    }
+}
+
+/// True if a closure can be in this value, so its type has to be known before the value is read.
+fn has_closure(value: &Expr) -> bool {
+    let has_last = |block: &Block| matches!(block.stmts.last(), Some(Stmt { kind: StmtKind::Expr { expr, has_semi: false }, .. }) if has_closure(expr));
+    match &value.kind {
+        ExprKind::Closure(_) => true,
+        ExprKind::Unary {
+            op: UnaryOp::Ref | UnaryOp::RefMut,
+            expr,
+        } => has_closure(expr),
+        ExprKind::List(items) => items.iter().any(has_closure),
+        ExprKind::ArrayRepeat { value, .. } => has_closure(value),
+        ExprKind::Map(entries) => entries.iter().any(|(_, value)| has_closure(value)),
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => has_closure(then_expr) || has_closure(else_expr),
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            has_last(then_branch)
+                || match else_branch.as_deref() {
+                    Some(ElseBranch::If(nested)) => has_closure(nested),
+                    Some(ElseBranch::Block(block)) => has_last(block),
+                    None => false,
+                }
+        }
+        ExprKind::When { arms, .. } => arms.iter().any(|arm| has_last(&arm.body)),
+        ExprKind::Block(block) => has_last(block),
+        _ => false,
+    }
+}
+
 fn arguments(
     written: impl IntoIterator<Item = Ty>,
     values: &[CallArg],
@@ -7475,40 +7826,38 @@ fn arguments(
         quoted: has_only_quoted(&value.value),
         guess,
         function: None,
-        never_fails: match &value.value.kind {
-            ExprKind::Closure(closure) => never_fails(&closure.body),
-            _ => matches!(actual.target(), Ty::Fn(f) if !matches!(f.result(), Ty::Fails(..))),
-        },
+        is_closure: matches!(value.value.kind, ExprKind::Closure(_)),
         actual,
     })
     .collect()
 }
 
-/// True if a closure with this body can't fail: it has no `try` and no `fail` of its own.
-fn never_fails(body: &Block) -> bool {
-    let (mut leaves, mut inside) = (Vec::new(), Vec::new());
+/// The values that leave a closure with this body, and whether each one is an error: `return 1` and `fail 2`. Those of
+/// closures inside it are for them.
+fn exits_of(body: &Block) -> Vec<(&Expr, bool)> {
+    let (mut exits, mut inside) = (Vec::new(), Vec::new());
     in_block(body, &mut |node| match node {
         Node::Stmt(Stmt {
-            kind: StmtKind::Fail(_),
-            span,
-        })
-        | Node::Expr(Expr {
-            kind: ExprKind::Try(_),
-            span,
-        }) => {
-            leaves.push(*span);
-        }
+            kind: StmtKind::Fail(value),
+            ..
+        }) => exits.push((value, true)),
+        Node::Stmt(Stmt {
+            kind: StmtKind::Return(Some(value)),
+            ..
+        }) => exits.push((value, false)),
         Node::Expr(Expr {
             kind: ExprKind::Closure(_),
             span,
         }) => inside.push(*span),
         _ => {}
     });
-    leaves.iter().all(|at| {
+    let is_inside = |at: Span| {
         inside
             .iter()
-            .any(|closure| closure.start <= at.start && at.end <= closure.end)
-    })
+            .any(|c: &Span| c.start <= at.start && at.end <= c.end)
+    };
+    exits.retain(|(value, _)| !is_inside(value.span));
+    exits
 }
 
 /// `Stack[int]`, or just `User` for a type that isn't generic.
@@ -8213,7 +8562,7 @@ pub(crate) mod tests {
         // What a trait gives to a type has its code in the trait.
         let in_traits: Vec<FnDecl> = named.items.iter().flat_map(given_in).collect();
         functions.extend(&in_traits);
-        // A closure is a function of its own in the compiler. What its parameters are isn't known here.
+        // A closure is a function of its own in the compiler.
         let mut closures: Vec<Span> = Vec::new();
         for f in &functions {
             in_block(&f.body, &mut |node| {
@@ -8222,7 +8571,6 @@ pub(crate) mod tests {
                 }
             });
         }
-        let in_closure = |s: &&Symbol| closures.iter().any(|c| c.start <= s.span.start && s.span.end <= c.end);
         // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
         // at those.
         let in_maps = names_in_map_loops(src);
@@ -8230,6 +8578,25 @@ pub(crate) mod tests {
             in_maps.contains(&s.span) && matches!(ty, Ty::Ref { .. }) && *ty != Ty::view()
         };
         let mut out = Vec::new();
+        // The closures of each function in the compiler, such as `closure 2 in main`, by the name of that function. Those that
+        // only call another function have no code here.
+        let mut lowered_in: HashMap<&str, Vec<(usize, &ir::IrFunction)>> = HashMap::new();
+        for lowered in &module.functions {
+            if let Some((number, around)) = lowered
+                .name
+                .strip_prefix("closure ")
+                .and_then(|rest| rest.split_once(" in "))
+                && let Ok(number) = number.parse()
+            {
+                lowered_in
+                    .entry(around)
+                    .or_default()
+                    .push((number, lowered));
+            }
+        }
+        lowered_in
+            .values_mut()
+            .for_each(|all| all.sort_by_key(|(number, _)| *number));
         // A closure that uses nothing from outside is lowered like any other function.
         let has_name = |f: &&ir::IrFunction| f.closure.is_none() && !f.name.starts_with("closure ");
         for lowered in module.functions.iter().filter(has_name) {
@@ -8256,34 +8623,60 @@ pub(crate) mod tests {
                 });
             }
             let types: Types = names.into_iter().zip(args).collect();
-            let mut seen: HashMap<&str, usize> = HashMap::new();
-            let own: Vec<&Symbol> = analysis.symbols.iter().filter(|s| !in_closure(s)).collect();
-            for s in &own {
-                let inside = f.span.start <= s.span.start && s.span.end <= f.span.end;
-                if !inside || !s.kind.is_local() || s.name.starts_with('_') {
-                    continue;
+            // The function, and then the closures in it.
+            let mut left = vec![(f.span, lowered)];
+            while let Some((span, lowered)) = left.pop() {
+                let is_in =
+                    |inner: Span, outer: Span| outer.start <= inner.start && inner.end <= outer.end;
+                let inside: Vec<Span> = closures
+                    .iter()
+                    .copied()
+                    .filter(|&c| c != span && is_in(c, span))
+                    .collect();
+                let is_direct =
+                    |c: &Span| !inside.iter().any(|other| other != c && is_in(*c, *other));
+                let mut direct: Vec<Span> = inside.iter().copied().filter(is_direct).collect();
+                direct.sort_by_key(|c| c.start);
+                let lowered_here = lowered_in.get(&lowered.name[..]).map_or(&[][..], |all| all);
+                // Some have no function of their own, such as the ones for `filter` and `map`.
+                if lowered_here.len() == direct.len() {
+                    left.extend(
+                        direct
+                            .into_iter()
+                            .zip(lowered_here.iter().map(|(_, lowered)| *lowered)),
+                    );
                 }
-                let ty = s.ty.fill(&types);
-                if is_nameless(s, &ty) {
-                    continue;
-                }
-                // After `let parts = text.split(",")`, there is no variable in the compiler if only one loop uses it.
-                let is_same = |other: &&&Symbol| {
-                    other.name == s.name && f.span.start <= other.span.start && other.span.end <= f.span.end
-                };
-                let variables = own.iter().filter(is_same).filter(|s| s.kind.is_local()).count();
-                let is_left_out = variables > lowered.locals.iter().filter(|l| l.name == s.name).count();
-                if is_left_out && matches!(&ty, Ty::List(item) if **item == Ty::view()) {
-                    continue;
-                }
-                let nth = seen.entry(&s.name).or_default();
-                let real = lowered.locals.iter().filter(|l| l.name == s.name).nth(*nth);
-                *nth += 1;
-                if let Some(real) = real {
-                    // `x.tags` has another type in each version if `x` is a `T`.
-                    if ty.is_known() || types.is_empty() {
-                        let found = look(&analysis, &ty, &registry, &real.ty);
-                        out.push((s.name.clone(), found));
+                let is_own =
+                    |s: &&Symbol| is_in(s.span, span) && !inside.iter().any(|c| is_in(s.span, *c));
+                let own: Vec<&Symbol> = analysis.symbols.iter().filter(is_own).collect();
+                let mut seen: HashMap<&str, usize> = HashMap::new();
+                for s in &own {
+                    if !s.kind.is_local() || s.name.starts_with('_') {
+                        continue;
+                    }
+                    let ty = s.ty.fill(&types);
+                    if is_nameless(s, &ty) {
+                        continue;
+                    }
+                    // After `let parts = text.split(",")`, there is no variable in the compiler if only one loop uses it.
+                    let variables = own
+                        .iter()
+                        .filter(|other| other.name == s.name && other.kind.is_local())
+                        .count();
+                    let is_left_out =
+                        variables > lowered.locals.iter().filter(|l| l.name == s.name).count();
+                    if is_left_out && matches!(&ty, Ty::List(item) if **item == Ty::view()) {
+                        continue;
+                    }
+                    let nth = seen.entry(&s.name).or_default();
+                    let real = lowered.locals.iter().filter(|l| l.name == s.name).nth(*nth);
+                    *nth += 1;
+                    if let Some(real) = real {
+                        // `x.tags` has another type in each version if `x` is a `T`.
+                        if ty.is_known() || types.is_empty() {
+                            let found = look(&analysis, &ty, &registry, &real.ty);
+                            out.push((s.name.clone(), found));
+                        }
                     }
                 }
             }
@@ -8885,23 +9278,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// In these programs, a type parameter is what a closure gives, as in `conv(&words, |w| w.len())`. This file can't work
-    /// that out yet, because it doesn't know the type of `w`.
-    /// The third one has a closure with a `fail`, and more than its last statement tells what that one gives. The others are
-    /// about the errors of closures, which it doesn't know either.
-    const OF_CLOSURES: [&str; 10] = [
-        "types_come_from_the_function",
-        "in_generic_code",
-        "can_fail_and_give_owned_values",
-        "can_fail_or_not",
-        "fails_in_one_branch_only",
-        "something_before_and_after",
-        "functions_as_values",
-        "every_way_to_use_nothing",
-        "a_default_still_counts",
-        "nothing_borrows_nothing",
-    ];
-
     /// Many programs without a mistake, with their names.
     fn programs_that_compile() -> Vec<(String, String)> {
         let files = [
@@ -8983,7 +9359,7 @@ fn main() {
     #[test]
     fn calls_match_the_compiler() {
         let all = programs_that_compile();
-        let (mut checked, mut open, mut of_closures, mut wrong) = (0, 0, 0, Vec::new());
+        let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
             for (at, ours, real) in calls {
@@ -8991,8 +9367,6 @@ fn main() {
                 if ours == "?" && ["types_from_a_method_of_t", "open"].contains(&&name[..]) {
                     // `x.put(Stack.new())`: what `put` takes depends on the type of `x`.
                     open += 1;
-                } else if ours.contains('?') && OF_CLOSURES.contains(&&name[..]) {
-                    of_closures += 1;
                 } else if !is_same(&ours, &real) {
                     let line = src[..at].matches('\n').count();
                     let line = src.lines().nth(line).unwrap_or_default().trim();
@@ -9001,7 +9375,7 @@ fn main() {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!((open, of_closures), (24, 43));
+        assert_eq!(open, 24);
         assert!(checked > 700, "{checked}");
     }
 
@@ -9707,20 +10081,25 @@ fn main() {
         assert!(library.len() > 5);
         all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
         let (next, checked) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let wrong = std::sync::Mutex::new(Vec::new());
         let work = || {
             while let Some((name, src)) = all.get(next.fetch_add(1, Relaxed)) {
                 let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
                 for (var, ty, real) in vars {
                     let ours = in_compiler(&ty);
-                    if ours.contains('?') && OF_CLOSURES.contains(&&name[..]) {
-                        continue;
+                    if !is_same(&ours, &real) {
+                        wrong
+                            .lock()
+                            .unwrap()
+                            .push(format!("{var} in {name}: {ours} and {real}"));
                     }
-                    assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
                     checked.fetch_add(1, Relaxed);
                 }
             }
         };
         thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(work)));
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         let checked = checked.into_inner();
         assert!(checked > 1500, "{checked}");
         // `T` is several types here, and each one is compared.

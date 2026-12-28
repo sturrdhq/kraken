@@ -6280,10 +6280,11 @@ pub(crate) mod tests {
         Doc::new(URI, src)
     }
 
-    /// Opens a file. `|` marks the cursor and is taken out.
+    /// Opens a file. `|` marks the cursor and is taken out, or `‸` in a text with closures.
     fn open(marked: &str) -> (Server, Json, Vec<Json>) {
-        let at = marked.find('|').expect("a cursor");
-        let src = marked.replacen('|', "", 1);
+        let mark = if marked.contains('‸') { '‸' } else { '|' };
+        let at = marked.find(mark).expect("a cursor");
+        let src = marked.replacen(mark, "", 1);
         let mut server = Server {
             snippets: true,
             ..Server::default()
@@ -15125,8 +15126,14 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
                 "let g: fn(&str, int)",
             ),
             ("let g| = || 1.5", "let g: fn() -> float"),
-            // More than the last value tells what it gives.
-            ("let g| = |x: int| { if x > 1 { return 1 }\n x }", "let g"),
+            (
+                "let g| = |x: int| { if x > 1 { return 1 }\n x }",
+                "let g: fn(int) -> int",
+            ),
+            (
+                "let g| = |x: int| { if x > 1 { fail true }\n x }",
+                "let g: fn(int) -> int fails bool",
+            ),
         ] {
             let text = hover(&main(body));
             assert!(text.contains(&format!("\n{want}\n")), "{body}: {text}");
@@ -15140,6 +15147,55 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
         ] {
             let found = labels(&main(body));
             assert!(found.contains(&want.to_string()), "{body}: {found:?}");
+        }
+    }
+
+    /// What a call gives to a closure, and what the closure gives and fails with.
+    #[test]
+    fn hover_and_completion_in_closures() {
+        let main = |body: &str| {
+            format!(
+                "struct User {{ name: str, age: int }}\n\nstruct Button {{ pressed: fn(&User) -> int }}\n\n\
+                 fn each[T, R, E](items: &[T], f: &fn(&T) -> R fails E) -> [R] fails E from f {{\n    \
+                 let mut all: [R] = []\n    for item in items {{ all.push(try f(item)) }}\n    return all\n}}\n\n\
+                 fn ready(first: fn(int, &User), last: fn(int, &User)) {{ print(\"ready\") }}\n\n\
+                 fn main() {{\n    let users = [User(name: \"Ada\", age: 36)]\n    {body}\n}}\n"
+            )
+        };
+        for (body, want) in [
+            ("let ages = each(&users, |u‸| u.age)", "u: &User"),
+            ("let ages‸ = each(&users, |u| u.age)", "let ages: [int]"),
+            (
+                "let ages‸ = each(&users, |u| {\n if u.age > 9 { fail \"old\" }\n return u.age\n}) else { return }",
+                "let ages: [int]",
+            ),
+            ("let b = Button(pressed: |u‸| u.age)", "u: &User"),
+            ("let f: fn(&User) -> int = |u‸| u.age", "u: &User"),
+            (
+                "ready(|n, _u| print(n), |_n, u‸| print(u.name))",
+                "u: &User",
+            ),
+            (
+                "let next = each(&each(&users, |u| u.age), |a‸| a + 1)",
+                "a: &int",
+            ),
+        ] {
+            let text = hover(&main(body));
+            assert!(text.contains(&format!("\n{want}\n")), "{body}: {text}");
+        }
+        for body in [
+            "let ages = each(&users, |u| u.‸)",
+            "let ages = each(&users, |u| {\n    u.‸\n})",
+            "let b = Button(pressed: |u| u.‸)",
+            "let f: fn(&User) -> int = |u| u.‸",
+        ] {
+            let found = labels(&main(body));
+            assert!(
+                ["name", "age"]
+                    .iter()
+                    .all(|want| found.iter().any(|l| l == want)),
+                "{body}: {found:?}"
+            );
         }
     }
 
