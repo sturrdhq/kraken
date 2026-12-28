@@ -16,7 +16,7 @@ Structs and enums can be keys of maps, an error can be ignored or handled on the
 
 **A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
 Before:
-```kraken
+```kraken old
 struct Parser {
     text: &str
     buffer: [u8]
