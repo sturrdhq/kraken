@@ -6494,10 +6494,13 @@ impl<'a> CGenerator<'a> {
                     writeln!(
                         self.out,
                         "        KrMapLoop loop = {{ 0, 0 }};\n\
-                         \x20       while (kr_map_go(v->entries, sizeof({entry_ct}), v->cap, &loop)) {{\n\
-                         \x20           size_t i = kr_map_at(loop);"
+                         \x20       while (kr_map_go(v->entries, sizeof({entry_ct}), v->cap, &loop)) {{"
                     )
                     .unwrap();
+                    // A value without fields is not in the entry.
+                    if dk.is_some() || !self.has_nothing(v) {
+                        writeln!(self.out, "            size_t i = kr_map_at(loop);").unwrap();
+                    }
                     if let Some(c) = dk {
                         writeln!(self.out, "            {c};").unwrap();
                     }
