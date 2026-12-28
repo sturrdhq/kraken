@@ -18,6 +18,10 @@ use common::Source;
 const PROGRAM: &str = r#"import "std/os"
 import "std/sync"
 
+extern "C" from "stdio.h" {
+    fn putchar(c: i32) -> i32
+}
+
 fn lines(out: &mut os.Writer, from: int, to: int) {
     for i in from..to { out.write_str(f"line {i}\n") }
 }
@@ -144,6 +148,17 @@ fn main() fails str {
         os.flush()
         out.write_all("no end".bytes())
     }
+    if how == "with-c" {
+        // The C library keeps these letters until somebody asks for them.
+        let _ = putchar(97)
+        out.write_str("b\n")
+        try out.flush()
+        let _ = putchar(99)
+        out.write_str("d ")
+        print("e")
+        let _ = putchar(102)
+        out.write_str("g\n")
+    }
     if how == "heard" {
         lines(&mut out, 0, n)
         out.flush() else err {
@@ -223,6 +238,14 @@ fn a_print_comes_after_what_its_task_has_collected() {
         let (out, stdout, stderr) = run(program, &["between"]);
         assert_eq!((out.status.code(), stdout.as_str()), (Some(0), "ab\ncd\nno end"), "{stderr}");
         assert_eq!(stderr, "on the other output\n");
+    });
+}
+
+#[test]
+fn what_c_code_has_printed_comes_first() {
+    both(|program| {
+        let (out, stdout, stderr) = run(program, &["with-c"]);
+        assert_eq!((out.status.code(), stdout.as_str()), (Some(0), "ab\ncd e\nfg\n"), "{stderr}");
     });
 }
 

@@ -615,14 +615,15 @@ mod tests {
         __darwin_check_fd_set_overflow __errno_location __error __fpending __gcc_personality_v0 __isoc23_strtoll
         __isoc23_strtoull __memcpy_chk __memmove_chk __memset_chk __sched_cpucount __snprintf_chk __srget __stderrp
         __stdinp __stdoutp __swbuf _exit _longjmp _setjmp _tlv_atexit abort acos arc4random_buf asin
-        ASN1_STRING_get0_data ASN1_STRING_length atan atan2 atan2f BIO_clear_retry_flags BIO_free BIO_get_data
+        ASN1_STRING_get0_data ASN1_STRING_length atan atan2 atan2f atexit BIO_clear_retry_flags BIO_free BIO_get_data
         BIO_get_new_index BIO_meth_new BIO_meth_set_ctrl BIO_meth_set_read BIO_meth_set_write BIO_new BIO_new_mem_buf
         BIO_set_data BIO_set_init BIO_set_retry_read BIO_set_retry_write calloc cbrt CFArrayAppendValue
         CFArrayCreateMutable CFDataCreate CFErrorGetCode CFRelease CFStringCreateWithCString clearerr clock_gettime
         clock_gettime_nsec_np close closedir cos cosf cosh CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 epoll_create1
         epoll_ctl epoll_wait ERR_clear_error ERR_get_error ERR_peek_last_error eventfd EVP_PKEY_free exit exp exp2
         expf fclose fcntl ferror fflush fgetc fileno flockfile fmod fprintf fread free freeaddrinfo fseek fstat ftell
-        funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getauxval getc_unlocked getcwd gethostname
+        ftrylockfile funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getauxval getc_unlocked getcwd
+        gethostname
         getpeername getpid getrandom getrlimit getsockname getsockopt htonl htons hypot hypotf in6addr_any inet_ntop
         inet_pton ioctl kCFTypeArrayCallBacks kevent kqueue log log10 log2 logf lseek mach_task_self_ mach_vm_remap
         madvise malloc memchr memcmp mmap mprotect munmap nanosleep nextafter ntohs OPENSSL_sk_num OPENSSL_sk_value
