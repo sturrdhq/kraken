@@ -37,7 +37,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc, sixteen_h,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -1312,6 +1312,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_COMPRESS_H);
             }
             if uses_bytes {
+                self.out.push_str(sixteen_h());
                 self.out.push_str(KRAKEN_BYTES_H);
             }
             if uses_crypto {
@@ -18497,6 +18498,21 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             for c in c_of("print(net.stopping_ms())", in_test) {
                 assert!(c.contains("#define KR_STOP_TIME 1"));
             }
+        }
+    }
+
+    /// Base64 and hex take 16 bytes at a time in every program, also in one that is compiled in parts. Without what they need
+    /// for it, they would take one after the other, which gives the same results.
+    #[test]
+    fn a_large_program_has_the_fast_base64_too() {
+        let src = "--- main.kr\nimport \"std/encoding\"\nfn main() {\n print(encoding.encode_base64(\"abc\".bytes()))\n}\n";
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let module = ir::lower(&program, &registry);
+        let parts = emit_c_sharded(&module, &registry, false, false, true, "", "");
+        for c in [emit_c(&module, &registry), parts.std_main_shard.expect("has std/encoding")] {
+            let fast = c.find("#define KR_UTF8_FAST 1").expect("the fast way");
+            assert!(fast < c.find("#ifndef KR_STD_BYTES").expect("std/encoding"));
         }
     }
 

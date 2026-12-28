@@ -751,6 +751,7 @@ fn decoded(data: Option<&[u8]>) -> Vec<u8> {
 fn bytes_cases(cases: &mut Cases, random: &mut Random) {
     let mut inputs = vec![(0..=255).collect::<Vec<u8>>()];
     inputs.extend((0..6000).map(|_| random.bytes(40)));
+    inputs.extend((0..600).map(|_| random.bytes(300)));
     for data in &inputs {
         let text = hex(data);
         cases.add('h', data, b"", b"", text.clone().into_bytes());
@@ -886,6 +887,7 @@ fn text_and_bytes_give_the_right_answers() {
                     s.spawn(move || run(bin, &["next"]));
                     s.spawn(move || run(bin, &["html"]));
                     s.spawn(move || run(bin, &["add"]));
+                    s.spawn(move || run(bin, &["bytes"]));
                     s.spawn(move || run(bin, &["threads"]));
                 });
             });
