@@ -37,7 +37,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WIDE_H, KRAKEN_WRITER_H, awslc,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -1235,6 +1235,7 @@ impl<'a> CGenerator<'a> {
             self.emit_called_by_c();
         }
         self.out.push_str(runtime_header_prefix);
+        self.out.push_str(KRAKEN_WIDE_H);
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
@@ -1475,6 +1476,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(SHOWS);
         }
         self.out.push_str(KRAKEN_RUNTIME_H);
+        self.out.push_str(KRAKEN_WIDE_H);
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }

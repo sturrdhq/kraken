@@ -1600,9 +1600,7 @@ KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b, const KrAt* 
     if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
     return a % b;
 }
-"#,
-    include_str!("runtime/wide.h"),
-    r#"#if defined(KR_CASTS_FIT) && __clang_major__ >= (defined(__apple_build_version__) ? 15 : 14)
+#if defined(KR_CASTS_FIT) && __clang_major__ >= (defined(__apple_build_version__) ? 15 : 14)
 #define KR_FLOAT_TO(name, type, v) ((type)(v))
 #else
 #define KR_FLOAT_TO(name, type, v) kr_f64_to_##name((double)(v))

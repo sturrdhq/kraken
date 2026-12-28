@@ -4,8 +4,9 @@
  * multiplications to divide by a number of 64 bits: `by` moves up until its highest bit is set, and `turned` is
  * 2^128 / by - 2^64. Moeller and Granlund, "Improved Division by Invariant Integers", 2011.
  *
- * x86-64 has an instruction that divides 128 bits by 64. It is slower than this: a program that works with remainders of
- * a number just below 2^64 takes 4.8 microseconds for a step on an AMD and 5.9 on an Intel, and 7.3 and 10.7 with it. */
+ * x86-64 has an instruction that divides 128 bits by 64. For large results, it is slower than this: a program that works
+ * with remainders of a number just below 2^64 takes 4.8 microseconds for a step on an AMD and 5.9 on an Intel, and 7.3 and
+ * 10.7 with it. */
 
 /* Divides `high` and `low`, two halves of a number, with `high < by`. (Algorithm 4) */
 KR_UNUSED static inline uint64_t kr_wide_turned(uint64_t high, uint64_t low, uint64_t by, uint64_t turned, uint64_t* rest) {
@@ -39,7 +40,19 @@ KR_UNUSED static inline kr_u128 kr_wide_known(kr_u128 a, uint64_t by, uint64_t t
         high %= by;
     }
     high = high << up | (low >> 1 >> (63 - up));
-    const uint64_t second = kr_wide_turned(high, low << up, by << up, turned, &left);
+    low <<= up;
+    by <<= up;
+#if defined(__x86_64__)
+    /* The instruction is faster if its result has at most 32 bits, as in `a * small % by`. For a very large `by`, the question
+     * alone costs more than that. */
+    if (up > 0 && high < by >> 32) {
+        uint64_t second;
+        __asm__("divq %4" : "=a"(second), "=d"(left) : "a"(low), "d"(high), "r"(by) : "cc");
+        *rest = left >> up;
+        return (kr_u128)first << 64 | second;
+    }
+#endif
+    const uint64_t second = kr_wide_turned(high, low, by, turned, &left);
     *rest = left >> up;
     return (kr_u128)first << 64 | second;
 }

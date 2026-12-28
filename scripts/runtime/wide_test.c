@@ -1,6 +1,7 @@
 /* Division and multiplication of 128-bit numbers against the way from school, one bit after the other: all pairs of numbers
  * around the powers of two, and many random ones. */
 #include "kraken_rt.h"
+#include "wide.h"
 
 #define CHECK(ok, what)                                                                                         \
     do {                                                                                                        \

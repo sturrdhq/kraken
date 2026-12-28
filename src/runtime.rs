@@ -2446,9 +2446,6 @@ KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b, const KrAt* 
     return a % b;
 }
 
-"#,
-    include_str!("runtime/wide.h"),
-    r#"
 /* `x as int` for a number with decimals: they are cut off, NaN becomes 0, and a number that doesn't fit becomes the nearest
  * limit. C leaves all of that open. But from version 14 on, clang promises it for a plain cast if it gets
  * `-fno-strict-float-cast-overflow`, and on ARM that is a single instruction. `KR_CASTS_FIT` says that it gets the flag.
@@ -3009,6 +3006,9 @@ typedef struct KrAt {
 } KrAt;
 ";
 
+/// Division and multiplication of 128-bit numbers. Comes after `KRAKEN_RUNTIME_H`, or what the files of a large program share.
+pub static KRAKEN_WIDE_H: &str = include_str!("runtime/wide.h");
+
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
@@ -3131,6 +3131,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
             for (name, code) in [
+                ("wide.h", KRAKEN_WIDE_H),
                 ("text.h", KRAKEN_TEXT_H),
                 ("map.h", KRAKEN_MAP_H),
                 ("random.h", KRAKEN_RANDOM_H),
