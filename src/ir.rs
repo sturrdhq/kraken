@@ -4846,7 +4846,11 @@ impl<'a> FnLowerer<'a> {
                 expr: inner,
                 binding,
                 block,
-            } => self.lower_else_block(inner, binding.as_ref(), block),
+            } => {
+                let types = self.registry.expr_types.get(&self.key);
+                let going_on = types.and_then(|types| types.get(&expr.span)).cloned();
+                self.lower_else_block(inner, binding.as_ref(), block, going_on)
+            }
 
             ExprKind::Block(block) => {
                 let v = self.lower_block_stmts(block, expected, in_value_pos);
@@ -9228,23 +9232,53 @@ impl<'a> FnLowerer<'a> {
         self.pop_scope();
     }
 
+    /// `going_on` is the type that the block gives, or `void` if nobody needs a value. It is `None` if the block leaves.
     fn lower_else_block(
         &mut self,
         inner: &Expr,
         binding: Option<&Ident>,
         block: &Block,
+        going_on: Option<Type>,
     ) -> Option<LocalId> {
         let closes = self.let_else == Some(block.span);
         let empty = self.flag_of_variable(inner, |name| block_reads(block, name));
-        self.lower_or_else(inner, binding, closes, |me| {
+        let ty = going_on.clone().filter(|ty| *ty != Type::Void);
+        let mut of_else = None;
+        let found = self.lower_or_else(inner, binding, closes, |me| {
             if let Some(flag) = empty {
                 me.emit(IrInst::SetFlag { flag, active: true });
             }
-            me.lower_block_stmts(block, None, false);
-            if !me.terminated {
+            let value = me.lower_block_stmts(block, ty.as_ref(), ty.is_some());
+            if going_on.is_some() {
+                of_else = Some((value, me.terminated, me.cur_bb));
+            } else if !me.terminated {
                 me.terminate(IrTerm::Unreachable);
             }
-        })
+        });
+        let Some((other, is_over, end)) = of_else else {
+            return found;
+        };
+        let merge_bb = self.new_block();
+        let dst = ty.map(|ty| self.new_local("_else_val", ty));
+        let goes_to_merge = |me: &mut Self, value: Option<LocalId>| {
+            if let (Some(dst), Some(value)) = (dst, value) {
+                let ty = me.locals[dst].ty.clone();
+                let value = me.coerce_if_needed(value, &ty);
+                me.consume_temp(value);
+                me.emit(IrInst::CopyLocal { dst, src: value });
+            }
+            me.terminate(IrTerm::Jump(merge_bb));
+        };
+        goes_to_merge(self, found);
+        if !is_over {
+            self.switch_to(end);
+            goes_to_merge(self, other);
+        }
+        self.switch_to(merge_bb);
+        if let Some(dst) = dst {
+            self.register_temp(dst);
+        }
+        dst
     }
 
     /// The value in `inner`, which can be `none` or an error. Then `other` comes in its place, with the error in

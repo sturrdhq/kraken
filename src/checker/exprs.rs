@@ -288,7 +288,7 @@ impl<'a> FnChecker<'a> {
                 expr: inner,
                 binding,
                 block,
-            } => self.check_else_block(inner, binding.as_ref(), block, expected, expr.span),
+            } => self.check_else_block(inner, binding.as_ref(), block, expected, in_value_pos, expr.span),
 
             ExprKind::Block(block) => {
                 let (info, _) = self.check_block(block, expected, in_value_pos);
@@ -2613,12 +2613,15 @@ impl<'a> FnChecker<'a> {
         info.leave_branch(base_len)
     }
 
+    /// Checks `inner else err { .. }`. The block leaves, or it goes on: then its last line gives the value, unless nobody
+    /// needs one.
     pub(super) fn check_else_block(
         &mut self,
         inner: &'a Expr,
         binding: Option<&Ident>,
         block: &'a Block,
         expected: Option<&Type>,
+        expect_value: bool,
         span: Span,
     ) -> ExprInfo {
         let has_binding = binding.is_some();
@@ -2634,8 +2637,11 @@ impl<'a> FnChecker<'a> {
             self.pop_scope();
             return ExprInfo::error();
         }
+        let hides_error = err_meta.is_some() && !has_binding;
+        let expect_value = expect_value && unwrapped.ty != Type::Void;
 
-        let snap = self.snapshot_vars();
+        let before = self.snapshot_vars();
+        let base_len = before.len();
         if let Some((id, var)) = empty {
             self.vars[id] = var;
         }
@@ -2647,46 +2653,73 @@ impl<'a> FnChecker<'a> {
         });
         self.push_scope();
         self.skip_spans.push(span);
+        let first_var = self.vars.len();
         if let (Some(b), Some(em)) = (binding, err_meta) {
-            self.define_var(
-                b,
-                em.ty,
-                false,
-                em.depth,
-                self.block_depth,
-                em.borrows,
-            );
+            self.define_var(b, em.ty, false, em.depth, self.block_depth, em.borrows);
         }
-        let mut diverges = false;
-        for (i, s) in block.stmts.iter().enumerate() {
-            self.remaining_scopes.push(RemainingScope {
-                block_depth: self.block_depth,
-                remaining: &block.stmts[i..],
-                loop_depth: None,
-                loop_stmts: None,
-                loop_cond: None,
-                is_closure: false,
-            });
-            if self.check_stmt(s) {
-                diverges = true;
+        let wanted = Some(&unwrapped.ty).filter(|_| expect_value);
+        let (mut other, leaves) = self.check_block(block, wanted, expect_value);
+        if !leaves {
+            // The value can't point into the error either, which ends here.
+            if expect_value && other.value_depth >= self.block_depth {
+                let source = self.short_lived_source(&other.borrowed_vars, self.block_depth - 1);
+                self.block_borrows_local(source, block.span);
             }
-            self.remaining_scopes.pop();
+            self.leave(first_var, &other.borrowed_vars, Way::End, block.span);
         }
         self.skip_spans.pop();
         self.pop_scope();
-        self.restore_vars(snap);
+        let after = self.snapshot_vars();
         if let Some(open) = closed {
             self.open_temps = open;
         }
-
-        if !diverges {
-            self.report(Diagnostic::error(
-                "`else` block must exit with `return`, `fail`, `break`, or `continue`",
-                block.span,
-            ).with_code("wrong-else"));
+        self.merge_two_branches(base_len, before, false, after, leaves);
+        if leaves {
+            return unwrapped;
         }
 
-        unwrapped
+        if hides_error {
+            let found = Diagnostic::error("this block goes on, but doesn't say that there was an error", block.span)
+                .with_code("wrong-else")
+                .with_help("write `else err { .. }` to use the error, or `else _ { .. }` if it doesn't matter");
+            self.report(found);
+        }
+        if !expect_value {
+            self.findings.expr_types.insert(span, Type::Void);
+            return unwrapped;
+        }
+        let last = value_of(block).filter(|_| other.ty != Type::Void);
+        let Some(last) = last else {
+            if !unwrapped.ty.is_error() {
+                self.report(self.else_gives_nothing(&unwrapped.ty, binding, block));
+            }
+            return unwrapped;
+        };
+        self.check_assignable_type(&unwrapped.ty, &mut other, last.span);
+        let info = self.merge_branch_expr_infos(unwrapped, other, expected, span).leave_branch(base_len);
+        self.findings.expr_types.insert(span, info.ty.clone());
+        info
+    }
+
+    /// The error for a block after `else` that goes on without a value, although a `ty` is needed.
+    fn else_gives_nothing(&self, ty: &Type, binding: Option<&Ident>, block: &Block) -> Diagnostic {
+        let message = format!("this block has to give a value of type `{ty}`, or leave");
+        let name = binding.map(|b| format!("{} ", b.name)).unwrap_or_default();
+        let simple = match ty {
+            Type::Int(_) => Some("0"),
+            Type::Float(_) => Some("0.0"),
+            Type::Bool => Some("false"),
+            Type::Str | Type::StrView => Some("\"\""),
+            Type::Optional(_) => Some("none"),
+            _ => None,
+        };
+        let help = match simple {
+            Some(value) => format!("write the value in its last line, such as `else {name}{{ ..; {value} }}`"),
+            None => "write the value in its last line".to_string(),
+        };
+        Diagnostic::error(message, block.span)
+            .with_code("wrong-else")
+            .with_help(format!("{help}, or leave with `return`, `fail`, `break` or `continue`"))
     }
 
     /// A new pointer to what the pointer `ty` leads to. That pointer is kept in the optional `kept`.
