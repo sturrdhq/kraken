@@ -2557,6 +2557,12 @@ impl<'a> FnChecker<'a> {
         }
         if let Type::List(item) | Type::Array(item, _) = &base_ty
             && **item == Type::Int(IntType::U8)
+            && let Some(op) = TextOp::of_bytes(&method.name)
+        {
+            return self.check_user_fn_call(&op.sig(), Some((object, recv)), args, span);
+        }
+        if let Type::List(item) | Type::Array(item, _) = &base_ty
+            && **item == Type::Int(IntType::U8)
             && let Some(op) = NumberOp::method(&method.name)
         {
             let len = if let Type::Array(_, len) = &base_ty { Some(*len) } else { None };

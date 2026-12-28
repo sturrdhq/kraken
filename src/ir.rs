@@ -7598,6 +7598,13 @@ impl<'a> FnLowerer<'a> {
             return self.lower_on_list(op, method.span, object, lowered, args);
         }
 
+        if let Some(op) = TextOp::of_bytes(&method.name)
+            && let Some((bytes, ty, _)) = self.lower_object_place(object, lowered)
+        {
+            let bytes = self.lower_receiver(&op.sig(), object, bytes, ty)?;
+            return self.lower_text_op(op, Some(bytes), args, method.span);
+        }
+
         if let Some(op) = NumberOp::method(&method.name)
             && let Some((data, data_ty, _)) = self.lower_object_place(object, lowered)
         {
@@ -9803,7 +9810,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             let keeps_length = |name: &str| {
                 matches!(
                     name,
-                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
+                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes" | "text"
                 ) || NumberOp::method(name).is_some()
             };
             if let ExprKind::Field { object, field } = &callee.kind
