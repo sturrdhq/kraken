@@ -2446,8 +2446,11 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
  *   no jumps: masks, choices, or both orders       37 to 103 / 6.4 to 15 / 17 to 22
  * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero.
  *
- * On ARM the processor knows it, but clang 18 doesn't: if it knows both numbers while it builds, or two of three
- * in `x.max(a).max(b)`, it calculates the result itself and takes any zero. That needs a -0.0 that it knows. */
+ * On ARM the processor knows it, but clang 14 to 18 don't: if they know both numbers while they build, they
+ * calculate the result themselves and take the first zero. clang 19 to 21 are right. So a -0.0 that is known goes
+ * the long way. One case is left: a loop over a list that is known completely. clang makes it from vectors, and it
+ * has answered `__builtin_constant_p` before that. Always going the long way would be right there too, but the
+ * larger of each pair then takes 1.25 times as long, and `x.max(0.0).min(1.0)` 2.8 times. */
 #if defined(__aarch64__)
 #define KR_IS_KNOWN_MINUS_ZERO(x) (__builtin_constant_p(x) && (x) == 0 && signbit(x))
 #define KR_KNOWS_ZEROS(a, b) (!KR_IS_KNOWN_MINUS_ZERO(a) && !KR_IS_KNOWN_MINUS_ZERO(b))
