@@ -648,7 +648,8 @@ impl<'a> FnChecker<'a> {
         Some(format!("wait for the task: `{before}{text}.wait(){after}`"))
     }
 
-    /// The help for `stream.park(..) else { .. }` or `try stream.park(..)`. Until 0.5, a connection could refuse to wait.
+    /// The help for `stream.park(..) else { .. }`, `try stream.park(..)` or `let _ = stream.park(..)`. Until 0.5, a
+    /// connection could refuse to wait.
     pub(super) fn parks_always(&mut self, call: &'a Expr, word: &str) -> Option<String> {
         let ExprKind::Call { callee, .. } = &call.kind else {
             return None;
@@ -664,7 +665,12 @@ impl<'a> FnChecker<'a> {
         let object = self.type_of(object).0;
         let owner = self.registry.declared_name(TypeRegistry::named(&object)?);
         let is_connection = ["std/net::TcpStream", "std/net::UnixStream", "std/tls::TlsStream", "std/http::Connection"];
-        is_connection.contains(&owner).then(|| format!("`{name}` can't fail any more, leave out the `{word}`"))
+        is_connection.contains(&owner).then(|| {
+            format!(
+                "`{name}` can't fail any more, leave out the `{word}`. If the connection can't wait, the handler gets \
+                 `Closed`, so it has to clean up"
+            )
+        })
     }
 
     /// The same as `form_since_change`, for a value that had the right type before the change.

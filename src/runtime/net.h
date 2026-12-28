@@ -324,6 +324,12 @@ KR_UNUSED static KrNetShared* kr_net_shared(int fd) {
     return f == NULL ? NULL : (KrNetShared*)atomic_load_explicit(&f->shared, memory_order_acquire);
 }
 
+/* How many handles there are. If there is only one, nobody but its owner can make another. */
+KR_UNUSED static int kr_net_handles(int fd) {
+    KrNetShared* s = kr_net_shared(fd);
+    return s == NULL ? 1 : atomic_load(&s->handles);
+}
+
 /* Returns the number for another handle, which ends with `kr_net_close` or `kr_net_finish` too. That is -1, as for a
  * closed connection, if this one is closed, or if its number is larger than events.h can handle. */
 KR_UNUSED static int kr_net_share(int fd) {

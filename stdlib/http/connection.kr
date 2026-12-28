@@ -1,6 +1,6 @@
 import "std/clock"
 import "std/net"
-import { WakeReason, number_of, park_to_try, read_now, stream_of } from "std/net"
+import { WakeReason, handles_of, number_of, park_to_try, read_now, stream_of } from "std/net"
 import "std/sync"
 import { Mutex, Shared } from "std/sync"
 
@@ -166,7 +166,8 @@ pub struct Connection {
     /// Pass a negative `timeout_ms` for no limit.
     ///
     /// If `read` hasn't given all bytes that arrived early, the handler starts at once. With `Closed`, the handler runs
-    /// too, for what it has to clean up.
+    /// too, for what it has to clean up. If there is no other handle, up to 16 KB can have been read when the handler
+    /// starts, and `read` gives them first.
     ///
     /// Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
     /// arrived in the meantime needs no new task.
@@ -188,7 +189,13 @@ pub struct Connection {
             state: state,
             handler: handler,
         )
-        park_to_try(self.stream, timeout_ms, parked, wake_to_read[A])
+        // Who reads first gets the bytes. So if there are other handles, nobody may read before the handler does.
+        let own = parked.common.place.is_some() ? 2 : 1
+        if handles_of(&self.stream) > own {
+            self.stream.park_with(timeout_ms, parked, wake[A])
+        } else {
+            park_to_try(self.stream, timeout_ms, parked, wake_to_read[A])
+        }
     }
 
     /// Lets the connection wait without a task until there is room to write. See `net.TcpStream.park_writing_with`.
@@ -309,6 +316,7 @@ fn wake_early[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
 }
 
 /// Reads before the handler starts. So the handler never starts for nothing, and nobody has to ask the system twice.
+/// There is no other handle, and as long as this one waits, nobody can make one.
 fn wake_to_read[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
     let mut stream = stream
     let mut parked = parked
