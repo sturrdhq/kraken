@@ -19,6 +19,7 @@ use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Module, Project};
+use crate::reach;
 use crate::span::{Diagnostic, Span};
 use crate::stdlib;
 use crate::types::{FROM, FloatType, IntType, REPLACE};
@@ -1478,6 +1479,12 @@ impl Names<'_> {
                 let is_type = matches!(&object.kind, ExprKind::Ident(name) if is_builtin_type(name) && !self.is_local(name));
                 if !is_type {
                     self.expr(object);
+                }
+                if let ExprKind::Ident(ty) = &object.kind
+                    && self.noted.is_some()
+                    && let Some(function) = reach::with_more_than_its_type(ty, &field.name)
+                {
+                    self.note(function, span);
                 }
             }
             ExprKind::Index { object, index } => {
