@@ -8,9 +8,11 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before. The check for UTF-8 is faster too, for texts from about 40 bytes on.
 - A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
 - On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
+- A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
 - **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
 - **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 

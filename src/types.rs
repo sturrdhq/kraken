@@ -583,8 +583,10 @@ pub enum TextOp {
     Bytes,
     /// `char.from(n)`
     CharFrom,
-    /// `str.from_utf8(bytes)`
+    /// `str.from_utf8(&bytes)`, which copies the bytes.
     FromUtf8,
+    /// `str.from_utf8(bytes)` with a list that is given away. Its memory becomes the text.
+    TakeUtf8,
 }
 
 impl TextOp {
@@ -619,6 +621,14 @@ impl TextOp {
         }
     }
 
+    /// The form of this function for an argument of the type `given`: a list of its own is taken over.
+    pub fn for_argument(self, given: &Type) -> Self {
+        match (self, given) {
+            (Self::FromUtf8, Type::List(_)) => Self::TakeUtf8,
+            _ => self,
+        }
+    }
+
     /// True if it changes the text, so it needs a `&mut str`.
     pub fn changes(self) -> bool {
         matches!(self, Self::Push | Self::PushStr)
@@ -629,7 +639,8 @@ impl TextOp {
     pub fn sig(self) -> FnSig {
         let opt = |ty| Type::Optional(Box::new(ty));
         let list = |ty| Type::List(Box::new(ty));
-        let bytes = Type::make_ref(false, list(Type::Int(IntType::U8)));
+        let own_bytes = list(Type::Int(IntType::U8));
+        let bytes = Type::make_ref(false, own_bytes.clone());
         let (name, params, return_type) = match self {
             Self::Push => ("str.push", vec![("c", Type::Char)], Type::Void),
             Self::PushStr => ("str.push_str", vec![("text", Type::StrView)], Type::Void),
@@ -648,10 +659,14 @@ impl TextOp {
             Self::Bytes => ("str.bytes", vec![], bytes),
             Self::CharFrom => ("char.from", vec![("n", Type::Int(IntType::U32))], opt(Type::Char)),
             Self::FromUtf8 => ("str.from_utf8", vec![("bytes", bytes)], opt(Type::Str)),
+            Self::TakeUtf8 => ("str.from_utf8", vec![("bytes", own_bytes.clone())], Type::Str),
         };
-        let has_self = !matches!(self, Self::CharFrom | Self::FromUtf8);
+        let has_self = !matches!(self, Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
         let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
-        FnSig::built_in(name, itself.into_iter().chain(params), return_type)
+        let mut sig = FnSig::built_in(name, itself.into_iter().chain(params), return_type);
+        // Bytes that aren't text come back.
+        sig.error_type = (self == Self::TakeUtf8).then_some(own_bytes);
+        sig
     }
 }
 
@@ -784,6 +799,14 @@ pub struct SigPlaces {
 }
 
 impl FnSig {
+    /// The type of a call: with an error type, what it gives is a `T fails E`.
+    pub fn result(&self) -> Type {
+        match &self.error_type {
+            Some(err) => Type::Fallible { ok: Box::new(self.return_type.clone()), err: Box::new(err.clone()) },
+            None => self.return_type.clone(),
+        }
+    }
+
     /// True for `os.exit`: the program ends there, so nothing after it runs.
     pub fn never_returns(&self) -> bool {
         self.name == "std/os::exit"

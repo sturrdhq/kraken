@@ -1539,6 +1539,16 @@ KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
     return kr_str_from_view(kr_str_as_view(&s));
 }
 
+/* The text of a list that was given away, without the room that it had for more. Up to 512 bytes, that is a copy if a smaller
+ * block is enough. A larger block gets smaller where it is. */
+KR_UNUSED static KrStr kr_str_fit(KrStr s) {
+    if (s.cap > s.len) {
+        s.ptr = (uint8_t*)kr_xrealloc(s.ptr, s.cap, s.len);
+        s.cap = s.len;
+    }
+    return s;
+}
+
 KR_UNUSED static inline void kr_str_drop(KrStr* s) {
     if (s->ptr != NULL) {
         kr_free(s->ptr, s->cap);
@@ -1692,20 +1702,58 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     return out;
 }
 
+/* How far the text is ASCII from `i` on, in steps of 32 bytes. */
+static inline size_t kr_ascii_until(const uint8_t* p, size_t i, size_t len) {
+    while (len - i >= 32) {
+        uint64_t w[4];
+        memcpy(w, p + i, sizeof(w));
+        if (((w[0] | w[1] | w[2] | w[3]) & UINT64_C(0x8080808080808080)) != 0) break;
+        i += sizeof(w);
+    }
+    return i;
+}
+
 /* The offset of the first byte that is not part of valid UTF-8, or `len`. */
 KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
+    const uint64_t marks = UINT64_C(0x8080808080808080);
     size_t i = 0;
     while (i < len) {
         uint8_t b = p[i];
         if (b < 0x80u) {
-            /* Most text is ASCII, so skip 8 bytes at a time. */
-            uint64_t word;
-            while (len - i >= sizeof(word)) {
-                memcpy(&word, p + i, sizeof(word));
-                if ((word & UINT64_C(0x8080808080808080)) != 0) break;
-                i += sizeof(word);
+            /* Most text is ASCII, so this looks at 8 bytes at a time, and after 64 of them at 32. Going over to 32 earlier
+             * makes a text with an umlaut here and there slower. */
+            if (len - i >= 8) {
+                uint64_t word;
+                if (len - i >= 96) {
+                    size_t start = i;
+                    do {
+                        memcpy(&word, p + i, 8);
+                        if ((word & marks) != 0) goto found;
+                        i += 8;
+                    } while (i - start < 64);
+                    i = kr_ascii_until(p, i, len);
+                    continue;
+                }
+                do {
+                    memcpy(&word, p + i, 8);
+                    if ((word & marks) != 0) goto found;
+                    i += 8;
+                } while (len - i >= 8);
+                if (i == len) return len;
+                /* Fewer than 8 are left, so look at the last 8, although some of them were checked before. */
+                memcpy(&word, p + len - 8, 8);
+                if ((word & marks) == 0) return len;
+                i = len - 8;
+            found:
+                i += (size_t)__builtin_ctzll(word & marks) >> 3;
+                continue;
             }
             while (i < len && p[i] < 0x80u) i++;
+            continue;
+        }
+        if (b >= 0xC2u && b <= 0xDFu) {
+            if (len - i < 2 || (p[i + 1] & 0xC0u) != 0x80u) return i;
+            i += 2;
             continue;
         }
         /* The second byte has a smaller range after some first bytes. That rules
@@ -1713,9 +1761,7 @@ KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
         size_t extra;
         uint8_t low = 0x80u;
         uint8_t high = 0xBFu;
-        if (b >= 0xC2u && b <= 0xDFu) {
-            extra = 1;
-        } else if (b >= 0xE0u && b <= 0xEFu) {
+        if (b >= 0xE0u && b <= 0xEFu) {
             extra = 2;
             if (b == 0xE0u) low = 0xA0u;
             if (b == 0xEDu) high = 0x9Fu;

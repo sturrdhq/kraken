@@ -2765,3 +2765,15 @@ fn main() {}
 //> 7 |     print(page.users.value())
 //>   |                      ^^^^^
 //>   = help: only a function that has the lock can read the value: `page.users.with_lock(|value| ..)`
+
+=== a list that becomes text, without its error
+fn main() {
+    let b = [97u8]
+    print(str.from_utf8(b))
+}
+//> error: unhandled error from `from_utf8`
+//>  --> main.kr:3:11
+//>   |
+//> 3 |     print(str.from_utf8(b))
+//>   |           ^^^^^^^^^^^^^^^^
+//>   = help: handle the error with `else err { ... }`, or borrow the list with `&` to get a `str?`
