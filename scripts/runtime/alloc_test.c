@@ -78,6 +78,7 @@ static int counted_munmap(void* p, size_t n) {
 #define calloc counted_calloc
 #define free counted_free
 #include "kraken_rt.h"
+#include "most_memory.h"
 
 #ifndef SCALE
 #define SCALE 1
@@ -837,22 +838,7 @@ static void large(void* (*thread)(void*)) {
 
 static void needs_little(const char* test, size_t limit) {
 #if !defined(KR_SANITIZER_ACTIVE)
-    size_t most = 0;
-#if defined(__APPLE__)
-    struct rusage used;
-    getrusage(RUSAGE_SELF, &used);
-    most = (size_t)used.ru_maxrss;
-#else
-    /* On Linux, `ru_maxrss` also counts what the process before had that started this one. */
-    char line[256];
-    FILE* status = fopen("/proc/self/status", "r");
-    CHECK(status != NULL, "%s: no /proc/self/status", test);
-    while (fgets(line, sizeof line, status) != NULL) {
-        if (strncmp(line, "VmHWM:", 6) == 0) most = strtoul(line + 6, NULL, 10) * 1024u;
-    }
-    fclose(status);
-    CHECK(most > 0, "%s: /proc/self/status has no VmHWM", test);
-#endif
+    size_t most = most_memory();
     CHECK(most < limit, "%s: needed %zu bytes", test, most);
 #else
     (void)test;
