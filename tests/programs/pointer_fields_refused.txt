@@ -1081,3 +1081,109 @@ fn main() {
     print(home.a[0])
 }
 //> cannot store a borrow of `home` into `home` itself
+
+=== a view through a `&mut`, the list then moves to another variable
+struct Pair {
+    a: &mut [&[int]]
+    b: &[&mut [int]]
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut kept, b: conv(&mut items))
+        take(&mut x)
+    }
+    let mut j = items
+    *j[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot move `items` while it is borrowed
+
+=== a view through a `&mut`, the list is then given away
+struct Pair {
+    a: &mut [&[int]]
+    b: &[&mut [int]]
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn eat(xs: [&mut [int]]) {
+    let mut ys = xs
+    *ys[0] = [7, 8, 9]
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut kept, b: conv(&mut items))
+        take(&mut x)
+    }
+    eat(items)
+    print(kept[0])
+}
+//> cannot move `items` while it is borrowed
+
+=== a view through a `&mut`, the item is then taken out of the list
+struct Pair {
+    a: &mut [&[int]]
+    b: &[&mut [int]]
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut kept, b: conv(&mut items))
+        take(&mut x)
+    }
+    let y = items.pop() else { return }
+    *y = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot pop from `items` while it is borrowed
+
+=== a view through a `&mut`, the struct with both then goes through a function
+struct Store {
+    views: [&[int]]
+    data: &mut [int]
+}
+
+struct Pair {
+    a: &mut [&[int]]
+    b: &(&mut [int])
+}
+
+fn pair(s: &mut Store) -> Pair from s.views, s.data { return Pair(a: &mut s.views, b: &s.data) }
+
+fn take(x: &mut Pair) { x.a.push(&**x.b) }
+
+fn id(s: Store) -> Store from s { return s }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut s = Store(views: [], data: &mut far)
+    if true {
+        let mut x = pair(&mut s)
+        take(&mut x)
+    }
+    let s2 = id(s)
+    *s2.data = [7, 8, 9]
+    print(s2.views[0])
+}
+//> cannot store a borrow of `s` into `s` itself
