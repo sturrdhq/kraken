@@ -20,12 +20,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::cache::{self, Needed};
-use crate::clang::clang;
+use crate::clang::{self, clang};
 use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
 use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
 use crate::cpu::Cpu;
-use crate::diagnostics::{Failure, why};
+use crate::diagnostics::{Failure, NO_MEMORY, why};
 use crate::ir::IrModule;
 use crate::placement::{self, Program, with_declared};
 use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
@@ -95,6 +95,9 @@ pub(crate) fn explain(message: String) -> Failure {
         let help = "free some space, then build again (`kraken doctor` shows the size of the cache)";
         return Failure::new("disk-full", format!("the disk is full\n{message}")).with_help(help);
     }
+    if message.contains(NO_MEMORY) {
+        return Failure::new("no-memory", message).with_help("close other programs, then build again");
+    }
     let Err(err) = Command::new("clang").arg("--version").output() else {
         return Failure::new("build-failed", message);
     };
@@ -106,10 +109,7 @@ pub(crate) fn explain(message: String) -> Failure {
 }
 
 pub(crate) fn clang_not_run(err: &io::Error) -> String {
-    match err.kind() {
-        io::ErrorKind::NotFound => "could not run `clang`: command not found".to_string(),
-        _ => format!("could not run `clang`: {}", why(err)),
-    }
+    clang::not_run("clang", err)
 }
 
 pub(crate) fn not_written(path: &Path, err: &io::Error) -> String {
@@ -351,9 +351,7 @@ pub(crate) const DEBUG: &str = "-gdwarf-4";
 pub(crate) fn keep_debug_info(program: &Path) -> Result<(), String> {
     let mut to = program.as_os_str().to_owned();
     to.push(".dSYM");
-    let out = Command::new("dsymutil").arg(program).arg("-o").arg(to).output();
-    let out = out.map_err(|err| format!("could not run `dsymutil`: {}", why(&err)))?;
-    if out.status.success() { Ok(()) } else { Err(format!("`dsymutil` failed:\n{}", String::from_utf8_lossy(&out.stderr))) }
+    clang::run(Command::new("dsymutil").arg(program).arg("-o").arg(to))
 }
 
 /// For a program where a crash closes what its task owned.
@@ -479,15 +477,7 @@ fn compile_c_to_cached_obj(
     }
     cmd.arg("-c").arg(src_path).arg("-o").arg(&tmp_obj);
 
-    let out = cmd.output().map_err(|e| {
-        let _ = fs::remove_file(&tmp_obj);
-        clang_not_run(&e)
-    })?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&tmp_obj);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`clang` failed:\n{stderr}"));
-    }
+    clang::run(&mut cmd).inspect_err(|_| _ = fs::remove_file(&tmp_obj))?;
 
     if let Err(err) = fs::rename(&tmp_obj, final_obj) {
         let _ = fs::remove_file(&tmp_obj);
@@ -620,17 +610,7 @@ fn ensure_cached_pch(
         .arg(&cached_h)
         .arg("-o")
         .arg(&tmp_pch);
-    let out = cmd.output().map_err(|e| {
-        let _ = fs::remove_file(&tmp_pch);
-        clang_not_run(&e)
-    })?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&tmp_pch);
-        return Err(format!(
-            "`clang` failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
+    clang::run(&mut cmd).inspect_err(|_| _ = fs::remove_file(&tmp_pch))?;
 
     let renamed = fs::rename(&tmp_pch, &cached_pch);
     needed.add(&cached_pch);
@@ -1002,15 +982,9 @@ fn compile_sharded_once(
         }
     }
 
-    let out = link
-        .output()
-        .map_err(|e| clang_not_run(&e));
+    let done = clang::run(&mut link);
     let _ = fs::remove_file(&table);
-    let out = out?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`clang` failed:\n{stderr}"));
-    }
+    done?;
     if let Some(calls) = calls {
         calls.finish(out_bin);
     }

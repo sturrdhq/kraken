@@ -16,6 +16,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **The first build of a program with 60 functions or more is shorter**: Kraken only compiles the copies, comparisons and drops of types that the program needs, and the program's files no longer wait until SQLite and the runtime are compiled.
 - **A build with `--release` after a change in a large program is shorter**: a long C file is cut once more, so a changed function builds less code again.
 - **`std/toml` and `std/csv` are faster**: on Linux, a TOML file with 3.4 MB of settings is read in 21 ms instead of 79 (Rust: 96) and written in 6.8 instead of 25 (Rust: 173), and the program needs 30 MB for that instead of 63. A usual CSV file is read in about 80 % of the time and written in about 70 %, and one with 17 columns is read in about a third. The results and messages are the same. `print` of a `DateTime` now shows `1979-05-27T07:32:00Z`, as `to_text()` does.
+- **If clang is stopped, Kraken says why.** Linux stops large programs when the memory is full, and before, a build then ended with "`clang` failed:" and an empty line. Now the error names the signal and says that there was most likely not enough memory. `kraken run` names the signal that stopped your program, and `kraken test` the one that stopped a test.
 
 ## 0.5.0
 
