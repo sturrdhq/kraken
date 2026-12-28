@@ -812,8 +812,8 @@ KR_UNUSED static ssize_t kr_net_take(int fd, KrStr* to, size_t most) {
     return kr_net_take_more(fd, to, most, &more);
 }
 
-/* From here on, asking how much there is costs less than a copy. */
-#define KR_NET_LARGE ((size_t)8192)
+/* From here on, asking how much there is costs less than a copy. What is smaller comes with one read anyway. */
+#define KR_NET_LARGE KR_NET_MOST
 
 /* Takes what has arrived, at most `most` bytes. If it returns less than `asked`, nothing is left.
  *
