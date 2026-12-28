@@ -11,7 +11,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Faster
 
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
-- **Small loops with a fixed number of rounds are faster**, above all if they look at neighbours in an array. On Linux with x86-64, a search on a board of 7 x 6 takes 42 ms instead of 108 (Rust: 50), 5 bodies that attract each other 172 ms instead of 236 (Rust: 156), and tic-tac-toe 165 ms instead of 182 (Rust: 207). A loop with at most 16 rounds is written out as single steps more often, and a program may read what a `&` points to before an `if`, because a borrow is always valid.
+- **Small loops with a fixed number of rounds are faster**, above all if they look at neighbours in an array. On Linux with x86-64, a search on a board of 7 x 6 takes 42 ms instead of 108 (Rust: 50), 5 bodies that attract each other 171 ms instead of 236 (Rust: 155), and tic-tac-toe 165 ms instead of 180 (Rust: 204). A loop with at most 16 rounds is written out as single steps more often, and a program may read what a `&` points to before an `if`, because a borrow is always valid.
 
 ### Repaired
 
