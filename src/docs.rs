@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use crate::analysis::{METHODS, On};
 use crate::diagnostics::{self, Failure, suggest_similar};
 
 mod libraries;
@@ -166,8 +167,22 @@ fn look_up<'e, 't>(entries: &'e [Entry<'t>], asked: &str) -> Result<(Vec<&'e Ent
     if !whole.is_empty() {
         return Ok((whole, String::new()));
     }
-    // Of `len(xs)`, only the name counts.
-    let short = name.split('(').next().unwrap_or(name).trim();
+    // `&mut http.Call` is about the type.
+    let bare = name.trim_start_matches('&').trim_start();
+    let bare = bare.strip_prefix("mut ").unwrap_or(bare).trim_start();
+    if bare != name && !bare.is_empty() {
+        return look_up(entries, bare);
+    }
+    // `[u8]` and `int?` are the pages about them.
+    if name.starts_with('[') || name.ends_with('?') {
+        let page = if item_of_array(name).is_some() { Some("ref-arrays") } else { own_type(name).map(|(page, _)| *page) };
+        if let Some(page) = entries.iter().find(|entry| Some(entry.page) == page && entry.is_page()) {
+            return Ok((vec![page], String::new()));
+        }
+    }
+    // Of `len(xs)`, only the name counts. In `[fn(int)].push`, the first bracket belongs to the type.
+    let after_type = if name.starts_with('[') { name.find("].").unwrap_or(0) } else { 0 };
+    let short = name[after_type..].find('(').map_or(name, |at| &name[..after_type + at]).trim();
     if short != name && !short.is_empty() {
         return look_up(entries, if is_std { asked.split('(').next().unwrap_or(asked) } else { short });
     }
@@ -193,17 +208,20 @@ fn member_of<'e, 't>(
     all: &[&'e Entry<'t>],
     is_std: bool,
 ) -> Result<(Vec<&'e Entry<'t>>, String), Option<Failure>> {
+    // A fixed array has only some of the methods of a list.
+    if let Some(item) = item_of_array(owner) {
+        let is_for_arrays = |on: On| matches!(on, On::Array | On::Items | On::Any | On::Value) || on == On::Bytes && item == "u8";
+        if METHODS.iter().any(|method| method.name == member && is_for_arrays(method.on)) {
+            return member_of(entries, if item == "u8" { "bytes" } else { "list" }, member, all, is_std);
+        }
+        let found = Failure::new("unknown-name", format!("the docs have no `{member}` for `{owner}`"));
+        return Err(Some(found.with_help("`kraken docs ref-arrays` shows what a fixed array has")));
+    }
     let everywhere = || {
         let place = EVERYWHERE.iter().find(|(name, _)| *name == member).map(|(_, place)| *place);
         place.and_then(|place| entries.iter().find(|entry| entry.is_at(place))).map(|entry| (vec![entry], String::new()))
     };
-    let is_for_owner = |place: &str| OWN_TYPES.iter().find(|(page, _)| place.split('#').next() == Some(&format!("{page}.html")));
-    let other_name = || {
-        let mut places = words().filter(|(kind, names, _)| *kind == "names" && names.split(", ").any(|n| n == owner));
-        places.find_map(|(_, _, place)| is_for_owner(place))
-    };
-    // `Vec` is a list, and `HashMap` a map.
-    if let Some((page, own)) = OWN_TYPES.iter().find(|(_, own)| own.eq_ignore_ascii_case(owner)).or_else(other_name) {
+    if let Some((page, own)) = own_type(owner) {
         // A `[u8]` is a list too.
         let owns: &[&str] = if *own == "bytes" { &["bytes", "list"] } else { &[own] };
         let of_own = |own: &str, name: &str| entries.iter().find(|e| e.names().any(|n| *n == format!("{own}.{name}")));
@@ -250,6 +268,44 @@ fn member_of<'e, 't>(
     everywhere.ok_or_else(|| Some(no_member(entries, &owner, member, &starts, !all.is_empty())))
 }
 
+/// What is between the brackets of a type such as `[int]`.
+fn in_brackets(plain: &str) -> Option<&str> {
+    plain.strip_prefix('[')?.strip_suffix(']').map(str::trim)
+}
+
+/// The parts before and after a sign that is in no other brackets: not the one in `[[int; 4]]`.
+fn parts_at(text: &str, sign: char) -> Option<(&str, &str)> {
+    let mut depth = 0;
+    let at = text.find(|c| {
+        depth += i32::from("[(".contains(c)) - i32::from("])".contains(c));
+        c == sign && depth == 0
+    })?;
+    Some((text[..at].trim(), &text[at + 1..]))
+}
+
+/// The type of the items, if this is a fixed array such as `[int; 4]`.
+fn item_of_array(plain: &str) -> Option<&str> {
+    in_brackets(plain).and_then(|inside| parts_at(inside, ';')).map(|(item, _)| item)
+}
+
+/// The page and the name of a built-in type: for `list`, for a type as a program writes it, such as `[str: int]` or `u8?`,
+/// and for one from another language, such as `Vec`.
+fn own_type(plain: &str) -> Option<&'static (&'static str, &'static str)> {
+    let known = |wanted: &str| OWN_TYPES.iter().find(|(_, own)| own.eq_ignore_ascii_case(wanted));
+    if plain.len() > 1 && plain.ends_with('?') {
+        return known("optional");
+    }
+    if let Some(inside) = in_brackets(plain) {
+        return known(if parts_at(inside, ':').is_some() { "map" } else if inside == "u8" { "bytes" } else { "list" });
+    }
+    let of_place = |place: &str| OWN_TYPES.iter().find(|(page, _)| place.split('#').next() == Some(&format!("{page}.html")));
+    let number = || terms().find(|(name, place)| *name == plain && place.ends_with("#types")).and_then(|(_, place)| of_place(place));
+    // Only with a capital letter, because `first` and `size` are in the list too, and there they are variables.
+    let is_type = plain.starts_with(char::is_uppercase);
+    let mut others = words().filter(|(kind, names, _)| is_type && *kind == "names" && names.split(", ").any(|n| n == plain));
+    known(plain).or_else(number).or_else(|| others.find_map(|(_, _, place)| of_place(place)))
+}
+
 /// How the names of everything in a type or a module start: `http.Call.` for `Call`. Nothing does for a variable such as
 /// `text`.
 fn starts_in(entries: &[Entry], owner: &str) -> Vec<String> {
@@ -285,13 +341,16 @@ fn no_member(entries: &[Entry], owner: &str, member: &str, starts: &[String], ha
     if has_others {
         help.push(format!("`kraken docs {member}` shows what has this name"));
     } else if similar.is_empty() {
-        help.push(format!("`kraken docs {owner}` shows what is there"));
+        // Without quotes, a shell would read `[u8]` as something else.
+        let is_plain = owner.chars().all(|c| c.is_alphanumeric() || "._/".contains(c));
+        let quote = if is_plain { "" } else { "'" };
+        help.push(format!("`kraken docs {quote}{owner}{quote}` shows what is there"));
     }
     Failure::new("unknown-name", format!("the docs have no `{member}` for `{owner}`")).with_help(help.join(". "))
 }
 
-/// The words of `docs-terms.txt` come first, because they were chosen for this. `match` stands for `when`, although
-/// `std/regex` has a `match` too.
+/// A whole name such as `http.save` comes first, and then what explains it. After that come the words of `docs-terms.txt`,
+/// because they were chosen for this: `match` stands for `when`, although `std/regex` has a `match` too.
 fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
     if let Some((page, slug)) = name.split_once('#').filter(|(page, slug)| !page.is_empty() && !slug.is_empty()) {
         return entries.iter().filter(|e| e.page == page && e.slug == slug).collect();
@@ -312,8 +371,10 @@ fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
         _ if entry.is_page() => 1,
         _ => 2,
     });
+    let is_whole = |entry: &&Entry| name.contains('.') && entry.names().any(|own| own.eq_ignore_ascii_case(name));
+    let whole: Vec<&Entry> = called.iter().copied().filter(is_whole).collect();
     let mut seen = HashSet::new();
-    of_words.chain(called).filter(|entry| seen.insert((entry.page, &entry.slug))).collect()
+    whole.into_iter().chain(of_words).chain(called).filter(|entry| seen.insert((entry.page, &entry.slug))).collect()
 }
 
 /// At most three of the `known` names that look like this one.
@@ -656,7 +717,6 @@ fn link(text: &str) -> Option<(&str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{METHODS, On};
     use crate::json::Json;
 
     fn docs(asked: &str) -> String {
@@ -700,6 +760,8 @@ fn parse_int(&self) -> int?
     fn words_from_other_languages_come_first() {
         assert_eq!(first_lines("match")[0], "# When");
         assert!(docs("chars").contains("for c in "));
+        // Somebody who writes the whole name wants to see the function first, and what explains it after that.
+        assert_eq!(first_lines("http.save")[..2], ["## http.save", "## Load a large file"]);
         assert!(docs("for each").starts_with("# Loops\n"));
         assert!(docs("&mut").starts_with("## &mut T\n"));
     }
@@ -754,7 +816,44 @@ fn parse_int(&self) -> int?
         }
         assert_eq!(first_lines("Vec.push"), ["## list.push"]);
         assert_eq!(first_lines("xs.push")[0], "## list.push");
-        assert_eq!(first_lines("text.split"), first_lines("split"));
+        for variable in ["text", "first", "size"] {
+            assert_eq!(first_lines(&format!("{variable}.split")), first_lines("split"));
+        }
+    }
+
+    /// The compiler writes types like this in its messages.
+    #[test]
+    fn types_as_a_program_writes_them() {
+        for (asked, first) in [
+            ("[u8].push", "list.push"),
+            ("[u8].text_of", ""),
+            ("[int].push", "list.push"),
+            ("&mut [http.Call].push", "list.push"),
+            ("[[str: int]].len", "list.len"),
+            ("[str: [int]].get", "map.get"),
+            ("[int; 4].len", "list.len"),
+            ("[int; 4].push", ""),
+            ("[u8; 4].push", ""),
+            ("[int; 4].read_u16_le", ""),
+            ("[[int; 4]].push", "list.push"),
+            ("[fn(a: int) -> int].push", "list.push"),
+            ("[int].push(f([1].len()))", "list.push"),
+            ("&str.split", "str.split"),
+            ("i64.abs", "int.abs"),
+            ("f64.sqrt", "float.sqrt"),
+            ("int?.copy", "optional.copy"),
+        ] {
+            match first {
+                "" => assert!(run(&[asked.to_string()]).is_err(), "{asked}"),
+                _ => assert_eq!(first_lines(asked), [format!("## {first}")], "{asked}"),
+            }
+        }
+        for (asked, first) in [("[u8]", "# Bytes"), ("[T]", "# Lists"), ("[K: V]", "# Maps"), ("[u8; 4]", "# Fixed Arrays"), ("[T; N]", "# Fixed Arrays"), ("&[int]", "# Lists"), ("int?", "# Optionals"), ("&str", "## str and &str"), ("&http.Call", "## http.Call")] {
+            assert!(docs(asked).starts_with(first), "{asked}: {}", docs(asked));
+        }
+        for asked in ["[", "]", "?", "&", "[]", "[?", "&?", "[u8", "u8].push", "[].push", "?.x"] {
+            let _ = run(&[asked.to_string()]);
+        }
     }
 
     /// Everything that the compiler knows for a built-in type is there. If a method is new, it needs an entry.
@@ -763,11 +862,12 @@ fn parse_int(&self) -> int?
         let mut count = 0;
         for method in METHODS {
             let owners: &[&str] = match method.on {
-                On::Any | On::Value => &["str", "list", "bytes", "map", "int", "float", "http.Headers"],
+                On::Any | On::Value => &["str", "list", "bytes", "map", "int", "float", "[int; 4]", "http.Headers"],
                 On::Text | On::StrType => &["str"],
-                On::List | On::Array | On::Items => &["list", "bytes"],
+                On::List => &["list", "bytes"],
+                On::Array | On::Items => &["list", "bytes", "[int; 4]", "[u8; 4]"],
                 On::TextList => &["list"],
-                On::Bytes => &["bytes"],
+                On::Bytes => &["bytes", "[u8; 4]"],
                 On::Map => &["map"],
                 On::Optional => &["optional"],
                 On::Float => &["float"],
