@@ -1560,6 +1560,7 @@ fn connections_work() {
         "parts",
         "closing",
         "stop",
+        "stop_time",
         "echo",
         "interrupts",
         "many",
@@ -1592,7 +1593,7 @@ fn connections_work() {
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "net_fast", NET_TEST, &["-O3"], all));
         s.spawn(|| check_modes(dir, "net_checked", NET_TEST, SANITIZE, all));
-        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..6]));
+        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..7]));
         s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
     });
     // Alone, because on macOS it can reach other listeners with the same port.

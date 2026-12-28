@@ -849,6 +849,13 @@ pub fn stop() fails str {}
 pub fn stopping() -> bool {
     return false
 }
+
+/// How many milliseconds ago a graceful stop was requested, or `none` as long as `stopping()` is `false`.
+/// Only the first request counts, also if others follow. A task that hears of the stop late can use this
+/// to count its time limit from the stop itself.
+pub fn stopping_ms() -> int? {
+    return none
+}
 "#;
 
 static STD_SQLITE_KR: &str = r#"/// Embedded SQLite 3 database with WAL mode, prepared statements, transactions, and FTS5 search.
