@@ -252,7 +252,7 @@ impl<'a> FnChecker<'a> {
         if self.check_position(&args[0], if len.is_some() { "array" } else { "list" })
             && let Some(len) = len
         {
-            self.check_const_array_index(&args[0].value, len);
+            self.check_const_array_part(&args[0].value, op.bytes(), len);
         }
         if let Some(arg) = args.get(1) {
             let mut value = self.check_expr(&arg.value, Some(&number));

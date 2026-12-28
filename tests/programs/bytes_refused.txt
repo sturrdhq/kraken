@@ -989,3 +989,28 @@ fn main() {
     print(data.read_u16_be())
 }
 //> `.read_u16_be(at)` expects 1 positional argument
+
+=== a number that goes past the end of an array
+fn main() {
+    let mut data: [u8; 4] = [1, 2, 3, 4]
+    data.write_u16_le(2, 7)
+    print(data.read_u16_be(3))
+}
+//> the 2 bytes at 3 go past the end of an array of length 4
+
+=== a number before an array
+const AT: int = -1
+
+fn main() {
+    let data: [u8; 4] = [1, 2, 3, 4]
+    print(data.read_u32_le(AT))
+}
+//> negative array index -1 is out of bounds for fixed array of length 4
+
+=== a number without the order of the bytes
+fn main() {
+    let data: [u8] = [1, 2, 3, 4]
+    print(data.read_u32(0))
+}
+//> `[u8]` has no method `read_u32`
+//> did you mean `read_u32_le` or `read_u32_be`?

@@ -2282,49 +2282,33 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_const_array_index(&mut self, index: &Expr, len: usize) {
-        match &index.kind {
-            ExprKind::Literal(Literal::Int { value, .. }) if *value >= len as u128 => {
-                self.mistake(
-                    "out-of-range",
-                    format!("array index {value} is out of bounds for fixed array of length {len}"),
-                    index.span,
-                );
-            }
-            ExprKind::Unary {
-                op: UnaryOp::Neg,
-                expr: inner,
-            } => {
-                if let ExprKind::Literal(Literal::Int { value, .. }) = &inner.kind
-                    && (*value > 0 || len == 0)
-                {
-                    self.mistake(
-                        "out-of-range",
-                        format!("negative array index -{value} is out of bounds for fixed array of length {len}"),
-                        index.span,
-                    );
-                }
-            }
-            ExprKind::Ident(name) if self.lookup_var(name).is_none() => {
-                if let Some(cdef) = self.registry.consts.get(name)
-                    && let crate::types::ConstVal::Int(mag, neg, _) = cdef.value
-                {
-                    if neg {
-                        self.mistake(
-                            "out-of-range",
-                            format!("negative array index -{mag} is out of bounds for fixed array of length {len}"),
-                            index.span,
-                        );
-                    } else if mag >= len as u128 {
-                        self.mistake(
-                            "out-of-range",
-                            format!("array index {mag} is out of bounds for fixed array of length {len}"),
-                            index.span,
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
+        self.check_const_array_part(index, 1, len);
+    }
+
+    /// Checks a known place of `bytes` items in an array with `len` items.
+    pub(super) fn check_const_array_part(&mut self, index: &Expr, bytes: usize, len: usize) {
+        let (at, is_negative) = match &index.kind {
+            ExprKind::Literal(Literal::Int { value, .. }) => (*value, false),
+            ExprKind::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
+                ExprKind::Literal(Literal::Int { value, .. }) => (*value, *value > 0 || len == 0),
+                _ => return,
+            },
+            ExprKind::Ident(name) if self.lookup_var(name).is_none() => match self.registry.consts.get(name).map(|c| &c.value) {
+                Some(crate::types::ConstVal::Int(at, is_negative, _)) => (*at, *is_negative),
+                _ => return,
+            },
+            _ => return,
+        };
+        let message = if is_negative {
+            format!("negative array index -{at} is out of bounds for fixed array of length {len}")
+        } else if at >= len as u128 {
+            format!("array index {at} is out of bounds for fixed array of length {len}")
+        } else if bytes as u128 > len as u128 - at {
+            format!("the {bytes} bytes at {at} go past the end of an array of length {len}")
+        } else {
+            return;
+        };
+        self.mistake("out-of-range", message, index.span);
     }
 
     pub(super) fn check_method_call(
