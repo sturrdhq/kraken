@@ -4,7 +4,8 @@ r"""A pointer can leave a block after its variables are gone: as the value of th
 Each program changes the data while the pointer is still in use, so the compiler has to refuse it. The same program where the pointer is used first
 has to be accepted. In both, the compiler may not stop with an error of its own.
 
-Nothing here is random. Usage: leaveblock.py <kraken> <out> [--quick]. With --quick, it takes only a few of the ways to get to the data."""
+Usage: leaveblock.py <kraken> <out> [--quick[=TURN]]. With --quick, it takes only a few of the ways to get to the data. Another TURN
+takes others."""
 import collections, concurrent.futures as cf, os, re, sys
 from ask import ask
 from jobs import JOBS
@@ -13,6 +14,7 @@ TYPES = '''struct Node { items: [int], kids: [Node] }
 struct Work { at: &mut Node }
 struct Deep { work: &mut Work }
 struct Look { at: &Node }
+struct Best { at: &Node, total: usize }
 struct Perhaps { found: &Node, at: (&mut Node)? }
 struct Both { all: &mut [&Node], at: &mut Node }
 enum Way {
@@ -53,8 +55,11 @@ WAYS = {
     'a struct, to read': ('let w = Work(at: &mut tree)', '&w.at.kids[0]'),
     'kept in a list': ('let q = &mut tree\nlet mut l: [&Node] = []\nkeep(&mut l, q)', 'l[0]'),
     'a result to read': ('let q = &mut tree', 'look(q)'),
+    'changed before': ('let q = &mut tree\nlet r = &mut q.kids\nr.push(Node(items: [4], kids: []))\nlet n = r.len()', '&mut r[n - 1]'),
+    'changed before, to read': ('let q = &mut tree\nlet r = &mut q.items\nr.push(4)\nlet n = r.len()\nq.items[n - 1] += 1', '&*q'),
 }
-QUICK = 4
+# With --quick, only each 7th way. Not some that stand side by side: they are alike, and a mistake can be in none of them.
+QUICK = 7
 # The block has a value. BLOCK is what stands in it, with the pointer at its end.
 VALUES = {
     'if': 'let v = if yes {\nBLOCK\n} else { &other }',
@@ -91,12 +96,13 @@ LOOPS = {
 # The variable outside, what stands at the end of the block, and the pointer afterwards.
 PLACES = {
     'a variable': ('let mut v: &Node = &other', 'v = POINTER', ''),
+    'a new struct': ('let mut best = Best(at: &other, total: 0)', 'best = Best(at: POINTER, total: more.items.len())', 'let v = best.at'),
     'a field': ('let mut kept = Look(at: &other)', 'kept.at = POINTER', 'let v = kept.at'),
     'a list': ('let mut all: [&Node] = [&other]', 'all.push(POINTER)', 'let v = all[all.len() - 1]'),
 }
 
 
-def programs(quick):
+def programs(turn=None):
     """The name of each one, whether it is wrong, and its text."""
     small = 'Node(items: [1, 2, 3], kids: [])'; node = f'Node(items: [1, 2, 3], kids: [{small}])'; tree = f'Node(items: [1, 2, 3], kids: [{node}])'
     start = ['let yes = true', 'let no = false', 'let way = 1', f'let mut tree = {tree}', f'let mut other = {tree}', f'let more = {tree}']
@@ -104,21 +110,25 @@ def programs(quick):
         for wrong in (False, True):
             change, show = f'tree = {tree}', 'print(v.items[0])'
             yield name, wrong, TYPES + '\n'.join(['fn main() {', *start, body, *([change, show] if wrong else [show, change]), '}']) + '\n'
-    for way, (block, pointer) in list(WAYS.items())[:QUICK if quick else None]:
+    for i, (way, (block, pointer)) in enumerate(WAYS.items()):
+        if turn is not None and (i - turn) % QUICK: continue
         is_mut = not re.search(r'\bto read', way) and way != 'kept in a list'
         for form, text in [*VALUES.items(), *(KEPT.items() if is_mut else ())]:
             yield from both(f'{way}, {form}', text.replace('BLOCK', f'{block}\n{pointer}'))
         for loop, text in LOOPS.items():
             for jump in ('break', 'continue') if 'JUMP' in text else ('',):
-                # Where the block can run again, a list or a field would still hold the first `&mut`.
+                # Where the block can run again, a list or a field would still hold the first `&mut`. The first two places
+                # get a whole new value instead.
                 again = jump == 'continue' or ' in a ' in loop
-                for place, (before, store, after) in list(PLACES.items())[:1 if again else None]:
+                for place, (before, store, after) in list(PLACES.items())[:2 if again else None]:
                     inside = block + '\n' + store.replace('POINTER', pointer)
                     yield from both(f'{way}, to {place}, {loop} {jump}', f'{before}\n{text.replace("BLOCK", inside).replace("JUMP", jump)}\n{after}')
 
 
 def main():
-    kraken, out = sys.argv[1:3]; os.makedirs(out, exist_ok=True); jobs = list(enumerate(programs('--quick' in sys.argv[3:]))); count = collections.Counter(); problems = []
+    kraken, out = sys.argv[1:3]; os.makedirs(out, exist_ok=True)
+    turn = int(sys.argv[3].partition('=')[2] or 0) if sys.argv[3:] and sys.argv[3].startswith('--quick') else None
+    jobs = list(enumerate(programs(turn))); count = collections.Counter(); problems = []
     def check(job):
         i, (name, wrong, text) = job; file = os.path.join(out, f'l{i}.kr'); open(file, 'w').write(text); q, problem = ask(kraken, 'check', file)
         return name, wrong, file, problem, q is not None and q.returncode == 0, re.findall(r'^error: (.*)', q.stderr, re.M) if q else []
