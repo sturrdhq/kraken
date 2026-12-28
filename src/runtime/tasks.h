@@ -247,9 +247,6 @@ typedef enum KrKind {
  * lock again and again, and the others would nearly never get a turn. */
 #define KR_TASK_HURRIES 4u
 
-/* So many others at least go before a task that lets them go first. */
-#define KR_YIELD_OTHERS 8u
-
 #ifndef KR_NEW_EVERY_NS
 #define KR_NEW_EVERY_NS 200000
 #endif
@@ -303,14 +300,12 @@ typedef struct KrWorker {
     bool early;          /* then it was too early for the next one */
     int64_t begun_until; /* the new tasks that began here are enough until then */
     int64_t nap;         /* so long, if it is too early */
-    int64_t polled_at;   /* when this worker last read the clock to see if somebody should look at the connections */
-    unsigned poll_turns; /* so many turns since then */
-    unsigned poll_skips; /* so many turns go by without that */
-    bool has_yielded;
-    unsigned others;      /* so many in KR_IN_TURN have gone since the last one in KR_YIELDED */
+    uint64_t others_seen; /* when it last thought about tasks that aren't here, in kr_quick_ticks */
+    uint64_t others_wait; /* it does so again after so many of them */
+    bool shared_next;     /* the next one in turn is one of the shared ones */
+    bool shared_last;     /* that was so for the last one */
+    unsigned others;      /* so many in KR_IN_TURN went since the last one in KR_YIELDED */
     unsigned others_most; /* after so many, one in KR_YIELDED is next */
-    uint64_t poll_from;  /* the same moment as `polled_at`, in kr_quick_ticks */
-    uint64_t poll_after; /* after so many of them it reads the clock again */
     unsigned holder_yields; /* so often a task with a lock has yielded here */
     uintptr_t low;   /* its own stack */
     uintptr_t high;
@@ -796,6 +791,12 @@ KR_UNUSED static KrTask* kr_queue_pop(KrQueue* q) {
         KrTask* t = atomic_load_explicit(&q->all[head % KR_QUEUE_SIZE], memory_order_relaxed);
         if (atomic_compare_exchange_weak(&q->head, &head, head + 1u)) return t;
     }
+}
+
+/* The same. */
+KR_UNUSED static unsigned kr_queue_len(KrQueue* q) {
+    unsigned tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
+    return tail - atomic_load_explicit(&q->head, memory_order_acquire);
 }
 
 /* The same. */
@@ -1369,6 +1370,15 @@ KR_UNUSED static uint64_t kr_quick_ticks(void) {
 #endif
 }
 
+/* About a quarter of KR_TASKS_POLL_NS. */
+KR_UNUSED static uint64_t kr_quick_ticks_to_wait(void) {
+#if defined(__x86_64__)
+    return KR_TASKS_POLL_NS / 2; /* 0.02 to 0.1 ms */
+#else
+    return (uint64_t)kr_ticks_in_us(KR_TASKS_POLL_NS / 4000);
+#endif
+}
+
 KR_UNUSED static int64_t kr_ticks_in_us(int64_t us) {
 #if defined(__aarch64__)
     int64_t in_second;
@@ -1389,17 +1399,16 @@ KR_UNUSED static bool kr_worker_ends_at_once(KrWorker* w) {
     return w->new_follows;
 }
 
-#ifndef KR_LOOK
-#define KR_LOOK 4
-#endif
-/* A worker that always has something to do looks at the connections itself, KR_TASKS_POLL_NS after the last look of
- * anybody. It does so before the task that has just stopped goes back into the queue, so whoever has got news goes
- * first. */
-KR_INLINE void kr_worker_poll_soon(KrWorker* w) {
+/* A worker calls this after each turn. Others can have got news in the meantime, and if this worker always has something
+ * to do itself, they would wait for long. So now and then it looks at the connections, KR_TASKS_POLL_NS after the last
+ * look of anybody, and takes one of the shared tasks next. It does so before the task that has just stopped goes back
+ * into its queue, so whoever has got news goes first. */
+KR_INLINE void kr_worker_sees_others(KrWorker* w) {
     uint64_t now = kr_quick_ticks();
-    if (now - w->poll_from < w->poll_after) return;
-    w->poll_from = now;
-    if (!kr_poll_is_late()) return;
+    if (now - w->others_seen < w->others_wait) return;
+    w->others_seen = now;
+    w->shared_next = true;
+    if (!kr_poll_is_open() || !kr_poll_is_late()) return;
     atomic_fetch_add(&kr_tasks.polls, 1u);
     kr_poll_look();
 }
@@ -1408,13 +1417,16 @@ KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
     kr_order_take(t);
     if (t->low == NULL) {
         t = t->is_note ? kr_note_start(t) : kr_task_start(w, t);
-        if (t == NULL) return; /* it waits again, or needed no task */
+        if (t == NULL) { /* it waits again, or needed no task */
+            kr_worker_sees_others(w);
+            return;
+        }
     }
     atomic_fetch_add(&w->runs, 1u);
     KrTaskStop why = kr_worker_switch(w, t);
     atomic_fetch_add(&w->runs, 1u);
     if (atomic_load(&w->stuck)) kr_worker_not_stuck(w);
-    if (KR_LOOK >= 3 && kr_poll_is_open()) kr_worker_poll_soon(w);
+    kr_worker_sees_others(w);
     if (why == KR_STOP_ENDED) {
         w->new_may = true;
         w->sooner = 0;
@@ -1423,13 +1435,12 @@ KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
         if (w->took_new) w->new_next = kr_worker_ends_at_once(w);
         kr_task_clean_up(w, t);
     } else if (why == KR_STOP_YIELDS) {
-        w->has_yielded = true;
         /* It lets somebody else go first, also if only new ones are there. */
         if (kr_queue_is_empty(&w->ready[KR_IN_TURN]) && kr_queue_is_empty(&w->ready[KR_YIELDED])) {
             w->went_first = false;
             w->new_next = true;
         }
-        kr_task_ready_on(w, t, KR_LOOK >= 4 ? KR_YIELDED : KR_IN_TURN);
+        kr_task_ready_on(w, t, KR_YIELDED);
     } else if (why == KR_STOP_YIELDS_WITH_LOCK) {
         /* Others may wait for its lock. So it goes on before new tasks begin, which could want the lock too.
          * But every eighth time, one of the others is next, because it may wait for that one. And now and then,
@@ -1549,27 +1560,34 @@ KR_UNUSED static KrTask* kr_worker_next_of(KrWorker* w, KrKind kind) {
     return t;
 }
 
+/* One of the shared tasks in turn, if it is time for that. Never two in a row, or those that are here could wait
+ * forever. */
+KR_UNUSED static KrTask* kr_worker_next_shared(KrWorker* w) {
+    w->shared_next = false;
+    w->shared_last = !w->shared_last;
+    if (!w->shared_last) return NULL;
+    KrTask* t = kr_shared_pop_tasks(w, KR_IN_TURN);
+    if (t == NULL) w->shared_last = false;
+    else kr_worker_takes(w, KR_IN_TURN);
+    return t;
+}
+
 /* The next one in turn. Those that let others go first come after all who have something new to do, also if that has
- * only just arrived. But if there is always somebody, they go after as many others as there were when the last of them
- * went, so it takes as long as if they had waited in the same queue. */
+ * only just arrived. If there is always somebody, they get as many turns as if all were in the same queue, but at most
+ * every second one. */
 KR_UNUSED static KrTask* kr_worker_next_in_turn(KrWorker* w) {
-    KrQueue* q = &w->ready[KR_IN_TURN];
-    bool has_yielded = !kr_queue_is_empty(&w->ready[KR_YIELDED]) || atomic_load(&kr_tasks.shared[KR_YIELDED].len) > 0;
-    if (!has_yielded) {
-        w->others = 0;
-        return kr_worker_next_of(w, KR_IN_TURN);
+    unsigned yielded = kr_queue_len(&w->ready[KR_YIELDED]);
+    bool only_others = yielded == 0 && atomic_load(&kr_tasks.shared[KR_YIELDED].len) == 0;
+    if (only_others || w->others < w->others_most) {
+        KrTask* t = w->shared_next ? kr_worker_next_shared(w) : NULL;
+        if (t == NULL) t = kr_worker_next_of(w, KR_IN_TURN);
+        w->others = only_others ? 0 : w->others + 1u;
+        if (t != NULL || only_others) return t;
     }
-    KrTask* t = NULL;
-    if (w->others < w->others_most) t = kr_worker_next_of(w, KR_IN_TURN);
-    if (t != NULL) {
-        w->others++;
-        return t;
-    }
-    t = kr_worker_next_of(w, KR_YIELDED);
-    if (t == NULL) return kr_worker_next_of(w, KR_IN_TURN);
-    unsigned left = atomic_load(&q->tail) - atomic_load(&q->head);
+    KrTask* t = kr_worker_next_of(w, KR_YIELDED);
+    if (t == NULL) return kr_worker_next_of(w, KR_IN_TURN); /* somebody else has taken it */
     w->others = 0;
-    w->others_most = left < KR_YIELD_OTHERS ? KR_YIELD_OTHERS : left;
+    w->others_most = yielded == 0 ? 1u : kr_queue_len(&w->ready[KR_IN_TURN]) / yielded + 1u;
     return t;
 }
 
@@ -1634,10 +1652,12 @@ KR_UNUSED KR_NOINLINE static KrTask* kr_worker_help_in_turn(KrWorker* w) {
     for (size_t i = 0; i < slots; i++) {
         KrWorker* from = &kr_workers[at];
         if (++at == slots) at = 0;
-        if (from == w || kr_queue_is_empty(&from->ready[KR_IN_TURN])) continue;
-        KrTask* t = kr_queue_steal(&w->ready[KR_IN_TURN], &from->ready[KR_IN_TURN]);
+        if (from == w) continue;
+        KrKind kind = kr_queue_is_empty(&from->ready[KR_IN_TURN]) ? KR_YIELDED : KR_IN_TURN;
+        if (kr_queue_is_empty(&from->ready[kind])) continue;
+        KrTask* t = kr_queue_steal(&w->ready[kind], &from->ready[kind]);
         if (t == NULL) continue;
-        kr_worker_takes(w, KR_IN_TURN);
+        kr_worker_takes(w, kind);
         return t;
     }
     return NULL;
@@ -1675,31 +1695,9 @@ KR_UNUSED static bool kr_worker_begins_new(KrWorker* w) {
     return true;
 }
 
-/* A worker that always has something to do looks at the connections itself, KR_TASKS_POLL_NS after the last look of
- * anybody. Reading the clock takes about as long as a short turn. So if turns are short, only some of them do. */
-KR_UNUSED KR_NOINLINE static void kr_worker_poll_in_time(KrWorker* w) {
-    w->poll_turns = 0;
-    if (!kr_poll_is_open()) {
-        w->poll_skips = 63;
-        return;
-    }
-    int64_t now = kr_time_timer_ns();
-    int64_t gap = now - w->polled_at;
-    w->polled_at = now;
-    if (gap > KR_TASKS_POLL_NS / 2) w->poll_skips = 0;
-    else if (gap < KR_TASKS_POLL_NS / 8 && w->poll_skips < 63u) w->poll_skips = w->poll_skips * 2u + 1u;
-    if (now - atomic_load(&kr_tasks.polled) <= KR_TASKS_POLL_NS) return;
-    atomic_fetch_add(&kr_tasks.polls, 1u);
-    kr_poll_look();
-}
-
 /* Now and then a worker calls this before it looks at its own tasks. Otherwise the others could wait
  * forever. */
 KR_UNUSED KR_NOINLINE static KrTask* kr_worker_look_around(KrWorker* w) {
-    if (KR_LOOK == 0 && w->turns % 64u == 0 && kr_poll_is_late()) {
-        atomic_fetch_add(&kr_tasks.polls, 1u);
-        kr_poll_look();
-    }
     if (w->turns % 128u == 0) return kr_shared_pop_tasks(w, KR_YIELDED);
     if (w->turns % 16u == 0) return kr_shared_pop_tasks(w, KR_IN_TURN);
     KrTask* t = kr_shared_pop_tasks(w, KR_FIRST);
@@ -1715,14 +1713,6 @@ KR_UNUSED KR_NOINLINE static KrTask* kr_worker_look_around(KrWorker* w) {
 KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
     for (;;) {
         if (atomic_load(&kr_tasks.awake) <= atomic_load(&kr_tasks.allowed)) {
-            if (KR_LOOK == 1 && w->has_yielded) {
-                w->has_yielded = false;
-                if (kr_poll_is_late()) {
-                    atomic_fetch_add(&kr_tasks.polls, 1u);
-                    kr_poll_look();
-                }
-            }
-            if (KR_LOOK == 2 && w->poll_turns++ >= w->poll_skips) kr_worker_poll_in_time(w);
             bool around = ++w->turns % 8u == 0;
             w->took_new = false;
             KrTask* t = around ? kr_worker_look_around(w) : kr_shared_pop_tasks(w, KR_GIVEN);
@@ -1775,11 +1765,8 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
     kr_stack_guard_own(&w->low, &w->high);
     w->random = (uint32_t)(w - kr_workers) + 1u;
     w->new_large = kr_ticks_in_us(KR_NEW_LARGE_US);
-#if defined(__x86_64__)
-    w->poll_after = 100000; /* 0.02 to 0.1 ms */
-#else
-    w->poll_after = (uint64_t)kr_ticks_in_us(KR_TASKS_POLL_NS / 4000);
-#endif
+    w->others_wait = kr_quick_ticks_to_wait();
+    w->others_most = 1;
     w->new_long = kr_ticks_in_us(KR_NEW_FOLLOW_US);
 #if defined(KR_TASKS_TSAN)
     w->fiber = __tsan_get_current_fiber();
