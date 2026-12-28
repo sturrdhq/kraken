@@ -890,7 +890,7 @@ fn text_and_bytes_give_the_right_answers() {
                 &dir.build("text_threads", TEXT_TEST, flags),
                 &["threads"],
             )),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
     });
 }
@@ -1180,7 +1180,7 @@ fn run_modes(dir: &TempDir, name: &str, modes: &[&str]) {
 fn check_threads(dir: &TempDir, name: &str, source: &str, modes: &[&str]) {
     match thread_sanitizer(dir) {
         Some(flags) => check_modes(dir, name, source, flags, modes),
-        None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
     }
 }
 
@@ -1296,7 +1296,7 @@ fn many_tasks_share_a_few_threads() {
         s.spawn(move || build("tasks_sizes", &sizes));
         s.spawn(|| match thread_sanitizer(dir) {
             Some(flags) => build("tasks_threads", flags),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
     });
 }
@@ -1345,7 +1345,7 @@ fn a_crash_ends_only_its_task() {
         s.spawn(|| check("crash_sizes", &["-O1", "-DKR_CHECK_ALLOC_SIZE"]));
         s.spawn(|| match thread_sanitizer(dir) {
             Some(flags) => check("crash_threads", flags),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
     });
 }
@@ -1378,7 +1378,7 @@ fn a_task_gives_its_result_to_the_one_who_waits() {
         s.spawn(|| check("join_sizes", &["-O1", "-DKR_CHECK_ALLOC_SIZE"]));
         s.spawn(|| match thread_sanitizer(dir) {
             Some(flags) => check("join_threads", flags),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
     });
 }
@@ -1691,7 +1691,7 @@ fn a_server_stops_cleanly_when_asked() {
         s.spawn(|| check("serve_checked", SANITIZE));
         s.spawn(|| match thread_sanitizer(dir) {
             Some(flags) => check("serve_threads", flags),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
     });
 }
@@ -1930,7 +1930,7 @@ fn databases_work() {
         });
         s.spawn(|| match thread_sanitizer(dir) {
             Some(flags) => check("sqlite_threads", &sqlite_object("threads", flags), flags),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
     });
 }
@@ -2017,7 +2017,7 @@ fn packing_works() {
         s.spawn(|| match thread_sanitizer(dir) {
             // The other modes have only one thread.
             Some(flags) => check("threads", flags, flags, &["tasks"]),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
     });
 }
@@ -2147,7 +2147,7 @@ fn check_tls(dir: &TempDir, name: &str, source: &str, modes: &[&str]) {
         s.spawn(|| check("checked", SANITIZE, SANITIZE));
         s.spawn(|| match thread_sanitizer(dir) {
             Some(flags) => check("threads", flags, flags),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
     });
 }

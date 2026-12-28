@@ -3141,12 +3141,24 @@ mod tests {
         }
     }
 
-    /// The flags for ThreadSanitizer. It cannot start under some emulators, such as
-    /// amd64 Docker on an Apple silicon Mac. Only skip it if an empty program fails too.
+    /// Whether these tests run in an emulator, such as amd64 Docker on an Apple silicon Mac. ThreadSanitizer can't start
+    /// there, and signals get lost. Only there may a test leave something out: nobody sees what a test prints if it passes.
+    /// `scripts/linux-test.sh` sets the variable.
+    fn is_emulated() -> bool {
+        std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty())
+    }
+
+    /// The flags for ThreadSanitizer, or `None` in an emulator. Anywhere else, the test fails if it can't start.
     pub(super) fn thread_sanitizer(dir: &TempDir) -> Option<&'static [&'static str]> {
+        if is_emulated() {
+            return None;
+        }
         let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
         let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
-        Command::new(&empty).output_in_time().unwrap().status.success().then_some(threads)
+        let out = Command::new(&empty).output_in_time().unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "ThreadSanitizer can't start, so this test would find nothing: {errors}");
+        Some(threads)
     }
 
     pub(super) fn run(bin: &PathBuf, args: &[&str]) -> String {
@@ -3219,9 +3231,7 @@ mod tests {
             &[],
         );
         let loses_signals = run_crash(&lost, &[], 8192).0.is_none();
-        if loses_signals {
-            eprintln!("skipped `sent`, because this system loses signals");
-        }
+        assert!(!loses_signals || is_emulated(), "this system loses signals");
 
         let large = largest_stack(32768);
         std::thread::scope(|s| {
@@ -3455,7 +3465,7 @@ fn main() {
 
         match thread_sanitizer(&dir) {
             Some(threads) => builds.push(("alloc_threads", threads)),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         }
 
         std::thread::scope(|s| {
