@@ -997,7 +997,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Uuid.from_bytes`](std-uuid.md#uuidfrom_bytes) | `std/uuid` · The id with these bytes. |
 | [`Uuid.from_number`](std-uuid.md#uuidfrom_number) | `std/uuid` · The id with this `number`. |
 | [`Uuid.is_before`](std-uuid.md#uuidis_before) | `std/uuid` · Whether this id comes first: `ids.sort_by(\|a, b\| a.is_before(b))`. |
-| [`Uuid.number`](std-uuid.md#uuidnumber) | `std/uuid` · The id as one number, for the key of a map. |
+| [`Uuid.number`](std-uuid.md#uuidnumber) | `std/uuid` · The id as one number. |
 
 ## V
 
