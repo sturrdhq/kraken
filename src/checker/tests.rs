@@ -602,7 +602,10 @@ fn programs_with_texts() -> ([&'static str; 17], [&'static str; 12]) {
     (refused, fine)
 }
 
-fn translated(files: &[&'static str], with: fn(&str) -> Option<(String, Vec<Diagnostic>)>) -> Vec<(&'static str, String, String, Vec<Diagnostic>)> {
+/// The name of a program, its new source, the messages that its file wants, and what the checker says to the new one.
+type Translated = (&'static str, String, String, Vec<Diagnostic>);
+
+fn translated(files: &[&'static str], with: fn(&str) -> Option<(String, Vec<Diagnostic>)>) -> Vec<Translated> {
     let all = files.iter().flat_map(|file| programs(file)).filter(|(_, src, _)| src.contains("&str"));
     all.filter_map(|(name, src, want)| with(&src).map(|(src, errs)| (name, src, want, errs))).collect()
 }
