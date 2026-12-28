@@ -194,6 +194,15 @@ KR_UNUSED static int kr_fs_append(KrStrView path, KrStrView data) {
     return kr_fs_put(path, data, O_APPEND);
 }
 
+/* Makes an empty file that only this user can open, from its first moment on. If there already is something with this
+ * name, also a link, the error is EEXIST. */
+KR_UNUSED static int kr_fs_make_private(KrStrView path) {
+    int fd;
+    int err = kr_fs_open_as(path, O_WRONLY | O_CREAT | O_EXCL, 0600, &fd);
+    if (err == 0) close(fd);
+    return err;
+}
+
 KR_UNUSED static int kr_fs_copy_rest(int from, int to) {
     const size_t most = (size_t)128 << 10;
     KrStr part = {NULL, 0, 0};

@@ -2,7 +2,10 @@
 import { Call, to_bytes } from "http"
 import "std/clock"
 import "std/compress"
+import "std/exec"
+import "std/fs"
 import "std/net"
+import "std/os"
 import "std/sync"
 import { Receiver, Sender } from "std/sync"
 import { TlsCert, TlsServer, Trust } from "std/tls"
@@ -412,7 +415,73 @@ fn encrypted() fails str {
     print("not expected:", refused.status)
 }
 
+/// Reads the first message of TLS and closes.
+fn closes(listener: net.TcpListener) {
+    let mut stream = listener.accept(20000) else _ { return }
+    let mut bytes: [u8] = []
+    // Its length is in the bytes 3 and 4.
+    while bytes.len() < 5 || bytes.len() < 5 + bytes[3] as usize * 256 + bytes[4] as usize {
+        let size = stream.read(&mut bytes, 4096, 20000) else _ { return }
+        if size == 0 { return }
+    }
+}
+
+/// Runs as a program of its own. If it ends before it has read what is there, the system resets the connection.
+fn resets(file: &str) fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    try fs.write_file(&f"{file}.new", &listener.port().string())
+    try fs.rename(&f"{file}.new", file)
+    let stream = try listener.accept(20000)
+    try stream.wait(20000)
+    os.exit(0)
+}
+
+/// Runs `resets` in a program of its own, and sends what it says about problems.
+fn run_resets(file: str, said: Sender[str]) {
+    let done = exec.run(&os.args()[0], &["resets", &file], 20000) else err {
+        said.send(err)
+        return
+    }
+    said.send(done.stderr)
+}
+
+fn no_start() fails str {
+    let trust = try Trust.from_pem(CERT)
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let port = listener.port()
+    sync.spawn1(closes, listener)
+    let closed = Call.get(&f"https://127.0.0.1:{port}/").trust(&trust).send() else err {
+        print("a server that closes:", f"{err}".replace(&f":{port}", ":PORT"))
+        let folder = try fs.make_temp_dir()
+        let file = f"{folder}/port"
+        let said = sync.channel[str](1)
+        sync.spawn2(run_resets, file.copy(), said.sender)
+        for _ in 0..2000 {
+            if fs.exists(&file) { break }
+            sync.sleep_ms(10)
+        }
+        let its_port = try fs.read_file(&file)
+        let reset = Call.get(&f"https://127.0.0.1:{its_port}/").trust(&trust).send() else err {
+            print("a server that resets:", f"{err}".replace(&f":{its_port}", ":PORT"))
+            let problem = said.receiver.recv() else str("it said nothing")
+            if problem != "" { fail problem }
+            try fs.remove_all(&folder)
+            return
+        }
+        fail f"not expected: {reset.status}"
+    }
+    print("not expected:", closed.status)
+}
+
 fn main() {
+    let args = os.args()
+    if args.len() > 1 {
+        resets(&args[2]) else err {
+            print("failed:", err)
+            return
+        }
+        return
+    }
     for part in [
         what_is_sent,
         wrong_calls,
@@ -423,6 +492,7 @@ fn main() {
         early,
         time_and_json,
         encrypted,
+        no_start,
     ] {
         part() else err {
             print("failed:", err)
@@ -550,4 +620,6 @@ fn main() {
 //> with our own list: /a%20b
 //> with the list of the system: not trusted
 //> several at once: 50
+//> a server that closes: can't connect to 127.0.0.1:PORT: the server ended the connection at the start of TLS
+//> a server that resets: can't connect to 127.0.0.1:PORT: the server ended the connection at the start of TLS (Connection reset by peer)
 //> all have ended: true

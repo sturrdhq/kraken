@@ -182,6 +182,15 @@ static void fs_folders(void) {
     CHECK(kr_fs_info(lit("missing"), true, &info) == ENOENT, "info of nothing");
     CHECK(kr_fs_info(lit("/dev/null"), true, &info) == 0 && info.kind == KR_FS_OTHER, "info of a device");
     CHECK(symlink("d/file", "link") == 0 && symlink("nowhere", "broken") == 0, "symlink");
+    mode_t usual = umask(0);
+    struct stat own;
+    CHECK(kr_fs_make_private(lit("private")) == 0 && stat("private", &own) == 0 && (own.st_mode & 07777) == 0600 &&
+          own.st_size == 0, "a private file");
+    umask(usual);
+    CHECK(kr_fs_write(lit("private"), lit("x")) == 0 && kr_fs_make_private(lit("private")) == EEXIST, "it is there");
+    check_file("private", lit("x"));
+    CHECK(kr_fs_make_private(lit("broken")) == EEXIST && access("nowhere", F_OK) != 0, "not through a link");
+    CHECK(unlink("private") == 0, "remove the private file");
     CHECK(kr_fs_info(lit("link"), true, &info) == 0 && info.kind == KR_FS_FILE, "follow");
     CHECK(kr_fs_info(lit("link"), false, &info) == 0 && info.kind == KR_FS_LINK, "do not follow");
     CHECK(kr_fs_info(lit("broken"), true, &info) == ENOENT, "follow a broken link");
