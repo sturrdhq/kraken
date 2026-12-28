@@ -16,7 +16,16 @@ pub struct Set[T] {
     /// Makes a set with a copy of each value in a list. Values that are in the list twice are kept once.
     pub fn of(values: &[T]) -> Set[T] {
         let mut out: Set[T] = Set.new()
-        for value in values { out.insert(value.copy()) }
+        // If no value came twice in the first eighth, this gets room for all others at once. Each one that did takes some of it
+        // away, so that a list with the same values again and again gets no larger table than it needs.
+        let part = values.len() / 8
+        for i in 0..values.len() {
+            if i == part {
+                let twice = (part - out.len()) * 64
+                if twice < values.len() - part { out.values.reserve(values.len() - part - twice) }
+            }
+            out.insert(values[i].copy())
+        }
         return out
     }
 
@@ -43,8 +52,12 @@ pub struct Set[T] {
 
     /// The values that are in either set.
     pub fn union(&self, other: &Set[T]) -> Set[T] from self, other {
-        let mut out = self.copy()
-        for value in other.iter() { out.insert(value.copy()) }
+        // The smaller one goes into a copy of the larger one.
+        let is_smaller = self.len() < other.len()
+        let large = is_smaller ? other : self
+        let small = is_smaller ? self : other
+        let mut out = large.copy()
+        for value in small.iter() { out.insert(value.copy()) }
         return out
     }
 
