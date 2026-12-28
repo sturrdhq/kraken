@@ -35,7 +35,7 @@ pub(crate) fn programs(file: &str) -> Vec<(&str, String, String)> {
         let (name, body): (&str, &str) = str::split_once(text, '\n').expect("a name");
         let (want, code): (Vec<&str>, Vec<&str>) =
             body.trim_end().lines().partition(|l| l.starts_with("//>"));
-        let line = |l: &&'_ str| l[3..].strip_prefix(' ').unwrap_or(&l[3..]).trim_end().to_string();
+        let line = |l: &&'_ str| l[3..].strip_prefix(' ').unwrap_or(&l[3..]).to_string();
         let want: Vec<String> = want.iter().map(line).collect();
         (name, code.join("\n"), want.join("\n"))
     };

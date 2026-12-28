@@ -96,6 +96,9 @@ search match, switch, case, pattern matching -> ref-when.html
 search ternary, conditional, elif, else if -> ref-if.html
 search enumerate, index and value, loop with index, loop counter -> ref-loops.html#count-the-items
 search foreach, loop, for each, iterate -> ref-loops.html
+search park, idle connection, idle connections, many connections, epoll, kqueue -> std-net.html#many-silent-connections
+search chars, runes, characters, code points -> ref-loops.html#collections
+search split_whitespace, fields, words, tokenize -> ref-text.html#split
 search target-cpu, march, native, avx, simd, cpu -> tool-cli.html#for-one-processor
 search iterator, generator -> ref-iterators.html
 search lambda, closure, anonymous function, arrow function, capture, move closure, fnmut -> ref-closures.html
@@ -130,6 +133,8 @@ search dependency, dependencies, crate, cargo, workspace -> libraries.html
 search permission, permissions, sandbox, supply chain, capabilities, audit, --allow -> tool-reach.html
 search package manager, kraken add, kraken.lock, lock file, install library, version -> libraries.html#from-git
 search c struct, struct layout, repr -> ref-c-structs.html
+search struct by value, pass by value, raylib, game -> ref-c-structs.html#without-a-pointer
+search dereference, read a c pointer, pointer to a struct -> std-c.html#structs-and-numbers
 search union, c union, sdl event -> ref-c-structs.html#unions
 search async, await, goroutine, thread, threads, promise, future, parallel -> concurrency.html
 search lock, atomic -> std-sync.html#mutex-1
@@ -144,6 +149,8 @@ search uuid, guid, ulid, unique id, primary key -> std-uuid.html
 search date, time, timestamp, now -> std-clock.html
 search input, stdin, readline, command line, argv, arguments -> std-os.html
 search stderr -> std-os.html#eprint
+search graceful shutdown, stop a server, sigterm, ctrl c -> building-web-apps.html#stop-the-server
+search stdout, buffer, buffered, bufwriter, bufio, print fast, fast output -> std-os.html#print-a-lot
 search shell, subprocess, run a program, command -> std-exec.html
 search web server, rest, api, router, routes -> std-http.html
 search socket, tcp, udp -> std-net.html
@@ -151,6 +158,7 @@ search websocket, upgrade, 101 -> std-http.html#websockets-and-other-protocols
 search server-sent events, sse, eventsource, streaming, chunked -> std-http.html#send-an-answer-bit-by-bit
 search fetch, requests, axios, curl, reqwest, http client, api client, download, call an api, rest client -> web-services.html
 search retry, status code, 404 -> web-services.html#if-it-doesnt-work
+search keep-alive, connection pool, session, reuse a connection -> web-services.html#connections
 search endian, little endian, big endian, byte order, network order, struct.unpack, dataview, from_le_bytes, to_be_bytes, binary format -> ref-bytes.html#numbers
 search https, ssl, certificate -> std-tls.html
 search database, sql, db -> std-sqlite.html

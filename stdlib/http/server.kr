@@ -533,22 +533,27 @@ fn take_visitors[A](taking: Taking[A], ended: Sender[bool]) {
 fn accept_all[A](taking: Taking[A]) {
     let site = &taking.site
     let read_timeout_ms = site.get().config.read_timeout_ms
-    let mut quiet_until = 0
     while !net.stopping() {
         // Many connect some time before they send something, or never do.
         accept_one(site, &taking.listener, read_timeout_ms) else err {
             if net.stopping() { break }
-            // This can be over in a moment, such as when too many files are open, and then come again with the next
-            // visitor. So it goes on, and says it only now and then.
-            let now = clock.monotonic_ns()
-            if now >= quiet_until {
-                os.eprint(&f"the server can't take new connections: {err}")
-                quiet_until = now + REPEAT_MS * 1000000
-            }
+            cannot_take(&site.get().waiting, &err)
             sync.sleep_ms(50)
             continue
         }
     }
+}
+
+/// This can be over in a moment, such as when too many files are open, and then come again with the next visitor. So the
+/// server goes on, and says it only now and then.
+fn cannot_take(waiting: &Mutex[Waiting], why: &str) {
+    let speaks: bool = waiting.with_lock(|waiting| {
+        let now = clock.monotonic_ns()
+        if now < waiting.quiet_until { return false }
+        waiting.quiet_until = now + REPEAT_MS * 1000000
+        return true
+    })
+    if speaks { os.eprint(&f"the server can't take new connections: {why}") }
 }
 
 fn accept_one[A](
@@ -558,7 +563,7 @@ fn accept_one[A](
 ) fails str {
     let stream = try listener.accept(-1)
     let visitor = Visitor(site: site.clone_handle(), count: 0, quiet_since: 0)
-    try stream.park_with(read_timeout_ms, visitor, go_on[A])
+    stream.park_with(read_timeout_ms, visitor, go_on[A])
 }
 
 /// Starts when a visitor sends something. It answers until the visitor is quiet.
@@ -567,7 +572,13 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
         Ready {}
         // A request can have arrived just before that, and it still gets an answer.
         Stopped { stream.wait(0) else _ { return } }
-        _ { return }
+        Closed {
+            // Nobody else can have closed it, so the system had no room to wait for it.
+            let why = "the system has no room to wait for one more"
+            if visitor.count == 0 { cannot_take(&visitor.site.get().waiting, why) }
+            return
+        }
+        TimedOut { return }
     }
     let now = clock.monotonic_ns()
     let is_busy = visitor.count > 0 && now - visitor.quiet_since < BUSY_MS * 1000000
@@ -628,7 +639,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             let mut visitor = half.visitor
             visitor.quiet_since = now - quiet_ms * 1000000
             let left_ms = visitor.site.get().config.read_timeout_ms - quiet_ms
-            stream.park_with(left_ms, visitor, go_on[A]) else _ { return }
+            stream.park_with(left_ms, visitor, go_on[A])
         }
         RestOfRequest {
             // There is room for much more in it, and somebody can stay like this for long.
@@ -649,9 +660,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 return
             }
             let part = Unfinished(visitor: half.visitor, place: place, ends_at: half.ends_at)
-            stream.park_with(ms_until(part.ends_at, now), part, go_on_with_part[A]) else _ {
-                return
-            }
+            stream.park_with(ms_until(part.ends_at, now), part, go_on_with_part[A])
         }
         RestOfAnswer(unsent, ticket, silent_since) {
             let limit_ms = half.visitor.site.get().config.write_timeout_ms
@@ -679,7 +688,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 moves_until: now + moving_ms * 1000000,
                 is_moving: true,
             )
-            stream.park_writing_with(moving_ms / 4, reading, go_on_with_answer[A]) else _ { return }
+            stream.park_writing_with(moving_ms / 4, reading, go_on_with_answer[A])
         }
         Leave(leaving, start) {
             // A panic in what comes then ends only its task, and that closes the connection.
@@ -765,9 +774,7 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         // Linux only reports when there is much room. So this also looks at the end of each time.
         let later = reading.is_moving ? reading.moves_until : reading.ends_at
         let until = is_first ? reading.looks_at : later
-        stream.park_writing_with(ms_until(until, now), reading, go_on_with_answer[A]) else _ {
-            return
-        }
+        stream.park_writing_with(ms_until(until, now), reading, go_on_with_answer[A])
         return
     }
     // The place goes back now, and not after the next requests. Their functions can take long.
@@ -815,7 +822,7 @@ fn leave(stream: net.TcpStream, ends_at: int, reason: WakeReason) {
         let size = stream.read(&mut ignored, READ_BYTES, wait_ms) else _ {
             let then = clock.monotonic_ns()
             if then - now < wait_ms * 1000000 || then >= ends_at { return }
-            stream.park_with(ms_until(ends_at, then), ends_at, leave) else _ { return }
+            stream.park_with(ms_until(ends_at, then), ends_at, leave)
             return
         }
         if size == 0 || now >= ends_at { return }

@@ -1169,7 +1169,10 @@ KR_UNUSED static KrTls* kr_tls_share(KrTls* t) {
 
 /* The last owner is gone. */
 KR_UNUSED static void kr_tls_free(KrTls* t) {
-    kr_net_close(&t->fd);
+    /* Not `kr_net_close`: if something is still unread, that only sends a reset, and only once. A Mac can ignore it if it has
+     * not yet confirmed what we sent before, and then it waits for us until its own limit. This tells it first that we are
+     * done, and the system repeats that. It never waits. */
+    if (t->fd >= 0) kr_net_finish(&t->fd, 0);
     kr_tls_enter();
     SSL_free(t->ssl);
     kr_tls_leave();
@@ -1288,12 +1291,15 @@ KR_UNUSED static void kr_tls_end(KrTls* t, KrTlsTry* now, int n) {
  * has to be tried again. */
 KR_UNUSED static int kr_tls_wait(KrTls* t, KrTlsTry* now, int64_t limit) {
     if (now->err != 0) return now->err;
+    bool reads = now->what == KR_SSL_ERROR_WANT_READ;
+    /* Every other answer is the end, such as a goodbye before TLS has started. There is nearly always room to
+     * write. So waiting for that would not wait at all, and the same would be tried until the limit. */
+    if (!reads && now->what != KR_SSL_ERROR_WANT_WRITE) return KR_ERR_TLS_CUT;
     if (t->stops && kr_net_stopping()) return KR_ERR_STOPPED;
     if (now->again) {
         now->again = false;
         return kr_time_left(limit) == 0 ? ETIMEDOUT : 0;
     }
-    bool reads = now->what == KR_SSL_ERROR_WANT_READ;
     /* Look at the clock every time, so somebody who sends a little at a time cannot get past the
      * limit. */
     bool late = kr_time_left(limit) == 0;
