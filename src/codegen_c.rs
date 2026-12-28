@@ -35,7 +35,7 @@ use crate::kept_branches::kept_branches;
 use crate::names::{module_of, outermost, without_modules};
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
-    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
+    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
     KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
 };
@@ -1044,6 +1044,11 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/encoding::") || self.uses_std_module("std/hash::")
     }
 
+    /// A function of the library is only in the program if something calls it.
+    fn uses_std_crypto(&self) -> bool {
+        self.module.functions.iter().any(|f| [CHACHA20_FIRST, CHACHA20_MANY, POLY1305_MANY, ARGON2_BLOCKS, SHA512_FAST].contains(&f.name.as_str()))
+    }
+
     fn uses_std_sync(&self) -> bool {
         self.uses_std_module("std/sync::") || self.module.functions.iter().any(IrFunction::starts_task)
     }
@@ -1217,11 +1222,12 @@ impl<'a> CGenerator<'a> {
         let uses_sqlite = self.uses_std_sqlite();
         let uses_compress = self.uses_std_compress();
         let uses_bytes = self.uses_std_bytes();
+        let uses_crypto = self.uses_std_crypto();
         let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite || uses_compress;
         let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite || uses_sync_mod;
         let uses_sync = uses_net || uses_sync_mod;
-        let needs_std_shard = uses_sys || uses_clock || uses_sync || uses_bytes;
+        let needs_std_shard = uses_sys || uses_clock || uses_sync || uses_bytes || uses_crypto;
 
         // 1. Shared header (`kr_shared.h`)
         self.out.push_str("#ifndef KR_SHARED_H\n#define KR_SHARED_H\n");
@@ -1311,6 +1317,9 @@ impl<'a> CGenerator<'a> {
             }
             if uses_bytes {
                 self.out.push_str(KRAKEN_BYTES_H);
+            }
+            if uses_crypto {
+                self.out.push_str(KRAKEN_CRYPTO_H);
             }
             self.out.push('\n');
             for f in &all_fns {
@@ -1450,6 +1459,7 @@ impl<'a> CGenerator<'a> {
         let uses_sqlite = self.uses_std_sqlite();
         let uses_compress = self.uses_std_compress();
         let uses_bytes = self.uses_std_bytes();
+        let uses_crypto = self.uses_std_crypto();
         let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite || uses_compress;
         let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite || uses_sync_mod;
@@ -1528,6 +1538,9 @@ impl<'a> CGenerator<'a> {
         }
         if uses_bytes {
             self.out.push_str(KRAKEN_BYTES_H);
+        }
+        if uses_crypto {
+            self.out.push_str(KRAKEN_CRYPTO_H);
         }
         self.emit_kept_runtime(uses_sync);
         self.emit_random_runtime("", uses_sync);
@@ -12202,6 +12215,46 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 len = p(1)
             ),
 
+            CHACHA20_FIRST => format!("    kr_chacha20_first(v{}->data, v{}->data, v{});", p(0), p(1), p(2)),
+            CHACHA20_MANY => format!(
+                "    kr_chacha20_xor(v{}->data, v{}, v{buf}->data, v{buf}->len, v{}, v{});",
+                p(0),
+                p(1),
+                p(3),
+                p(4),
+                buf = p(2)
+            ),
+            POLY1305_MANY => format!(
+                "    return kr_poly1305_many(v{poly}->f_h.data, v{poly}->f_r.data, v{text}.data, v{text}.len, v{}, v{});",
+                p(2),
+                p(3),
+                poly = p(0),
+                text = p(1)
+            ),
+            PBKDF2_ROUNDS => format!(
+                "    kr_pbkdf2_sha256(v{key}->f_inner.f_state.data, v{key}->f_outer.f_state.data, v{}->data, v{}->data, v{});",
+                p(1),
+                p(2),
+                p(3),
+                key = p(0)
+            ),
+            SHA512_FAST => format!(
+                "    return kr_sha512_blocks(v{}->data, v{}->data, v{text}.data, v{text}.len, v{}, v{});",
+                p(0),
+                p(1),
+                p(3),
+                p(4),
+                text = p(2)
+            ),
+            ARGON2_BLOCKS => format!(
+                "    kr_argon2_mix_blocks(v{mem}->data[0].data, v{mem}->len, v{}, v{}, v{}, v{});",
+                p(1),
+                p(2),
+                p(3),
+                p(4),
+                mem = p(0)
+            ),
+
             "std/uuid::random_bits" => "    kr_u128 bits;
     kr_random_bytes((uint8_t*)&bits, sizeof(bits));
     return bits;"
@@ -13749,6 +13802,13 @@ fn escape(name: &str) -> String {
 const RANDOM_STEP: &str = "std/random::step";
 /// The function of the library that checks the place for `shuffle`.
 const RANDOM_INSIDE: &str = "std/random::inside";
+/// The functions of the library that `runtime/crypto.h` has the code for.
+const CHACHA20_FIRST: &str = "std/crypto::chacha20_first";
+const CHACHA20_MANY: &str = "std/crypto::chacha20_xor_many";
+const POLY1305_MANY: &str = "std/crypto::poly1305_many";
+const ARGON2_BLOCKS: &str = "std/crypto::argon2_mix_blocks";
+const PBKDF2_ROUNDS: &str = "std/crypto::pbkdf2_rounds";
+const SHA512_FAST: &str = "std/crypto::sha512_fast";
 /// The functions of the library that hide a number from clang, so that it makes no jump that depends on a secret.
 const HIDDEN: [&str; 2] = ["std/crypto::hidden", "std/hash::hidden"];
 
