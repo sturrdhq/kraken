@@ -66,7 +66,7 @@ struct Server {
         let tls = is_safe ? try TlsServer.new(&certs, "") : none
         let server = Server(port: port, arrived: sync.mutex(0), rests: sync.mutex(0))
         let own = server.clone_handle()
-        sync.spawn(|| accept_all(listener, tls, own))
+        sync.spawn3(accept_all, listener, tls, own)
         return server
     }
 
@@ -91,23 +91,24 @@ fn accept_all(listener: net.TcpListener, tls: TlsServer?, server: Server) {
     while true {
         let stream = listener.accept(20000) else _ { return }
         number += 1
-        let own = number
-        let here = server.clone_handle()
-        if let tls = &tls {
-            let handle = tls.clone_handle()
-            sync.spawn(|| {
-                let safe = handle.accept(stream, 20000) else _ { return }
-                serve(Line.Safe(safe), own, here)
-            })
-        } else {
-            sync.spawn(|| serve(Line.Plain(stream), own, here))
-        }
+        let own = if let tls = &tls { tls.clone_handle() } else { none }
+        sync.spawn3(serve, Accepted(stream: stream, tls: own), number, server.clone_handle())
+    }
+}
+
+struct Accepted {
+    stream: net.TcpStream
+    tls: TlsServer?
+
+    fn start(self) -> Line fails str {
+        let tls = self.tls else { return Line.Plain(self.stream) }
+        return Line.Safe(try tls.accept(self.stream, 20000))
     }
 }
 
 /// Answers all calls of one connection, until one of them ends it.
-fn serve(line: Line, number: int, server: Server) {
-    let mut line = line
+fn serve(accepted: Accepted, number: int, server: Server) {
+    let mut line = accepted.start() else _ { return }
     let mut count = 0
     while true {
         let request = read_request(&mut line)
@@ -262,8 +263,8 @@ fn nothing_of_another_call() fails str {
     show("moved", &Call.get(&server.address("moved")))
 }
 
-fn answer_or_none(address: &str) -> Answer? {
-    return Call.get(address).send() else _ { return none }
+fn answer_or_none(address: &str, trust: &Trust) -> Answer? {
+    return Call.get(address).trust(trust).send() else _ { return none }
 }
 
 fn for_whom() fails str {
@@ -277,7 +278,7 @@ fn for_whom() fails str {
     show("another list", &Call.get(&address).trust(&try Trust.from_pem(CERT)))
     show("own list", &call)
     show("another name", &Call.get(&f"https://127.0.0.1:{server.port}/ok").trust(&own))
-    if let _wrong = answer_or_none(&f"http://localhost:{server.port}/ok") {
+    if let _wrong = answer_or_none(&f"http://localhost:{server.port}/ok", &own) {
         print("not encrypted: wrong")
     }
     for i in 0..3 {
@@ -286,6 +287,10 @@ fn for_whom() fails str {
         show(&f"list {i}", &Call.get(&address).trust(&short))
     }
     show("own list", &call)
+    let plain = try Server.start(false)
+    show("no list", &Call.get(&plain.address("ok")))
+    show("a list that isn't needed", &Call.get(&plain.address("ok")).trust(&own))
+    show("no list", &Call.get(&plain.address("ok")))
 }
 
 /// Returns the highest number of a connection.
@@ -417,6 +422,9 @@ fn main() {
 //> list 1: 200 `connection 7, call 1`
 //> list 2: 200 `connection 8, call 1`
 //> own list: 200 `connection 1, call 4`
+//> no list: 200 `connection 1, call 1`
+//> a list that isn't needed: 200 `connection 2, call 1`
+//> no list: 200 `connection 1, call 2`
 //> 5 at once, up to number 5
 //> 5 at once, up to number 5
 //> 105 at once, up to number 105
