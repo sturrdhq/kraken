@@ -224,7 +224,7 @@ fn main() {
 "#;
     let folder = Folder::new(&[("constants.h", HEADER), ("main.kr", program)]);
     let expected = "\
-error: duplicate `when` arm: `ZERO` is `0`, and so is an earlier arm
+error: `ZERO` is `0`, and there is already an arm for that
   --> main.kr:13:9
    |
 12 |         RED { 1 }
@@ -239,7 +239,7 @@ error: `NO_NUMBER` is NaN, and no value is equal to that, so this arm never matc
    |         ^^^^^^^^^
    = help: ask with `is_nan()` before the `when`
 
-error: duplicate `when` arm: `FIFTH` is `0.2`, and so is an earlier arm
+error: `FIFTH` is `0.2`, and there is already an arm for that
   --> main.kr:23:9
    |
 22 |         OWN_FIFTH { 2 }
@@ -265,7 +265,7 @@ fn constants_of_c_next_to_ranges() {
     for (arms, message) in [
         ("0..=9 { 1 }\n        THREE { 2 }", "an earlier arm already covers `THREE`, so this one never runs"),
         ("THREE { 1 }\n        0..3 { 2 }\n        0..=3 { 3 }", "earlier arms already cover `0..=3`, so this one never runs"),
-        ("THREE { 1 }\n        3 { 2 }", "duplicate `when` arm for `3`"),
+        ("THREE { 1 }\n        3 { 2 }", "there are two arms for `3`"),
         ("ZERO..=9 { 1 }", "the value of this constant comes from C, so it can't be the end of a range"),
     ] {
         folder.write("main.kr", &program(arms));

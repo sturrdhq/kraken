@@ -272,7 +272,7 @@ pub struct Stack[T] {
 //> lib.kr:6:18 type mismatch: expected `int`, found `&str`
 //> lib.kr:7:12 cannot find variable `b`
 //> main.kr:8:12 `lib.Stack` is generic and requires type arguments
-//> main.kr:8:24 cannot infer type parameter `T` for `Stack`
+//> main.kr:8:24 nothing says what `T` is in this call of `Stack`
 //> main.kr:9:12 `lib.Stack` takes 1 type argument, found 2
 //> lib.kr:1:32 field `name` of `User` is private
 //> lib.kr:3:41 cannot apply `+` to `bool` and `bool`

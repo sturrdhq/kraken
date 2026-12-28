@@ -110,7 +110,7 @@ fn main() {
         _ {}
     }
 }
-//> duplicate `when` arm for `97`
+//> there are two arms for `97`
 === the same arm as a letter
 fn main() {
     let b = 1u8
@@ -120,7 +120,7 @@ fn main() {
         _ {}
     }
 }
-//> duplicate `when` arm: `'a'` is `97`, and so is an earlier arm
+//> `'a'` is `97`, and there is already an arm for that
 === a number as an arm for a letter
 fn main() {
     let c = 'a'

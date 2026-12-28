@@ -274,7 +274,7 @@ fn main() {
     let c = Circle(r: 1.0)
     print(c.area())
 }
-//> main.kr:7:7 duplicate type `Shape`
+//> main.kr:7:7 there are two types called `Shape`
 
 === trait_like_struct
 --- main.kr
@@ -293,7 +293,7 @@ fn main() {
     let c = Circle(r: 1.0)
     print(c.area())
 }
-//> main.kr:7:7 duplicate type `Circle`
+//> main.kr:7:7 there are two types called `Circle`
 
 === two_same_name
 --- main.kr
@@ -736,7 +736,7 @@ fn main() {
     a.up()
     print(a)
 }
-//> main.kr:11:5 cannot call `.up()` on `a` because it is not mutable
+//> main.kr:11:5 cannot change `a` with `.up()`, because `a` was made without `mut`
 
 === change_shared
 --- main.kr
@@ -753,7 +753,7 @@ impl Up for N {
 fn go(n: &N) { n.up() }
 
 fn main() { go(&N(n: 1)) }
-//> main.kr:11:16 cannot call `.up()` through a read-only `&` borrow
+//> main.kr:11:16 cannot change what `n` points at with `.up()`, because `n` is a `&`
 
 === private_field
 --- main.kr

@@ -156,8 +156,7 @@ impl<'a> FnChecker<'a> {
     ) -> Option<Type> {
         let name = &method.name;
         let [CallArg { name: None, value: f, .. }] = args else {
-            let found = Diagnostic::error(format!("`.{name}(f)` expects 1 positional argument"), span)
-                .with_code("argument-form")
+            let found = wrong_arguments(&format!(".{name}(f)"), args, span)
                 .with_help(format!("give it a closure, such as `.{name}(|x| ..)`, or the name of a function"));
             self.report(found);
             self.check_args(args);

@@ -9751,6 +9751,8 @@ fn main() {
                             "already declared",
                             "already has",
                             "duplicate",
+                            "both variables",
+                            "there are two",
                             "redefine built-in",
                         ]
                         .iter()
@@ -13867,9 +13869,9 @@ fn main() {
             ),
             ("shapes/b.kr", "pub struct Part { pub name: str }\n"),
         ]);
-        let a = ["shapes/a.kr:1:6 duplicate type `Part`"];
+        let a = ["shapes/a.kr:1:6 there are two types called `Part`"];
         assert_eq!(errors_in(server, "shapes/a.kr"), a);
-        let b = ["shapes/b.kr:1:12 duplicate type `Part`"];
+        let b = ["shapes/b.kr:1:12 there are two types called `Part`"];
         assert_eq!(errors_in(server, "shapes/b.kr"), b);
         assert_eq!(errors_in(server, "main.kr"), [""; 0]);
         let problem = &server.docs[&uri("shapes/a.kr")].problems()[0];

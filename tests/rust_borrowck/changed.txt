@@ -920,7 +920,7 @@ fn f() {
 fn g() {
     let s = SFnMut(x: 1, y: 2)              //-
     let mut s = SFnMut(x: 1, y: 2)          //+
-    print(s.call_mut(3))                    //= E0596 cannot call `.call_mut()` on `s` because it is not mutable
+    print(s.call_mut(3))                    //= E0596 cannot change `s` with `.call_mut()`, because `s` was made without `mut`
 }
 
 fn h() {
@@ -1089,7 +1089,7 @@ struct State {
 
     fn process(&mut self) -> int {
         let mut result = 0
-        for layer in &self.layers { result += layer.process() }         //! E0596 cannot call `.process()` through a read-only `&` borrow
+        for layer in &self.layers { result += layer.process() }         //! E0596 cannot change what `layer` points at with `.process()`, because `layer` is a `&`
         for layer in &mut self.layers { result += layer.process() }     //+
         return result
     }
@@ -1119,12 +1119,12 @@ fn move_from() {
 
 fn mutably() {
     let mut v = new("2")
-    v.at(0).get().change()                  //! E0596 cannot call `.change()` through a read-only `&` borrow
+    v.at(0).get().change()                  //! E0596 cannot change this with `.change()`, because it is behind a `&`
     v.x[0].x.change()                       //+
     print(v.x[0].x.f)
 
     let y = v.at(0)
-    y.x.f.push_str("")                      //! E0596 cannot call `.push_str()` through a read-only `&` borrow
+    y.x.f.push_str("")                      //! E0596 cannot change what `y` points at with `.push_str()`, because `y` is a `&`
     print(y.x.f)
 }
 
@@ -1200,7 +1200,7 @@ fn ref_index() {
     print(*f.at_ref(&s))                    //= E0502 cannot borrow `s` while it is mutably borrowed
     rs.push_str("!")                        //-
     let s = Bar(x: 1)
-    *s.at(2) = 20                           //! E0594 cannot assign through a read-only `&` borrow
+    *s.at(2) = 20                           //! E0594 cannot change this, because it is behind a `&`
     print(*s.at(2))
 }
 

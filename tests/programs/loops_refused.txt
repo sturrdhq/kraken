@@ -101,13 +101,13 @@ fn main() {
     let m = ["a": 1]
     for _, v in &mut m { *v = 2 }
 }
-//> cannot borrow `m` as `&mut` because it is not mutable
+//> cannot use `&mut` on `m`, because it was made without `mut`
 
 === map_changes_behind_a_shared_pointer
 fn f(m: &[str: str]) { for _, v in m { *v = str("x") } }
 
 fn main() {}
-//> cannot assign through a read-only `&` borrow
+//> cannot change what `v` points at, because `v` is a `&`
 
 === keys_cannot_change
 fn main() {
@@ -118,7 +118,7 @@ fn main() {
 
 === the_number_of_an_item_cannot_change
 fn main() { for i, x in [1, 2] { i += x as usize } }
-//> cannot assign to `i` because it is not mutable
+//> cannot change `i`, because it was not made with `let mut`
 
 === the_number_of_an_item_is_a_usize
 fn main() { for i, x in [1, 2] { let n: int = i + x } }
@@ -162,7 +162,7 @@ fn main() {
 
 === the_same_name_twice
 fn main() { for a, a in ["x": 1] { print(a) } }
-//> duplicate loop variable `a`
+//> both variables of this `for` are called `a`
 
 === characters_cannot_change
 fn main() {
@@ -225,7 +225,7 @@ fn main() {
     let c = Count(i: 0)
     for x in &mut c { print(x) }
 }
-//> cannot borrow `c` as `&mut` because it is not mutable
+//> cannot use `&mut` on `c`, because it was made without `mut`
 
 === iterator_changes_in_its_loop
 struct Count {
@@ -362,7 +362,7 @@ struct Count {
 fn first(c: Count) -> int { for x in c { return x } }
 
 fn main() {}
-//> `first` does not return a value on every path
+//> `first` can finish without returning a value
 
 === endless_loop_that_can_end
 fn f(n: int) -> int {
@@ -370,7 +370,7 @@ fn f(n: int) -> int {
 }
 
 fn main() {}
-//> `f` does not return a value on every path
+//> `f` can finish without returning a value
 
 === the_same_part_of_an_item_twice
 struct Item { s: str, n: int }
@@ -1321,7 +1321,7 @@ fn long(n: int) -> str { return f"text number {n} that is long enough for the he
 fn f(n: int) -> str { while true { for x in (lots(n) else { break }) { return long(x) } } }
 
 fn main() { print(f(1)) }
-//> `f` does not return a value on every path
+//> `f` can finish without returning a value
 
 === jumps_and_conditions_moved_when_subject
 fn yes(n: int) -> int? {

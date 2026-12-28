@@ -407,6 +407,10 @@ impl<'a> Lexer<'a> {
                             self.pos = problem.span.end;
                             self.diagnostics.push(problem);
                         }
+                        None if ch == '#' => {
+                            let found = Diagnostic::error("unexpected character `#`", Span::new(start, self.pos));
+                            self.diagnostics.push(found.with_help("a comment starts with `//`").with_change(Span::new(start, self.pos), "//"));
+                        }
                         None => self.error(format!("unexpected character `{ch}`"), start, self.pos),
                     }
                 }
@@ -1057,8 +1061,12 @@ impl<'a> Lexer<'a> {
         }
 
         if saw_closing {
-            let help = "use double quotes `\"...\"` for a string";
-            self.error_with_help("character literal can only hold one character", start, self.pos, help);
+            let span = Span::new(start, self.pos);
+            let found = Diagnostic::error("character literal can only hold one character", span)
+                .with_help("use double quotes `\"...\"` for a string");
+            let text = &self.src[start + 1..self.pos - 1];
+            let is_same = !text.contains(['"', '\\']);
+            self.diagnostics.push(if is_same { found.with_change(span, format!("\"{text}\"")) } else { found });
         } else {
             self.error("unclosed character literal", start, self.pos);
         }

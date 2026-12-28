@@ -380,7 +380,7 @@ impl<'a> FnChecker<'a> {
             return self.check_assert_call(args, span);
         }
 
-        let found = self.unknown_function(fname, callee.span);
+        let found = self.unknown_call(fname, args, callee.span, span);
         self.report(found);
         self.check_args(args);
         ExprInfo::error()
@@ -430,11 +430,9 @@ impl<'a> FnChecker<'a> {
     /// Short-circuits `msg` so it is only evaluated when `cond` is false.
     fn check_assert_call(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
         if args.is_empty() || args.len() > 2 {
-            self.mistake(
-                "argument-form",
-                "`assert(...)` expects 1 or 2 positional arguments: `(cond: bool)` or `(cond: bool, msg: &str)`",
-                span,
-            );
+            let found = Diagnostic::error(format!("`assert` takes 1 or 2 arguments, found {}", args.len()), span);
+            let help = "write what has to be true, and if you like a text for when it isn't: `assert(n > 0, \"n is too small\")`";
+            self.report(found.with_code("argument-form").with_help(help));
             self.check_args(args);
             return ExprInfo::void();
         }
@@ -446,11 +444,7 @@ impl<'a> FnChecker<'a> {
         let mut cond_info = self.check_expr(&args[0].value, Some(&Type::Bool));
         self.needs_value(&mut cond_info, &args[0].value);
         if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
-            self.mistake(
-                "operand-type",
-                format!("`assert` condition must be `bool`, found `{}`", cond_info.ty),
-                args[0].span,
-            );
+            self.report(self.wrong_condition("`assert` condition", &cond_info.ty, &args[0].value).with_code("operand-type"));
         }
         if let Some(msg_arg) = args.get(1) {
             let base_len = self.vars.len();
@@ -480,11 +474,7 @@ impl<'a> FnChecker<'a> {
     /// Checks the built-in `replace(&mut place, value)`, which gives back what was in the place before.
     fn check_replace(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
         if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-            let message = match args.len() {
-                2 => "`replace(place, value)` expects 2 positional arguments".to_string(),
-                n => format!("`replace(place, value)` takes 2 positional arguments, found {n}"),
-            };
-            self.mistake("argument-form", message, span);
+            self.wrong_arguments("replace(place, value)", args, span);
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -836,7 +826,9 @@ impl<'a> FnChecker<'a> {
             let start = receiver.as_ref().map_or(span.start, |(object, _)| object.span.end);
             let name = self.as_called(sig, start..args.first().map_or(span.end, |arg| arg.span.start));
             let message = format!("`{name}` takes {takes}, found {}", args.len());
-            self.report(Diagnostic::error(message, span).with_code("argument-count"));
+            let found = Diagnostic::error(message, span).with_code("argument-count");
+            let place = sig.places.name;
+            self.report(if place == Span::default() { found } else { found.with_label(place, "defined here") });
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -2167,7 +2159,7 @@ impl<'a> FnChecker<'a> {
             for arg in args {
                 let fname = &arg.name.as_ref().unwrap().name;
                 if let Some(first) = provided.insert(fname, arg.span) {
-                    let found = Diagnostic::error(format!("duplicate field `{fname}` in `{name}` constructor"), arg.span)
+                    let found = Diagnostic::error(format!("`{fname}` gets a value twice in this `{name}`"), arg.span)
                         .with_code("duplicate")
                         .with_label(first, "first listed here");
                     self.report(found);
@@ -2668,6 +2660,7 @@ impl<'a> FnChecker<'a> {
                     };
                 }
                 "is_some" | "is_none" => {
+                    self.asks_for_none(object);
                     if !args.is_empty() {
                         self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
                     }
@@ -2920,11 +2913,7 @@ impl<'a> FnChecker<'a> {
                         let mut ai = self.check_index_value(&a.value);
                         self.needs_value(&mut ai, &a.value);
                         if !ai.ty.is_error() && !ai.ty.is_int() {
-                            self.mistake(
-                                "operand-type",
-                                format!("`.{}` index must be an integer, found `{}`", method.name, ai.ty),
-                                a.span,
-                            );
+                            self.report(self.wrong_index(&format!("`.{}`", method.name), &ai.ty, &a.value));
                         }
                     }
                     self.unlock_to(lock_start);
@@ -2986,7 +2975,7 @@ impl<'a> FnChecker<'a> {
                         return ExprInfo::error();
                     }
                     if args.len() != 1 || args[0].name.is_some() {
-                        self.mistake("argument-form", "`.join(separator)` expects 1 positional argument", span);
+                        self.wrong_arguments(".join(separator)", args, span);
                         self.check_args(args);
                         return ExprInfo::error();
                     }
@@ -3019,7 +3008,7 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, true, "push into", span);
                     }
                     if args.len() != 1 || args[0].name.is_some() {
-                        self.mistake("argument-form", "`.push(item)` expects 1 positional argument", span);
+                        self.wrong_arguments(".push(item)", args, span);
                         return ExprInfo::void();
                     }
                     // Two-phase read-only lock during argument evaluation:
@@ -3059,7 +3048,7 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, true, "swap elements of", span);
                     }
                     if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-                        self.mistake("argument-form", "`.swap(i, j)` expects 2 positional arguments", span);
+                        self.wrong_arguments(".swap(i, j)", args, span);
                         return ExprInfo::void();
                     }
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
@@ -3075,7 +3064,7 @@ impl<'a> FnChecker<'a> {
                 "slice" => self.check_slice(&recv, &deref_place, *elem_ty, args, object.span, span),
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
-                        self.mistake("argument-form", "`.get(index)` expects 1 positional argument", span);
+                        self.wrong_arguments(".get(index)", args, span);
                         return ExprInfo::error();
                     }
                     if let Some(p) = &deref_place {
@@ -3140,7 +3129,7 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, true, "swap elements of", span);
                     }
                     if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-                        self.mistake("argument-form", "`.swap(i, j)` expects 2 positional arguments", span);
+                        self.wrong_arguments(".swap(i, j)", args, span);
                         return ExprInfo::void();
                     }
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
@@ -3158,7 +3147,7 @@ impl<'a> FnChecker<'a> {
                 "slice" => self.check_slice(&recv, &deref_place, *elem_ty, args, object.span, span),
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
-                        self.mistake("argument-form", "`.get(index)` expects 1 positional argument", span);
+                        self.wrong_arguments(".get(index)", args, span);
                         return ExprInfo::error();
                     }
                     if let Some(p) = &deref_place {
@@ -3363,7 +3352,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         if args.len() != 1 || args[0].name.is_some() {
-            self.mistake("argument-form", format!("`.{name}(value)` expects 1 positional argument"), span);
+            self.wrong_arguments(&format!(".{name}(value)"), args, span);
             self.check_args(args);
             return ExprInfo::error();
         }

@@ -32,6 +32,7 @@ mod lending;
 mod library;
 mod limits;
 mod lists;
+mod fitting;
 mod map_keys;
 mod nothing;
 mod own_names;
@@ -50,7 +51,9 @@ pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
+pub(crate) use fitting::TO_CALLER;
 pub(crate) use json::type_in_impl;
+pub(crate) use wording::WITHOUT_MUT;
 use lending::{Origin, TakenFrom};
 use map_keys::{check_map_keys, value_to_show, wrong_map_key};
 use exprs::After;
@@ -69,9 +72,9 @@ pub(crate) use wording::only_reads;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
-    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_compare, how_to_fit,
-    in_module_of, is_built_in_member, letter_too_large, listed, or_in_docs, or_similar, short,
-    takes_no_self, takes_self,
+    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OPEN_NONE, OptionalUse, Wanted, count, extra_ref, how_to_fit,
+    in_module_of, is_built_in_member, letter_too_large, letters_or_parts, listed, or_in_docs, or_similar, short,
+    takes_no_self, takes_self, wrong_arguments,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -916,6 +919,20 @@ struct FnChecker<'a> {
     vars: Vec<SharedVar>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
+    /// The names of the variables that were made with a type, as in `let n: int = 1`.
+    with_type: HashSet<Span>,
+    /// The names of the variables that were compared with `none`, as in `if n != none`.
+    asked_for_none: HashSet<Span>,
+    /// The value in the last `if let` or in front of the last `else`.
+    unwraps: Option<Span>,
+    /// The longest calculation such as `a + b + c` that the checker is in.
+    sum: Option<&'a Expr>,
+    /// The type of the statement that was checked last, if it was an expression.
+    last_type: Type,
+    /// Each block that gets to its end in a function with a result, and the type of its last line.
+    open_ends: HashMap<Span, Type>,
+    /// Each `*x` that is given to a generic function with a `&T` there. Nothing says which type `T` is while it is checked.
+    stars_for_reads: HashSet<Span>,
     /// What the variables of loops, `if let` and `when` come from, by the place of the name.
     taken_from: HashMap<Span, TakenFrom<'a>>,
     /// What a result could borrow from if its function had a `from`, by the place of the call.
@@ -1063,6 +1080,13 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
+            with_type: HashSet::new(),
+            asked_for_none: HashSet::new(),
+            unwraps: None,
+            sum: None,
+            last_type: Type::Void,
+            open_ends: HashMap::new(),
+            stars_for_reads: HashSet::new(),
             taken_from: HashMap::new(),
             choices: HashMap::new(),
             scopes: vec![HashMap::new()],
@@ -1176,7 +1200,9 @@ impl<'a> FnChecker<'a> {
         match self.same_error(&diagnostic.message, diagnostic.span) {
             None => self.diagnostics.push(diagnostic),
             // Two checks can find one mistake, and only one of them can know what to do about it.
-            Some(i) if self.diagnostics[i].help.is_none() => self.diagnostics[i].help = diagnostic.help,
+            Some(i) if self.diagnostics[i].help.is_none() => {
+                (self.diagnostics[i].help, self.diagnostics[i].change) = (diagnostic.help, diagnostic.change);
+            }
             Some(_) => {}
         }
     }
