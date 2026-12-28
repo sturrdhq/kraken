@@ -386,15 +386,16 @@ KR_UNUSED static int kr_tls_trust(KrStrView pem, KrTlsTrust** out) {
     return 0;
 }
 
-#if defined(__APPLE__)
+/* The compiler defines KR_TLS_SYSTEM if the program can ask whom this computer trusts. On macOS that needs
+ * two frameworks, and loading them takes longer than the rest of a small program. */
+#if !defined(KR_TLS_SYSTEM)
+KR_UNUSED static void kr_tls_roots_drop(struct KrTlsRoots* r) { (void)r; }
+#elif defined(__APPLE__)
 KR_UNUSED static enum ssl_verify_result_t kr_tls_ask_system(SSL* ssl, uint8_t* alert);
-KR_UNUSED static void* kr_mac_load_early(void* arg);
 
 KR_UNUSED static int kr_tls_trust_list(KrTlsTrust* t) {
     t->by_system = true;
     SSL_CTX_set_custom_verify(t->settings, KR_SSL_VERIFY_PEER, kr_tls_ask_system);
-    /* Without this thread, the first connection does it when it needs the answer. */
-    (void)kr_thread_start(kr_mac_load_early, NULL);
     return 0;
 }
 
@@ -527,6 +528,11 @@ KR_UNUSED static uint8_t* kr_tls_file(const char* name, size_t* size) {
     return text;
 }
 
+/* Whether a line ends here, or the text. */
+KR_UNUSED static bool kr_tls_line_ends(const char* at) {
+    return *at == '\n' || *at == 0 || (*at == '\r' && at[1] == '\n');
+}
+
 /* The names in a list. NULL if there is something else in it than certificates, or something is wrong.
  * Then AWS-LC reads it, which knows more forms and all errors. */
 KR_UNUSED static KrTlsRoots* kr_tls_roots_read(const char* file) {
@@ -554,13 +560,17 @@ KR_UNUSED static KrTlsRoots* kr_tls_roots_read(const char* file) {
     at = (const char*)text;
     for (size_t i = 0; i < count && good; i++) {
         KrTlsRoot* one = &r->all[i];
-        at = strstr(at, begin) + sizeof(begin) - 1;
-        good = strncmp(at, kind, sizeof(kind) - 1) == 0;
+        at = strstr(at, begin);
+        /* It has to be a line of its own. People switch a certificate off with a `#` before it. */
+        good = at == (const char*)text || at[-1] == '\n';
+        at += sizeof(begin) - 1;
+        good = good && strncmp(at, kind, sizeof(kind) - 1) == 0 && kr_tls_line_ends(at + sizeof(kind) - 1);
         if (!good) break;
         const uint8_t* from = (const uint8_t*)at + sizeof(kind) - 1;
         one->der = to;
         to = kr_tls_base64(&from, to, table);
-        good = to != NULL && strncmp((const char*)from, end, sizeof(end) - 1) == 0;
+        good = to != NULL && from[-1] == '\n' && strncmp((const char*)from, end, sizeof(end) - 1) == 0
+               && kr_tls_line_ends((const char*)from + sizeof(end) - 1);
         if (!good) break;
         one->len = (uint32_t)(to - one->der);
         one->ready = false;
@@ -573,11 +583,9 @@ KR_UNUSED static KrTlsRoots* kr_tls_roots_read(const char* file) {
     return NULL;
 }
 
-/* Makes the certificates with this name ready, or all of them if it is NULL. Returns whether there are
- * new ones. */
-KR_UNUSED static bool kr_tls_roots_ready(KrTlsTrust* t, const uint8_t* name, size_t len) {
+/* Makes the certificates with this name ready, or all of them if it is NULL. */
+KR_UNUSED static void kr_tls_roots_ready(KrTlsTrust* t, const uint8_t* name, size_t len) {
     KrTlsRoots* r = t->roots;
-    bool any = false;
     kr_sys_lock(&r->lock);
     for (size_t i = 0; i < r->count && r->left > 0; i++) {
         KrTlsRoot* one = &r->all[i];
@@ -590,10 +598,8 @@ KR_UNUSED static bool kr_tls_roots_ready(KrTlsTrust* t, const uint8_t* name, siz
         if (x == NULL) continue; /* A damaged one can't have signed anything. */
         if (X509_STORE_add_cert(SSL_CTX_get_cert_store(t->settings), x) != 1) kr_fatal("out of memory");
         X509_free(x);
-        any = true;
     }
     kr_sys_unlock(&r->lock);
-    return any;
 }
 
 KR_UNUSED static void kr_tls_roots_ready_for(KrTlsTrust* t, X509_NAME* name) {
@@ -613,9 +619,14 @@ KR_UNUSED static int kr_tls_check_chain(X509_STORE_CTX* check, void* trust) {
         kr_tls_roots_ready_for(t, X509_get_subject_name(x));
         kr_tls_roots_ready_for(t, X509_get_issuer_name(x));
     }
+    /* Another connection can make them ready while this check runs. It has only seen all if they were ready before. */
+    kr_sys_lock(&t->roots->lock);
+    bool sees_all = t->roots->left == 0;
+    kr_sys_unlock(&t->roots->lock);
     if (X509_verify_cert(check) == 1) return 1;
+    if (sees_all) return 0;
     /* Two names can also be the same if they are not written the same way. */
-    if (!kr_tls_roots_ready(t, NULL, 0)) return 0;
+    kr_tls_roots_ready(t, NULL, 0);
     X509_STORE_CTX* again = (X509_STORE_CTX*)kr_tls_need(X509_STORE_CTX_new());
     X509_STORE* store = SSL_CTX_get_cert_store(t->settings);
     if (X509_STORE_CTX_init(again, store, X509_STORE_CTX_get0_cert(check), sent) != 1) kr_fatal("out of memory");
@@ -668,6 +679,7 @@ KR_UNUSED static int kr_tls_trust_list(KrTlsTrust* t) {
 }
 #endif
 
+#if defined(KR_TLS_SYSTEM)
 /* Trusts whom this computer trusts. The list is read once, when somebody needs it. */
 KR_UNUSED static int kr_tls_trust_system(KrTlsTrust** out) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -690,6 +702,7 @@ KR_UNUSED static int kr_tls_trust_system(KrTlsTrust** out) {
     *out = t == NULL ? NULL : kr_tls_trust_share(t);
     return err;
 }
+#endif
 
 /* ---- Who a server is ---- */
 
@@ -1280,10 +1293,8 @@ KR_UNUSED static int kr_tls_wait(KrTls* t, KrTlsTry* now, int64_t limit) {
 
 /* ---- macOS decides about certificates ---- */
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(KR_TLS_SYSTEM)
 /* From the frameworks CoreFoundation and Security. A test compares this too. */
-#include <dlfcn.h>
-
 typedef const void* CFTypeRef;
 typedef const struct __CFAllocator* CFAllocatorRef;
 typedef const struct __CFData* CFDataRef;
@@ -1310,42 +1321,6 @@ extern const struct KrCFArrayCallBacks kCFTypeArrayCallBacks;
 CFMutableArrayRef CFArrayCreateMutable(CFAllocatorRef, long, const struct KrCFArrayCallBacks*);
 #endif
 
-/* The program isn't linked with the frameworks. Loading them takes longer than the rest of a small
- * program, and one with its own list of certificates, or only a server, never needs them. */
-#define KR_MAC_ALL(X)                                                                              \
-    X(CFRelease) X(CFDataCreate) X(CFStringCreateWithCString) X(CFErrorGetCode)                    \
-    X(CFArrayAppendValue) X(CFArrayCreateMutable) X(kCFTypeArrayCallBacks)                         \
-    X(SecCertificateCreateWithData) X(SecPolicyCreateSSL) X(SecTrustCreateWithCertificates)        \
-    X(SecTrustSetNetworkFetchAllowed) X(SecTrustEvaluateWithError)
-
-static struct {
-#define KR_MAC_ONE(name) __typeof__(name)* name;
-    KR_MAC_ALL(KR_MAC_ONE)
-#undef KR_MAC_ONE
-} kr_mac;
-
-KR_UNUSED static void kr_mac_load(void) {
-    /* Security brings CoreFoundation with it, and `dlsym` looks there too. */
-    void* all = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY | RTLD_LOCAL);
-    if (all == NULL) kr_fatal("macOS could not load its framework Security, which checks certificates");
-#define KR_MAC_ONE(name)                                                                           \
-    *(void**)&kr_mac.name = dlsym(all, #name);                                                     \
-    if (kr_mac.name == NULL) kr_fatal("the framework Security of this macOS has no " #name);
-    KR_MAC_ALL(KR_MAC_ONE)
-#undef KR_MAC_ONE
-}
-
-static pthread_once_t kr_mac_once = PTHREAD_ONCE_INIT;
-
-/* It takes a few milliseconds. So it starts with the first connection, which waits for the network
- * in that time. */
-KR_UNUSED static void* kr_mac_load_early(void* arg) {
-    kr_stack_guard_start();
-    pthread_once(&kr_mac_once, kr_mac_load);
-    kr_stack_guard_end();
-    return arg;
-}
-
 enum {
     KR_CF_UTF8 = 0x08000100,
     KR_SEC_HOST_NAME_MISMATCH = -67602,
@@ -1355,20 +1330,13 @@ enum {
     KR_SEC_CREATE_CHAIN_FAILED = -25318,
 };
 
-/* The certificates that the other side has sent, the one for the host first. Each has its length
- * before it. */
-typedef struct KrTlsSent {
-    uint8_t* bytes;
-    size_t len;
-} KrTlsSent;
-
 /* A question to macOS. It can take a while and has no time limit, so it runs on a thread of its
  * own, like a KrLookup in net.h. */
 typedef struct KrTlsCheck {
     atomic_int users;
     pthread_mutex_t lock;
     KrWait* caller; /* NULL if nobody waits any more */
-    KrTlsSent sent;
+    CFMutableArrayRef chain;
     KrStr host;
     int err;
     bool done;
@@ -1378,47 +1346,23 @@ typedef struct KrTlsCheck {
 #define KR_TLS_CHECKS_MOST 64
 static atomic_int kr_tls_checks;
 
-/* These certificates for macOS. NULL if there are none, or if one of them can't be read. */
-KR_UNUSED static CFMutableArrayRef kr_tls_chain(KrTlsSent sent) {
-    CFMutableArrayRef chain =
-        (CFMutableArrayRef)kr_tls_need(kr_mac.CFArrayCreateMutable(NULL, 0, kr_mac.kCFTypeArrayCallBacks));
-    bool good = sent.len > 0;
-    for (size_t at = 0, len; at < sent.len && good; at += len) {
-        memcpy(&len, sent.bytes + at, sizeof(len));
-        at += sizeof(len);
-        CFDataRef bytes = kr_mac.CFDataCreate(NULL, sent.bytes + at, (long)len);
-        if (bytes == NULL) kr_fatal("out of memory");
-        SecCertificateRef certificate = kr_mac.SecCertificateCreateWithData(NULL, bytes);
-        kr_mac.CFRelease(bytes);
-        good = certificate != NULL;
-        if (good) kr_mac.CFArrayAppendValue(chain, certificate);
-        if (good) kr_mac.CFRelease(certificate);
-    }
-    if (good) return chain;
-    kr_mac.CFRelease(chain);
-    return NULL;
-}
-
-/* Returns 0 if macOS trusts the first of these certificates for this host. */
-KR_UNUSED static int kr_tls_check_now(KrTlsSent sent, const char* host) {
-    pthread_once(&kr_mac_once, kr_mac_load);
-    CFStringRef name = kr_mac.CFStringCreateWithCString(NULL, host, KR_CF_UTF8);
+/* Returns 0 if macOS trusts the first certificate of `chain` for this host. */
+KR_UNUSED static int kr_tls_check_now(CFMutableArrayRef chain, const char* host) {
+    CFStringRef name = CFStringCreateWithCString(NULL, host, KR_CF_UTF8);
     if (name == NULL) return KR_ERR_TLS_HOST;
-    SecPolicyRef policy = (SecPolicyRef)kr_tls_need(kr_mac.SecPolicyCreateSSL(1, name));
-    kr_mac.CFRelease(name);
-    CFMutableArrayRef chain = kr_tls_chain(sent);
+    SecPolicyRef policy = (SecPolicyRef)kr_tls_need(SecPolicyCreateSSL(1, name));
+    CFRelease(name);
     SecTrustRef trust = NULL;
-    int32_t status = chain == NULL ? -1 : kr_mac.SecTrustCreateWithCertificates(chain, policy, &trust);
-    if (chain != NULL) kr_mac.CFRelease(chain);
-    kr_mac.CFRelease(policy);
+    int32_t status = SecTrustCreateWithCertificates(chain, policy, &trust);
+    CFRelease(policy);
     if (status != 0 || trust == NULL) return KR_ERR_TLS_CERT;
     /* Connecting to one server may not make us ask others. */
-    kr_mac.SecTrustSetNetworkFetchAllowed(trust, 0);
+    SecTrustSetNetworkFetchAllowed(trust, 0);
     CFErrorRef why = NULL;
-    bool good = kr_mac.SecTrustEvaluateWithError(trust, &why);
-    long code = why != NULL ? kr_mac.CFErrorGetCode(why) : 0;
-    if (why != NULL) kr_mac.CFRelease(why);
-    kr_mac.CFRelease(trust);
+    bool good = SecTrustEvaluateWithError(trust, &why);
+    long code = why != NULL ? CFErrorGetCode(why) : 0;
+    if (why != NULL) CFRelease(why);
+    CFRelease(trust);
     if (good) return 0;
     switch (code) {
     case KR_SEC_HOST_NAME_MISMATCH: return KR_ERR_TLS_HOST;
@@ -1432,7 +1376,7 @@ KR_UNUSED static int kr_tls_check_now(KrTlsSent sent, const char* host) {
 
 KR_UNUSED static void kr_tls_check_release(KrTlsCheck* c) {
     if (atomic_fetch_sub(&c->users, 1) != 1) return;
-    kr_free(c->sent.bytes, c->sent.len);
+    CFRelease(c->chain);
     pthread_mutex_destroy(&c->lock);
     kr_str_drop(&c->host);
     kr_free(c, sizeof(*c));
@@ -1441,7 +1385,7 @@ KR_UNUSED static void kr_tls_check_release(KrTlsCheck* c) {
 KR_UNUSED static void* kr_tls_check_run(void* arg) {
     kr_stack_guard_start();
     KrTlsCheck* c = (KrTlsCheck*)arg;
-    int err = kr_tls_check_now(c->sent, (const char*)c->host.ptr);
+    int err = kr_tls_check_now(c->chain, (const char*)c->host.ptr);
     atomic_fetch_sub(&kr_tls_checks, 1);
     kr_sys_lock(&c->lock);
     c->err = err;
@@ -1455,38 +1399,46 @@ KR_UNUSED static void* kr_tls_check_run(void* arg) {
     return NULL;
 }
 
-KR_UNUSED static KrTlsSent kr_tls_sent_certs(const SSL* ssl) {
-    const OPENSSL_STACK* all = (const OPENSSL_STACK*)SSL_get0_peer_certificates(ssl);
-    size_t count = all == NULL ? 0 : OPENSSL_sk_num(all);
-    KrTlsSent sent = {NULL, 0};
-    for (size_t i = 0; i < count; i++) {
-        sent.len += sizeof(size_t) + CRYPTO_BUFFER_len((const CRYPTO_BUFFER*)OPENSSL_sk_value(all, i));
+/* The certificates that the other side has sent, the one for the host first. NULL if one of them
+ * cannot be read. */
+KR_UNUSED static CFMutableArrayRef kr_tls_chain(const SSL* ssl) {
+    const OPENSSL_STACK* sent = (const OPENSSL_STACK*)SSL_get0_peer_certificates(ssl);
+    CFMutableArrayRef chain =
+        (CFMutableArrayRef)kr_tls_need(CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks));
+    size_t count = sent == NULL ? 0 : OPENSSL_sk_num(sent);
+    bool good = count > 0;
+    for (size_t i = 0; i < count && good; i++) {
+        const CRYPTO_BUFFER* one = (const CRYPTO_BUFFER*)OPENSSL_sk_value(sent, i);
+        long len = (long)CRYPTO_BUFFER_len(one);
+        CFDataRef bytes = CFDataCreate(NULL, CRYPTO_BUFFER_data(one), len);
+        if (bytes == NULL) kr_fatal("out of memory");
+        SecCertificateRef certificate = SecCertificateCreateWithData(NULL, bytes);
+        CFRelease(bytes);
+        good = certificate != NULL;
+        if (good) CFArrayAppendValue(chain, certificate);
+        if (good) CFRelease(certificate);
     }
-    if (sent.len == 0) return sent;
-    sent.bytes = (uint8_t*)kr_xmalloc(sent.len);
-    uint8_t* to = sent.bytes;
-    for (size_t i = 0; i < count; i++) {
-        const CRYPTO_BUFFER* one = (const CRYPTO_BUFFER*)OPENSSL_sk_value(all, i);
-        size_t len = CRYPTO_BUFFER_len(one);
-        memcpy(to, &len, sizeof(len));
-        memcpy(to + sizeof(len), CRYPTO_BUFFER_data(one), len);
-        to += sizeof(len) + len;
-    }
-    return sent;
+    if (good) return chain;
+    CFRelease(chain);
+    return NULL;
 }
 
 /* Asks macOS and puts the answer into `t->checked`. Returns an error if there is no answer. */
 KR_UNUSED static int kr_tls_check(KrTls* t, int64_t limit) {
-    KrTlsSent sent = kr_tls_sent_certs(t->ssl);
+    CFMutableArrayRef chain = kr_tls_chain(t->ssl);
+    if (chain == NULL) {
+        t->checked = KR_ERR_TLS_CERT;
+        return 0;
+    }
     if (limit == KR_TIME_NEVER && kr_task_here() == NULL) {
-        t->checked = kr_tls_check_now(sent, (const char*)t->host.ptr);
-        kr_free(sent.bytes, sent.len);
+        t->checked = kr_tls_check_now(chain, (const char*)t->host.ptr);
+        CFRelease(chain);
         return 0;
     }
     while (atomic_fetch_add(&kr_tls_checks, 1) >= KR_TLS_CHECKS_MOST) {
         atomic_fetch_sub(&kr_tls_checks, 1);
         if (kr_time_left(limit) == 0) {
-            kr_free(sent.bytes, sent.len);
+            CFRelease(chain);
             return ETIMEDOUT;
         }
         kr_task_sleep_ms(1);
@@ -1497,7 +1449,7 @@ KR_UNUSED static int kr_tls_check(KrTls* t, int64_t limit) {
     KrWait wait;
     kr_wait_start(&wait);
     c->caller = &wait;
-    c->sent = sent;
+    c->chain = chain;
     kr_sys_name(kr_strview_lit((const char*)t->host.ptr, t->host.len), &c->host);
     atomic_init(&c->users, 2);
     int err = kr_thread_start(kr_tls_check_run, c);
@@ -1540,7 +1492,7 @@ KR_UNUSED static int kr_tls_handshake(KrTls* t, int64_t limit) {
     for (;;) {
         if (kr_tls_start(t, &now)) kr_tls_end(t, &now, SSL_do_handshake(t->ssl));
         if (now.err == 0 && now.what == KR_SSL_ERROR_NONE) return 0;
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(KR_TLS_SYSTEM)
         if (now.err == 0 && now.what == KR_SSL_ERROR_WANT_CERTIFICATE_VERIFY) {
             int err = kr_tls_check(t, limit);
             if (err != 0) return err;
@@ -1595,18 +1547,11 @@ KR_UNUSED static int kr_tls_set_alpn(KrTls* t, KrStrView alpn) {
 
 KR_UNUSED static int kr_tls_client_by(int* fd, KrStrView host, KrStrView alpn, KrTlsTrust* trust,
                                       int64_t limit, KrTls** out) {
-    *out = NULL;
-    int err = 0;
-    if (trust != NULL) kr_tls_trust_share(trust);
-    else err = kr_tls_trust_system(&trust);
-    if (err != 0) {
-        kr_net_close(fd);
-        return err;
-    }
     KrTls* t = kr_tls_new(fd, trust->settings);
-    t->trust = trust;
+    *out = NULL;
+    t->trust = kr_tls_trust_share(trust);
     SSL_set_connect_state(t->ssl);
-    err = kr_tls_set_host(t, host);
+    int err = kr_tls_set_host(t, host);
     if (err == 0) err = kr_tls_set_alpn(t, alpn);
     if (err == 0) err = kr_tls_handshake(t, limit);
     if (err != 0) {
@@ -1621,13 +1566,29 @@ KR_UNUSED static int kr_tls_client_by(int* fd, KrStrView host, KrStrView alpn, K
  * needs, where TLS starts later.
  *
  * `host` is who the other side has to be. `alpn` names what will be spoken inside, such as
- * "http/1.1", or it is empty. `trust` is NULL for whom this computer trusts.
+ * "http/1.1", or it is empty.
  *
  * The connection now belongs to `out`, and `fd` is -1. After an error it is closed. */
 KR_UNUSED static int kr_tls_client(int* fd, KrStrView host, KrStrView alpn, KrTlsTrust* trust,
                                    int64_t timeout_ms, KrTls** out) {
     return kr_tls_client_by(fd, host, alpn, trust, kr_time_limit(timeout_ms), out);
 }
+
+#if defined(KR_TLS_SYSTEM)
+/* The same with whom this computer trusts. */
+KR_UNUSED static int kr_tls_client_system(int* fd, KrStrView host, int64_t limit, KrTls** out) {
+    KrTlsTrust* trust;
+    *out = NULL;
+    int err = kr_tls_trust_system(&trust);
+    if (err != 0) {
+        kr_net_close(fd);
+        return err;
+    }
+    err = kr_tls_client_by(fd, host, (KrStrView){NULL, 0}, trust, limit, out);
+    kr_tls_trust_drop(&trust);
+    return err;
+}
+#endif
 
 /* Connects and starts TLS. The limit is for everything together. */
 KR_UNUSED static int kr_tls_connect(KrStrView host, uint16_t port, KrStrView alpn, KrTlsTrust* trust,
@@ -1638,6 +1599,16 @@ KR_UNUSED static int kr_tls_connect(KrStrView host, uint16_t port, KrStrView alp
     int err = kr_net_connect_by(host, port, limit, &fd);
     return err != 0 ? err : kr_tls_client_by(&fd, host, alpn, trust, limit, out);
 }
+
+#if defined(KR_TLS_SYSTEM)
+KR_UNUSED static int kr_tls_connect_system(KrStrView host, uint16_t port, int64_t timeout_ms, KrTls** out) {
+    int fd;
+    int64_t limit = kr_time_limit(timeout_ms);
+    *out = NULL;
+    int err = kr_net_connect_by(host, port, limit, &fd);
+    return err != 0 ? err : kr_tls_client_system(&fd, host, limit, out);
+}
+#endif
 
 /* Starts TLS with a visitor that `kr_net_accept` has returned. This can take a while, so do it in
  * the task of the visitor and not where you accept them. `kr_net_stop` ends it with
