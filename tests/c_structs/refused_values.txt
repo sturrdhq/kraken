@@ -19,7 +19,7 @@ error: C doesn't know the type `pair`
   |
 5 |     fn call(f: fn(pair))
   |                   ^^^^
-  = help: a function that C calls can't take or give the struct itself yet, only a pointer such as `*pair`
+  = help: a function that C calls can't take or give the struct itself yet. If C gives a pointer to it, write `&pair`
 
 error: C doesn't know the type `&pair`
  --> main.kr:6:17
