@@ -7,7 +7,7 @@ Copyright (c) The Rust Project Contributors. MIT or Apache-2.0, see LICENSE-MIT 
 struct S { v: [int] }
 
 fn unpack(s: &S) -> [int] {
-    return s.v          //! E0507 cannot move `[i64]` through a pointer
+    return s.v          //! E0507 cannot move `[int]` through a pointer
     return s.v.copy()   //+
 }
 
@@ -3577,7 +3577,7 @@ fn b() {
 fn c() {
     let mut vec = [[1], [2], [3]]
     let v = &mut vec
-    let a = v[0]                        //! E0508 cannot move `[i64]` out of a container
+    let a = v[0]                        //! E0508 cannot move `[int]` out of a container
     let a = v[0].copy()                 //+
     print(a)
 }

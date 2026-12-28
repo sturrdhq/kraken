@@ -14,6 +14,11 @@ use std::thread;
 
 use limit::InTime;
 
+/// Whether the tests run in an emulator, where ThreadSanitizer can't start. See `is_emulated` in src/runtime.rs.
+pub fn is_emulated() -> bool {
+    env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty())
+}
+
 /// A program in a file of its own.
 pub struct Source(pub PathBuf);
 

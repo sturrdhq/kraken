@@ -30,6 +30,7 @@ mod json_own;
 mod library;
 mod limits;
 mod lists;
+mod map_keys;
 mod own_names;
 mod quoted;
 mod stmts;
@@ -43,9 +44,9 @@ mod stored_views;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, check_map_keys, resolve_type_with_registry};
+use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
-use decls::wrong_map_key;
+use map_keys::{check_map_keys, wrong_map_key};
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
@@ -61,8 +62,8 @@ pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_compare, how_to_fit,
-    in_module_of, is_built_in_member, letter_too_large, listed, one_letter, one_letter_text, or_in_docs, or_similar,
-    short, takes_no_self, takes_self,
+    in_module_of, is_built_in_member, letter_too_large, listed, or_in_docs, or_similar, short,
+    takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.

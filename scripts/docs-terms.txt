@@ -119,6 +119,10 @@ names Box -> structs-enums-and-recursion.html#types-that-contain-themselves
 names Arc, Rc -> std-sync.html#shared-1
 names spawn, thread -> concurrency.html#start-a-task
 names max, min -> ref-integers.html#max
+names is_ascii_digit, is_numeric, isdigit, isDigit, IsDigit -> ref-bool-and-char.html#is_digit
+names is_alphabetic, is_ascii_alphabetic, isalpha, IsLetter -> ref-bool-and-char.html#is_letter
+names is_alphanumeric, is_ascii_alphanumeric, isalnum -> ref-bool-and-char.html#what-kind-of-character
+names is_whitespace, is_ascii_whitespace, isspace, IsSpace -> ref-bool-and-char.html#is_space
 
 # Words from other languages and everyday words, only for the search: words, between commas, then " -> ", then the place
 search string, strings, string type, substring -> ref-text.html
@@ -218,6 +222,9 @@ search download a file, save a file from the internet, large file, http.save -> 
 search stream an answer, sse client, streaming response, ai answer, llm, chat completion, ndjson, json lines -> web-services.html#read-an-answer-while-it-comes
 search connection reset by peer, post-quantum, tls handshake -> web-services.html#if-it-doesnt-work
 search keep-alive, connection pool, session, reuse a connection -> web-services.html#connections
+search byte string, b'a', ascii letter -> ref-bool-and-char.html#a-letter-as-a-byte
+search inclusive range, ..=, range with its end -> ref-loops.html#ranges
+search bytes to text, view bytes as text, utf8 without a copy -> ref-bytes.html#text-1
 search endian, little endian, big endian, byte order, network order, struct.unpack, dataview, from_le_bytes, to_be_bytes, binary format -> ref-bytes.html#numbers
 search https, ssl, certificate -> std-tls.html
 search database, sql, db -> std-sqlite.html

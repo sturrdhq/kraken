@@ -29,7 +29,7 @@ error: C could put null into this `*u8`
   |               ^^^
   = help: write `*u8?`, where null is `none`
 
-error: C doesn't know the type `i64?`
+error: C doesn't know the type `int?`
   --> main.kr:10:15
    |
 10 |         some: int?
@@ -50,7 +50,7 @@ error: C doesn't know the type `[i32]`
    |               ^^^^^
    = help: write `*mut i32?` for a pointer, which only C can make
 
-error: C doesn't know the type `fn(i64)`
+error: C doesn't know the type `fn(int)`
   --> main.kr:13:15
    |
 13 |         call: fn(int)

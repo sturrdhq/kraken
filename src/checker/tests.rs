@@ -51,19 +51,18 @@ fn methods_and_from_refuse_unsafe_programs() {
     all.extend(programs(include_str!("../../tests/programs/borrows_refused.txt")));
     assert!(all.len() > 340);
     for (name, src, want) in all {
-        let tokens = lexer::lex(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let Err(errs) = check(&prog) else {
-            panic!("{name}: this program must be refused:\n{src}");
-        };
-        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
     }
 }
 
 fn refused(src: &str) -> Vec<Diagnostic> {
     let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("{e:?}"));
     let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}"));
-    check(&prog).expect_err("this program must be refused")
+    let mut errors = check(&prog).expect_err(src);
+    for error in &mut errors {
+        crate::names::show_types_as_written(error, |_| (src, 0));
+    }
+    errors
 }
 
 #[test]
@@ -3710,4 +3709,49 @@ fn a_loop_over_a_type_with_next_from_a_trait_says_what_to_do() {
          fn main() { for x in Walk(at: 1) { print(x) } }",
     );
     assert_eq!((notes, help), (vec!["custom iterators need `fn next(&mut self) -> T?`".to_string()], None));
+}
+
+/// Every suggestion in a message is real code: this makes the change that the help shows, and compiles the program. Where the
+/// help says it in words, the file has the program that somebody would write then, with all code from the help in it.
+#[test]
+fn suggestions_can_be_compiled() {
+    let all = programs(include_str!("../../tests/programs/suggestions.txt"));
+    assert!(all.len() > 17);
+    let compiles = |name: &str, src: &str| {
+        let (program, registry, errors) = project_in(&format!("--- main.kr\n{src}")).check();
+        assert!(errors.is_empty(), "{name}: {:?}\n{src}", errors.iter().map(|e| &e.message).collect::<Vec<_>>());
+        crate::codegen_c::tests::must_compile(&program, &registry);
+    };
+    for (name, src, want) in all {
+        let (src, after) = src.split_once("\n//=\n").map_or((src.as_str(), None), |(src, after)| (src, Some(after)));
+        let project = project_in(&format!("--- main.kr\n{src}"));
+        let errors = project.check().2;
+        let said: Vec<String> = errors.iter().map(|error| project.render(error)).collect();
+        let said = said.join("\n\n").replace("/no-such-folder/", "");
+        let said: Vec<&str> = said.lines().map(str::trim_end).collect();
+        assert_eq!(said.join("\n"), want, "{name}");
+        let Some(after) = after else {
+            assert!(errors.iter().all(|error| !error.change.is_empty()), "{name}: a mistake without a change");
+            compiles(name, &with_changes(src, &errors));
+            continue;
+        };
+        compiles(name, after);
+        for help in errors.iter().filter_map(|error| error.help.as_ref()) {
+            let (code, text): (Vec<&str>, Vec<&str>) = help.lines().partition(|line| line.starts_with("    "));
+            let text = text.join("\n");
+            let in_text = text.split('`').skip(1).step_by(2);
+            let missing = code.into_iter().map(str::trim).chain(in_text).find(|part| !after.contains(part));
+            assert_eq!(missing, None, "{name}: this isn't in the program that does what the help says");
+        }
+    }
+}
+
+/// The program after all changes that the messages suggest.
+fn with_changes(src: &str, errors: &[Diagnostic]) -> String {
+    let mut changes: Vec<(Span, String)> = errors.iter().flat_map(|error| error.change.clone()).collect();
+    changes.sort_by_key(|(span, _)| std::cmp::Reverse((span.start, span.end)));
+    changes.into_iter().fold(src.to_string(), |mut out, (span, text)| {
+        out.replace_range(span.start..span.end, &text);
+        out
+    })
 }

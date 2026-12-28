@@ -11,6 +11,11 @@ import { Values, fill } from "template"
 /// ```
 pub struct Docs {
     pages: [DocsPage]
+    // The place of each page in `pages`, by its name without `.md` or `.html`.
+    places: [str: usize]
+    // The links to all pages, and where the mark for the current page goes in the link to each.
+    sidebar: str
+    marks: [usize]
 
     /// Reads a `SUMMARY.md`. Each group is a heading with `##`, and each page is a point in a list that
     /// starts with a link.
@@ -18,7 +23,7 @@ pub struct Docs {
     /// It fails if a page is there twice, or if a link doesn't go to a `.md` file in the same folder. The
     /// names can have small and capital letters from `a` to `z`, digits, `-` and `_`.
     pub fn read(summary: &str) -> Docs fails str {
-        let mut docs = Docs(pages: [])
+        let mut docs = Docs(pages: [], places: [:], sidebar: str(""), marks: [])
         let mut group = str("")
         // All text in this HTML is escaped, so these tags can only come from the headings and lists.
         let html = render(summary).html.replace("<li>\n<p>", "<li>")
@@ -32,19 +37,21 @@ pub struct Docs {
             }
             if !line.starts_with("<li><a href=\"") { continue }
             let file = until(after(rest, "<li><a href=\""), "\"")
-            if !is_page_name(path.stem(file)) || file != f"{path.stem(file)}.md" {
+            let name = file.strip_suffix(".md") else ""
+            if !is_page_name(name) {
                 fail f"`{file}` isn't the name of a page, such as `getting-started.md`"
             }
-            let address = f"{path.stem(file)}.html"
-            if docs.find(&address).is_some() { fail f"`{file}` is there twice" }
+            if docs.places.contains(name) { fail f"`{file}` is there twice" }
+            docs.places[str(name)] = docs.pages.len()
             let title = str(until(after(rest, "\">"), "</a>"))
             docs.pages.push(DocsPage(
                 file: str(file),
-                address: address,
+                address: f"{name}.html",
                 title: title,
                 group: group.copy(),
             ))
         }
+        docs.make_sidebar()
         return docs
     }
 
@@ -53,10 +60,8 @@ pub struct Docs {
     /// Returns the page with this address, such as `tour.html`. Only pages in the summary are found, so
     /// its `file` is safe to open, also if the address comes from a visitor.
     pub fn find(&self, address: &str) -> &DocsPage? {
-        for page in &self.pages {
-            if page.address == address { return page }
-        }
-        return none
+        let name = address.strip_suffix(".html") else { return none }
+        return &self.pages[*(self.places.get(name) else { return none })]
     }
 
     /// Makes the whole page. `text` is what is in its file, and these places of the template get a value:
@@ -84,14 +89,14 @@ pub struct Docs {
         let mut all = values.copy()
         all.html("title", &without_tags(&page.title, false))
         all.html("section", &page.group)
-        all.html("sidebar", &self.sidebar(page))
+        all.html("sidebar", &self.sidebar_for(page))
         all.html("intro", html[0..cut])
         all.html("content", html[cut..html.len()])
         all.html("toc", &table_of_contents(&html))
         let mut previous = str("")
         let mut next = str("")
-        for i in 0..self.pages.len() {
-            if self.pages[i].address != page.address { continue }
+        if let place = self.place_of(&page.address) {
+            let i = *place
             if i > 0 { previous = turn_link(&self.pages[i - 1], "prev", "Previous") }
             if i + 1 < self.pages.len() { next = turn_link(&self.pages[i + 1], "next", "Next") }
         }
@@ -100,8 +105,13 @@ pub struct Docs {
         return try fill(template, &all)
     }
 
-    fn sidebar(&self, current: &DocsPage) -> str {
-        let mut out = str("")
+    /// Returns the place of the page with this address.
+    fn place_of(&self, address: &str) -> &usize? {
+        return self.places.get(address.strip_suffix(".html") else { return none })
+    }
+
+    fn make_sidebar(&mut self) {
+        let out = &mut self.sidebar
         for i in 0..self.pages.len() {
             let page = &self.pages[i]
             if i == 0 || page.group != self.pages[i - 1].group {
@@ -109,30 +119,52 @@ pub struct Docs {
                 if !page.group.is_empty() { out.push_str(&f"<h2>{page.group}</h2>\n") }
                 out.push_str("<ul>\n")
             }
-            let mark = page.address == current.address ? " aria-current=\"page\"" : ""
-            out.push_str(&f"<li><a href=\"{page.address}\"{mark}>{page.title}</a></li>\n")
+            out.push_str(&f"<li><a href=\"{page.address}\"")
+            self.marks.push(out.len())
+            out.push_str(&f">{page.title}</a></li>\n")
         }
         if !self.pages.is_empty() { out.push_str("</ul>\n") }
-        return out
+    }
+
+    fn sidebar_for(&self, current: &DocsPage) -> str {
+        let place = self.place_of(&current.address) else { return self.sidebar.copy() }
+        let mark = self.marks[*place]
+        return f"{self.sidebar[..mark]} aria-current=\"page\"{self.sidebar[mark..]}"
     }
 
     /// Changes links such as `tour.md#loops` to `tour.html#loops`.
     fn with_page_links(&self, html: &str) -> str {
         let start = "<a href=\""
-        let parts = html.split(start)
-        let mut out = str(parts[0])
-        for i in 1..parts.len() {
-            out.push_str(start)
-            let address = until(until(parts[i], "\""), "#")
-            let page = f"{path.stem(address)}.html"
-            if path.clean(address) == f"{path.stem(address)}.md" && self.find(&page).is_some() {
-                out.push_str(&page)
-                out.push_str(parts[i][address.len()..parts[i].len()])
-            } else {
-                out.push_str(parts[i])
+        let mut out = str("")
+        out.reserve(html.len() + 256)
+        let mut done = 0usize
+        let mut at = 0usize
+        for part in html.split(start) {
+            // The first part has no link before it.
+            if at > 0 {
+                let address = until(until(part, "\""), "#")
+                if let page = self.linked_page(address) {
+                    out.push_str(html[done..at])
+                    out.push_str(&page.address)
+                    done = at + address.len()
+                }
             }
+            at += part.len() + start.len()
         }
+        out.push_str(html[done..html.len()])
         return out
+    }
+
+    /// Returns the page that a link such as `tour.md` or `./tour.md` goes to.
+    fn linked_page(&self, address: &str) -> &DocsPage? {
+        let name = address.strip_suffix(".md") else address
+        if let place = self.places.get(name) {
+            return name.len() < address.len() ? &self.pages[*place] : none
+        }
+        if !address.contains("/") { return none }
+        let stem = path.stem(address)
+        if path.clean(address) != f"{stem}.md" { return none }
+        return &self.pages[*(self.places.get(stem) else { return none })]
     }
 }
 
@@ -173,12 +205,17 @@ fn after(text: &str, start: &str) -> &str from text {
 
 /// Takes the tags out of HTML from `markdown.render`, or only the links.
 fn without_tags(html: &str, only_links: bool) -> str {
-    let parts = html.split("<")
-    let mut out = str(parts[0])
-    for i in 1..parts.len() {
-        let tag = until(parts[i], ">")
+    let mut out = str("")
+    let mut is_first = true
+    for part in html.split("<") {
+        if is_first {
+            out.push_str(part)
+            is_first = false
+            continue
+        }
+        let tag = until(part, ">")
         if only_links && !tag.starts_with("a ") && tag != "/a" { out.push_str(&f"<{tag}>") }
-        out.push_str(after(parts[i], ">"))
+        out.push_str(after(part, ">"))
     }
     return out
 }
@@ -202,12 +239,15 @@ fn start_of_content(html: &str) -> usize {
 }
 
 fn table_of_contents(html: &str) -> str {
-    let parts = html.split("<h2 id=\"")
     let mut out = str("")
-    for i in 1..parts.len() {
-        let mark = i == 1 ? " class=\"on\"" : ""
-        let title = without_tags(until(after(parts[i], ">"), "</h2>"), true)
-        out.push_str(&f"<li{mark}><a href=\"#{until(parts[i], "\"")}\">{title}</a></li>\n")
+    let mut i = 0
+    for part in html.split("<h2 id=\"") {
+        if i > 0 {
+            let mark = i == 1 ? " class=\"on\"" : ""
+            let title = without_tags(until(after(part, ">"), "</h2>"), true)
+            out.push_str(&f"<li{mark}><a href=\"#{until(part, "\"")}\">{title}</a></li>\n")
+        }
+        i += 1
     }
     return out
 }

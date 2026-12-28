@@ -128,7 +128,7 @@ fn main() {
     a.push_back(1)
     print(a.slots.len())
 }
-//> field `slots` of `collections.Deque[i64]` is private
+//> field `slots` of `collections.Deque[int]` is private
 
 === deque_count_is_private
 import Deque from "collections"
@@ -137,7 +137,7 @@ fn main() {
     let mut a = Deque[int].new()
     a.count = 1
 }
-//> field `count` of `collections.Deque[i64]` is private
+//> field `count` of `collections.Deque[int]` is private
 
 === deque_place_of_an_iterator_is_private
 import Deque from "collections"
@@ -149,7 +149,7 @@ fn main() {
     iter.left = 4
     print(iter.next() else &0)
 }
-//> field `left` of `collections.DequeIter[i64]` is private
+//> field `left` of `collections.DequeIter[int]` is private
 
 === deque_cannot_be_put_together
 import Deque from "collections"
@@ -158,7 +158,7 @@ fn main() {
     let a: Deque[int] = Deque(slots: [], head: 0, count: 1)
     print(a.len())
 }
-//> cannot construct `collections.Deque[i64]` here because field `slots` is private
+//> cannot construct `collections.Deque[int]` here because field `slots` is private
 
 === deque_slot_is_private
 import { Deque, RingSlot } from "collections"
@@ -179,7 +179,7 @@ fn main() {
     let mut a = Set.of(&[1, 2, 3])
     a.values[4] = true
 }
-//> field `values` of `collections.Set[i64]` is private
+//> field `values` of `collections.Set[int]` is private
 
 === set_of_floats
 import Set from "collections"
@@ -188,7 +188,7 @@ fn main() {
     let a = Set.of(&[1.5])
     print(a.len())
 }
-//> `f64` cannot be used as a map key
+//> `float` cannot be used as a map key
 
 === pool_changed_while_borrowed
 import Pool from "collections"
@@ -294,7 +294,7 @@ fn main() {
     let mut values = [2, 1]
     sort_by(&mut values, smaller)
 }
-//> type mismatch: expected `fn(&i64, &i64) -> bool`, found `fn(&mut i64, &mut i64) -> bool`
+//> type mismatch: expected `fn(&int, &int) -> bool`, found `fn(&mut int, &mut int) -> bool`
 
 === sort_needs_a_list_that_can_change
 import sort from "collections"
@@ -376,7 +376,7 @@ fn main() {
     a.insert(1, double)
     print(a == a.copy())
 }
-//> cannot compare `fn(&i64) -> i64` with `!=`: functions cannot be compared
+//> cannot compare `fn(&int) -> int` with `!=`: functions cannot be compared
 
 === map_entry_outlives_the_map
 import { BTreeMap, Entry } from "collections"
@@ -784,7 +784,7 @@ import Website from "website"
 fn change(website: &mut Website[int]) { website.pages.remove("index.html") }
 
 fn main() {}
-//> field `pages` of `website.Website[i64]` is private
+//> field `pages` of `website.Website[int]` is private
 
 === website_with_the_state_of_another
 import Request from "http"
@@ -795,7 +795,7 @@ fn answer(website: &Website[int], request: &Request, state: &mut str) {
 }
 
 fn main() {}
-//> type mismatch: expected `&mut i64`, found `&mut str`
+//> type mismatch: expected `&mut int`, found `&mut str`
 
 === toml_table_with_a_name_twice
 import { Entry, Table, Toml } from "toml"
@@ -813,7 +813,7 @@ fn main() {
     let date = Date(year: 2023, month: 2, day: 30)
     print(DateTime(date: date, time: none, offset: none).to_text())
 }
-//> cannot construct `toml.DateTime` here because field `date` is private
+//> cannot construct `toml.DateTime` here because field `parts` is private
 
 === toml_table_changed_while_borrowed
 import { Table, Toml } from "toml"

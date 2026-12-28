@@ -284,6 +284,43 @@ impl Row {
 }
 
 /// A line such as ` = note: ...`. When the text has several lines, they start below each other.
+/// Shows the lines that `change` makes below the help, so that they can be copied. After this, the change itself has the
+/// spaces that an editor needs in front of new lines.
+pub fn show_change(diagnostic: &mut Diagnostic, files: &[(&SourceFile, usize)]) {
+    diagnostic.change.sort_by_key(|(span, _)| (span.start, span.end));
+    let (Some((first, _)), Some((last, _))) = (diagnostic.change.first(), diagnostic.change.last()) else { return };
+    let Some((file, start)) = file_at(files, first.start).map(|i| files[i]) else { return };
+    let src = file.src.as_str();
+    let (first, last) = (first.start - start, (last.end - start).min(src.len()));
+    let from = src[..first].rfind('\n').map_or(0, |at| at + 1);
+    let to = src[last..].find('\n').map_or(src.len(), |at| last + at);
+    let (mut text, mut at) = (String::new(), from);
+    for (span, new) in &mut diagnostic.change {
+        let line = src[..span.start - start].rfind('\n').map_or(0, |at| at + 1);
+        let spaces: String = src[line..].chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
+        // A block on one line stays on one line.
+        if let Some(step) = new.strip_prefix('\n').filter(|_| !src[span.end - start..].starts_with(['\n', '\r'])) {
+            *new = format!("; {step}");
+        }
+        *new = new.replace('\n', &format!("\n{spaces}"));
+        text.push_str(&src[at..span.start - start]);
+        text.push_str(new);
+        at = span.end - start;
+    }
+    text.push_str(&src[at..to]);
+    let lines: Vec<String> = text.lines().map(|line| line.trim_end().chars().map(shown).collect()).collect();
+    let width = |line: &String| line.len() - line.trim_start().len();
+    let outer = lines.iter().filter(|line| !line.is_empty()).map(width).min().unwrap_or(0);
+    let Some(help) = diagnostic.help.as_mut().filter(|_| lines.len() <= MOST_CHANGED) else { return };
+    help.push(':');
+    for line in &lines {
+        help.push_str(&format!("\n    {}", line.get(outer..).unwrap_or_default()));
+    }
+}
+
+/// A change of more lines than this is not shown.
+const MOST_CHANGED: usize = 6;
+
 fn remark(word: &str, text: &str, pad: &str, style: &Style) -> String {
     let indent = " ".repeat(pad.len() + " = : ".len() + word.len());
     let mut lines = text.split('\n');

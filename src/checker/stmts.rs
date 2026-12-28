@@ -265,7 +265,7 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(expr, Some(&err_ty));
                 self.needs_value(&mut info, expr);
                 self.closure_fails(&info.ty);
-                self.check_assignable_type(&err_ty, &mut info, expr.span);
+                self.check_type_for(&err_ty, &mut info, expr, Wanted::Here);
                 self.consume_value(&info, expr.span);
                 if info.value_depth > self.result_depth() {
                     let source = self.short_lived_source(&info.borrowed_vars, self.result_depth());
@@ -1334,14 +1334,12 @@ impl<'a> FnChecker<'a> {
 
     /// The same for a `value` that is written there.
     pub(super) fn check_value_type(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr) -> Type {
-        let is_short = one_letter(expected, value).is_some() || one_letter_text(expected, value).is_some();
-        let named = is_short || is_bytes(expected) || *expected == bytes_view();
-        self.check_type(expected, actual, named.then_some(value), value.span, Wanted::Here)
+        self.check_type(expected, actual, Some(value), value.span, Wanted::Here)
     }
 
     /// The same for a `value` that has to have the type of a parameter or of the result.
-    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr, wanted: Wanted) {
-        self.check_type(expected, actual, Some(value), value.span, wanted);
+    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr, wanted: Wanted) -> Type {
+        self.check_type(expected, actual, Some(value), value.span, wanted)
     }
 
     fn check_type(

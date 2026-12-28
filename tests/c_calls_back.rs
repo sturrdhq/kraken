@@ -1049,7 +1049,9 @@ fn main() {
 ";
     thread::scope(|scope| {
         for checker in ["address,undefined", "thread"] {
-            scope.spawn(move || check_with(checker, main));
+            if checker != "thread" || !common::is_emulated() {
+                scope.spawn(move || check_with(checker, main));
+            }
         }
     });
 }

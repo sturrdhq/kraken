@@ -128,14 +128,27 @@
 
 /* On a program: copy it, run it, and where to read about what it uses */
 .example .bar { position: absolute; z-index: 1; right: 6px; top: 6px; display: flex; gap: 2px; padding-left: 8px; background: var(--code); font-weight: 700; font-size: 13px; line-height: 20px; }
+.example.runs .long { padding-top: 40px; }   /* the buttons would lie on the first line */
 .example .bar > * { padding: 5px 10px; border-radius: 6px; color: var(--grey); text-decoration: none; }
+.example.runs .bar { background: none; }
+.example.runs .bar > :last-child { color: var(--ink); }   /* Run */
 .example .bar > :hover { background: var(--ground); color: var(--ink); }
 .example .uses { display: flex; flex-wrap: wrap; gap: 0 14px; margin: 0; padding: 8px 18px 9px; border-top: 1px solid var(--line); font-weight: 600; font-size: 13.5px; line-height: 24px; color: var(--grey); }
 .example .uses a { font-family: var(--mono); font-weight: 700; color: var(--ink); text-decoration-thickness: 1px; }
+.body pre.live { max-height: 480px; overflow: auto; }
+.said.old code { opacity: .55; }
+
+/* A click in a program that can run starts to change it. The text area lies see-through on the coloured code. */
+@media (pointer: fine) { .runs .code, html:not(.follow) .runs a.ref { cursor: text; } }
+.example.runs:has(.open :focus-visible) { box-shadow: 0 0 0 2px var(--coral); }
+.sheet { position: relative; width: max-content; min-width: 100%; }
+.sheet textarea { position: absolute; inset: 0; width: 100%; height: 100%; padding-left: calc(var(--no) + var(--arm)); overflow: hidden; resize: none; outline: 0; font-family: var(--mono); font-weight: 500; font-size: inherit; line-height: var(--lh); white-space: pre; tab-size: 4; color: transparent; caret-color: var(--ink); }
+.sheet textarea::selection { background: rgb(255 210 63 / .45); }
+
 .body a.ref { text-decoration: none; }
-:is(.example, .sig):hover a.ref { text-decoration: underline dotted; text-decoration-color: currentColor; text-decoration-thickness: 1px; text-underline-offset: 4px; }
+:is(.example:not(.runs), .sig):hover a.ref, .follow .example:hover a.ref { text-decoration: underline dotted; text-decoration-color: currentColor; text-decoration-thickness: 1px; text-underline-offset: 4px; }
 .body a.ref:not(.k, .y, .s) { color: inherit; }
-.body a.ref:hover { text-decoration: underline solid 2px !important; }
+.body :is(.example:not(.runs), .sig) a.ref:hover, .follow .body a.ref:hover { text-decoration: underline solid 2px !important; }
 
 /* Tables */
 .body table { width: 100%; margin-top: 18px; border-collapse: collapse; font-size: 15.5px; line-height: 24px; }
@@ -239,12 +252,12 @@
   .body pre.said { padding: 11px 20px 13px; }
   .example .uses { padding-inline: 20px; }
   /* Long lines go on in the next row, four spaces further in. */
-  .body .code code { min-width: 0; }
-  .body .ln { grid-template-columns: var(--no) var(--arm) minmax(0, 1fr); }
-  .body .tx { padding-right: 8px; padding-left: calc(var(--in) + 4ch); text-indent: calc(-1 * var(--in) - 4ch); white-space: pre-wrap; }
-  .body .tx > span { display: inline-block; max-width: 100%; padding-left: 4ch; text-indent: -4ch; white-space: pre-wrap; vertical-align: top; }
-  .body .tx > .note { padding: 0; text-indent: 0; }
-  .body .under .tx > span + .note { display: block; }
+  .body .code:not(.open) code { min-width: 0; }
+  .body .code:not(.open) .ln { grid-template-columns: var(--no) var(--arm) minmax(0, 1fr); }
+  .body .code:not(.open) .tx { padding-right: 8px; padding-left: calc(var(--in) + 4ch); text-indent: calc(-1 * var(--in) - 4ch); white-space: pre-wrap; }
+  .body .code:not(.open) .tx > span { display: inline-block; max-width: 100%; padding-left: 4ch; text-indent: -4ch; white-space: pre-wrap; vertical-align: top; }
+  .body .code:not(.open) .tx > .note { padding: 0; text-indent: 0; }
+  .body .under:not(.open) .tx > span + .note { display: block; }
 
   /* Tables: one row under the other */
   .body table, .body tbody, .body tr, .body td { display: block; width: auto !important; }

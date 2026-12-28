@@ -25,8 +25,8 @@ struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
     let types = [
         (
             "Calls",
-            "`Call` can't be read from JSON because of its field `f` | JSON has nothing for a `fn(i64) -> i64`",
-            "`Call` can't be written as JSON because of its field `f` | JSON has nothing for a `fn(i64) -> i64`",
+            "`Call` can't be read from JSON because of its field `f` | JSON has nothing for a `fn(int) -> int`",
+            "`Call` can't be written as JSON because of its field `f` | JSON has nothing for a `fn(int) -> int`",
         ),
         (
             "View",
@@ -35,18 +35,18 @@ struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
         ),
         (
             "Flags",
-            "`Flags` can't be read from JSON because of its field `m` | names in JSON are text, and `[bool: i64]` has a `bool` as the key",
-            "`Flags` can't be written as JSON because of its field `m` | names in JSON are text, and `[bool: i64]` has a `bool` as the key",
+            "`Flags` can't be read from JSON because of its field `m` | names in JSON are text, and `[bool: int]` has a `bool` as the key",
+            "`Flags` can't be written as JSON because of its field `m` | names in JSON are text, and `[bool: int]` has a `bool` as the key",
         ),
         (
             "Views",
-            "`Views` can't be read from JSON because of its field `m` | the key of `[&str: i64]` only points at a text | help: use `str`",
+            "`Views` can't be read from JSON because of its field `m` | the key of `[&str: int]` only points at a text | help: use `str`",
             "",
         ),
         (
             "Twice",
-            "`Twice` can't be read from JSON because of its field `x` | a `i64??` has two kinds of `none`, and JSON only has `null`",
-            "`Twice` can't be written as JSON because of its field `x` | a `i64??` has two kinds of `none`, and JSON only has `null`",
+            "`Twice` can't be read from JSON because of its field `x` | a `int??` has two kinds of `none`, and JSON only has `null`",
+            "`Twice` can't be written as JSON because of its field `x` | a `int??` has two kinds of `none`, and JSON only has `null`",
         ),
         ("Painted", "", ""),
         (
@@ -56,13 +56,13 @@ struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
         ),
         (
             "Refs",
-            "`Refs` can't be read from JSON because of its field `r` | a `&i64` only points at a value | help: use the type without the `&`",
+            "`Refs` can't be read from JSON because of its field `r` | a `&int` only points at a value | help: use the type without the `&`",
             "",
         ),
         (
             "Locked",
-            "`Locked` can't be read from JSON because of its field `l` | a `std/sync.Mutex[i64]` has no JSON | help: read the values that it is made from",
-            "`Locked` can't be written as JSON because of its field `l` | a `std/sync.Mutex[i64]` has no JSON | help: write only the values from it that you need",
+            "`Locked` can't be read from JSON because of its field `l` | a `std/sync.Mutex[int]` has no JSON | help: read the values that it is made from",
+            "`Locked` can't be written as JSON because of its field `l` | a `std/sync.Mutex[int]` has no JSON | help: write only the values from it that you need",
         ),
         ("Small", "", ""),
         ("Color", "", ""),
@@ -311,7 +311,7 @@ pub struct Shut { pub id: int, code: int }
         ("let k: users.Key = json.parse(\"\") else { return }", "`users.Key` can't be read from JSON here | `code` is private".to_string()),
         (
             "let d: users.Door = json.parse(\"\") else { return }",
-            "`users.Door` can't be read from JSON because of its field `open` | JSON has nothing for a `fn() -> i64`".to_string(),
+            "`users.Door` can't be read from JSON because of its field `open` | JSON has nothing for a `fn() -> int`".to_string(),
         ),
     ] {
         assert_eq!(program(&format!("fn main() {{\n    {code}\n}}\n")).errors(), [want], "{code}");

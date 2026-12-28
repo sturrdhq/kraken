@@ -40,8 +40,8 @@ for platform in "$@"; do
         exit 1
     fi
     archive=kraken-$platform.tar.gz
-    # Without COPYFILE_DISABLE, tar on macOS can add files that only macOS uses.
-    COPYFILE_DISABLE=1 tar -czf "$out/$archive" --uid 0 --gid 0 --uname "" --gname "" \
+    # Without COPYFILE_DISABLE and --no-xattrs, tar on macOS can add what only macOS uses, and tar on Linux warns about it.
+    COPYFILE_DISABLE=1 tar -czf "$out/$archive" --no-xattrs --uid 0 --gid 0 --uname "" --gname "" \
         -C "target/$target/release" kraken
     (cd "$out" && shasum -a 256 "$archive" >"$archive.sha256" && cat "$archive.sha256")
 done

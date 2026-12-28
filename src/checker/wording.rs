@@ -749,6 +749,22 @@ impl<'a> FnChecker<'a> {
             .with_primary_label("error is not handled here")
     }
 
+    /// The error for a `*` in front of something that isn't a pointer.
+    pub(super) fn needs_pointer(&self, ty: &Type, inner: &Expr, span: Span) -> Diagnostic {
+        let name = inner.text_before_dot().map(|text| format!("`{text}`"));
+        let on = name.as_ref().map_or(String::new(), |name| format!(" on {name}"));
+        let found = Diagnostic::error(format!("cannot use `*`{on}, because it isn't a pointer"), span).with_code("operand-type");
+        // In generic code, it can be a pointer with other types. And `x = 1` doesn't change what somebody else has.
+        let is_target = matches!(&self.remaining_scopes.last(), Some(RemainingScope {
+            remaining: [Stmt { kind: StmtKind::Assign { target, .. }, .. }, ..], ..
+        }) if target.span.start <= span.start && span.end <= target.span.end);
+        if !self.env.is_empty() || is_target {
+            return found.with_note(format!("the type here is `{ty}`"));
+        }
+        let name = name.unwrap_or_else(|| "this".to_string());
+        found.with_help(format!("{name} is the `{ty}` itself, so leave out the `*`")).with_change(Span::new(span.start, span.start + 1), "")
+    }
+
     /// The error for a value of the type `actual` where an `expected` has to be.
     pub(super) fn wrong_type(
         &self,
@@ -786,6 +802,37 @@ impl<'a> FnChecker<'a> {
         }
         if behind.is_some() && matches!(expected, Type::StrView | Type::Ref { mutable: false, .. }) {
             return found.with_help("leave out the `&`");
+        }
+        if let (Some(inner), Some(value)) = (behind, value) {
+            let is_given_away = !self.registry.is_auto_copy(expected) && self.registry.can_explicit_copy(expected);
+            let is_place = matches!(inner.kind, ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
+            let copy = inner.text_before_dot().filter(|_| is_given_away && is_place);
+            let help = copy.map_or("leave out the `&`".to_string(), |text| {
+                format!("pass a copy with `{text}.copy()`, or leave out the `&` to give `{text}` away")
+            });
+            return found
+                .with_help(help)
+                .with_change(Span::new(value.span.start, value.span.start + 1), "");
+        }
+        if let (Some(value), Type::Ref { inner, mutable }) = (value, &actual.ty)
+            && **inner == *expected
+            && self.env.is_empty()
+        {
+            if let ExprKind::Unary { op: UnaryOp::RefMut, expr } = &value.kind {
+                let word = Span::new(value.span.start, value.span.start + 5);
+                let found = found.with_help("leave out the `&mut`");
+                return if expr.span.start == word.end { found.with_change(word, "") } else { found };
+            }
+            let name = value.text_before_dot().map_or("this".to_string(), |text| format!("`{text}`"));
+            let place = Span::new(value.span.start, value.span.start);
+            if self.registry.is_auto_copy(expected) {
+                return found.with_help(format!("{name} is a pointer, and a `*` gives the value behind it")).with_change(place, "*");
+            }
+            if self.registry.can_explicit_copy(expected) && value.text_before_dot().is_some() {
+                let what = if *mutable { "can be changed here, but isn't yours to give away" } else { "is only borrowed here" };
+                let end = Span::new(value.span.end, value.span.end);
+                return found.with_help(format!("{name} {what}, so give a copy of it")).with_change(end, ".copy()");
+            }
         }
         let help = self.conversion(expected, actual, value, wanted);
         found.with_some_help(help)

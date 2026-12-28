@@ -489,6 +489,7 @@ typedef struct Taker {
     size_t step;   /* how much it reads before each pause */
     int pause_ms;  /* 0 is no pause */
     int room;      /* of the one who writes, or 0 */
+    bool less_room; /* later there is less of it, see `takes_room` */
     int64_t took_ms; /* how long the write took */
     KrStr got;
     atomic_size_t all; /* `got.len`, for others */
@@ -582,38 +583,95 @@ static void parts_pace(void) {
     kr_time_sleep_ms(2);
     kr_net_pace_sent(&p, SIZE_MAX / 2);
     CHECK(p.limit == first, "one limit for everything");
-    CHECK(p.early == KR_TIME_NEVER && kr_net_pace_next(&p) == first, "no early try, the time never starts again");
+    CHECK(p.early == KR_TIME_NEVER && kr_net_pace_next(&p, -1) == first, "no early try, the time never starts again");
     p = kr_net_pace(1, -1);
     kr_net_pace_sent(&p, 5);
-    CHECK(p.limit == KR_TIME_NEVER && kr_net_pace_next(&p) == KR_TIME_NEVER, "no limit");
+    CHECK(p.limit == KR_TIME_NEVER && kr_net_pace_next(&p, -1) == KR_TIME_NEVER, "no limit");
 
     /* The early try comes once for each start. */
     p = kr_net_pace(100, 60000);
     CHECK(p.limit - p.early >= 58900 * 1000000ll && p.limit - p.early <= 59000 * 1000000ll, "after a second");
     p = kr_net_pace(100, 200);
     for (int i = 0; i < 2; i++) {
-        int64_t next = kr_net_pace_next(&p);
+        int64_t next = kr_net_pace_next(&p, -1);
         CHECK(next == p.early || kr_time_left(p.early) == 0 || p.early == KR_TIME_NEVER, "first the early try");
         kr_time_sleep_ms(21); /* a tenth, and a little more */
         kr_net_pace_sent(&p, 99);
-        CHECK(kr_net_pace_next(&p) == p.limit, "then only the last one");
+        next = kr_net_pace_next(&p, -1);
+        CHECK(next == p.limit, "then only the last one");
+        CHECK(!kr_net_pace_goes_on(&p, -1), "nobody knows what has arrived");
         first = p.limit;
         kr_net_pace_sent(&p, 99);
-        CHECK(p.limit == first && kr_net_pace_next(&p) == first, "what came before the early try does not count");
+        CHECK(p.limit == first && kr_net_pace_next(&p, -1) == first, "what came before the early try does not count");
         kr_net_pace_sent(&p, 1);
         CHECK(p.limit > first && p.early < p.limit, "again after a part");
     }
+
+    /* If this program is so late that there was no early try, the time starts again once. */
+    p = kr_net_pace(100, 20);
+    kr_time_sleep_ms(21);
+    CHECK(kr_net_pace_goes_on(&p, -1) && kr_time_left(p.limit) > 0, "nobody has looked yet");
+    CHECK(!kr_net_pace_goes_on(&p, -1), "only once");
+    p = kr_net_pace(100, 20);
+    kr_time_sleep_ms(21);
+    int64_t next = kr_net_pace_next(&p, -1);
+    CHECK(next == p.limit && p.limit > kr_time_timer_ns(), "the same for one who waits first");
+    p = kr_net_pace(SIZE_MAX, 20);
+    CHECK(!kr_net_pace_goes_on(&p, -1), "never with one limit for everything");
+
+    /* If the early try is late, but not later than the limit, the other side still gets all the time after it. */
+    p = kr_net_pace(100, 1000);
+    first = p.limit;
+    kr_time_sleep_ms(130);
+    kr_net_pace_next(&p, -1);
+    CHECK(p.limit - first >= 29 * 1000000ll, "100 ms were for the early try, and the rest does not count");
+
+    /* A part so large that it is no int64_t. Somebody who reads nothing gets the time only once. */
+    int a;
+    int b;
+    pair(&a, &b);
+    static const size_t large[] = {(size_t)INT64_MAX, (size_t)1 << 63, SIZE_MAX - 1};
+    for (size_t i = 0; i < sizeof(large) / sizeof(large[0]); i++) {
+        p = kr_net_pace(large[i], 20);
+        kr_time_sleep_ms(3);
+        kr_net_pace_next(&p, a);
+        CHECK(p.waiting == 0, "everything has arrived");
+        CHECK(!kr_net_pace_goes_on(&p, a), "less than a part");
+    }
+    kr_sys_close(&a);
+    kr_sys_close(&b);
+}
+
+/* Somebody who takes less than the whole room within 500 ms, but more than a part. macOS says only after each 340 KB
+ * that something has arrived. */
+#if defined(__linux__)
+enum { LESS_ROOM_BYTES = 1200000 };
+static const Taker less_room = {.step = 16384, .pause_ms = 40, .room = 400000, .less_room = true};
+#else
+enum { LESS_ROOM_BYTES = 3000000 };
+static const Taker less_room = {.step = 49152, .pause_ms = 40, .room = 2000000, .less_room = true};
+#endif
+
+/* As Linux does it if the memory for connections is short: the room gets smaller than what waits in it. */
+static void* takes_room(void* fd) {
+    int small = 32768;
+    kr_time_sleep_ms(100);
+    CHECK(setsockopt(*(int*)fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0, "less room");
+    return NULL;
 }
 
 static int write_to(Taker* t, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
     int a;
     pthread_t thread;
+    pthread_t less;
     if (t->room > 0) small_pair(&a, &t->fd, t->room);
     else pair(&a, &t->fd);
     CHECK(pthread_create(&thread, NULL, takes, t) == 0, "thread");
+    CHECK(!t->less_room || pthread_create(&less, NULL, takes_room, &a) == 0, "thread");
     int64_t start = kr_time_timer_ns();
     int err = kr_net_write_parts(a, first, rest, part, timeout_ms);
     t->took_ms = ms_since(start);
+    if (t->less_room) pthread_join(less, NULL);
     kr_sys_close(&a);
     pthread_join(thread, NULL);
     kr_sys_close(&t->fd);
@@ -678,6 +736,10 @@ static void parts_large(void) {
     fill(&rest, 3000000, 100);
     if (KR_SYS_MOST > 65536) {
         slowly(view(&first), view(&rest), (Taker){.step = 65536, .pause_ms = 25, .room = 32768}, 65536, 500);
+        /* Until there is room for one more byte, it takes longer than the limit. */
+        rest.len = LESS_ROOM_BYTES;
+        slowly(view(&first), view(&rest), less_room, 65536, 500);
+        rest.len = 3000000;
 #if defined(__linux__)
         /* Linux makes this room twice as large, and only reports it when a third is free. That takes
          * longer than the limit. */

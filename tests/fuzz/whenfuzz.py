@@ -1,6 +1,6 @@
 """Random `when` arms with several patterns, such as `A(x, _) | B(_, x) { ... }`. Each function is written twice: once like that, and
 once with an arm of its own for every pattern, with the same body. The compiler must accept both or refuse both, and both must print
-the same. All of it runs with memory checks and a count of what was never freed.
+the same, also if an arm panics. All of it runs with memory checks and a count of what was never freed.
 The enums have structs that close themselves, text, lists, optionals, pointers, and values of the same enum. Some functions are generic.
 Usage: whenfuzz.py <kraken> <out> <seed> <count> [-v], with 40 functions for each of `count`. `-v` shows why functions were refused."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
@@ -15,7 +15,8 @@ ENUMS = {   # The names of the variants, with the types of their fields.
     'G[T]': dict(A=['T'], B=['T', 'int'], C=['int', 'T'], D=['T', 'T'], F=['[T]'], G=['[T]', 'T'], H=['T?', 'T'], J=['T?'], K=[]),
 }
 NEW = {'Log': 'log({k})', 'str': 'long({k})', 'int': '{k}', '[Log]': '[log({k}), log({k} + 50)]', 'Log?': 'log({k})', 'R': 'R.C(R.A(log({k})), R.H(long({k}), R.K))'}
-HEAD = '''struct Log {
+HEAD = '''import "std/sync"
+struct Log {
     name: str
 
     auto fn close(self) { print("close", self.name) }
@@ -87,6 +88,7 @@ class Gen:
                     else: s = g.when('R', n, kind, loop, depth + 1)
                 out.append(s)
         if r.random() < .12: out.append(f'if way % 3 == 0 {{ {leave()} }}')
+        if r.random() < .12: out.append(f'assert(way % 3 != {r.randrange(3)})')   # a panic also closes everything
         if r.random() < .25: out.append(f'print("arm {r.randrange(9)}")')
         return '; '.join(out)
     def arms(g, enum):
@@ -109,8 +111,8 @@ class Gen:
             for v in side:
                 at = {}
                 for n, t in r.sample(names, len(names)): at[next(i for i in r.sample(range(len(vs[v])), len(vs[v])) if vs[v][i] == t and i not in at)] = n
-                patterns.append(v + (f'({", ".join(at.get(i, "_") for i in range(len(vs[v])))})' if vs[v] else '')); orders.add(tuple(at.get(i, '_') for i, t in enumerate(vs[v]) if t not in ('int', '&str', '&mut str', '[&str]')))
-            # The first pattern decides in which order the names close, and a `_` closes before the names that came earlier.
+                patterns.append(v + (f'({", ".join(at.get(i, "_") for i in range(len(vs[v])))})' if vs[v] else '')); orders.add(tuple(at[i] for i, t in enumerate(vs[v]) if i in at and t not in ('int', '&str', '&mut str', '[&str]')))
+            # The first pattern decides in which order the names close. If another one has them in another order, two separate arms close them differently.
             g.reversed |= len(orders) > 1
             arms.append((patterns, names))
         return arms, rest
@@ -155,11 +157,11 @@ class Gen:
         head = f'fn {{0}}{i}[T](way: int, xs: &mut [T], spare: &T)' if generic else f'fn {{0}}{i}(way: int)'
         return head.format('j' if g.joined else 's') + ' {\n    ' + '\n    '.join(l + before + body) + '\n}\n', e
 def call(i, e, which, way):
-    if e != 'G': return f'{which}{i}({way})'
-    return '; '.join(f'{{ let mut xs = {xs}; {which}{i}({way}, &mut xs, &{one}) }}' for xs, one in [('[1, 2, 3, 4]', '9'), ('[long(1), long(2), long(3), long(4)]', 'long(9)'), ('["a", "b", "c", "d"]', '"e"')])
+    if e != 'G': return f'let _ = sync.catch_panic(|| {which}{i}({way}))'
+    return '; '.join(f'let _ = sync.catch_panic(|| {{ let mut xs = {xs}; {which}{i}({way}, &mut xs, &{one}) }})' for xs, one in [('[1, 2, 3, 4]', '9'), ('[long(1), long(2), long(3), long(4)]', 'long(9)'), ('["a", "b", "c", "d"]', '"e"')])
 def main(ids, e, only=''):
     if only: return 'fn main() {\n' + ''.join(call(i, e[i], only, '0') + '\n' for i in ids) + '}\n'
-    return 'fn main() {\n' + ''.join(f'for way in 0..{len(next(v for k, v in ENUMS.items() if k[0] == e[i]))} {{ for joined in [true, false] {{ print("@{i}", way, joined); if joined {{ {call(i, e[i], "j", "way")} }} else {{ {call(i, e[i], "s", "way")} }} }} }}\n' for i in ids) + '}\n'
+    return 'fn main() {\n' + ''.join(f'for way in 0..{len(next(v for k, v in ENUMS.items() if k[0] == e[i]))} {{ for joined in [true, false] {{ print("@{i}", way, joined); if joined {{ {call(i, e[i], "j", "way")} }} else {{ {call(i, e[i], "s", "way")} }} }} }}\n' for i in ids) + 'print("@end")\n}\n'
 
 def one(K, D, seed):
     """Gives how many functions there were, how many ran, what is wrong, and the reasons for the refusals."""
@@ -186,12 +188,14 @@ def one(K, D, seed):
         open(b + '.kr', 'w').write(HEAD + ''.join(both[i, j] for i in ids for j in (True, False)) + main(ids, e)); q, wrong = ask(K, 'emit-c', b + '.kr', 120)
         if wrong or q.returncode: return wrong or 'EMIT ' + q.stderr[:300], None
         open(b + '.c', 'w').write(q.stdout)
-        c = subprocess.run(['clang', '-std=c11', '-fwrapv', *QUIET, '-O1', '-include', 'stdlib.h', '-include', 'stdio.h', '-include', os.path.join(HERE, 'tools', 'track.h'), '-fsanitize=address,undefined', '-fno-sanitize-recover=all', b + '.c', '-o', b, '-lm'], capture_output=True, text=True)
+        c = subprocess.run(['clang', '-std=c11', '-fwrapv', '-fexceptions', *QUIET, '-O1', '-include', 'stdlib.h', '-include', 'stdio.h', '-include', os.path.join(HERE, 'tools', 'track.h'), '-fsanitize=address,undefined', '-fno-sanitize-recover=all', b + '.c', '-o', b, '-lm'], capture_output=True, text=True)
         if c.returncode: return 'CLANG ' + c.stderr[:400], None
         x, wrong = run(b, 120)
         if wrong: return wrong, None
-        parts = re.split(r'^@(\d+) (\d+) (true|false)\n', x.stdout, flags=re.M)[1:]; runs = [(int(parts[k]), parts[k + 1], parts[k + 2], parts[k + 3]) for k in range(0, len(parts), 4)]
-        if x.returncode: return ' '.join(re.findall(r'(?:ERROR: |runtime error: |kraken panic: ).*', x.stderr))[:200] or f'EXIT {x.returncode} {x.stderr[:200]}', runs[-1][0] if runs else None
+        ended = x.stdout.endswith('@end\n')   # a program that caught a panic ends with 1
+        parts = re.split(r'^@(\d+) (\d+) (true|false)\n', x.stdout.removesuffix('@end\n'), flags=re.M)[1:]; runs = [(int(parts[k]), parts[k + 1], parts[k + 2], parts[k + 3]) for k in range(0, len(parts), 4)]
+        wrong = ' '.join(re.findall(r'(?:ERROR: |runtime error: ).*', x.stderr))[:200]
+        if wrong or not ended or x.returncode not in (0, 1): return wrong or f'EXIT {x.returncode} {x.stderr[-200:]}', runs[-1][0] if runs else None
         lost = set(ids) - {r[0] for r in runs}
         if lost: return 'NOTHING PRINTED', min(lost)
         for (i, way, _, j), (_, _, _, s) in zip(runs[::2], runs[1::2]):

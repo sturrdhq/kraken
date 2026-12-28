@@ -682,7 +682,7 @@ impl<'a> FnChecker<'a> {
             } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
                 if self.registry.no_key(&inf).is_some() {
-                    self.report(wrong_map_key(self.registry, &inf, k.span));
+                    self.report(wrong_map_key(self.registry, &inf, v_ty.as_ref(), k.span));
                 }
                 k_ty = Some(inf);
             }
@@ -832,7 +832,7 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     other => {
-                        self.mistake("operand-type", format!("cannot dereference non-pointer type `{other}`"), span);
+                        self.report(self.needs_pointer(&other, inner, span));
                         ExprInfo::error()
                     }
                 }

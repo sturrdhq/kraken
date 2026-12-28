@@ -55,7 +55,7 @@ fn main() {
     let v = m.with_lock(|v| v)
     v.push(1)
 }
-//> cannot return `&mut [i64]` from a mutex lock
+//> cannot return `&mut [int]` from a mutex lock
 //> return owned data without borrows instead
 
 === behind_a_second_mut
