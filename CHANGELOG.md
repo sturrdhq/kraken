@@ -33,11 +33,12 @@ What comes with the next version. Each branch adds its line here, and the headin
 - Changed: `park`, `park_with` and `park_writing_with` of `TcpStream`, `UnixStream` and `TlsStream` can't fail any more. The function always runs exactly once, and if the connection was closed before or the system has no room to wait, it gets `WakeReason.Closed`. Before, what it should get was lost then. `stream.park_with(5000, state, go_on) else _ { return }` and `try stream.park(5000, go_on)` become `stream.park_with(5000, state, go_on)` and `stream.park(5000, go_on)`. `kraken lint --fix` does it. It leaves an `else` alone that does more than leaving, because the function has to do that now, when it gets `Closed`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 8% less, and verifying about 12%.
+- **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
+- **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
+
 ### Repaired
 
 - **Security, for servers with `TlsServer`:** if a visitor said goodbye before TLS had started, the server used a whole processor core for them until the time limit of `accept`. So a few visitors could slow down a server. It was the same for a client whose server did that. Now the connection ends at once, with `The connection was cut off before its end`.
-- **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
-- **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 - If a TLS connection fails, or the program closes it while something is still unread, the other side is told that it has ended. Before, a Mac at the other end could miss that and go on waiting until its own time limit.
 
 ## 0.4.1
