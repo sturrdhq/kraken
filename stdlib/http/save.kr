@@ -1,4 +1,5 @@
 import "std/fs"
+import { make_private } from "std/fs"
 import "std/random"
 
 /// How large a file can get, if the call doesn't say something else.
@@ -8,22 +9,66 @@ const MOST_SAVED: usize = 1000000000
 // that makes a call would reach files.
 
 /// Loads an answer into a file, without holding all of it in memory, such as
-/// `http.save(&Call.get(address), "model.bin")`. Until everything is there, it goes to another file next to it. So there is
-/// never half a file with this name. It can have 1 GB, and `max_bytes` changes that.
+/// `http.save(&Call.get(address), "model.bin")`. Until everything is there, it goes to another file next to it, which only
+/// you can read. So there is never half a file with this name. It can have 1 GB, and `max_bytes` changes that.
+///
+/// A file that is there already gets the new content and keeps its permissions. If `path` is a link, that is the file it
+/// points to.
 pub fn save(call: &Call, path: &str) fails CallError {
     let mut incoming = try call.open()
     incoming.most = call.has_most ? call.most : MOST_SAVED
-    let part = f"{path}.{random.int(0, 1000000000)}.part"
-    fs.write_file(&part, "") else err { fail CallError.NotSaved(str(path), err) }
-    write_to(&mut incoming, &part, path) else err {
-        fs.remove(&part) else _ { fail err }
+    let place = Target.find(path) else err { fail CallError.NotSaved(str(path), err) }
+    write_to(&mut incoming, &place.part, path) else err {
+        fs.remove(&place.part) else _ { fail err }
         fail err
     }
-    fs.rename(&part, path) else err {
+    place.finish() else err {
         let reason = CallError.NotSaved(str(path), err)
-        fs.remove(&part) else _ { fail reason }
+        fs.remove(&place.part) else _ { fail reason }
         fail reason
     }
+}
+
+/// Where an answer goes.
+struct Target {
+    file: str
+    // The file next to it, until everything is there.
+    part: str
+    // The permissions that `file` gets.
+    mode: u32
+
+    /// Makes the file `part`.
+    fn find(path: &str) -> Target fails str {
+        let mut file = str(path)
+        let mut old: u32? = none
+        if is_there(path) {
+            file = try fs.real_path(path)
+            old = (try fs.metadata(&file)).mode & 0o777
+        }
+        let part = f"{file}.{random.int(0, 1000000000)}.part"
+        let mode = old else try usual_mode(&part)
+        try make_private(&part)
+        return Target(file: file, part: part, mode: mode)
+    }
+
+    fn finish(&self) fails str {
+        try fs.chmod(&self.part, self.mode)
+        try fs.rename(&self.part, &self.file)
+    }
+}
+
+/// Also for a link that points to nothing.
+fn is_there(path: &str) -> bool {
+    let _info = fs.symlink_metadata(path) else _ { return false }
+    return true
+}
+
+/// The permissions of a new file depend on the settings of the user. So this makes one with nothing in it, and looks.
+fn usual_mode(path: &str) -> u32 fails str {
+    try fs.write_file(path, "")
+    let mode = (try fs.metadata(path)).mode
+    try fs.remove(path)
+    return mode
 }
 
 /// Writes all of the answer to the file `part`. `path` is the name for messages.

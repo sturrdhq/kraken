@@ -215,6 +215,37 @@ fn straight() fails str {
     }
 }
 
+/// With `open`, `max_bytes` counts for one line or one event. But an error has all of its answer in it, so then it counts for
+/// all of it. Otherwise a server could fill the memory.
+fn large_errors() fails str {
+    let head = "HTTP/1.1 500 Broken\r\n"
+    let chunked = f"{head}Transfer-Encoding: chunked\r\n\r\n"
+    let ten = "a\r\n0123456789\r\n"
+    // It says so after the headers, and doesn't wait for the rest.
+    let huge = try Script.start([f"{head}Content-Length: 60000000\r\n\r\n", str("!")])
+    show_error("60 MB", &huge.call())
+    try twenty("20 with a length", [f"{head}Content-Length: 20\r\n\r\n01234567890123456789"])
+    try twenty("21 with a length", [f"{head}Content-Length: 21\r\n\r\n012345678901234567890"])
+    try twenty("20 in chunks", [chunked.copy(), f"{ten}{ten}0\r\n\r\n"])
+    try twenty("30 in chunks", [f"{chunked}{ten}{ten}{ten}0\r\n\r\n"])
+    try twenty("30 in chunks that come later", [chunked.copy(), f"{ten}{ten}{ten}0\r\n\r\n"])
+    try twenty("20 without a length", [f"{head}\r\n01234567890123456789"])
+    try twenty("21 without a length", [f"{head}\r\n012345678901234567890"])
+    try twenty("21 later", [f"{head}\r\n0", str("12345678901234567890")])
+}
+
+fn twenty(title: &str, pieces: [str]) fails str {
+    show_error(title, &(try Script.start(pieces)).call().max_bytes(20))
+}
+
+fn show_error(title: &str, call: &Call) {
+    let answer = call.open() else err {
+        print(f"{title}: {without_port(&f"{err}")}")
+        return
+    }
+    print(f"{title}: not expected: {answer.status}")
+}
+
 /// Shows what `save` leaves behind in the folder.
 fn save(title: &str, call: &Call, folder: &str, name: &str) fails str {
     print(f"{title}: {result_of(call, &f"{folder}/{name}").split(folder).join("FOLDER")}")
@@ -257,6 +288,68 @@ fn files() fails str {
     try fs.remove_all(&folder)
 }
 
+fn mode_of(path: &str) -> u32 fails str { return (try fs.metadata(path)).mode }
+
+/// Nobody else can read the part of a file while it comes. At the end, a file that was there has its old permissions, and
+/// a new one those of any new file.
+fn permissions() fails str {
+    let folder = try fs.make_temp_dir()
+    let server = try Script.start([
+        str("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nnew"),
+        str("!er\n"),
+    ])
+    let file = f"{folder}/file"
+    for mode in [0o600u32, 0o644u32] {
+        try fs.write_file(&file, "old\n")
+        try fs.chmod(&file, mode)
+        let call = server.call()
+        let own = file.copy()
+        let done = sync.channel[str](1)
+        let said = done.sender
+        sync.spawn(|| said.send(result_of(&call, &own)))
+        // The other file is there.
+        while (try fs.list_dir(&folder)).len() < 2 { sync.sleep_ms(1) }
+        for name in try fs.list_dir(&folder) {
+            let path = f"{folder}/{name}"
+            if name == "file" {
+                print(
+                    "while it comes:",
+                    (try fs.read_file(&path)).trim(),
+                    (try mode_of(&path)) == mode,
+                )
+            } else {
+                print("  only for the owner:", (try mode_of(&path)) == 0o600)
+            }
+        }
+        server.go.send(true)
+        print("  then:", done.receiver.recv() else str("nothing"))
+        print(
+            " ",
+            (try fs.read_file(&file)).trim(),
+            (try mode_of(&file)) == mode,
+            (try fs.list_dir(&folder)).len(),
+        )
+    }
+    try fs.write_file(&f"{folder}/any", "")
+    server.go.send(true)
+    print("a new file:", result_of(&server.call(), &f"{folder}/fresh"))
+    print("  like any other:", (try mode_of(&f"{folder}/fresh")) == try mode_of(&f"{folder}/any"))
+    try fs.symlink("fresh", &f"{folder}/link")
+    try fs.write_file(&f"{folder}/fresh", "old\n")
+    server.go.send(true)
+    print("through a link:", result_of(&server.call(), &f"{folder}/link"))
+    print(
+        "  still a link:",
+        try fs.read_link(&f"{folder}/link"),
+        [try fs.read_file(&f"{folder}/fresh")],
+    )
+    try fs.symlink("nobody", &f"{folder}/lost")
+    let lost = result_of(&server.call(), &f"{folder}/lost").split(&folder).join("FOLDER")
+    print("through a link to nothing:", lost)
+    print("  still a link:", try fs.read_link(&f"{folder}/lost"), (try fs.list_dir(&folder)).len())
+    try fs.remove_all(&folder)
+}
+
 /// What a server sends for an event comes out as the same event.
 fn as_text() {
     let event = Event(name: str("a\nb"), data: str("1\n2\r\n3\r\r4\n"), id: str("7\r\ndata: x"))
@@ -265,7 +358,7 @@ fn as_text() {
 
 fn main() {
     as_text()
-    for part in [events, time, lines, straight, files] {
+    for part in [events, time, lines, straight, large_errors, files, permissions] {
         part() else err {
             print("failed:", err)
             return
@@ -325,6 +418,15 @@ fn main() {
 //>   none
 //>   100001 bytes, then the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
 //>   1 bytes, then the answer of 127.0.0.1:PORT can't be used: the size of a chunk is wrong
+//> 60 MB: the answer of 127.0.0.1:PORT is larger than 10 MB. `max_bytes` changes the limit
+//> 20 with a length: 500 Broken from http://127.0.0.1:PORT/: 01234567890123456789
+//> 21 with a length: the answer of 127.0.0.1:PORT is larger than 20 bytes. `max_bytes` changes the limit
+//> 20 in chunks: 500 Broken from http://127.0.0.1:PORT/: 01234567890123456789
+//> 30 in chunks: the answer of 127.0.0.1:PORT is larger than 20 bytes. `max_bytes` changes the limit
+//> 30 in chunks that come later: the answer of 127.0.0.1:PORT is larger than 20 bytes. `max_bytes` changes the limit
+//> 20 without a length: 500 Broken from http://127.0.0.1:PORT/: 01234567890123456789
+//> 21 without a length: the answer of 127.0.0.1:PORT is larger than 20 bytes. `max_bytes` changes the limit
+//> 21 later: the answer of 127.0.0.1:PORT is larger than 20 bytes. `max_bytes` changes the limit
 //> all of it: saved
 //>   file has 1100000 bytes `line 10000`
 //> the same: true
@@ -342,4 +444,18 @@ fn main() {
 //>   file has 0 bytes ``
 //> a folder: can't write `FOLDER/taken`: Is a directory
 //>   file has 0 bytes ``
+//> while it comes: old true
+//>   only for the owner: true
+//>   then: saved
+//>   newer true 1
+//> while it comes: old true
+//>   only for the owner: true
+//>   then: saved
+//>   newer true 1
+//> a new file: saved
+//>   like any other: true
+//> through a link: saved
+//>   still a link: fresh ["newer\n"]
+//> through a link to nothing: can't write `FOLDER/lost`: No such file or directory
+//>   still a link: nobody 5
 //> all have ended: true

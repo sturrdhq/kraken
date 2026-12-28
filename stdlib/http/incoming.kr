@@ -8,7 +8,8 @@
 /// }
 /// ```
 ///
-/// If the connection ends too early, that is an error, and never looks like the end of the answer.
+/// If the connection ends too early, that is an error. There is one exception: with `http`, an answer without a length and
+/// without chunks is over when the connection ends, so nobody can know if that was too early. With `https`, it's an error.
 pub struct Incoming {
     pub status: int
     pub headers: Headers

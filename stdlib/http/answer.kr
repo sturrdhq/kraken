@@ -129,6 +129,14 @@ struct AnswerReader {
 
     fn is_done(&self) -> bool { return self.stage == AnswerStage.Done }
 
+    /// Sets how large the body can get, also after a part of it has arrived.
+    fn limit(&mut self, most: usize) fails BadAnswer {
+        self.most = most
+        // In an answer without a length, `left` is only what the old limit allowed.
+        let left = self.stage == AnswerStage.Rest ? 0usize : self.left
+        if self.body.len() > most || left > most - self.body.len() { fail BadAnswer.TooLarge }
+    }
+
     /// How many bytes can go straight to the end of `body`, because nothing else comes before them. `add_body` has to
     /// know how many it were.
     fn straight(&self) -> usize {

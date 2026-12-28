@@ -221,7 +221,8 @@ pub struct Call {
 
     /// Sends the call, and returns when the answer begins. So you can read a long one while the server still writes it,
     /// such as the answer of an AI service. `timeout_ms` then counts for the beginning, and again for each time that you
-    /// wait for more. `max_bytes` counts for one line or one event, and not for the whole answer.
+    /// wait for more. `max_bytes` counts for one line or one event, and not for the whole answer. If the server answers with
+    /// an error such as 500, all of that answer is in the error, and so `max_bytes` counts for all of it.
     pub fn open(&self) -> Incoming fails CallError {
         let ends_at = self.end_of_time()
         let mut reader = self.new_reader(NO_LIMIT)
@@ -229,7 +230,7 @@ pub struct Call {
         let wire = try self.start(&mut reader, &mut address, false, ends_at)
         if !self.takes_every_status && reader.status / 100 != 2 {
             // The whole answer is a part of the error.
-            reader.most = self.most
+            reader.limit(self.most) else _ { fail self.too_large(&address) }
             let answer = try self.finish(wire, &mut reader, &address, false, ends_at)
             fail CallError.Status(answer)
         }
