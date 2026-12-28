@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- A place of the type `u128` or `i128` that doesn't fit into 64 bits is no longer taken for another one: with `n` as 2^64, `list[n]` read and changed the first item and `list.get(n)` gave it. Now `list[n]` stops the program, and `list.get(n)` gives `none`. It was the same with arrays, `text.lines()[n]` and `text.split(..)[n]`.
+
 ## 0.4.0
 
 ### Libraries
