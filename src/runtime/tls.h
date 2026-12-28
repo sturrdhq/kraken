@@ -989,8 +989,8 @@ typedef struct KrTlsTry {
     size_t sent;    /* bytes that the system has taken, for `kr_tls_sent` */
     bool must_ask;  /* do not rely on events.h */
     KrNetSeen seen; /* before AWS-LC used the connection */
-    bool asked;     /* it was really tried, see `kr_tls_receive` */
     bool again;     /* there may be more, so do not wait before the next try */
+    bool last;      /* it began after the limit, see `kr_tls_wait` */
     bool ended;     /* the system says that nothing more comes */
     int system;     /* an error of the system, or 0 */
     int what;       /* what AWS-LC says, see `SSL_get_error` */
@@ -1038,9 +1038,9 @@ KR_UNUSED static int kr_tls_receive(BIO* bio, char* to, int most) {
     if (most <= 0) return 0;
     if (t->ahead_used == t->ahead.len) {
         now->seen = kr_net_seen(t->fd, t->stops);
-        now->asked = now->must_ask || !kr_poll_is_empty(now->seen.state[0]);
+        bool asks = now->must_ask || !kr_poll_is_empty(now->seen.state[0]);
         now->must_ask = false;
-        if (!now->asked) {
+        if (!asks) {
             BIO_set_retry_read(bio);
             return -1;
         }
@@ -1296,18 +1296,18 @@ KR_UNUSED static int kr_tls_wait(KrTls* t, KrTlsTry* now, int64_t limit) {
      * write. So waiting for that would not wait at all, and the same would be tried until the limit. */
     if (!reads && now->what != KR_SSL_ERROR_WANT_WRITE) return KR_ERR_TLS_CUT;
     if (t->stops && kr_net_stopping()) return KR_ERR_STOPPED;
-    if (now->again) {
-        now->again = false;
-        return kr_time_left(limit) == 0 ? ETIMEDOUT : 0;
-    }
     /* Look at the clock every time, so somebody who sends a little at a time cannot get past the
      * limit. */
     bool late = kr_time_left(limit) == 0;
-    int err = late ? ETIMEDOUT : kr_net_again(t->fd, reads ? POLLIN : POLLOUT, limit, t->stops, now->seen);
-    /* Something can have arrived that nobody has heard about yet, or there can be room, see
-     * KrNetPace. So try once more. */
-    bool tried = reads ? now->asked : late;
-    if (err != 0 && (err != ETIMEDOUT || tried)) return err;
+    if (late && now->last) return ETIMEDOUT;
+    int err = 0;
+    if (late) err = ETIMEDOUT;
+    else if (!now->again) err = kr_net_again(t->fd, reads ? POLLIN : POLLOUT, limit, t->stops, now->seen);
+    if (err != 0 && err != ETIMEDOUT) return err;
+    /* Something can have arrived since the try, or there can be room, see KrNetPace. So the last try begins after
+     * the limit. */
+    now->last = err == ETIMEDOUT;
+    now->again = false;
     now->must_ask = true;
     return 0;
 }
@@ -2009,10 +2009,14 @@ KR_UNUSED static int kr_tls_wait_to_read(KrTls* t, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
     /* A limit of 0 is the question whether something is there now. The report in events.h can be a moment old, so this
      * asks the system itself, and only once. */
-    bool waited = timeout_ms == 0;
+    bool last = timeout_ms == 0;
+    bool waited = last;
     while (!kr_tls_has(t, waited)) {
-        /* Waiting for something that is already there doesn't look at the clock. */
-        int err = waited && kr_time_left(limit) == 0 ? ETIMEDOUT : kr_net_wait_by(t->fd, limit);
+        if (last) return ETIMEDOUT;
+        /* Waiting for something that is already there doesn't look at the clock. The last look begins after the limit. */
+        last = waited && kr_time_left(limit) == 0;
+        if (last) continue;
+        int err = kr_net_wait_by(t->fd, limit, false);
         if (err != 0) return err;
         waited = true;
     }
@@ -2031,14 +2035,18 @@ KR_UNUSED static void kr_tls_wakes(void* args) {
     kr_sys_unlock(&t->lock);
     if (closed) {
         why = EBADF;
-    } else if (why == 0 && n->what == KR_POLL_IN && !kr_tls_has(t, false)) {
-        /* That was only a part of a message, or a message of TLS itself. The limit stays the
-         * same, so nobody can stay for ever by sending a little at a time.
-         *
-         * If the system has no room for that, `run` starts now and reading waits instead. */
-        if (kr_time_left(n->limit) == 0) why = ETIMEDOUT;
-        else if (kr_net_park_by(t->fd, KR_POLL_IN, n->limit, KR_NOTE_TRIES, kr_tls_wakes, n,
-                                sizeof(*n) + n->size) == 0) return;
+    } else if (why == 0 && n->what == KR_POLL_IN) {
+        /* After the limit, events.h can know nothing of what is there, see `kr_note_won`. */
+        bool late = kr_time_left(n->limit) == 0;
+        if (!kr_tls_has(t, late)) {
+            /* That was only a part of a message, or a message of TLS itself. The limit stays the
+             * same, so nobody can stay for ever by sending a little at a time.
+             *
+             * If the system has no room for that, `run` starts now and reading waits instead. */
+            if (late) why = ETIMEDOUT;
+            else if (kr_net_park_by(t->fd, KR_POLL_IN, n->limit, KR_NOTE_TRIES, kr_tls_wakes, n,
+                                    sizeof(*n) + n->size) == 0) return;
+        }
     }
     /* Whoever parked it is still an owner. If not, `run` may not use it any more. */
     if (atomic_fetch_sub(&t->users, 1) == 1) {

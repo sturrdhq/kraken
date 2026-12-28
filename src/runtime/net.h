@@ -701,10 +701,10 @@ KR_UNUSED static int kr_net_stop_reaches_all(void) {
 
 /* `kr_net_wait` for a task. Most of the time there is nothing yet, and events.h knows that.
  * Then the only question to the system is the one at the end, whether there really is
- * something. A report can come late, when somebody has already read what it was about. */
-KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
+ * something. A report can come late, when somebody has already read what it was about.
+ * With `last`, one look is enough. */
+KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit, bool last) {
     struct pollfd p = {fd, POLLIN, 0};
-    bool last = false;
     for (;;) {
         unsigned long long seen = kr_poll_state(fd);
         bool stops = kr_net_stopping();
@@ -714,8 +714,11 @@ KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
             int there = kr_poll_peek(fd, KR_POLL_IN);
             if (there != 0) return there == KR_POLL_CLOSED ? EBADF : 0;
             if (stops) return KR_ERR_STOPPED;
-            if (kr_time_left(limit) == 0) return ETIMEDOUT;
-        } else if (kr_time_left(limit) == 0) {
+            if (last) return ETIMEDOUT;
+        }
+        /* If this thread had to stop after the look, something can have arrived in time. So the last look
+         * begins after the limit. */
+        if (kr_time_left(limit) == 0) {
             last = true;
             continue;
         }
@@ -729,20 +732,20 @@ KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
     }
 }
 
-/* `kr_net_wait` with the moment when it ends. */
-KR_UNUSED static int kr_net_wait_by(int fd, int64_t limit) {
+/* `kr_net_wait` with the moment when it ends. `now` only asks whether something is there. */
+KR_UNUSED static int kr_net_wait_by(int fd, int64_t limit, bool now) {
     if (fd < 0) return EBADF; /* `poll` would skip it and wait */
     bool task = kr_task_here() != NULL;
     int err = task ? kr_net_stop_reaches_all() : kr_stop_open();
     if (err != 0) return err;
-    return task ? kr_net_wait_in_task(fd, limit) : kr_net_ready(fd, POLLIN, limit, true);
+    return task ? kr_net_wait_in_task(fd, limit, now) : kr_net_ready(fd, POLLIN, limit, true);
 }
 
 /* Waits until there is something to read, or the other side has ended. Between two
  * requests this is the place to wait: if somebody asks the program to stop, it
  * returns KR_ERR_STOPPED, and nothing is lost. */
 KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
-    return kr_net_wait_by(fd, kr_time_limit(timeout_ms));
+    return kr_net_wait_by(fd, kr_time_limit(timeout_ms), timeout_ms == 0);
 }
 
 /* Nobody knows how much will arrive, so this first goes to a place that is large enough. It
@@ -911,11 +914,9 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
     bool waited = false;
-    bool last = false;
     for (;;) {
         KrNetSeen seen = kr_net_seen(fd, false);
-        bool tries = waited || !kr_poll_is_empty(seen.state[0]);
-        if (tries) {
+        if (waited || !kr_poll_is_empty(seen.state[0])) {
             size_t asked;
             ssize_t n = kr_net_take_all(fd, to, most, &asked);
             if (n >= 0) {
@@ -923,19 +924,13 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
                 *got = (size_t)n;
                 return 0;
             }
-            if (errno == EINTR) {
-                if (kr_time_left(limit) == 0) return ETIMEDOUT;
-                continue;
-            }
+            if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
             kr_poll_has_read(fd, seen.state[0], SIZE_MAX);
-            if (last) return ETIMEDOUT;
         }
         int err = kr_net_again(fd, POLLIN, limit, false, seen);
+        if (err != 0) return err;
         waited = true;
-        /* Something can have arrived that nobody has heard about yet, so try once. */
-        if (err == ETIMEDOUT && !tries) last = true;
-        else if (err != 0) return err;
     }
 }
 
@@ -1091,6 +1086,7 @@ KR_UNUSED static int kr_net_write_now(int fd, KrStrView first, KrStrView rest, s
     KrNetPace pace = kr_net_pace(part, timeout_ms);
     const size_t all = first.len + rest.len;
     size_t done = 0;
+    bool late = false;
     while (done < all) {
         KrStrView a = first;
         KrStrView b = rest;
@@ -1105,10 +1101,12 @@ KR_UNUSED static int kr_net_write_now(int fd, KrStrView first, KrStrView rest, s
         }
         if (done == all) break;
         /* Look at the clock after every step, so somebody who reads a little at a time
-         * cannot get past the limit. */
-        if (kr_time_left(pace.limit) == 0) return ETIMEDOUT;
+         * cannot get past the limit. There can be room since the try, so the last one begins after the limit. */
+        bool last = late;
+        late = kr_time_left(pace.limit) == 0;
+        if (late && last) return ETIMEDOUT;
         /* If the system took less than it got, there is no more room. */
-        if (failed == EINTR || (n >= 0 && (size_t)n == a.len + b.len)) continue;
+        if (late || failed == EINTR || (n >= 0 && (size_t)n == a.len + b.len)) continue;
         int err = kr_net_again(fd, POLLOUT, kr_net_pace_next(&pace), false, seen);
         if (err != 0 && err != ETIMEDOUT) return err; /* after the time it tries, see KrNetPace */
     }

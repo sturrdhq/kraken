@@ -533,16 +533,16 @@ static void limits(void) {
     IS(kr_tls_write(t, lit("x"), 20000), 0, "write");
     struct pollfd p = {t->fd, POLLIN, 0};
     CHECK(poll(&p, 1, 20000) == 1, "the answer");
-    KrTlsTry now = {.seen = kr_net_seen(t->fd, false), .asked = true, .what = KR_SSL_ERROR_WANT_READ};
+    KrTlsTry now = {.seen = kr_net_seen(t->fd, false), .what = KR_SSL_ERROR_WANT_READ};
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), 0, "it looks once more");
+    CHECK(now.must_ask, "and asks the system");
     IS(kr_tls_wait(t, &now, kr_time_limit(0)), ETIMEDOUT, "too late");
-    now.asked = false;
-    IS(kr_tls_wait(t, &now, kr_time_limit(0)), 0, "but it looks at least once");
-    now.asked = now.again = true;
-    IS(kr_tls_wait(t, &now, kr_time_limit(0)), ETIMEDOUT, "also too late");
     now.again = true;
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), ETIMEDOUT, "also too late");
     from = kr_time_timer_ns();
     IS(kr_tls_wait(t, &now, kr_time_limit(20000)), 0, "it tries again");
     CHECK(!now.again && ms_since(from) < 15000, "without waiting");
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), 0, "that wasn't after the limit");
     kr_tls_finish(&t, 20000);
     ended(&s);
 
@@ -2053,6 +2053,78 @@ static void waits_outside(void) {
 static void sleeps(const char* what) {
     kr_time_sleep_ms(20);
     CHECK(atomic_load(&woken.count) == 0, what);
+}
+
+/* For `late_reports`: bytes that arrive while somebody waits. */
+static struct {
+    int fd;
+    KrStr bytes;
+    _Atomic int64_t came; /* when, or 0 */
+} later;
+
+static void sends_later(void* args) {
+    (void)args;
+    kr_task_sleep_ms(20);
+    CHECK(write(later.fd, later.bytes.ptr, later.bytes.len) == (ssize_t)later.bytes.len, "send");
+    atomic_store(&later.came, kr_time_timer_ns());
+}
+
+/* The system reports what arrives later than the limit: here it never does. What was there in time counts all the same. */
+static void late_reports_in_task(void* args) {
+    (void)args;
+    Hand h;
+    size_t n;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+    IS(kr_tls_wait_to_read(t, 1), ETIMEDOUT, "nothing yet");
+#if defined(__linux__)
+    struct epoll_event e = {0, {0}};
+    CHECK(epoll_ctl(atomic_load(&kr_poll_all.fd), EPOLL_CTL_DEL, t->fd, &e) == 0, "no reports");
+#else
+    struct kevent e;
+    EV_SET(&e, t->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    CHECK(kr_poll_tell(atomic_load(&kr_poll_all.fd), &e, 1) == 0, "no reports");
+#endif
+    for (int how = 0; how < 3;) {
+        later.fd = h.fd;
+        later.bytes = hand_message(&h, lit("late"));
+        atomic_store(&later.came, 0);
+        int64_t limit = kr_time_timer_ns() + 100000000;
+        kr_poll_event(t->fd, KR_POLL_IN, 5, NULL); /* so that it looks before it waits */
+        kr_spawn(sends_later, NULL, 0);
+        woken.got.len = 0;
+        int err;
+        if (how == 0) {
+            err = kr_tls_wait_to_read(t, 100);
+        } else if (how == 1) {
+            err = kr_tls_read(t, &woken.got, 100, 100, &n);
+        } else {
+            parks(t, 100);
+            while (atomic_load(&woken.count) == 0) kr_task_sleep_ms(1);
+            err = woken.why != 0 ? woken.why : woken.err;
+        }
+        while (atomic_load(&later.came) == 0) kr_task_sleep_ms(1);
+        /* On a busy computer it can really come too late. Then this tries again. */
+        CHECK(err == 0 || (err == ETIMEDOUT && atomic_load(&later.came) > limit), "it was in time");
+        if (err != 0 || how == 0) {
+            woken.got.len = 0;
+            IS(kr_tls_wait_to_read(t, 100), 0, "it is there");
+            IS(kr_tls_read(t, &woken.got, 100, 100, &n), 0, "read");
+        }
+        CHECK(kr_strview_eq(view(&woken.got), lit("late")), "all of it");
+        kr_str_drop(&later.bytes);
+        if (err == 0) how++;
+    }
+    kr_tls_close(&t);
+    hand_end(&h);
+}
+
+static void late_reports(void) {
+    kr_text_reserve(&woken.got, 1000);
+    meet_start();
+    kr_spawn(late_reports_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    meet_end();
+    kr_str_drop(&woken.got);
 }
 
 static void park_starts(void) {
@@ -3726,6 +3798,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "limits") == 0) both(limits);
     else if (strcmp(mode, "pieces") == 0) pieces();
     else if (strcmp(mode, "waits_outside") == 0) waits_outside();
+    else if (strcmp(mode, "late") == 0) late_reports();
     else if (strcmp(mode, "task_pieces") == 0) {
         void (*run)(void) = pieces;
         kr_spawn(in_task, &run, sizeof(run));
