@@ -149,11 +149,11 @@ impl<'a> FnChecker<'a> {
                 .with_code("return-local-borrow")
                 .with_some_help(copy);
         };
-        let VarInfo { name: local, ty, .. } = &self.vars[id];
+        let VarInfo { name: local, ty, .. } = &*self.vars[id];
         let is_all_of_it = matches!(&expr.kind, ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr }
             if matches!(&expr.kind, ExprKind::Ident(name) if name == local));
         let is_pointer = matches!(self.return_type, Type::Ref { .. } | Type::StrView);
-        let owned = (is_all_of_it && is_pointer && !self.registry.contains_borrow(ty)).then(|| {
+        let owned = (is_all_of_it && is_pointer && !self.contains_borrow(ty)).then(|| {
             format!("return an owned `{ty}` instead: change the return type to `-> {ty}` and write `return {local}`")
         });
         Diagnostic::error(format!("cannot return a borrow of local variable `{local}`"), expr.span)
@@ -775,7 +775,7 @@ impl<'a> FnChecker<'a> {
     /// The state to start checking a loop body with. A loop inside another loop is checked once for
     /// every round of the outer one. Each round only adds to what is known, so the state this loop
     /// settled on last time still holds, and starting from it saves most of the work.
-    pub(super) fn loop_entry(&self, entry: &[VarInfo], body: Span) -> Vec<VarInfo> {
+    pub(super) fn loop_entry(&self, entry: &[SharedVar], body: Span) -> Vec<SharedVar> {
         let mut state = entry.to_vec();
         if let Some(settled) = self.settled_loops.get(&body.start)
             && settled.len() == state.len()
@@ -790,7 +790,7 @@ impl<'a> FnChecker<'a> {
         let entry_len = self.vars.len();
         let entry_snap = self.snapshot_vars();
         let mut iter_entry = self.loop_entry(&entry_snap, body.span);
-        let mut all_break_states: Vec<Vec<VarInfo>> = Vec::new();
+        let mut all_break_states: Vec<Vec<SharedVar>> = Vec::new();
 
         self.remaining_scopes.push(RemainingScope {
             block_depth: loop_depth,
@@ -923,7 +923,7 @@ impl<'a> FnChecker<'a> {
         let entry_snap = self.snapshot_vars();
         let scope_snap = self.scopes.last().unwrap().clone();
         let mut iter_entry = self.loop_entry(&entry_snap, body.span);
-        let mut all_break_states: Vec<Vec<VarInfo>> = Vec::new();
+        let mut all_break_states: Vec<Vec<SharedVar>> = Vec::new();
 
         self.remaining_scopes.push(RemainingScope {
             block_depth: loop_depth,
@@ -1019,7 +1019,7 @@ impl<'a> FnChecker<'a> {
 
     /// Makes every pointer into the `items` of a loop a pointer into what the loop goes over. That stays
     /// locked, but the next items are other data than the last ones, so their names are free again.
-    fn leave_items(&self, state: &mut [VarInfo], items: std::ops::Range<VarId>) {
+    fn leave_items(&self, state: &mut [SharedVar], items: std::ops::Range<VarId>) {
         debug_assert!(all_are_there(state), "a copy of the variables names one that isn't there any more");
         let (outside, inside) = state.split_at_mut(items.start);
         let is_in_item = |b: &BorrowEntry| items.contains(&b.target) && !b.points_at_target();
@@ -1033,7 +1033,8 @@ impl<'a> FnChecker<'a> {
             let item = &inside[b.target - items.start];
             item.holds_borrows.iter().map(|i| behind(b, i)).collect::<Vec<_>>()
         };
-        for var in outside {
+        for var in outside.iter_mut().filter(|var| !var.holds_borrows.is_empty() || !var.stored.places.is_empty()) {
+            let var: &mut VarInfo = var;
             let (in_item, others) = std::mem::take(&mut var.holds_borrows).into_iter().partition(is_in_item);
             var.holds_borrows = others;
             let in_item: Vec<BorrowEntry> = in_item;
@@ -1135,7 +1136,7 @@ impl<'a> FnChecker<'a> {
             _ => vec![span],
         };
 
-        let flat = !self.registry.contains_borrow(inside);
+        let flat = !self.contains_borrow(inside);
         let locks = self.loop_locks(iter, mutable, is_pointer, flat, span);
         let mut items = Vec::new();
         if names.len() > 1 && !matches!(inside, Type::Map(..)) {
@@ -1145,7 +1146,7 @@ impl<'a> FnChecker<'a> {
         for ((part, can_change), site) in parts.into_iter().zip(sites) {
             let mutable = mutable && can_change;
             let is_copy = !mutable && self.copies_item(part, site);
-            let holds_borrows = self.registry.contains_borrow(part);
+            let holds_borrows = self.contains_borrow(part);
             if is_copy && !holds_borrows {
                 items.push(plain(part.clone()));
                 continue;
@@ -1539,12 +1540,12 @@ impl<'a> FnChecker<'a> {
         expected.into_iter().chain([a, b]).filter(|ty| can_be_shared(ty)).find(fits)
     }
 
-    pub(super) fn snapshot_vars(&self) -> Vec<VarInfo> {
+    pub(super) fn snapshot_vars(&self) -> Vec<SharedVar> {
         self.vars.clone()
     }
 
     /// Makes the variables what they are in `snap`. The ones that came later are gone.
-    pub(super) fn restore_vars(&mut self, snap: Vec<VarInfo>) {
+    pub(super) fn restore_vars(&mut self, snap: Vec<SharedVar>) {
         let n = snap.len().min(self.vars.len());
         self.vars.truncate(n);
         for (dst, src) in self.vars.iter_mut().zip(snap) {
@@ -1557,9 +1558,9 @@ impl<'a> FnChecker<'a> {
     pub(super) fn merge_two_branches(
         &mut self,
         base_len: usize,
-        mut after_then: Vec<VarInfo>,
+        mut after_then: Vec<SharedVar>,
         then_div: bool,
-        mut after_else: Vec<VarInfo>,
+        mut after_else: Vec<SharedVar>,
         else_div: bool,
     ) {
         cut_vars(&mut after_then, base_len);
@@ -1580,6 +1581,9 @@ impl<'a> FnChecker<'a> {
         for i in 0..n {
             let t = &after_then[i];
             let e = &after_else[i];
+            if self.vars[i].is_same(t) && t.stays_as(e) {
+                continue;
+            }
             self.vars[i].start_moves_as(t);
             merge_moves(&mut self.vars[i], e);
             self.vars[i].value_depth = t.value_depth.max(e.value_depth);
@@ -1594,9 +1598,9 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    pub(super) fn merge_many_branches(&mut self, snap: Vec<VarInfo>, mut states: Vec<(Vec<VarInfo>, bool)>) {
+    pub(super) fn merge_many_branches(&mut self, snap: Vec<SharedVar>, mut states: Vec<(Vec<SharedVar>, bool)>) {
         states.iter_mut().for_each(|(state, _)| cut_vars(state, snap.len()));
-        let live: Vec<&Vec<VarInfo>> = states
+        let live: Vec<&Vec<SharedVar>> = states
             .iter()
             .filter(|(_, div)| !*div)
             .map(|(s, _)| s)
@@ -1607,6 +1611,9 @@ impl<'a> FnChecker<'a> {
         let base_len = snap.len();
         self.restore_vars(snap);
         for i in 0..base_len {
+            if live.iter().all(|state| self.vars[i].stays_as(&state[i])) {
+                continue;
+            }
             self.vars[i].start_moves_as(&live[0][i]);
             let mut depth = live[0][i].value_depth;
             let mut wdepth = live[0][i].write_depth;

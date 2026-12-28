@@ -123,7 +123,9 @@ fn the_examples_in_the_changelog() {
     let folder = Folder::new();
     let mut count = 0;
     for part in CHANGELOG.split("\nBefore:\n").skip(1) {
-        let codes: Vec<&str> = part.split("```kraken\n").skip(1).filter_map(|code| code.split("```").next()).collect();
+        // The old form can be marked as one: "```kraken old".
+        let code = |code: &'static str| code.split_once('\n')?.1.split("```").next();
+        let codes: Vec<&str> = part.split("```kraken").skip(1).filter_map(code).collect();
         let [old, new, ..] = codes[..] else { panic!("an old form without a new one: {part}") };
         assert!(part.contains("\nNow:\n"), "{part}");
         folder.write("old.kr", old);

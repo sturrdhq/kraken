@@ -320,7 +320,7 @@ impl<'a> FnChecker<'a> {
 
     /// The variable `id`, as an expression.
     pub(super) fn variable(&self, id: VarId) -> ExprInfo {
-        let var = self.vars[id].clone();
+        let var = &self.vars[id];
         let place = PlaceInfo {
             root: Some(id),
             kind: PlaceKind::DirectVar,
@@ -342,10 +342,10 @@ impl<'a> FnChecker<'a> {
             unions: None,
         };
         ExprInfo {
-            ty: var.ty,
+            ty: var.ty.clone(),
             value_depth: var.value_depth,
             write_depth: var.write_depth,
-            borrowed_vars: var.holds_borrows,
+            borrowed_vars: var.holds_borrows.clone(),
             place: Some(place),
             ..ExprInfo::error()
         }
@@ -875,7 +875,7 @@ impl<'a> FnChecker<'a> {
                 if as_str {
                     info.ty = Type::Str;
                 }
-                let pointee_flat = !self.registry.contains_borrow(&info.ty);
+                let pointee_flat = !self.contains_borrow(&info.ty);
                 let (depth, write_depth, borrows) = if let Some(place) = &info.place {
                     if mutable && !place.mutable {
                         self.cannot_borrow_mut(inner, Some(place), false, span);
@@ -1290,13 +1290,13 @@ impl<'a> FnChecker<'a> {
 
     /// If `value` is a variable with a `T?`: that variable as it is after the `else` of `value else ..`. It is `none`
     /// there, so nothing was taken out of it, and it holds no pointers.
-    fn empty_variable(&self, value: &Expr) -> Option<(VarId, VarInfo)> {
+    fn empty_variable(&self, value: &Expr) -> Option<(VarId, SharedVar)> {
         let ExprKind::Ident(name) = &value.kind else {
             return None;
         };
         let id = self.lookup_var(name)?;
         let is_optional = matches!(self.vars[id].ty, Type::Optional(_));
-        is_optional.then(|| (id, VarInfo { holds_borrows: Vec::new(), ..self.vars[id].clone() }))
+        is_optional.then(|| (id, SharedVar::new(VarInfo { holds_borrows: Vec::new(), ..VarInfo::clone(&self.vars[id]) })))
     }
 
     /// Checks the first block of `if let x = value { .. }`, with `x` in it.
@@ -1419,7 +1419,7 @@ impl<'a> FnChecker<'a> {
             None
         };
         let snap = self.snapshot_vars();
-        let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
+        let mut arm_states: Vec<(Vec<SharedVar>, bool)> = Vec::new();
         let mut merged_info: Option<ExprInfo> = None;
 
         for (i, (arm, left)) in arms.iter().zip(&leaves).enumerate() {
@@ -1520,8 +1520,8 @@ impl<'a> FnChecker<'a> {
                                     q.span,
                                 );
                             }
-                            let def = self.registry.enums.get(ename).cloned();
-                            if let Some(edef) = def {
+                            let registry = self.registry;
+                            if let Some(edef) = registry.enums.get(ename) {
                                 if let Some(vdef) = edef.variants.iter().find(|v| v.name == name.name) {
                                     if let Some(first) = covered_variants.insert(name.name.clone(), *pspan) {
                                         let message = format!("duplicate `when` arm for `{}`", name.name);
@@ -1545,7 +1545,7 @@ impl<'a> FnChecker<'a> {
                                                 Some(false) => self.copies_item(fty, b.span),
                                                 None => self.registry.is_auto_copy(fty),
                                             };
-                                            let f_flat = !self.registry.contains_borrow(fty);
+                                            let f_flat = !self.contains_borrow(fty);
                                             let (bind_ty, bind_depth, bind_write_depth, mut bind_borrows) =
                                                 if is_copy {
                                                     if f_flat {
@@ -1967,7 +1967,7 @@ impl<'a> FnChecker<'a> {
         let left: Vec<&Type> = left.collect();
         Some(Left {
             variable: None,
-            holds_nothing: !left.iter().any(|ty| self.registry.contains_borrow(ty)),
+            holds_nothing: !left.iter().any(|ty| self.contains_borrow(ty)),
             closing: self.that_use_pointers_to_close(left),
         })
     }
@@ -2388,7 +2388,7 @@ impl<'a> FnChecker<'a> {
 
     /// The value of `xs[a..b]`, for a list or an array: a `&[T]` that keeps all of `xs` locked.
     pub(super) fn part_of(&self, xs: &ExprInfo, place: &Option<PlaceInfo>, item: Type, span: Span) -> ExprInfo {
-        let flat = !self.registry.contains_borrow(&item);
+        let flat = !self.contains_borrow(&item);
         let (value_depth, borrowed_vars) = self.receiver_borrow_info(xs, place, flat, span);
         let beyond = place.as_ref().map_or(xs.value_depth, |place| self.place_content_depth(place, xs));
         ExprInfo {
@@ -2903,7 +2903,7 @@ impl<'a> FnChecker<'a> {
             unreachable!("only used for pointers");
         };
         let (place, targets, value_depth, write_depth) = self.deref_once_place(kept, *kept_mut, span);
-        let flat = !self.registry.contains_borrow(inner);
+        let flat = !self.contains_borrow(inner);
         let info = ExprInfo {
             ty: (**inner).clone(),
             value_depth,
@@ -2965,7 +2965,7 @@ impl<'a> FnChecker<'a> {
                     mutable: true,
                     inner: opt_inner.clone(),
                 };
-                let pointee_flat = !self.registry.contains_borrow(opt_inner);
+                let pointee_flat = !self.contains_borrow(opt_inner);
                 let (depth, wdepth, borrows) = if let Some(p) = &pinfo.place {
                     let bs = self.derive_place_borrows(p, true, pointee_flat, true, inner.span);
                     let d = if pointee_flat {
@@ -3078,7 +3078,7 @@ impl<'a> FnChecker<'a> {
                         let found = self.borrow_behind(&info, &opt_inner, false, inner.span);
                         return (found, None, true);
                     }
-                    let pointee_flat = !self.registry.contains_borrow(&opt_inner);
+                    let pointee_flat = !self.contains_borrow(&opt_inner);
                     let borrowed_ty = Type::make_ref(false, (*opt_inner).clone());
                     let mut borrows =
                         self.derive_place_borrows(place, false, pointee_flat, true, inner.span);
@@ -3109,7 +3109,7 @@ impl<'a> FnChecker<'a> {
                     self.materialize_place_value(&mut info);
                 }
                 self.consume_value(&info, inner.span);
-                let (out_depth, out_wdepth, out_borrows) = if self.registry.contains_borrow(&opt_inner) {
+                let (out_depth, out_wdepth, out_borrows) = if self.contains_borrow(&opt_inner) {
                     (info.value_depth, info.write_depth, info.borrowed_vars)
                 } else {
                     (0, usize::MAX, Vec::new())
@@ -3178,13 +3178,13 @@ struct IfLet<'a> {
     value: &'a Expr,
     info: ExprInfo,
     /// If `value` is a variable: that variable in the `else`.
-    empty: Option<(VarId, VarInfo)>,
+    empty: Option<(VarId, SharedVar)>,
 }
 
 /// What an arm of a `when` leaves in the value that it is over.
 struct Left {
     /// The variable that the value is in, as it was before the `when`.
-    variable: Option<(VarId, VarInfo)>,
+    variable: Option<(VarId, SharedVar)>,
     /// True if no pointer can be in there.
     holds_nothing: bool,
     /// The types in there with values that use their pointers when they close.
