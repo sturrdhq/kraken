@@ -1231,6 +1231,30 @@ fn main() {
 - **`recv`** waits for a value, `try_recv` doesn't, and `recv_timeout` waits for some time. All three give a `T?`. After a `none`, `has_ended()` says whether more can come. Once it is `true`, it stays `true`.
 - A value in a channel can't have a pointer to something else, as for every value that goes to another task.
 
+### Who loses something when the web server is full (`std/http`)
+
+Answers that visitors read too slowly wait in memory, up to `max_waiting_bytes` for all together. If a new one needs room, somebody who has shown no progress loses theirs, and their connection ends. If that isn't enough, nobody loses anything, and the new one gets a `503`.
+
+The server can't see for sure who reads. The system reports only in steps of up to 1 to 2 MB that there is room for more, so somebody with 40 KB/s can look silent for more than 20 seconds. So before somebody loses an answer, the server asks the system how much of it has arrived (`TcpStream.sending` in `std/net`). If that is 64 KB more than at the last look, their time starts again. This is one question for each visitor who would lose something, and only while the memory is full. It also comes in steps, of up to 100 KB on Linux and 260 KB on a Mac, so somebody who reads much more slowly can still look silent for 10 seconds.
+
+The rule therefore also looks at who fills the memory. Those who do it on purpose, or who leave and come again and again, are new each time and never read. What waits is in 16 groups, each for sizes up to twice as large as the one before. For a new answer:
+
+1. Whoever has shown no progress for 10 seconds can lose something.
+2. After 2 seconds, somebody in the group of the new answer can, too.
+3. After 2 seconds, somebody in any other group only can if all who are that silent need at least as much memory together as the new ones. New ones are those in the group of the new answer who came less than 2 seconds ago and have never read, and what is missing for the new answer. If silent ones in other groups have lost something for a new one, that part of the new one doesn't count. What silent ones in the group of the new answer have lost does count: otherwise those who come all the time and never read would soon count as nothing.
+
+Those who have been silent for 10 seconds go first, then those who have never read, and then the others. In each step, the group that needs the most is first. The server doesn't look at each visitor for this. It keeps the sums for each group up to date.
+
+So those who fill the memory with many answers of one size don't push out a slow download that needs less than they do together, whether they stay or come again and again. This was measured with a limit of 20 MB, a download of 8 MB, and others with 241 KB who came every 5 to 50 ms and never read: the download stayed with 20 KB a second and more on Linux, and with 45 KB a second and more on a Mac. And silent visitors don't keep others out who read.
+
+**What this can't prevent.**
+
+- Visitors who read less than about 20 KB a second on Linux, or 45 KB a second on a Mac, can look for 10 seconds as if they read nothing. If the memory is full, they can lose an answer then.
+- Somebody who fills the memory on purpose can still cut off slow downloads: with several sizes, so that the new ones in each group need less than the download, or by reading 64 KB on each connection, or in one size, while anybody else asks for an answer of another size. Then the 2 seconds count, and in this time the system must show that the download goes on.
+- While somebody holds the memory full all the time, more new visitors get a `503` than without this rule. In the measurement for this, 8 to 11 % fewer got their answer.
+
+What `Response.shared_file` sends doesn't count for the limit and can't be lost like this, so it is the right way for large downloads.
+
 ### Modules (`import` and `pub`)
 
 A program can be split over files and folders. Each part is a module, and nothing in it is visible outside until it is marked `pub`.

@@ -10514,19 +10514,16 @@ impl<'a> CGenerator<'a> {
 
         let (mut field, mut value) = (String::new(), String::new());
         let mut args = vec!["_a.stream".to_string()];
-        // Nothing will start, so the connection, the value and the handler still belong to this function.
-        let mut drops = self.emit_drop_call(stream_ty, &format!("&v{stream}")).unwrap_or_default();
-        if let Some(drop) = self.emit_drop_call(handler_ty, &format!("&v{handler}")) {
-            drops = format!("{drops};\n        {drop}");
-        }
         if let Some((state, _, ty)) = state {
             field = format!("    {} state;\n", self.c_type(ty));
             args.push("_a.state".to_string());
             value = format!(", v{state}");
-            if let Some(drop) = self.emit_drop_call(ty, &format!("&v{state}")) {
-                drops = format!("{drops};\n        {drop}");
-            }
         }
+        // If nothing starts, the connection, the value and the handler still belong to this function. The last one closes
+        // first, as everywhere: the value can stand for something that needs the connection.
+        let owned = [f.params.last(), state, f.params.first()].into_iter().flatten();
+        let drops: Vec<String> = owned.filter_map(|(id, _, ty)| self.emit_drop_call(ty, &format!("&v{id}"))).collect();
+        let drops = drops.join(";\n        ");
         args.push("_reason".to_string());
         let call = self.call_of_value(handler_ty, "_a.handler", &args, "");
         let to_write = if writing { "_to_write" } else { "" };
@@ -11904,6 +11901,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;"
             ),
             "std/net::stopping" => "    return kr_net_stopping();".to_string(),
+            "std/net::unconfirmed_bytes" => format!("    return kr_net_unconfirmed((int)v{});", p(0)),
 
             // ---- std/tls ----
             name if is_tls => {

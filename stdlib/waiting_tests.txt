@@ -1,0 +1,374 @@
+
+// `run_tests.py` adds this to a copy of `http/waiting.kr`. The times are fixed, so no clock decides who loses something.
+
+/// Another load comes in, whose last progress was at `moved_ms`.
+fn comes(waiting: &mut Waiting, size: usize, moved_ms: int, now_ms: int) -> Entered {
+    let load = Load(reader: RequestReader.new(Limits.standard()), unsent: none)
+    let place: Mutex[Load?] = sync.mutex(load)
+    let new = New(load: place, size: size, moved_at: moved_ms * 1000000, now: now_ms * 1000000)
+    return enter(waiting, new)
+}
+
+/// There is progress at `place`.
+fn reads(waiting: &mut Waiting, place: usize, size: usize, moment: Moment, now_ms: int) {
+    let change = Change(
+        place: place,
+        stream: none,
+        sent: 0,
+        left: 0,
+        moment: moment,
+        size: size,
+        moved: true,
+        now: now_ms * 1000000,
+    )
+    assert(comes_back(waiting, change))
+}
+
+/// As a connection does it: it has taken its load out before it comes back. Returns whether there was room.
+fn comes_back(waiting: &mut Waiting, change: Change) -> bool {
+    let place = change.place
+    let load = waiting.load_of(place)
+    let has_room = put_back(waiting, change).place != 0
+    if has_room {
+        if let entry = &waiting.entries[place].load { entry.set(load) }
+    }
+    return has_room
+}
+
+/// A slow download of 8 MB from second 0 on, and 49 others with 241 KB from `others_ms` on. One more has no room.
+fn full(others_ms: int) -> Waiting {
+    let mut waiting = Waiting.new(20_000_000)
+    assert(comes(&mut waiting, 8_000_000, 0, 0).place == RINGS)
+    for _ in 0..49 { assert(comes(&mut waiting, 241_000, others_ms, others_ms).place != 0) }
+    assert(waiting.bytes == 19_809_000)
+    return waiting
+}
+
+test "a slow download stays while the others haven't been silent for long enough" {
+    for silent_ms in [0, 1000, 1993, 1999] {
+        let mut waiting = full(1100)
+        let entered = comes(&mut waiting, 241_000, 1100 + silent_ms, 1100 + silent_ms)
+        assert(entered.place == 0)
+        assert(entered.dropped.len() == 0)
+        assert(waiting.entries[RINGS].size == 8_000_000)
+    }
+}
+
+test "a slow download stays when the others have been silent, and they lose something" {
+    for silent_ms in [2000, 2019, 60000] {
+        let mut waiting = full(1100)
+        let entered = comes(&mut waiting, 241_000, 1100 + silent_ms, 1100 + silent_ms)
+        assert(entered.place != 0)
+        assert(entered.dropped.len() == 1)
+        assert(waiting.entries[RINGS].size == 8_000_000)
+        // The first of the others is gone, and the second one isn't.
+        assert(waiting.entries[RINGS + 1].size == 0)
+        assert(waiting.entries[RINGS + 2].size == 241_000)
+    }
+}
+
+test "a slow download stays for 10 seconds while others come again and again" {
+    let mut waiting = full(0)
+    // Each of them leaves after 1.9 seconds, and another one comes.
+    for now_ms in [1900, 3800, 5700, 7600, 9500] {
+        for place in RINGS + 1..RINGS + 50 {
+            forget(&mut waiting, place)
+            assert(comes(&mut waiting, 241_000, now_ms, now_ms).dropped.len() == 0)
+        }
+        assert(comes(&mut waiting, 241_000, now_ms + 499, now_ms + 499).place == 0)
+    }
+    assert(waiting.entries[RINGS].size == 8_000_000)
+    assert(comes(&mut waiting, 241_000, 10000, 10000).dropped.len() == 1)
+    assert(waiting.entries[RINGS].size == 0)
+}
+
+test "others of one size who come evenly and stay don't push out a slow download" {
+    for pace_ms in [5, 20, 50] {
+        // Linux reports it in steps of 66,000 bytes, so these are about 20, 12 and 7 KB a second.
+        for step_ms in [3300, 5500, 9900] {
+            let mut waiting = Waiting.new(20_000_000)
+            assert(comes(&mut waiting, 8_000_000, 0, 0).place == RINGS)
+            let mut came = 0
+            let mut next_step = step_ms
+            for i in 1..60_000 / pace_ms {
+                let now_ms = i * pace_ms
+                if now_ms >= next_step {
+                    reads(&mut waiting, RINGS, 8_000_000, Moment.Later, next_step)
+                    next_step += step_ms
+                }
+                if comes(&mut waiting, 241_000, now_ms, now_ms).place != 0 { came += 1 }
+                assert(waiting.entries[RINGS].size == 8_000_000)
+            }
+            // Each of the 49 places gets free after 2 seconds.
+            assert(came > 1000)
+        }
+    }
+}
+
+test "somebody who needs the most alone loses their place after 2 seconds" {
+    let mut waiting = Waiting.new(20_000_000)
+    assert(comes(&mut waiting, 12_000_000, 0, 0).place != 0)
+    for _ in 0..30 { assert(comes(&mut waiting, 241_000, 0, 0).place != 0) }
+    assert(comes(&mut waiting, 1_000_000, 1999, 1999).place == 0)
+    assert(comes(&mut waiting, 1_000_000, 2000, 2000).place != 0)
+    assert(waiting.entries[RINGS].size == 0)
+}
+
+test "silent ones in smaller groups don't keep others out while somebody reads in the largest group" {
+    let mut waiting = Waiting.new(20_000_000)
+    assert(comes(&mut waiting, 9_500_000, 1999, 1999).place == RINGS)
+    // Each of these groups needs about 3 MB.
+    for _ in 0..12 { assert(comes(&mut waiting, 230_000, 0, 1999).place != 0) }
+    for _ in 0..4 { assert(comes(&mut waiting, 900_000, 0, 1999).place != 0) }
+    assert(comes(&mut waiting, 3_500_000, 0, 1999).place != 0)
+    assert(comes(&mut waiting, 1_000_000, 1999, 1999).place == 0)
+    let entered = comes(&mut waiting, 1_000_000, 2000, 2000)
+    assert(entered.place != 0)
+    // One of 900 KB went, because their group needs the most of the silent ones.
+    assert(entered.dropped.len() == 1)
+    assert(waiting.entries[RINGS].size == 9_500_000)
+    assert(waiting.entries[RINGS + 13].size == 0)
+}
+
+test "if silent ones need less than the new ones, they lose something only after 10 seconds" {
+    let mut waiting = Waiting.new(20_000_000)
+    for _ in 0..2 { assert(comes(&mut waiting, 6_000_000, 60000, 60000).place != 0) }
+    for _ in 0..30 { assert(comes(&mut waiting, 240_000, 50001, 60000).place != 0) }
+    // With the next one, the new ones of 6 MB would need more than 12 MB, and the silent ones need 7.2 MB.
+    assert(comes(&mut waiting, 6_000_000, 60000, 60000).place == 0)
+    // There is no other new one of 1 MB.
+    assert(comes(&mut waiting, 1_000_000, 60000, 60000).dropped.len() == 1)
+    assert(comes(&mut waiting, 6_000_000, 60001, 60001).dropped.len() == 25)
+}
+
+test "those who read aren't new ones, so silent ones lose something for the next" {
+    let mut waiting = Waiting.new(20_000_000)
+    for _ in 0..2 { assert(comes(&mut waiting, 6_000_000, 60000, 60000).place != 0) }
+    for _ in 0..30 { assert(comes(&mut waiting, 240_000, 50001, 60000).place != 0) }
+    for place in RINGS..RINGS + 2 { reads(&mut waiting, place, 6_000_000, Moment.Early, 60000) }
+    // This one alone needs 5.2 MB of the silent ones.
+    assert(comes(&mut waiting, 6_000_000, 60000, 60000).dropped.len() == 22)
+}
+
+test "progress in the first half second doesn't show that somebody reads" {
+    for is_first in [true, false] {
+        let mut waiting = Waiting.new(20_000_000)
+        assert(comes(&mut waiting, 8_000_000, 0, 0).place == RINGS)
+        reads(&mut waiting, RINGS, 8_000_000, is_first ? Moment.First : Moment.Early, 400)
+        assert(waiting.entries[RINGS].reads != is_first)
+        assert(waiting.entries[RINGS].moved_at == 400 * 1000000)
+    }
+}
+
+test "what silent ones have lost for a new one doesn't count for it" {
+    let mut waiting = Waiting.new(50_000_000)
+    for _ in 0..6 { assert(comes(&mut waiting, 8_000_000, 0, 0).place != 0) }
+    // None of the new ones reads. The room of a silent one is enough for two or three of them.
+    let mut lost: usize = 0
+    let mut came = 0
+    while true {
+        let entered = comes(&mut waiting, 3_000_000, 3000, 3000)
+        if entered.place == 0 { break }
+        came += 1
+        lost += entered.dropped.len()
+    }
+    // The 11th has 1 MB to spare. Then the silent ones need 16 MB, and the new ones 21 MB with 2 MB of the next one, without
+    // the four that got the room of a silent one. If those counted too, it would end after 8.
+    assert(came == 11)
+    assert(lost == 4)
+}
+
+test "those who have never read go before those who have" {
+    let mut waiting = Waiting.new(20_000_000)
+    // The first one is silent for longer, and its group needs more.
+    assert(comes(&mut waiting, 12_000_000, 0, 0).place == RINGS)
+    reads(&mut waiting, RINGS, 12_000_000, Moment.Later, 0)
+    assert(comes(&mut waiting, 7_000_000, 100, 100).place == RINGS + 1)
+    assert(comes(&mut waiting, 2_000_000, 2100, 2100).dropped.len() == 1)
+    assert(waiting.entries[RINGS].size == 12_000_000)
+    assert(waiting.entries[RINGS + 1].size == 0)
+    // After 10 seconds, that doesn't help any more.
+    assert(comes(&mut waiting, 5_000_000, 9000, 9000).place != 0)
+    assert(comes(&mut waiting, 2_000_000, 10000, 10000).dropped.len() == 1)
+    assert(waiting.entries[RINGS].size == 0)
+}
+
+/// Compares what each ring knows with a walk through it.
+fn is_right(waiting: &Waiting) -> bool {
+    let mut all: usize = 0
+    for i in 0..RINGS {
+        let mut bytes: usize = 0
+        let mut silent: usize = 0
+        let mut new: usize = 0
+        let mut is_behind = false
+        let mut place = waiting.entries[i].after
+        while place != i {
+            let entry = &waiting.entries[place]
+            if place == waiting.rings[i].mark { is_behind = true }
+            if entry.is_silent == is_behind || entry.ring != i || entry.reads != (i < GROUPS) { return false }
+            bytes += entry.size
+            if is_behind { new += entry.own_size() } else { silent += entry.size }
+            place = entry.after
+        }
+        let ring = &waiting.rings[i]
+        if !is_behind && ring.mark != i { return false }
+        if ring.bytes != bytes || ring.silent != silent || ring.new != new { return false }
+        all += bytes
+    }
+    return waiting.bytes == all
+}
+
+test "what each ring knows is right after any steps" {
+    let mut waiting = Waiting.new(3_000_000)
+    let mut places: [usize] = []
+    let mut state = 1
+    let mut now_ms = 0
+    let mut lost: usize = 0
+    let mut refused = 0
+    for _ in 0..20_000 {
+        // The simplest random numbers, and always the same ones.
+        state = state * 48271 % 2147483647
+        let pick = state % 100
+        let size = 5_000 + (state / 100 % 400_000) as usize
+        now_ms += state % 60
+        if pick < 45 || places.is_empty() {
+            let entered = comes(&mut waiting, size, now_ms - (pick < 5 ? 3000 : 0), now_ms)
+            if entered.place == 0 { refused += 1 } else { places.push(entered.place) }
+            lost += entered.dropped.len()
+        } else {
+            let at = (state / 7) as usize % places.len()
+            if pick < 65 || waiting.entries[places[at]].size == 0 {
+                forget(&mut waiting, places.remove(at) else 0)
+            } else {
+                let moment = pick < 72 ? Moment.First : Moment.Later
+                let change = Change(
+                    place: places[at],
+                    stream: none,
+                    sent: 0,
+                    left: 0,
+                    moment: moment,
+                    size: size,
+                    moved: pick < 85,
+                    now: now_ms * 1000000,
+                )
+                if !comes_back(&mut waiting, change) { forget(&mut waiting, places.remove(at) else 0) }
+            }
+        }
+        assert(is_right(&waiting))
+    }
+    // Both happened often.
+    assert(lost > 500)
+    assert(refused > 500)
+}
+
+/// Not good, but no rule here can tell them apart: a slow download can look as silent as somebody who reads nothing.
+test "a slow download is lost if others fill the memory in one size, and somebody asks for another size" {
+    let mut waiting = full(1000)
+    assert(comes(&mut waiting, 1_000_000, 1999, 1999).place == 0)
+    assert(comes(&mut waiting, 1_000_000, 2000, 2000).dropped.len() == 1)
+    assert(waiting.entries[RINGS].size == 0)
+}
+
+test "nobody loses anything if there still isn't enough room" {
+    let mut waiting = Waiting.new(20_000_000)
+    // Somebody reads 12 MB all the time, and the others have been silent for 11 seconds.
+    assert(comes(&mut waiting, 12_000_000, 11_000, 11_000).place != 0)
+    for _ in 0..6 { assert(comes(&mut waiting, 1_000_000, 0, 11_000).place != 0) }
+    let entered = comes(&mut waiting, 9_000_000, 11_000, 11_000)
+    assert(entered.place == 0)
+    assert(entered.dropped.len() == 0)
+    assert(waiting.bytes == 18_000_000)
+    // For 8 MB, all six have to go.
+    let entered = comes(&mut waiting, 8_000_000, 11_000, 11_000)
+    assert(entered.place != 0)
+    assert(entered.dropped.len() == 6)
+}
+
+/// Reads until the system knows that more has arrived. It reports that in steps.
+fn read_a_lot(reader: &mut net.TcpStream, sending: &net.Sending) fails str {
+    let before = sending.unconfirmed() else { fail str("the system can't tell") }
+    let mut part: [u8] = []
+    for _ in 0..10_000 {
+        let left = sending.unconfirmed() else { fail str("the system can't tell") }
+        if left + PART_BYTES <= before { return }
+        try reader.read(&mut part, 10_000, 10_000)
+    }
+    fail str("nothing has arrived")
+}
+
+fn asks_the_system() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let mut reader = try net.TcpStream.connect("127.0.0.1", listener.port(), 10_000)
+    let mut stream = try listener.accept(10_000)
+    let mut answer: [u8] = []
+    for _ in 0..1_000_000 { answer.push(97) }
+    // The other side takes much of it by itself, and then there is room for more.
+    let mut last = clock.monotonic_ns()
+    while clock.monotonic_ns() - last < 300 * 1000000 {
+        if try stream.write_some(&answer, &answer) > 0 { last = clock.monotonic_ns() }
+        clock.sleep_ms(1)
+    }
+    let mut waiting = Waiting.new(20_000_000)
+    let place = comes(&mut waiting, 8_000_000, 0, 0).place
+    let sending = stream.sending()
+    waiting.entries[place].left = sending.unconfirmed() else { fail str("the system can't tell") }
+    waiting.entries[place].stream = stream.sending()
+    try read_a_lot(&mut reader, &sending)
+    // The rest of what that made room for arrives by itself.
+    clock.sleep_ms(300)
+    // There was no progress for a minute, but the system knows better.
+    assert(comes(&mut waiting, 13_000_000, 60_000, 60_000).place == 0)
+    assert(waiting.entries[place].moved_at == 60_000 * 1000000)
+    assert(waiting.entries[place].reads)
+    // Nobody has read since then.
+    assert(comes(&mut waiting, 13_000_000, 61_999, 61_999).place == 0)
+    assert(comes(&mut waiting, 13_000_000, 62_000, 62_000).place != 0)
+    assert(waiting.entries[place].size == 0)
+}
+
+test "before somebody loses an answer, the system is asked whether more of it has arrived" {
+    asks_the_system() else err {
+        print(err)
+        assert(false)
+        return
+    }
+}
+
+/// An answer waits again, and there was no progress that proves something.
+fn waits(
+    waiting: &mut Waiting,
+    stream: net.Sending,
+    moment: Moment,
+    sent: usize,
+    left: usize,
+    now_ms: int,
+) {
+    let change = Change(
+        place: RINGS,
+        stream: stream,
+        sent: sent,
+        left: left,
+        moment: moment,
+        size: 8_000_000,
+        moved: false,
+        now: now_ms * 1000000,
+    )
+    assert(put_back(waiting, change).place == RINGS)
+}
+
+test "at the end of the first moment, only what has arrived since its middle counts" {
+    let listener = net.TcpListener.bind("127.0.0.1", 0) else { return }
+    let stream = net.TcpStream.connect("127.0.0.1", listener.port(), 10_000) else { return }
+    let mut waiting = Waiting.new(20_000_000)
+    assert(comes(&mut waiting, 8_000_000, 0, 0).place == RINGS)
+    waits(&mut waiting, stream.sending(), Moment.First, 900_000, 900_000, 0)
+    // The system of the visitor has taken 600,000 by itself.
+    waits(&mut waiting, stream.sending(), Moment.Early, 900_000, 300_000, 500)
+    assert(waiting.entries[RINGS].left == 300_000)
+    // 100,000 more were sent, and 330,000 are left. So 70,000 have arrived, and in truth nothing is left any more.
+    waits(&mut waiting, stream.sending(), Moment.Later, 1_000_000, 330_000, 2000)
+    assert(waiting.entries[RINGS].left == 400_000)
+    assert(waiting.entries[RINGS].moved_at == 0)
+    assert(comes(&mut waiting, 13_000_000, 10_000, 10_000).place == 0)
+    assert(waiting.entries[RINGS].moved_at == 10_000 * 1000000)
+}
