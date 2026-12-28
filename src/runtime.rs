@@ -1540,9 +1540,10 @@ KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
 }
 
 /* The text of a list that was given away, without the room that it had for more. Up to 512 bytes, that is a copy if a smaller
- * block is enough. A larger block gets smaller where it is. */
+ * block is enough. A larger block gets smaller where it is. That can take longer than the check for UTF-8, so a larger block
+ * with less than 1 KB to spare stays as it is, as in Rust. */
 KR_UNUSED static KrStr kr_str_fit(KrStr s) {
-    if (s.cap > s.len) {
+    if (s.cap > s.len && (s.cap <= 512 || s.cap - s.len >= 1024)) {
         s.ptr = (uint8_t*)kr_xrealloc(s.ptr, s.cap, s.len);
         s.cap = s.len;
     }

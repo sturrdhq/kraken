@@ -332,7 +332,7 @@ Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `
 | `s.parse_int() -> int?`, `s.parse_float() -> float?` | The number, or `none`. All of the text has to be the number: no spaces, no `_`. `parse_float` also gives `none` for `inf`, for `nan` and for a number that is too large, such as `1e400`, so a number from outside never becomes NaN or infinity unnoticed. |
 | `s.bytes() -> &[u8]` | The bytes of the text, without copying them. |
 | `str.from_utf8(bytes: &[u8]) -> str?` | New text with a copy of these bytes, or `none` if they aren't valid UTF-8. |
-| `str.from_utf8(bytes: [u8]) -> str fails [u8]` | The same for a list that is given away. Its memory becomes the text, without a copy, and if the bytes aren't valid UTF-8, the error is the list. The type of the argument decides which of the two it is. The text doesn't keep the room that the list had for more: up to 512 bytes it is copied if a smaller block is enough, and a larger block gets smaller where it is. |
+| `str.from_utf8(bytes: [u8]) -> str fails [u8]` | The same for a list that is given away. Its memory becomes the text, without a copy, and if the bytes aren't valid UTF-8, the error is the list. The type of the argument decides which of the two it is. The text keeps less than 1 KB of the room that the list had for more, and none if its block had at most 512 bytes. |
 | `char.from(n: u32) -> char?` | The character with that number, or `none` if there isn't one (0xD800 to 0xDFFF, and above 0x10FFFF). |
 
 ```kraken
