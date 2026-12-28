@@ -572,7 +572,7 @@ static size_t simple_html(uint8_t* out, const uint8_t* p, size_t len) {
 }
 
 static void html_by(const uint8_t* p, size_t len, size_t before, size_t room, bool old) {
-    static uint8_t want[6 * 700 + 32];
+    static uint8_t want[6 * 4000 + 32];
     KrStr b = {NULL, 0, 0};
     if (before + room > 0) kr_text_reserve(&b, before + room);
     for (size_t i = 0; i < before; i++) b.ptr[i] = want[i] = (uint8_t)('a' + i % 26u);
@@ -586,7 +586,7 @@ static void html_by(const uint8_t* p, size_t len, size_t before, size_t room, bo
 }
 
 static void doubled(const uint8_t* p, size_t len) {
-    uint8_t want[2 * 700];
+    static uint8_t want[2 * 4000];
     size_t n = 0;
     for (size_t i = 0; i < len; i++) {
         want[n++] = p[i];
@@ -639,6 +639,14 @@ static void html(void) {
         uint8_t* p = memory + 2 * page - len;
         for (size_t k = 0; k < len; k++) p[k] = (k < from || k >= to) && next_number() % 3u == 0 ? bytes[next_number() % 6u] : (uint8_t)('g' + k % 20u);
         html_of(p, len, i % 7u, i % 900u);
+    }
+    /* One or two of the longest ones in every 64 bytes. With two, a long text gets longer than the room at the start. */
+    for (size_t len = 700; len <= 4000; len += 97) {
+        uint8_t* p = memory + 2 * page - len;
+        for (size_t often = 1; often <= 2; often++) {
+            for (size_t k = 0; k < len; k++) p[k] = k % (64u / often) == len % 32u ? '"' : (uint8_t)('g' + k % 20u);
+            html_of(p, len, 0, 0);
+        }
     }
     munmap(memory, 3 * page);
 }

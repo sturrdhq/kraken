@@ -83,12 +83,36 @@ typedef char KrSixteenChars __attribute__((vector_size(16)));
 KR_UNUSED static inline uint64_t kr_text_marks(KrSixteen equal) {
     return (uint64_t)(unsigned)__builtin_ia32_pmovmskb128((KrSixteenChars)equal);
 }
+
+/* The same for 64 bytes, and the number of the bit is always the number of the byte. */
+KR_UNUSED static inline uint64_t kr_text_marks_64(const KrSixteen equal[4]) {
+    uint64_t marks = 0;
+    for (size_t k = 0; k < 4; k++) marks |= kr_text_marks(equal[k]) << (16u * k);
+    return marks;
+}
 #else
 #define KR_TEXT_SHIFT 2u
 typedef uint16_t KrEightPairs __attribute__((vector_size(16)));
 typedef uint8_t KrEightBytes __attribute__((vector_size(8)));
 KR_UNUSED static inline uint64_t kr_text_marks(KrSixteen equal) {
     return (uint64_t)__builtin_convertvector((KrEightPairs)equal >> 4, KrEightBytes) & 0x8888888888888888u;
+}
+
+/* Adds up each pair of neighbours. */
+KR_UNUSED static inline KrSixteen kr_text_pairs(KrSixteen a, KrSixteen b) {
+    return __builtin_shufflevector(a, b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30) +
+           __builtin_shufflevector(a, b, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+}
+
+/* The same for 64 bytes, and the number of the bit is always the number of the byte. Each byte keeps one bit, and three
+ * times adding up neighbours puts eight of them into one byte. */
+KR_UNUSED static inline uint64_t kr_text_marks_64(const KrSixteen equal[4]) {
+    const KrSixteen bit = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    KrSixteen all = kr_text_pairs(kr_text_pairs(equal[0] & bit, equal[1] & bit), kr_text_pairs(equal[2] & bit, equal[3] & bit));
+    all = kr_text_pairs(all, all);
+    uint64_t marks;
+    memcpy(&marks, &all, 8);
+    return marks;
 }
 #endif
 
@@ -555,8 +579,9 @@ typedef struct {
 } KrInstead;
 
 #if defined(KR_UTF8_FAST)
-/* It copies 16 bytes while it looks at them, and then goes through all that it has found there. To look again after each one
- * would take up to five times as long. */
+/* It copies the bytes while it looks at them, and then goes through all that it has found there. To look again after each one would
+ * take up to five times as long. Of 64 bytes with one or two of them it makes one number: with four, the processor would have to
+ * guess which one has the mark, and that made a text with one in 200 bytes three times as slow. */
 KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced_fast(KrStr* b, KrStrView s, const uint8_t* from, const KrInstead* with) {
     typedef uint64_t Both __attribute__((vector_size(16)));
     const size_t more = 24u; /* so many bytes can be written too much */
@@ -566,65 +591,90 @@ KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced_fast(KrStr* b, KrStrVi
     size_t left = s.len;
     kr_text_reserve(b, left + left / 8u + more);
     uint8_t* at = b->ptr + b->len;
-    int plain = 0; /* so many blocks had nothing */
     while (left > 0) {
-        size_t step = left < 16u ? left : 16u;
-        KrBytes16 bytes;
-        if (left >= 16u) {
-            bytes = kr_utf8_load(y);
-        } else {
-            uint64_t first = left >= 8u ? kr_text_8(y) : kr_text_last(end, s.len, left);
-            uint64_t last = left > 8u ? kr_text_last(end, s.len, left - 8u) : 0;
-            bytes = (KrBytes16)(Both){first, last};
-        }
-        memcpy(at, &bytes, 16);
-        uint64_t marks = kr_text_marks((KrSixteen)kr_text_one_of(bytes, table));
-        if (left < 16u) marks &= ((uint64_t)1 << (left << KR_TEXT_SHIFT)) - 1u; /* what stands behind the text doesn't count */
-        if (marks != 0) {
-            size_t len = (size_t)(at - b->ptr);
-            if (KR_UNLIKELY(b->cap - len < 16u * 5u + left + more)) {
-                size_t extra = 0; /* each one can get 5 bytes longer */
-                for (uint64_t m = marks; m != 0; m &= m - 1u) extra += 5u;
-                if (b->cap - len < extra + left + more) {
-                    b->len = len;
-                    kr_text_reserve(b, extra + left + more);
-                    at = b->ptr + len;
-                }
-            }
-            /* The pieces are copied with 16 bytes too, so near the end they come from here. Only what belongs to this block
-             * counts, the next one is written over the rest. */
-            uint8_t near[32];
-            const uint8_t* p = y;
-            if (left < 32u) {
-                memcpy(near, &bytes, 16);
-                p = near;
-            }
-            size_t done = 0;
-            do {
-                size_t n = (size_t)__builtin_ctzll(marks) >> KR_TEXT_SHIFT;
-                const KrInstead* now = &with[p[n] & 15u];
-                memcpy(at, p + done, 16);
-                at += n - done;
-                memcpy(at, now, 8);
-                at += now->len;
-                done = n + 1u;
-                marks &= marks - 1u;
-            } while (marks != 0);
-            memcpy(at, p + done, 16);
-            at -= done;
-        }
-        at += step;
-        y += step;
-        left -= step;
-        plain = marks == 0 ? plain + 1 : 0;
-        if (plain != 4) continue;
-        /* Nothing is near, so it looks at 64 bytes in one round. */
-        for (; left >= 64u; y += 64, at += 64, left -= 64u) {
-            KrBytes16 marked = {0};
+        size_t until = 0; /* it goes on in steps of 16 until so many are left */
+        if (left >= 128u) {
+            KrSixteen is[4];
+            for (size_t k = 0; k < 4; k++) is[k] = (KrSixteen)kr_text_one_of(kr_utf8_load(y + 16u * k), table);
             memcpy(at, y, 64);
-            for (size_t k = 0; k < 64u; k += 16u) marked |= kr_text_one_of(kr_utf8_load(y + k), table);
-            if (!kr_utf8_none(marked)) break;
+            if (kr_utf8_none((KrBytes16)(is[0] | is[1] | is[2] | is[3]))) {
+                at += 64;
+                y += 64;
+                left -= 64u;
+                continue;
+            }
+            uint64_t marks = kr_text_marks_64(is);
+            uint64_t third = marks & (marks - 1u);
+            third &= third - 1u;
+            until = left - 64u;
+            if (third == 0 && b->cap - (size_t)(at - b->ptr) >= 2u * 5u + left + more) {
+                size_t done = 0;
+                do {
+                    size_t n = (size_t)__builtin_ctzll(marks);
+                    const KrInstead* now = &with[y[n] & 15u];
+                    at += n - done;
+                    memcpy(at, now, 8);
+                    at += now->len;
+                    done = n + 1u;
+                    memcpy(at, y + done, 64);
+                    marks &= marks - 1u;
+                } while (marks != 0);
+                at += 64u - done;
+                y += 64;
+                left = until;
+                continue;
+            }
         }
+        do {
+            size_t step = left < 16u ? left : 16u;
+            KrBytes16 bytes;
+            if (left >= 16u) {
+                bytes = kr_utf8_load(y);
+            } else {
+                uint64_t first = left >= 8u ? kr_text_8(y) : kr_text_last(end, s.len, left);
+                uint64_t last = left > 8u ? kr_text_last(end, s.len, left - 8u) : 0;
+                bytes = (KrBytes16)(Both){first, last};
+            }
+            memcpy(at, &bytes, 16);
+            uint64_t marks = kr_text_marks((KrSixteen)kr_text_one_of(bytes, table));
+            if (left < 16u) marks &= ((uint64_t)1 << (left << KR_TEXT_SHIFT)) - 1u; /* what stands behind the text doesn't count */
+            if (marks != 0) {
+                size_t len = (size_t)(at - b->ptr);
+                if (KR_UNLIKELY(b->cap - len < 16u * 5u + left + more)) {
+                    size_t extra = 0; /* each one can get 5 bytes longer */
+                    for (uint64_t m = marks; m != 0; m &= m - 1u) extra += 5u;
+                    if (b->cap - len < extra + left + more) {
+                        b->len = len;
+                        kr_text_reserve(b, extra + left + more);
+                        at = b->ptr + len;
+                    }
+                }
+                /* The pieces are copied with 16 bytes too, so near the end they come from here. Only what belongs to this block
+                 * counts, the next one is written over the rest. */
+                uint8_t near[32];
+                const uint8_t* p = y;
+                if (left < 32u) {
+                    memcpy(near, &bytes, 16);
+                    p = near;
+                }
+                size_t done = 0;
+                do {
+                    size_t n = (size_t)__builtin_ctzll(marks) >> KR_TEXT_SHIFT;
+                    const KrInstead* now = &with[p[n] & 15u];
+                    memcpy(at, p + done, 16);
+                    at += n - done;
+                    memcpy(at, now, 8);
+                    at += now->len;
+                    done = n + 1u;
+                    marks &= marks - 1u;
+                } while (marks != 0);
+                memcpy(at, p + done, 16);
+                at -= done;
+            }
+            at += step;
+            y += step;
+            left -= step;
+        } while (left > until);
     }
     b->len = (size_t)(at - b->ptr);
 }

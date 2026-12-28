@@ -4809,22 +4809,35 @@ def shared_content(program):
     return problem or ("\n".join(bad)[:3000] if bad else None)
 
 
-def steady_visitor(program):
+def steady_visitor(program, is_late=False):
     """Somebody who takes a large response slowly, but never stops. The limit is 3 seconds for each part of it, and not
-    for all of it."""
+    for all of it. With `is_late`, the server gets no turn for longer than that, at the time when it has just sent the
+    first part, as on a computer that is too busy. That isn't the visitor's fault."""
     server = RunningServer(program, write=3000)
     size, want = 20_000_000, some_bytes(20_000_000)
+
+    def stop_for_a_while():
+        time.sleep(0.1)
+        server.process.send_signal(signal.SIGSTOP)
+        time.sleep(3.5)
+        server.process.send_signal(signal.SIGCONT)
+        return time.monotonic()
+
     problem = "the computer is too busy for this test"
     for _ in range(20):
-        with server.connect() as visitor:
+        with server.connect() as visitor, concurrent.futures.ThreadPoolExecutor(1) as other:
             visitor.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
+            goes_on = other.submit(stop_for_a_while if is_late else float)
             got, longest, last = bytearray(), 0, None
             try:
                 while part := visitor.recv(1_000_000, socket.MSG_WAITALL):
                     got += part
                     time.sleep(0.25)
                     now = time.monotonic()
-                    longest, last = max(longest, now - (last or now)), now
+                    # The time without a server doesn't count.
+                    if goes_on.done():
+                        longest = max(longest, now - max(last or now, goes_on.result()))
+                    last = now
             except OSError:
                 pass
         if got.partition(b"\r\n\r\n")[2] == want:
@@ -5811,6 +5824,7 @@ def main():
             jobs[f"crowded server ({kind})"] = pool.submit(crowded_server, program)
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
             jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
+            jobs[f"steady visitor of a late server ({kind})"] = pool.submit(steady_visitor, program, True)
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
             jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
             jobs[f"limit for waiting answers ({kind})"] = pool.submit(waiting_limit, program)

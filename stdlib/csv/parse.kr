@@ -126,7 +126,7 @@ struct Parser {
             if self.special.is_one[byte as usize] { break }
             end += 1
             // Most values are short, and this loop is the fastest for them.
-            if end - start == 24 {
+            if end - start == SHORT {
                 end = next_of(text, end, &self.special.places)
                 break
             }

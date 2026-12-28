@@ -2,8 +2,6 @@
 pub fn escape_html(text: &str) -> str {
     if next_of(text, 0, &ESCAPES) == text.len() { return str(text) }
     let mut out = str("")
-    // With room for the text alone, the first `&amp;` would copy everything.
-    out.reserve(text.len() + text.len() / 8 + 8)
     add_escaped(&mut out, text)
     return out
 }

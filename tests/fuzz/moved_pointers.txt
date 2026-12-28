@@ -1,0 +1,716 @@
+=== longest so far, list of texts
+fn longest(best: &mut &str from all, all: &[str]) {
+    for t in all { if t.len() > best.len() { *best = t } }
+}
+
+fn main() {
+    let mut all = ["a".copy(), "a longer text than that".copy()]
+    // until here
+    let mut best = ""
+    longest(&mut best, &all)
+    let kept = best
+    all[1] = "changed to another".copy()
+    print(kept)
+}
+
+=== longest so far, a struct
+struct Best { t: &str, n: int }
+
+fn see(b: &mut Best from t, t: &str) {
+    if t.len() > b.t.len() {
+        b.t = t
+        b.n += 1
+    }
+}
+
+fn main() {
+    let mut a = "a longer text than that".copy()
+    // until here
+    let mut b = Best(t: "", n: 0)
+    see(&mut b, &a)
+    let kept = b.t
+    a = "changed to another".copy()
+    print(kept)
+}
+
+=== oldest so far, by &mut
+struct Name { first: str, last: str }
+
+struct Person { first: int, name: Name, notes: [str] }
+
+fn best(b: &mut &Person from all, all: &[Person]) {
+    for p in all { if p.first > b.first { *b = p } }
+}
+
+fn main() {
+    let mut people = [
+        Person(
+            first: 1,
+            name: Name(first: "Ada".copy(), last: "L".copy()),
+            notes: ["a note that is long".copy()],
+        ),
+        Person(first: 2, name: Name(first: "Grace".copy(), last: "H".copy()), notes: ["x".copy()]),
+    ]
+    // until here
+    let mut b = &people[0]
+    best(&mut b, &people)
+    let kept = &b.name.first
+    people[1].name.first = "changed to another".copy()
+    print(kept)
+}
+
+=== name of the oldest, out of the same struct
+struct Name { first: str, last: str }
+
+struct Person { first: int, name: Name, notes: [str] }
+
+struct Find { all: &[Person], best: &Person }
+
+fn go(f: &mut Find) { for p in f.all { if p.first > f.best.first { f.best = p } } }
+
+fn main() {
+    let mut people = [
+        Person(
+            first: 1,
+            name: Name(first: "Ada".copy(), last: "L".copy()),
+            notes: ["a note that is long".copy()],
+        ),
+        Person(first: 2, name: Name(first: "Grace".copy(), last: "H".copy()), notes: ["x".copy()]),
+    ]
+    // until here
+    let mut f = Find(all: &people, best: &people[0])
+    go(&mut f)
+    let kept = &f.best.name.first
+    people[1].name.first = "changed to another".copy()
+    print(kept)
+}
+
+=== a view into a part
+struct Name { first: str, last: str }
+
+struct Person { first: int, name: Name, notes: [str] }
+
+struct View { p: &Person, n: &Name }
+
+fn open(v: &mut View) { v.n = &v.p.name }
+
+fn main() {
+    let mut people = [
+        Person(
+            first: 1,
+            name: Name(first: "Ada".copy(), last: "L".copy()),
+            notes: ["a note that is long".copy()],
+        ),
+        Person(first: 2, name: Name(first: "Grace".copy(), last: "H".copy()), notes: ["x".copy()]),
+    ]
+    let zero = Name(first: "".copy(), last: "".copy())
+    // until here
+    let mut v = View(p: &people[1], n: &zero)
+    open(&mut v)
+    let kept = &v.n.first
+    people[1].name.first = "changed to another".copy()
+    print(kept)
+}
+
+=== a view into a part of a variable
+struct Name { first: str, last: str }
+
+struct Person { first: int, name: Name, notes: [str] }
+
+struct View { p: &Person, n: &Name }
+
+fn open(v: &mut View) { v.n = &v.p.name }
+
+fn main() {
+    let mut one = Person(
+        first: 1,
+        name: Name(first: "Ada Lovelace the first".copy(), last: "L".copy()),
+        notes: [],
+    )
+    let zero = Name(first: "".copy(), last: "".copy())
+    // until here
+    let mut v = View(p: &one, n: &zero)
+    open(&mut v)
+    let kept = &v.n.first
+    one.name.first = "changed to another".copy()
+    print(kept)
+}
+
+=== parser moves its &str
+struct Parser { text: &str }
+
+fn word(p: &mut Parser) {
+    let i = p.text.find(" ") else { return }
+    p.text = p.text[i + 1..]
+}
+
+fn main() {
+    let mut s = "first second third".copy()
+    // until here
+    let mut p = Parser(text: &s)
+    word(&mut p)
+    let kept = p.text
+    s = "changed to another".copy()
+    print(kept)
+}
+
+=== parser gives a word
+struct Parser {
+    text: &str
+    at: usize
+
+    fn next(&mut self) -> &str {
+        let i = self.text.find(" ") else { return self.text }
+        let w = self.text[0..i]
+        self.text = self.text[i + 1..]
+        return w
+    }
+}
+
+fn main() {
+    let mut s = "first second third".copy()
+    // until here
+    let mut p = Parser(text: &s, at: 0)
+    let kept = p.next()
+    s = "changed to another".copy()
+    print(kept)
+}
+
+=== parser over the lines of a file
+struct Line { text: str, n: int }
+
+struct File { text: int, line: Line, lines: [Line] }
+
+struct Parser { file: &File, line: &Line }
+
+fn next(p: &mut Parser) { p.line = &p.file.lines[0] }
+
+fn main() {
+    let mut file = File(
+        text: 1,
+        line: Line(text: "the first line of it".copy(), n: 1),
+        lines: [Line(text: "second line in the list".copy(), n: 2)],
+    )
+    let zero = Line(text: "".copy(), n: 0)
+    // until here
+    let mut p = Parser(file: &file, line: &zero)
+    next(&mut p)
+    let kept = &p.line.text
+    file.lines[0].text = "changed to another".copy()
+    print(kept)
+}
+
+=== parser, one line of a file
+struct Line { text: str, n: int }
+
+struct File { text: int, line: Line, lines: [Line] }
+
+struct Parser { file: &File, line: &Line }
+
+fn next(p: &mut Parser) { p.line = &p.file.line }
+
+fn main() {
+    let mut file = File(
+        text: 1,
+        line: Line(text: "the first line of it".copy(), n: 1),
+        lines: [Line(text: "second line in the list".copy(), n: 2)],
+    )
+    let zero = Line(text: "".copy(), n: 0)
+    // until here
+    let mut p = Parser(file: &file, line: &zero)
+    next(&mut p)
+    let kept = &p.line.text
+    file.line.text = "changed to another".copy()
+    print(kept)
+}
+
+=== search in a tree
+struct Node { value: str, left: [Node], right: [Node] }
+
+fn step(at: &mut &Node, want: &str) -> bool {
+    if want < &at.value && at.left.len() > 0 {
+        *at = &at.left[0]
+        return true
+    }
+    return false
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    // until here
+    let mut at = &tree
+    while step(&mut at, "a") {}
+    let kept = &at.value
+    tree.left[0].value = "changed to another".copy()
+    print(kept)
+}
+
+=== iterator over a tree
+struct Node { value: str, left: [Node], right: [Node] }
+
+struct Iter {
+    at: &Node
+
+    fn next(&mut self) -> bool {
+        if self.at.left.len() == 0 { return false }
+        self.at = &self.at.left[0]
+        return true
+    }
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    // until here
+    let mut it = Iter(at: &tree)
+    while it.next() {}
+    let kept = &it.at.value
+    tree.left[0].value = "changed to another".copy()
+    print(kept)
+}
+
+=== iterator with a stack
+struct Node { value: str, left: [Node], right: [Node] }
+
+struct Iter {
+    stack: [&Node]
+
+    fn next(&mut self) -> (&Node)? {
+        let top = self.stack.pop() else { return none }
+        for k in top.left { self.stack.push(k) }
+        return top
+    }
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    // until here
+    let mut it = Iter(stack: [&tree])
+    it.next()
+    let n = it.next() else { return }
+    let kept = &n.value
+    tree.left[0].value = "changed to another".copy()
+    print(kept)
+}
+
+=== iterator with a stack, and the stack is read
+struct Node { value: str, left: [Node], right: [Node] }
+
+struct Iter {
+    stack: [&Node]
+
+    fn next(&mut self) {
+        let top = self.stack.pop() else { return }
+        for k in top.left { self.stack.push(k) }
+    }
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    // until here
+    let mut it = Iter(stack: [&tree])
+    it.next()
+    let kept = &it.stack[0].value
+    tree.left[0].value = "changed to another".copy()
+    print(kept)
+}
+
+=== a function collects all nodes
+struct Node { value: str, left: [Node], right: [Node] }
+
+fn all(out: &mut [&Node] from n, n: &Node) {
+    out.push(n)
+    for k in n.left { all(out, k) }
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    // until here
+    let mut out: [&Node] = []
+    all(&mut out, &tree)
+    let kept = &out[1].value
+    tree.left[0].value = "changed to another".copy()
+    print(kept)
+}
+
+=== an open list grows by itself
+struct Node { value: str, left: [Node], right: [Node] }
+
+fn grow(out: &mut [&Node]) {
+    let n = out[0]
+    for k in n.left { out.push(k) }
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    // until here
+    let mut out: [&Node] = [&tree]
+    grow(&mut out)
+    let kept = &out[1].value
+    tree.left[0].value = "changed to another".copy()
+    print(kept)
+}
+
+=== parent and child
+struct Node { value: str, left: [Node], right: [Node] }
+
+struct At { parent: &Node, node: &Node }
+
+fn down(a: &mut At) {
+    a.parent = a.node
+    a.node = &a.node.left[0]
+}
+
+fn main() {
+    let mut tree = Node(
+        value: "m".copy(),
+        left: [Node(value: "a value on the left".copy(), left: [], right: [])],
+        right: [],
+    )
+    let mut a = At(parent: &tree, node: &tree)
+    // until here
+    down(&mut a)
+    let kept = &a.node.value
+    tree.left[0].value = "changed to another".copy()
+    print(kept)
+}
+
+=== iterator over a list
+struct Item { name: str }
+
+struct Iter {
+    all: &[Item]
+    at: usize
+
+    fn next(&mut self) -> (&Item)? {
+        if self.at >= self.all.len() { return none }
+        self.at += 1
+        return &self.all[self.at - 1]
+    }
+}
+
+fn main() {
+    let mut items = [Item(name: "a name that is long".copy())]
+    // until here
+    let mut it = Iter(all: &items, at: 0)
+    let n = it.next() else { return }
+    let kept = &n.name
+    items[0].name = "changed to another".copy()
+    print(kept)
+}
+
+=== iterator that keeps the last one
+struct Item { name: str }
+
+struct Iter {
+    all: &[Item]
+    last: (&Item)?
+
+    fn next(&mut self) { self.last = &self.all[0] }
+}
+
+fn main() {
+    let mut items = [Item(name: "a name that is long".copy())]
+    // until here
+    let mut it = Iter(all: &items, last: none)
+    it.next()
+    let n = it.last else { return }
+    let kept = &n.name
+    items[0].name = "changed to another".copy()
+    print(kept)
+}
+
+=== slice moves forward
+struct Bytes { data: &[str] }
+
+fn skip(b: &mut Bytes) { b.data = b.data[1..] }
+
+fn main() {
+    let mut d = ["a".copy(), "a text that is long".copy()]
+    // until here
+    let mut b = Bytes(data: &d)
+    skip(&mut b)
+    let kept = &b.data[0]
+    d[1] = "changed to another".copy()
+    print(kept)
+}
+
+=== slice moves forward, no struct
+fn skip(b: &mut &[str]) { *b = b[1..] }
+
+fn main() {
+    let mut d = ["a".copy(), "a text that is long".copy()]
+    // until here
+    let mut b = d[..]
+    skip(&mut b)
+    let kept = &b[0]
+    d[1] = "changed to another".copy()
+    print(kept)
+}
+
+=== rows of a table
+struct Row { cells: [str] }
+
+struct Table { cells: int, rows: [Row], head: Row }
+
+struct Cur { t: &Table, r: &Row }
+
+fn head(c: &mut Cur) { c.r = &c.t.head }
+
+fn main() {
+    let mut t = Table(cells: 1, rows: [], head: Row(cells: ["a cell that is long".copy()]))
+    let zero = Row(cells: [])
+    // until here
+    let mut c = Cur(t: &t, r: &zero)
+    head(&mut c)
+    let kept = &c.r.cells[0]
+    t.head.cells[0] = "changed to another".copy()
+    print(kept)
+}
+
+=== json, step into a list
+enum Json {
+    Text(value: str)
+    List(items: [Json])
+    Nothing
+}
+
+fn into(at: &mut &Json) {
+    let j = *at
+    when j {
+        List(items) { *at = &items[0] }
+        _ {}
+    }
+}
+
+fn text(j: &Json) -> &str {
+    when j {
+        Text(value) { return value }
+        _ { return "" }
+    }
+}
+
+fn main() {
+    let mut j = Json.List(items: [Json.Text(value: "a text that is long".copy())])
+    // until here
+    let mut at = &j
+    into(&mut at)
+    let kept = text(at)
+    j = Json.Nothing
+    print(kept)
+}
+
+=== config, look up a part
+struct Part { title: str, parts: [Part] }
+
+struct Config { title: int, main: Part, more: [str: Part] }
+
+struct Path { c: &Config, p: &Part }
+
+fn to(p: &mut Path, name: &str) { p.p = &p.c.more[name] }
+
+fn main() {
+    let mut cfg = Config(
+        title: 1,
+        main: Part(title: "a title that is long".copy(), parts: []),
+        more: ["x": Part(title: "another title, long".copy(), parts: [])],
+    )
+    // until here
+    let mut p = Path(c: &cfg, p: &cfg.main)
+    to(&mut p, "x")
+    let kept = &p.p.title
+    cfg.more["x"].title = "changed to another".copy()
+    print(kept)
+}
+
+=== config, main part
+struct Part { title: str, parts: [Part] }
+
+struct Config { title: int, main: Part, more: [str: Part] }
+
+struct Path { c: &Config, p: &Part }
+
+fn to(p: &mut Path) { p.p = &p.c.main }
+
+fn main() {
+    let mut cfg = Config(
+        title: 1,
+        main: Part(title: "a title that is long".copy(), parts: []),
+        more: ["x": Part(title: "another title, long".copy(), parts: [])],
+    )
+    let zero = Part(title: "".copy(), parts: [])
+    // until here
+    let mut p = Path(c: &cfg, p: &zero)
+    to(&mut p)
+    let kept = &p.p.title
+    cfg.main.title = "changed to another".copy()
+    print(kept)
+}
+
+=== config, parts by chaining
+struct Part { title: str, parts: [Part] }
+
+struct Config { title: int, main: Part, more: [str: Part] }
+
+struct Path {
+    c: &Config
+    p: &Part
+
+    fn main(&mut self) { self.p = &self.c.main }
+}
+
+fn main() {
+    let mut cfg = Config(
+        title: 1,
+        main: Part(title: "a title that is long".copy(), parts: []),
+        more: ["x": Part(title: "another title, long".copy(), parts: [])],
+    )
+    let zero = Part(title: "".copy(), parts: [])
+    // until here
+    let mut p = Path(c: &cfg, p: &zero)
+    p.main()
+    let kept = &p.p.title
+    cfg.main.title = "changed to another".copy()
+    print(kept)
+}
+
+=== chain of links
+struct Link { name: str, next: (&Link)? }
+
+fn next(at: &mut &Link) { if let n = at.next { *at = n } }
+
+fn main() {
+    let mut b = Link(name: "the last name in it".copy(), next: none)
+    let a = Link(name: "a".copy(), next: &b)
+    // until here
+    let mut at = &a
+    next(&mut at)
+    let kept = &at.name
+    b.name = "changed to another".copy()
+    print(kept)
+}
+
+=== chain of links, whole struct
+struct Link { name: str, next: (&Link)? }
+
+struct Walk { at: &Link, n: int }
+
+fn next(w: &mut Walk) {
+    if let n = w.at.next {
+        w.at = n
+        w.n += 1
+    }
+}
+
+fn main() {
+    let mut b = Link(name: "the last name in it".copy(), next: none)
+    let a = Link(name: "a".copy(), next: &b)
+    // until here
+    let mut w = Walk(at: &a, n: 0)
+    next(&mut w)
+    let kept = &w.at.name
+    b.name = "changed to another".copy()
+    print(kept)
+}
+
+=== scope of names
+struct Scope { names: [str: str], up: (&Scope)? }
+
+fn out(at: &mut &Scope) { if let u = at.up { *at = u } }
+
+fn main() {
+    let mut top = Scope(names: ["a": "a value that is long".copy()], up: none)
+    let inner = Scope(names: [:], up: &top)
+    // until here
+    let mut at = &inner
+    out(&mut at)
+    let kept = &at.names["a"]
+    top.names["a"] = "changed to another".copy()
+    print(kept)
+}
+
+=== two pointers exchanged
+struct Buf { t: str }
+
+struct Two { now: &Buf, old: &Buf }
+
+fn flip(t: &mut Two) {
+    let o = t.old
+    t.old = t.now
+    t.now = o
+}
+
+fn main() {
+    let mut a = Buf(t: "the first buffer".copy())
+    let mut b = Buf(t: "the second buffer".copy())
+    // until here
+    let mut t = Two(now: &a, old: &b)
+    flip(&mut t)
+    let kept = &t.now.t
+    b.t = "changed to another".copy()
+    print(kept)
+}
+
+=== state machine
+struct State { name: str, next: int }
+
+struct Machine {
+    states: &[State]
+    at: &State
+
+    fn step(&mut self) { self.at = &self.states[1] }
+}
+
+fn main() {
+    let mut s = [
+        State(name: "a".copy(), next: 1),
+        State(name: "a state that is long".copy(), next: 0),
+    ]
+    // until here
+    let mut m = Machine(states: &s, at: &s[0])
+    m.step()
+    let kept = &m.at.name
+    s[1].name = "changed to another".copy()
+    print(kept)
+}
+
+=== mutable cursor
+struct N { v: str, kids: [N] }
+
+fn down(at: &mut &mut N) { print(at.v) }
+
+fn kid(n: &mut N) -> &mut N { return &mut n.kids[0] }
+
+fn main() {
+    let mut t = N(v: "a".copy(), kids: [N(v: "a value in the kid".copy(), kids: [])])
+    // until here
+    let mut at = &mut t
+    down(&mut at)
+    let k = kid(at)
+    let kept = &k.v
+    t.kids[0].v = "changed to another".copy()
+    print(kept)
+}
