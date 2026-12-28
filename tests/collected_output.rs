@@ -4,13 +4,14 @@
 
 mod common;
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::thread;
 use std::time::Duration;
 
 use common::Source;
@@ -139,6 +140,30 @@ fn main() fails str {
         }
         let _ = sync.wait_all(60000)
     }
+    if how == "joined" {
+        for task in 0..8 {
+            sync.spawn(|| {
+                let mut own = os.output()
+                let mut errors = os.errors()
+                for i in 0..n {
+                    own.write_str(f"task {task} ")
+                    print("line", i, "end")
+                    errors.write_str(f"task {task} ")
+                    os.eprint(f"line {i} end")
+                }
+            })
+        }
+        let _ = sync.wait_all(60000)
+    }
+    if how == "stuck" {
+        sync.spawn(|| {
+            let mut own = os.output()
+            lines(&mut own, 0, n)
+        })
+        sync.sleep_ms(200)
+        for i in 0..20 { os.eprint(f"message {i}") }
+        let _ = sync.wait_all(60000)
+    }
     if how == "between" {
         out.write_str("a")
         print("b")
@@ -238,6 +263,43 @@ fn a_print_comes_after_what_its_task_has_collected() {
         let (out, stdout, stderr) = run(program, &["between"]);
         assert_eq!((out.status.code(), stdout.as_str()), (Some(0), "ab\ncd\nno end"), "{stderr}");
         assert_eq!(stderr, "on the other output\n");
+    });
+}
+
+/// `print` and what its task has collected are one piece, so the line of another task doesn't get between them.
+#[test]
+fn a_line_can_be_collected_and_printed() {
+    both(|program| {
+        let (out, stdout, stderr) = run(program, &["joined", "5000"]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(lines_of_tasks(&stdout), [5000; 8]);
+        assert_eq!(lines_of_tasks(&stderr), [5000; 8]);
+    });
+}
+
+/// While nobody reads the output, a task can still write messages, if it has collected nothing for the output itself.
+#[test]
+fn a_full_pipe_stops_no_message_of_another_task() {
+    both(|program| {
+        let mut command = Command::new(program);
+        command.args(["stuck", "200000"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("start the program");
+        let (send, messages) = std::sync::mpsc::channel();
+        let stderr = BufReader::new(child.stderr.take().expect("its messages"));
+        let reader = thread::spawn(move || stderr.lines().map_while(Result::ok).for_each(|line| send.send(line).unwrap()));
+        for i in 0..20 {
+            let message = messages.recv_timeout(Duration::from_secs(20));
+            if message.is_err() {
+                child.kill().expect("stop the program");
+            }
+            assert_eq!(message, Ok(format!("message {i}")));
+        }
+        let mut stdout = String::new();
+        child.stdout.take().expect("its output").read_to_string(&mut stdout).expect("read the output");
+        assert!(stdout == lines(200_000));
+        assert!(child.wait().expect("wait for the program").success());
+        reader.join().expect("read all messages");
+        assert_eq!(messages.recv().ok(), None);
     });
 }
 
