@@ -3291,3 +3291,54 @@ fn main() {}
 //> 3 |     print(line.starts_with(name), line == name)
 //>   |                                   ^^^^^^^^^^^^
 //>   = help: the bytes of a text are `name.bytes()`
+
+=== a line that starts with an operator
+fn small(x: int) -> bool { return x < 10 }
+fn is_seven(x: int) -> bool { return x == 77 }
+fn main() {
+    let found = small(77)
+        || is_seven(77)
+    print(found)
+}
+//> error: nothing uses this closure
+//>  --> main.kr:5:9
+//>   |
+//> 5 |         || is_seven(77)
+//>   |         ^^^^^^^^^^^^^^^
+//>   = help: to go on with the line before, put `||` at the end of it and not at the start of this line
+
+=== a comparison for a new value
+fn main() {
+    let mut count = 0
+    count == 1
+    print(count)
+}
+//> error: nothing uses this comparison
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     count == 1
+//>   |     ^^^^^^^^^^
+//>   = help: to give `count` a new value, write `=` instead of `==`
+
+=== a last line without return
+fn twice(x: int) -> int {
+    let y = x * 2
+    when y {
+        0 { 1 }
+        _ { y }
+    }
+}
+fn main() { print(twice(2)) }
+//> error: nothing uses this value
+//>  --> main.kr:4:13
+//>   |
+//> 4 |         0 { 1 }
+//>   |             ^
+//>   = help: to give it back from `twice`, write `return` in front of it
+//>
+//> error: nothing uses this name
+//>  --> main.kr:5:13
+//>   |
+//> 5 |         _ { y }
+//>   |             ^
+//>   = help: to give it back from `twice`, write `return` in front of it

@@ -20,7 +20,8 @@ impl<'a> FnChecker<'a> {
         if !diverges {
             self.leave(0, &[], Way::Out, body.span);
         }
-        if self.return_type != Type::Void && !self.return_type.is_error() && !diverges {
+        // A last line without `return` has an error already, which says what to write.
+        if self.return_type != Type::Void && !self.return_type.is_error() && !diverges && !self.said_return {
             let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
             let message = format!("{} does not return a value on every path", self.this_function());
             let found = Diagnostic::error(message, body.span)
@@ -76,7 +77,7 @@ impl<'a> FnChecker<'a> {
                 continue;
             }
 
-            self.line_before = i > 0;
+            self.line = unused_lines::Line::at(i);
             let stmt_div = self.check_stmt(stmt);
             if stmt_div {
                 diverges = true;
@@ -354,11 +355,11 @@ impl<'a> FnChecker<'a> {
             }
 
             StmtKind::Expr { expr, .. } => {
-                let after_line = std::mem::take(&mut self.line_before);
+                let line = std::mem::take(&mut self.line);
                 let around = self.statement.replace(expr.span);
                 let info = self.check_expr_with_mode(expr, None, false);
                 self.statement = around;
-                if self.reject_unused_value(expr, &info, after_line) {
+                if self.reject_unused_value(expr, &info, line) {
                     return info.diverges;
                 }
                 self.reject_unhandled_fallible(&info.ty, expr);
@@ -966,7 +967,7 @@ impl<'a> FnChecker<'a> {
                     loop_cond: None,
                     is_closure: false,
                 });
-                self.line_before = i > 0;
+                self.line = unused_lines::Line::at(i);
                 if self.check_stmt(s) {
                     body_div = true;
                 }

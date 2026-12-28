@@ -918,8 +918,10 @@ struct FnChecker<'a> {
     call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
     statement: Option<Span>,
-    /// Whether another line of the same block stands before the statement that is checked now.
-    line_before: bool,
+    /// Where in its block the statement stands that is checked now.
+    line: unused_lines::Line,
+    /// True if an error has said already to write `return` in front of a last line of the function.
+    said_return: bool,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -1045,7 +1047,8 @@ impl<'a> FnChecker<'a> {
             only_reads: false,
             call_before_else: None,
             statement: None,
-            line_before: false,
+            line: unused_lines::Line::First,
+            said_return: false,
             closing_now: None,
             remaining_scopes: Vec::new(),
             body: None,

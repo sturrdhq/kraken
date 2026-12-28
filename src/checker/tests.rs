@@ -3867,6 +3867,36 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         assert!(!found.is_empty(), "{line}: {errors:?}");
         assert_eq!((&found[0].message[..], found[0].help.as_deref()), (&format!("nothing uses this {what}")[..], Some(&help[..])), "{line}");
     }
+    // The last line of a function that gives a value needs a `return`. Then the error that the function doesn't return
+    // on every path says nothing new.
+    let errors = |src: &str| {
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        check(&program).expect_err(src).into_iter().map(|e| (e.message, e.help)).collect::<Vec<_>>()
+    };
+    let back = |what: &str| {
+        (format!("nothing uses this {what}"), Some("to give it back from `f`, write `return` in front of it".to_string()))
+    };
+    let main = "\nfn main() { print(f(1)) }\n";
+    for (body, want) in [
+        ("    let y = x * 2\n    y + 1", vec![back("calculation")]),
+        ("    if x > 1 { x } else if x < 0 { 0 - x } else { 1 }", vec![back("name"), back("calculation"), back("value")]),
+        ("    x > 1 ? x : 1", vec![back("calculation")]),
+    ] {
+        assert_eq!(errors(&format!("fn f(x: int) -> int {{\n{body}\n}}{main}")), want, "{body}");
+    }
+    // A value of another type would not fit there.
+    let found = errors(&format!("fn f(x: int) -> int {{\n    print(x)\n    \"one\"\n}}{main}"));
+    let other = |what: &str| (format!("nothing uses this {what}"), Some("leave it out, or use it".to_string()));
+    assert_eq!(found[0], other("text"));
+    assert!(found[1].0.contains("does not return a value on every path"), "{found:?}");
+    // `none` alone, and the last line of an `else` block, have errors of their own that say more.
+    let first = |src: &str| errors(src).remove(0);
+    let none = first("fn main() {\n    let mut n = 0\n    n += 1\n    none\n    print(n)\n}\n");
+    assert_eq!(none.0, "cannot infer type of `none`");
+    let src = "fn may() -> int fails int { fail 1 }\nfn main() {\n    let mut a = 1\n    let n = may() else e {\n        a = e\n        0\n    }\n    print(a, n)\n}\n";
+    assert_eq!(errors(src).into_iter().map(|e| e.0).collect::<Vec<_>>(), ["`else` block must exit with `return`, `fail`, `break`, or `continue`"]);
+    // In a closure, the last line is the value already.
+    check_ok("fn main() {\n    let f = |x: int| {\n        let y = x * 2\n        y + 1\n    }\n    print(f(1))\n}\n");
     // A call does something, also with `try`, `else` or `? :` around it, and so does the value that a block gives.
     check_ok(
         "fn note(x: int) -> int {\n    print(x)\n    return x\n}\nfn ready(x: int) -> bool { return note(x) > 0 }\n\
