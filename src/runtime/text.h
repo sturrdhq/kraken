@@ -548,6 +548,7 @@ KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) {
     b->len = (size_t)(at - b->ptr);
 }
 
+/* What comes in place of a byte, at most 6 bytes. */
 typedef struct {
     char text[7];
     uint8_t len;
@@ -556,7 +557,7 @@ typedef struct {
 #if defined(KR_UTF8_FAST)
 /* It copies 16 bytes while it looks at them, and then goes through all that it has found there. To look again after each one
  * would take up to five times as long. */
-KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced(KrStr* b, KrStrView s, const uint8_t* from, const KrInstead* with) {
+KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced_fast(KrStr* b, KrStrView s, const uint8_t* from, const KrInstead* with) {
     typedef uint64_t Both __attribute__((vector_size(16)));
     const size_t more = 24u; /* so many bytes can be written too much */
     KrBytes16 table = kr_utf8_load(from);
@@ -582,7 +583,7 @@ KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced(KrStr* b, KrStrView s,
         if (marks != 0) {
             size_t len = (size_t)(at - b->ptr);
             if (KR_UNLIKELY(b->cap - len < 16u * 5u + left + more)) {
-                size_t extra = 0;
+                size_t extra = 0; /* each one can get 5 bytes longer */
                 for (uint64_t m = marks; m != 0; m &= m - 1u) extra += 5u;
                 if (b->cap - len < extra + left + more) {
                     b->len = len;
@@ -629,26 +630,8 @@ KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced(KrStr* b, KrStrView s,
 }
 #endif
 
-/* `fast` is false for processors without the instruction, and in the test. */
-KR_UNUSED static void kr_text_add_html_by(KrStr* b, KrStrView s, bool fast) {
-    /* The bytes stand at the place of their lower half, as for `kr_text_next_of`, and what comes instead at the same place. */
-    static const uint8_t table[16] = {[2] = '"', [6] = '&', [7] = '\'', [12] = '<', [14] = '>'};
-    static const KrInstead with[16] = {
-        [0] = {"\xEF\xBF\xBD", 3}, /* U+FFFD, because HTML can't have a zero byte */
-        [2] = {"&quot;", 6},
-        [6] = {"&amp;", 5},
-        [7] = {"&#39;", 5},
-        [12] = {"&lt;", 4},
-        [14] = {"&gt;", 4},
-    };
-    if (s.len == 0) return;
-#if defined(KR_UTF8_FAST)
-    if (fast) {
-        kr_text_add_replaced(b, s, table, with);
-        return;
-    }
-#endif
-    (void)fast;
+/* The same for processors without the instruction. */
+KR_UNUSED static void kr_text_add_replaced_simple(KrStr* b, KrStrView s, const uint8_t* table, const KrInstead* with) {
     for (size_t start = 0;;) {
         size_t i = kr_text_next_of_simple(s, start, table);
         kr_text_add(b, (KrStrView){s.ptr + start, i - start});
@@ -659,14 +642,31 @@ KR_UNUSED static void kr_text_add_html_by(KrStr* b, KrStrView s, bool fast) {
     }
 }
 
-/* Adds a text so that HTML shows it as it is. The same as `add_escaped` in stdlib/markdown/text.kr. */
-KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) {
+/* Adds a text with something else in place of a few bytes. They stand in `table` as for `kr_text_next_of`, and what comes instead
+ * of them stands at the same places in `with`. */
+KR_UNUSED static void kr_text_add_replaced(KrStr* b, KrStrView s, const uint8_t* table, const KrInstead* with) {
+    if (s.len == 0) return;
 #if defined(KR_UTF8_FAST)
-    kr_text_add_html_by(b, s, kr_utf8_can());
-#else
-    kr_text_add_html_by(b, s, false);
+    if (kr_utf8_can()) {
+        kr_text_add_replaced_fast(b, s, table, with);
+        return;
+    }
 #endif
+    kr_text_add_replaced_simple(b, s, table, with);
 }
+
+KR_UNUSED static const uint8_t kr_text_not_in_html[16] = {[2] = '"', [6] = '&', [7] = '\'', [12] = '<', [14] = '>'};
+KR_UNUSED static const KrInstead kr_text_in_html[16] = {
+    [0] = {"\xEF\xBF\xBD", 3}, /* U+FFFD, because HTML can't have a zero byte */
+    [2] = {"&quot;", 6},
+    [6] = {"&amp;", 5},
+    [7] = {"&#39;", 5},
+    [12] = {"&lt;", 4},
+    [14] = {"&gt;", 4},
+};
+
+/* Adds a text so that HTML shows it as it is. The same as `add_escaped` in stdlib/markdown/text.kr. */
+KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) { kr_text_add_replaced(b, s, kr_text_not_in_html, kr_text_in_html); }
 
 /* ---- Values at the end of a text ----
  *
