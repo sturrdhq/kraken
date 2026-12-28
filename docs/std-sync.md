@@ -32,7 +32,7 @@ fn main() {
     let factors = sync.shared([1, 10, 100])
     let results = sync.channel[int](4)
     for n in 0..4 {
-        sync.spawn3(work, n, factors.clone_handle(), results.sender.clone_handle())
+        sync.spawn3(work, n, factors.share(), results.sender.share())
     }
     results.sender.close()
 
@@ -105,7 +105,7 @@ import "std/sync"
 fn main() {
     let total = sync.mutex(0)
     for n in 1..5 {
-        let total = total.clone_handle()
+        let total = total.share()
         sync.spawn(|| total.update(|all| *all += n))
     }
     let _ = sync.wait_all(5000)
@@ -115,6 +115,19 @@ fn main() {
 ```
 
 The value is locked while the closure runs. It can use, change and [give away](ref-closures.md#in-a-lock) what is around it.
+
+## share
+
+`share()` gives another handle for the same thing, so that another task can use it too. Nothing is copied. These have it:
+
+- the ends of a channel, [`Sender`](#sendershare) and [`Receiver`](#receivershare)
+- [`Mutex`](#mutexshare) and [`Shared`](#sharedshare)
+- connections: [`TcpStream`](std-net.md#tcpstreamshare), [`TlsStream`](std-tls.md#tlsstreamshare) and [`Connection`](std-http.md#connectionshare)
+- [`TlsServer`](std-tls.md#tlsservershare) and [`Trust`](std-tls.md#trustshare)
+
+A struct of your own has no `share()`. [Put it into a `Shared`](ownership-and-borrowing.md#share-a-struct) first, or give the task a `.copy()`.
+
+`share()` was called `clone_handle()` before 0.5.0. The old name still works, and `kraken lint --fix` changes it.
 
 ## Tasks
 

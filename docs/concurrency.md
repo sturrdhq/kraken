@@ -89,7 +89,7 @@ After a `none` from `try_recv` or `recv_timeout`, [`has_ended`](std-sync.md#rece
 
 ## Share work between tasks
 
-Several tasks can take jobs from the same channel. Each job goes to one of them. `clone_handle` makes another end of the same channel.
+Several tasks can take jobs from the same channel. Each job goes to one of them. [`share`](std-sync.md#share) makes another end of the same channel.
 
 ```kraken
 import "std/sync"
@@ -109,7 +109,7 @@ fn main() {
     let jobs = sync.channel[Job](8)
     let results = sync.channel[Done](8)
     for _ in 0..4 {
-        sync.spawn2(work, jobs.receiver.clone_handle(), results.sender.clone_handle())
+        sync.spawn2(work, jobs.receiver.share(), results.sender.share())
     }
     results.sender.close()
 
@@ -130,7 +130,7 @@ fn main() {
 
 ## Read the same value
 
-[`Shared`](std-sync.md#shared-1) lets tasks read one value without a copy for each of them. `clone_handle` gives another task access, and `get` borrows the value.
+[`Shared`](std-sync.md#shared-1) lets tasks read one value without a copy for each of them. `share` gives another task access, and `get` borrows the value.
 
 ```kraken
 import "std/sync"
@@ -146,7 +146,7 @@ fn main() {
     let pricing = sync.shared(Pricing(currency: "EUR", tax: 10))
     let prices = sync.channel[int](4)
     for amount in [50, 100, 200] {
-        sync.spawn3(price, pricing.clone_handle(), amount, prices.sender.clone_handle())
+        sync.spawn3(price, pricing.share(), amount, prices.sender.share())
     }
     prices.sender.close()
 
@@ -169,7 +169,7 @@ struct Stats { ok: int, failed: int }
 fn main() {
     let stats = sync.mutex(Stats(ok: 0, failed: 0))
     for id in 0..6 {
-        let stats = stats.clone_handle()
+        let stats = stats.share()
         sync.spawn(|| stats.update(|all| {
             if id % 3 != 0 { all.ok += 1 } else { all.failed += 1 }
         }))

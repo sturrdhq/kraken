@@ -1016,7 +1016,7 @@ One message of a stream of events, the format `text/event-stream`. Services for 
 | Field | Meaning |
 | :--- | :--- |
 | `name: str` | `message`, if the server has given it no name. |
-| `data: str` |  |
+| `data: str` | The text. If it has several lines, there is a `\n` between them. |
 | `id: str` | The last id that the server has sent, also with an event before this one. It can be empty. |
 
 ### Event.new
@@ -1025,7 +1025,7 @@ One message of a stream of events, the format `text/event-stream`. Services for 
 fn new(data: &str) -> Event
 ```
 
-
+Makes an event with this text, the name `message` and no id.
 
 ### Event.to_text
 
@@ -1216,8 +1216,8 @@ without chunks is over when the connection ends, so nobody can know if that was 
 
 | Field | Meaning |
 | :--- | :--- |
-| `status: int` |  |
-| `headers: Headers` |  |
+| `status: int` | The number, such as 200. |
+| `headers: Headers` | The headers that the server has sent. |
 | `address: str` | Where it comes from, after all redirects. |
 
 ### Incoming.read
