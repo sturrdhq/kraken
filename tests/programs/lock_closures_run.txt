@@ -777,7 +777,9 @@ fn check(n: int) fails str {
 }
 
 fn add_two(n: &mut int) { *n += 2 }
+
 fn add_all(n: &mut int, more: int) { *n += more }
+
 fn add_or(n: &mut int, more: int) fails str {
     try check(more)
     *n += more
@@ -857,7 +859,10 @@ struct Store {
     }
 }
 
-fn locked[T, R, E](m: &sync.Mutex[T], f: &mut fn(&mut T) -> R fails E) -> R from f, m fails E from f, m {
+fn locked[T, R, E](
+    m: &sync.Mutex[T],
+    f: &mut fn(&mut T) -> R fails E,
+) -> R from f, m fails E from f, m {
     return try m.with_lock(|v| try f(v))
 }
 
@@ -880,7 +885,12 @@ fn main() {
     let m = sync.mutex(20)
     print(locked(&m, |n| *n + 1))
     locked(&m, |n| { *n += 5 })
-    print(locked(&m, |n| { if *n == 25 { fail 25 }; *n }) else -1)
+    print(
+        locked(&m, |n| {
+            if *n == 25 { fail 25 }
+            *n
+        }) else -1,
+    )
     let task = sync.spawn(|| try store.add("c"))
     print(task.wait() else 0)
 }
@@ -911,7 +921,10 @@ struct Db {
     }
 }
 
-fn text(ok: bool) -> &str fails &str { if ok { return "fine" }; fail "not fine" }
+fn text(ok: bool) -> &str fails &str {
+    if ok { return "fine" }
+    fail "not fine"
+}
 
 fn sign_up(db: &sync.Mutex[Db], name: &str) -> int fails str {
     let id = try db.with_lock(|db| try db.insert(name))
@@ -943,6 +956,16 @@ fn all_or_nothing(db: &sync.Mutex[Db], names: &[str]) fails str {
     })
 }
 
+fn count_many(db: &sync.Mutex[Db]) -> usize {
+    return db.with_lock(|db| {
+        if db.rows.len() < 100 { fail "too few" }
+        db.rows.len()
+    }) else err {
+        print(err.len(), err)
+        return 0
+    }
+}
+
 fn main() {
     let rows: [str] = []
     let db = sync.mutex(Db(rows: rows, changes: 0))
@@ -959,8 +982,12 @@ fn main() {
     print(db.with_lock(|db| db.rows.join(" ")))
     print(db.with_lock(|db| db.changes))
     // An error that was a pointer to a text gets a text of its own here.
-    let one = db.with_lock(|db| { try text(db.changes < 0); 1 }) else 0
+    let one = db.with_lock(|db| {
+        try text(db.changes < 0)
+        1
+    }) else 0
     print(one)
+    print(count_many(&db))
     let own = db.share()
     let good = sync.spawn(|| try sign_up(&own, "Gus"))
     print(good.wait() else -1)
@@ -974,6 +1001,8 @@ fn main() {
 //> all in
 //> Ada Bob Cid Eve Fay
 //> 10
+//> 0
+//> 7 too few
 //> 0
 //> 60
 //> -1
@@ -995,6 +1024,7 @@ struct Queue[T] {
 }
 
 fn add_one(items: &mut [int]) { items.push(1) }
+
 fn need_two(items: &mut [int]) -> int fails int {
     if items.len() < 2 { fail 2 - items.len() as int }
     return items[0] + items[1]
@@ -1014,7 +1044,10 @@ fn main() {
     queue.items.update(&mut count)
     queue.items.with_lock(&mut count)
     print(queue.items.with_lock(|items| (*items).copy()))
-    let mut find = |items: &mut [int]| { if items.len() == 3 { fail 3 }; items.len() as int }
+    let mut find = |items: &mut [int]| {
+        if items.len() == 3 { fail 3 }
+        items.len() as int
+    }
     print(queue.items.with_lock(&mut find) else -3)
     print(queue.items.with_lock(find) else -3)
 }

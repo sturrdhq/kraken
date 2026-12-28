@@ -1060,10 +1060,12 @@ impl Ty {
             TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), Len::new(len)),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
-            // It has no parts and no methods, so its name is enough.
-            TypeKind::CPtr { .. } | TypeKind::Fails { .. } | TypeKind::CPart { .. } => {
-                Ty::Named(fmt_type(ty))
+            // The result of a task, `Task[int fails str]`.
+            TypeKind::Fails { ok, err } => {
+                Ty::Fails(Box::new(Ty::from_expr(ok)), Box::new(Ty::from_expr(err)))
             }
+            // It has no parts and no methods, so its name is enough.
+            TypeKind::CPtr { .. } | TypeKind::CPart { .. } => Ty::Named(fmt_type(ty)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
             TypeKind::Fn(f) => {
                 let param = |p: &FnTypeParam| {
@@ -1244,10 +1246,17 @@ impl Ty {
             Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) => inner.is_known(),
             Ty::Ref { inner, .. } => inner.is_known(),
             Ty::Map(k, v) => k.is_known() && v.is_known(),
-            Ty::Generic(_, args) => args.iter().all(Ty::is_known),
+            Ty::Generic(_, args) => args
+                .iter()
+                .all(|arg| arg.is_known() || arg.is_known_outcome()),
             Ty::Fn(f) => f.types().all(Ty::is_known),
             _ => true,
         }
+    }
+
+    /// The `int fails str` of `Task[int fails str]`. It isn't the type of a value, so `is_known` says no.
+    fn is_known_outcome(&self) -> bool {
+        matches!(self, Ty::Fails(ok, err) if (**ok == Ty::Void || ok.is_known()) && err.is_known())
     }
 
     /// True if a value of this type says what the type of the next branch or item is. A block that
@@ -1282,7 +1291,7 @@ impl Ty {
             }
             (Ty::Generic(name, args), Ty::Generic(n, types)) if name == n => {
                 for (arg, t) in args.iter().zip(types) {
-                    arg.fit(t, params, found);
+                    arg.fit_outcome(t, params, found);
                 }
             }
             (Ty::Fn(f), Ty::Fn(t)) => {
@@ -1292,11 +1301,23 @@ impl Ty {
                 for (word, ty, _) in &f.results {
                     let same = t.results.iter().find(|r| r.0 == *word);
                     if let Some((_, t, _)) = same {
-                        ty.fit(t, params, found);
+                        ty.fit_outcome(t, params, found);
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Like `fit`, where the type can be that of a result and an error together, `int fails str`.
+    fn fit_outcome(&self, actual: &Ty, params: &[String], found: &mut Types) {
+        match self {
+            Ty::Named(name) if actual.is_known_outcome() && params.contains(name) => {
+                found
+                    .entry(name.clone())
+                    .or_insert_with(|| actual.settled());
+            }
+            _ => self.fit(actual, params, found),
         }
     }
 
@@ -6058,9 +6079,11 @@ impl Walker {
         owner: &Ty,
         given: Option<Vec<Ty>>,
         values: &[CallArg],
-        actual: Vec<(Ty, bool)>,
+        mut actual: Vec<(Ty, bool)>,
     ) -> Ty {
         self.remember_texts(id, values, &actual);
+        self.own_the_error(id, values, &mut actual);
+        self.keep_the_error(id, &mut actual);
         let symbol = self.symbols[id].clone();
         let (params, known) = self.params_of_call(id, owner, given);
         let written = symbol.params.into_iter().map(|(_, ty)| ty);
@@ -6073,6 +6096,52 @@ impl Walker {
         };
         let types = self.solve(name, call, values);
         symbol.ty.fill(&types)
+    }
+
+    /// `fail "not found"` in a closure under a lock gives a `str`, because no pointer gets out of the lock. The checker has
+    /// the same function.
+    fn own_the_error(&self, id: SymbolId, values: &[CallArg], actual: &mut [(Ty, bool)]) {
+        let with_lock = ["with_lock", "with_lock_with", "update", "update_with"];
+        if !with_lock
+            .iter()
+            .any(|name| self.is_from(id, "std/sync", name))
+        {
+            return;
+        }
+        for (value, (ty, _)) in values.iter().zip(actual) {
+            if let (ExprKind::Closure(_), Ty::Fn(f)) = (&value.value.kind, ty) {
+                for (word, error, _) in &mut f.results {
+                    if *word == "fails" && *error == Ty::view() {
+                        *error = Ty::named("str");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A task keeps the error of its function together with the result: `Task[int fails str]`. So for `spawn`, both are the
+    /// `R` of `fn() -> R`.
+    fn keep_the_error(&self, id: SymbolId, actual: &mut [(Ty, bool)]) {
+        let is_spawn = ["spawn", "spawn_os"]
+            .iter()
+            .any(|name| self.is_from(id, "std/sync", name));
+        let Some((Ty::Fn(f), _)) = actual.first_mut().filter(|_| is_spawn) else {
+            return;
+        };
+        let part = |word: &str| {
+            f.results
+                .iter()
+                .find(|(w, ..)| *w == word)
+                .map(|(_, ty, _)| ty.clone())
+        };
+        if let Some(error) = part("fails") {
+            let ok = part("->").unwrap_or(Ty::Void);
+            f.results = vec![(
+                "->",
+                Ty::Fails(Box::new(ok), Box::new(error)),
+                String::new(),
+            )];
+        }
     }
 
     /// Remembers what a call of this function gives to its parameters with the type `str`.
@@ -8543,6 +8612,28 @@ pub(crate) mod tests {
         Some(all.map(|(name, (ours, real))| (name, ours, real)).collect())
     }
 
+    /// The same for a program that needs the library. What the library itself does isn't compared.
+    fn compare_with_library(src: &str) -> Option<Vec<(String, Ty, String)>> {
+        let main = Path::new("/nowhere/main.kr");
+        let project = modules::load(main, &[(main.to_path_buf(), src.to_string())].into()).ok()?;
+        let (program, registry, errors) = project.check();
+        if project.errors().next().is_some() || !errors.is_empty() {
+            return None;
+        }
+        let analysis = Analysis::of_project(&project, &project.files[0].program, |_| true);
+        let compared = (&program, &registry, &analysis);
+        let all = compare_all(src, compared, |_, ours, _, real| {
+            (ours.clone(), real.to_string())
+        });
+        // The compiler writes the whole path in front: `std/sync::Mutex[Db]`.
+        let short = |real: String| real.replace("std/sync::", "sync.");
+        Some(
+            all.into_iter()
+                .map(|(name, (ours, real))| (name, ours, short(real)))
+                .collect(),
+        )
+    }
+
     /// What `look` finds for each variable, from its type here and its type in the compiler.
     fn compare_by<R>(
         src: &str,
@@ -8550,8 +8641,16 @@ pub(crate) mod tests {
     ) -> Option<Vec<(String, R)>> {
         let program = parser::parse(&lexer::lex(src).ok()?).ok()?;
         let registry = checker::check(&program).ok()?;
-        let module = ir::lower(&program, &registry);
         let analysis = Analysis::new(&program);
+        Some(compare_all(src, (&program, &registry, &analysis), look))
+    }
+
+    fn compare_all<R>(
+        src: &str,
+        (program, registry, analysis): (&Program, &crate::types::TypeRegistry, &Analysis),
+        look: impl Fn(&Analysis, &Ty, &crate::types::TypeRegistry, &crate::types::Type) -> R,
+    ) -> Vec<(String, R)> {
+        let module = ir::lower(program, registry);
         let mut named = program.clone();
         for item in &mut named.items {
             if let Item::Impl(i) = item {
@@ -8597,8 +8696,14 @@ pub(crate) mod tests {
         lowered_in
             .values_mut()
             .for_each(|all| all.sort_by_key(|(number, _)| *number));
-        // A closure that uses nothing from outside is lowered like any other function.
-        let has_name = |f: &&ir::IrFunction| f.closure.is_none() && !f.name.starts_with("closure ");
+        // A closure that uses nothing from outside is lowered like any other function. It has no name in the program, and
+        // neither has `start of task 1 in main`.
+        let has_words = |name: &str| {
+            name.split('[')
+                .next()
+                .is_some_and(|name| name.contains(' '))
+        };
+        let has_name = |f: &&ir::IrFunction| f.closure.is_none() && !has_words(&f.name);
         for lowered in module.functions.iter().filter(has_name) {
             let (name, args) = split_name(&lowered.name);
             let full_name = |f: &&&FnDecl| match &f.owner {
@@ -8606,13 +8711,26 @@ pub(crate) mod tests {
                 Some(owner) => format!("{owner}.{}", f.name.name) == name,
                 None => f.name.name == name,
             };
-            let f = functions.iter().find(full_name).expect(&lowered.name);
-            let params = type_params_around(&analysis, f, f.owner.clone());
+            let f = functions.iter().find(full_name);
+            // What comes from the library has its path in the name, and isn't in `src`.
+            assert!(
+                f.is_some() || lowered.name.contains("::"),
+                "{}",
+                lowered.name
+            );
+            let Some(f) = f.filter(|f| f.span.end <= src.len()) else {
+                continue;
+            };
+            let params = type_params_around(analysis, f, f.owner.clone());
             let mut names: Vec<String> = params.map(|p| p.name.clone()).collect();
             let mut args = args;
             if f.owner.as_deref() == Some(SELF) {
                 // `Self` is one of its type parameters, and the brackets of `Pair[int]` belong to the type.
                 names.retain(|name| name != SELF);
+                let own = lowered.name.rsplit("::").next().unwrap_or(&lowered.name);
+                let own = split_name(own.split_once('.').map_or(own, |(_, own)| own)).1;
+                let count = args.len() + names.len() - own.len();
+                args = with_nothing(args, count);
                 let of_type = args.len() - names.len();
                 let owner = name.split('.').next().unwrap_or_default().to_string();
                 let of_type: Vec<Ty> = args.drain(..of_type).collect();
@@ -8622,6 +8740,7 @@ pub(crate) mod tests {
                     false => Ty::Generic(owner, of_type),
                 });
             }
+            let args = with_nothing(args, names.len());
             let types: Types = names.into_iter().zip(args).collect();
             // The function, and then the closures in it.
             let mut left = vec![(f.span, lowered)];
@@ -8674,14 +8793,21 @@ pub(crate) mod tests {
                     if let Some(real) = real {
                         // `x.tags` has another type in each version if `x` is a `T`.
                         if ty.is_known() || types.is_empty() {
-                            let found = look(&analysis, &ty, &registry, &real.ty);
+                            let found = look(analysis, &ty, registry, &real.ty);
                             out.push((s.name.clone(), found));
                         }
                     }
                 }
             }
         }
-        Some(out)
+        out
+    }
+
+    /// Adds what the name of a version leaves out until there are `count`: errors at the end that are nothing. See
+    /// `name_of_version` in the checker.
+    fn with_nothing(mut types: Vec<Ty>, count: usize) -> Vec<Ty> {
+        types.resize(types.len().max(count), Ty::Void);
+        types
     }
 
     /// The functions with a body in a trait, called as every type has them, with `Self` in front.
@@ -8730,8 +8856,11 @@ pub(crate) mod tests {
             // The types of the function around the call.
             let own = split_name(&f.key());
             let owner = f.owner.as_ref().map(|o| split_name(o).0);
-            let around = type_params_around(&analysis, f, owner);
-            let mut around: Types = around.map(|p| p.name.clone()).zip(own.1).collect();
+            let around: Vec<String> = type_params_around(&analysis, f, owner)
+                .map(|p| p.name.clone())
+                .collect();
+            let own = with_nothing(own.1, around.len());
+            let mut around: Types = around.into_iter().zip(own).collect();
             let is_generic = !around.is_empty();
             // In a trait, the editor shows `Self` for the type of the `impl`.
             if let Some(owner) = &f.owner {
@@ -8782,6 +8911,7 @@ pub(crate) mod tests {
                     in_compiler(&ty.fill(&around))
                 });
                 let found: Vec<String> = found.collect();
+                let types = with_nothing(types, found.len());
                 let real: Vec<String> = types.iter().map(Ty::to_string).collect();
                 out.push((start, found.join(", "), real.join(", ")));
             }
@@ -9864,6 +9994,30 @@ fn up() -> Up { return Up(n: 1) }
         let vars = compare(&src).expect("compiles");
         let c = vars.iter().find(|v| v.0 == "c").expect("a variable");
         assert_eq!(c.2, "Box_b[Box_a]");
+    }
+
+    /// Locks pass on the error of a closure, and the compiler knows them by their names. So these programs aren't put in one text.
+    #[test]
+    fn types_in_locks_and_tasks_match_the_compiler() {
+        let files = [
+            include_str!("../tests/programs/lock_closures_run.txt"),
+            include_str!("../tests/programs/task_closures_run.txt"),
+        ];
+        let (mut errors, mut wrong) = (0, Vec::new());
+        for (name, src, _) in files.into_iter().flat_map(programs) {
+            let vars =
+                compare_with_library(&src).unwrap_or_else(|| panic!("{name} has to compile"));
+            for (var, ty, real) in vars {
+                let ours = in_compiler(&ty);
+                if !is_same(&ours, &real) {
+                    wrong.push(format!("{var} in {name}: {ours} and {real}"));
+                }
+                errors += usize::from(var == "err" && real == "str");
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // `fail "too few"` in a lock gives a `str`.
+        assert!(errors > 2, "{errors}");
     }
 
     const COPIES: &str = "struct P { n: int }\nfn main() {\n    let p = P(n: 1)\n    let one = &p\n    let two = &one\n    let three = &two\n    let a = p.copy()\n    let b = one.copy()\n    let c = two.copy()\n    let d = three.copy()\n    let e = three.copy().copy()\n    let list = [1, 2]\n    let near = &list\n    let far = &near\n    let f = near.copy()\n    let g = far.copy()\n    let text = \"a\"\n    let seen = &text\n    let h = text.copy()\n    let i = seen.copy()\n    print(a.n, b.n, c.n, d.n, e.n, f.len(), g.len(), h, i)\n}\n";

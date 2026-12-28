@@ -574,7 +574,10 @@ import "std/sync"
 
 fn main() {
     let m = sync.mutex([[1], [2]])
-    let one = m.with_lock_with(0, |all, i| { if all.len() > 5 { fail &all[1] }; &all[i] }) else err {
+    let one = m.with_lock_with(0, |all, i| {
+        if all.len() > 5 { fail &all[1] }
+        &all[i]
+    }) else err {
         print(err)
         return
     }
@@ -589,7 +592,10 @@ struct Held { names: &mut [str] }
 
 fn main() {
     let m = sync.mutex(["a".copy()])
-    let n = m.with_lock(|all| { if all.len() == 1 { fail Held(names: all) }; 5 }) else err {
+    let n = m.with_lock(|all| {
+        if all.len() == 1 { fail Held(names: all) }
+        5
+    }) else err {
         err.names.push("b")
         return
     }
@@ -601,7 +607,10 @@ fn main() {
 import "std/sync"
 
 fn go(m: &sync.Mutex[int]) -> int fails str {
-    return try m.with_lock(|n| { if *n == 1 { fail 5 }; *n })
+    return try m.with_lock(|n| {
+        if *n == 1 { fail 5 }
+        *n
+    })
 }
 
 fn main() {
