@@ -115,6 +115,7 @@ USUAL = {
     "lockfuzz": (SOME, 80, 0.07),
     "keepfuzz": (SOME, 40, 0.1),
     "slicefuzz": (SOME, 14, 0.8),
+    "shufflefuzz": (SOME, 1, 0.9),
     "optfuzz": (SOME, 80, 0.2),
     "whenfuzz": (SOME, 40, 0.25),
     "choicefuzz": (SOME, 40, 0.2),
@@ -712,6 +713,12 @@ def main():
         (
             "slicefuzz",
             [py, os.path.join(FUZZ_DIR, "slicefuzz.py"), kraken, os.path.join(tmp, "slice"), str(seed), str(cnt(20, 5))],
+            check_tried,
+        ),
+        (
+            # 300 are more than one round over all programs.
+            "shufflefuzz",
+            [py, os.path.join(FUZZ_DIR, "shufflefuzz.py"), kraken, os.path.join(tmp, "shuffle"), str(seed), str(cnt(300, 20))],
             check_tried,
         ),
         (
