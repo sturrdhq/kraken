@@ -157,6 +157,7 @@ docsIndex.catch(() => {})   // the pages work without it
   const hasNote = pieces => isNote(pieces.at(-1)) && !pieces.slice(0, -1).every(blank)
 
   // Long lines may break after a comma, before "else" and before a comment, but not inside a string.
+  // A part that is longer than a row on a phone takes the rest with it, which would stand next to it otherwise.
   const row = (pieces, n, arm, bad) => {
     pieces = [...pieces]
     const indent = pieces[0] && blank(pieces[0]) ? pieces.shift().text : ''
@@ -167,7 +168,8 @@ docsIndex.catch(() => {})   // the pages work without it
       const before = pieces[i - 1]
       const afterComma = i > 1 && blank(before) && pieces[i - 2].text === ','
       const beforeElse = i > 1 && blank(before) && p.text === 'else'
-      if (!p.inside && (afterComma || beforeElse)) parts.push([])
+      const isLong = parts.at(-1).reduce((size, q) => size + q.text.length, 0) > 40
+      if (!p.inside && !isLong && (afterComma || beforeElse)) parts.push([])
       parts.at(-1).push(p)
     })
     const code = parts.map(p => `<span>${paint(p)}</span>`).join('')
