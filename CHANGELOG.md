@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- A server of `std/http` on a computer that is very busy could cut off a large answer although the visitor was reading. That happened if the server got no turn for most of `write_timeout_ms`, just after it had sent the first part.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.
