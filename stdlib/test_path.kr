@@ -21,6 +21,13 @@ fn main() {
     print(path.clean("a//b/./c/"), path.clean("a/b/../c"), path.clean("./a"), path.clean("a/.."))
     print(path.clean("../../a/../b"), path.clean("/../../a"), path.clean("//"), path.clean(""))
     print(path.clean("..."), path.clean("a/..b/.c"), path.clean("año/../日本/x"))
+    // More than one piece of the text stays, and a `..` takes away a part of each of them.
+    print(path.clean("docs//a/./b.txt"), path.clean("x//a/../b"), path.clean("p/x//a/../../y"))
+    print(
+        path.clean("../a/../../b"),
+        path.clean("/srv/www/../../../etc/passwd"),
+        path.clean("a//b//../../c"),
+    )
 
     print("- dirname, basename, stem, extension")
     show("a/b/c.txt")
@@ -79,6 +86,8 @@ fn main() {
 //> a/b/c a/c a .
 //> ../../b /a / .
 //> ... a/..b/.c 日本/x
+//> docs/a/b.txt x/b p/y
+//> ../../b /etc/passwd c
 //> - dirname, basename, stem, extension
 //> 'a/b' 'c.txt' 'c' 'txt'
 //> 'a' 'b' 'b' 'none'

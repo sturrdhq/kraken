@@ -1,6 +1,9 @@
 // Works with paths such as `docs/index.html`, without looking at any files. The parts of a path are
 // separated by `/`, as on macOS and Linux.
 
+const SLASH: u8 = 0x2F
+const DOT: u8 = 0x2E
+
 pub fn is_absolute(path: &str) -> bool { return path.starts_with("/") }
 
 /// Puts `path` after `folder`, with one `/` between them. An empty `folder` is the current folder.
@@ -9,7 +12,7 @@ pub fn is_absolute(path: &str) -> bool { return path.starts_with("/") }
 /// `path` can still leave `folder` with `..`. Use `join_inside` for a path that you don't trust.
 pub fn join(folder: &str, path: &str) -> str {
     let mut start = 0usize
-    while is_slash(path, start) { start += 1 }
+    while start < path.len() && path.bytes()[start] == SLASH { start += 1 }
     let rest = path[start..path.len()]
     if folder.is_empty() { return rest.copy() }
     if rest.is_empty() { return folder.copy() }
@@ -28,10 +31,16 @@ pub fn join(folder: &str, path: &str) -> str {
 pub fn join_inside(folder: &str, path: &str) -> str? {
     if is_absolute(path) { return none }
     if path.contains("\0") { return none }
-    let inside = clean(path)
-    if &inside == ".." || inside.starts_with("../") { return none }
-    if &inside == "." { return folder.is_empty() ? inside : folder.copy() }
-    return join(folder, &inside)
+    let inside = kept(path)
+    if inside.is_empty() { return folder.is_empty() ? "." : folder.copy() }
+    if inside.before.is_empty() { return join_clean(folder, path[inside.start..inside.end]) }
+    return join_clean(folder, &inside.text(path))
+}
+
+/// Joins a path that is clean, if it doesn't leave `folder`.
+fn join_clean(folder: &str, inside: &str) -> str? {
+    if inside == ".." || inside.starts_with("../") { return none }
+    return join(folder, inside)
 }
 
 /// Returns the shortest path to the same place: without `.`, without `//` or a `/` at the end, and
@@ -39,26 +48,77 @@ pub fn join_inside(folder: &str, path: &str) -> str? {
 ///
 /// This only looks at the text. If `a` is a link to another folder, `a/../b` and `b` can be different
 /// files.
-pub fn clean(path: &str) -> str {
+pub fn clean(path: &str) -> str { return kept(path).text(path) }
+
+/// What `clean` keeps of a path: the text in `before`, and then `path[start..end]`. Most paths are one piece of the text that
+/// is there already, so `before` needs no memory for them.
+struct Kept {
+    before: str
+    start: usize
+    end: usize
+
+    fn is_empty(&self) -> bool { return self.start == self.end && self.before.is_empty() }
+
+    fn text(self, path: &str) -> str {
+        if self.is_empty() { return is_absolute(path) ? "/" : "." }
+        if self.before.is_empty() { return path[self.start..self.end].copy() }
+        let mut all = self.before
+        all.push_str(path[self.start..self.end])
+        return all
+    }
+}
+
+fn kept(path: &str) -> Kept {
+    let bytes = path.bytes()
     let absolute = is_absolute(path)
-    let mut parts: [&str] = []
-    for part in path.split("/") {
-        if part.is_empty() || part == "." { continue }
-        if part != ".." {
-            parts.push(part)
-        } else if !parts.is_empty() && parts[parts.len() - 1] != ".." {
-            parts.pop()
-        } else if !absolute {
-            parts.push(part)
+    let mut before = str("")
+    let mut start: usize = 0
+    let mut end: usize = 0
+    // No `..` takes away the first bytes up to here, because they are only `..` themselves.
+    let mut least: usize = 0
+    let mut at: usize = 0
+    while true {
+        while at < bytes.len() && bytes[at] == SLASH { at += 1 }
+        if at == bytes.len() { break }
+        let from = at
+        while at < bytes.len() && bytes[at] != SLASH { at += 1 }
+        let is_dot = bytes[from] == DOT
+        if is_dot && at == from + 1 { continue }
+        let is_up = is_dot && at == from + 2 && bytes[from + 1] == DOT
+        let len = before.len() + end - start
+        if is_up && len > least {
+            // It takes away the last part, and the `/` before it.
+            if end > start {
+                end = last_slash(bytes[..end], start)
+            } else {
+                before = before[..last_slash(before.bytes(), 0)].copy()
+            }
+            continue
         }
+        if is_up && absolute { continue }
+        // With the `/` before it, a part that comes right after the last one makes the piece longer.
+        let piece = absolute || len > 0 ? from - 1 : from
+        if piece != end {
+            if end > start {
+                before.reserve(path.len())
+                before.push_str(path[start..end])
+            }
+            start = piece
+        }
+        end = at
+        if is_up { least = before.len() + end - start }
     }
-    if parts.is_empty() { return absolute ? str("/") : str(".") }
-    let mut out = str("")
-    for i in 0..parts.len() {
-        if i > 0 || absolute { out.push('/') }
-        out.push_str(parts[i])
+    return Kept(before: before, start: start, end: end)
+}
+
+/// The place of the last `/` that isn't before `start`, or `start` if there is none.
+fn last_slash(bytes: &[u8], start: usize) -> usize {
+    let mut at = bytes.len()
+    while at > start {
+        at -= 1
+        if bytes[at] == SLASH { return at }
     }
-    return out
+    return start
 }
 
 /// Returns the last part of a path: `c.txt` for `a/b/c.txt`, and `b` for `a/b/`. As in POSIX, it is `/`
@@ -83,46 +143,43 @@ pub fn dirname(path: &str) -> &str {
 /// Returns what is after the last dot in the last part: `gz` for `a.tar.gz`. It is `none` if there is no
 /// dot, and dots at the start don't count, so `.profile` has no extension.
 pub fn extension(path: &str) -> &str? {
-    let name = basename(path)
-    let dot = extension_dot(name) else { return none }
-    return name[dot + 1..name.len()]
+    let dot = extension_dot(path) else { return none }
+    return path[dot + 1..end_without_slashes(path, path.len())]
 }
 
 /// Returns the last part without its extension: `a.tar` for `docs/a.tar.gz`.
 pub fn stem(path: &str) -> &str {
-    let name = basename(path)
-    let dot = extension_dot(name) else { return name }
-    return name[0..dot]
+    let dot = extension_dot(path) else { return basename(path) }
+    return path[last_part(path, dot)..dot]
 }
 
 /// Returns where the dot before the extension is.
-fn extension_dot(name: &str) -> usize? {
-    let mut dot: usize? = none
-    let mut only_dots = true
-    for i in 0..name.len() {
-        if (name.slice(i, i + 1) else "") != "." {
-            only_dots = false
-        } else if !only_dots {
-            dot = i
-        }
+fn extension_dot(path: &str) -> usize? {
+    let bytes = path.bytes()
+    let mut dot = end_without_slashes(path, path.len())
+    while true {
+        if dot == 0 || bytes[dot - 1] == SLASH { return none }
+        dot -= 1
+        if bytes[dot] == DOT { break }
     }
-    return dot
+    // It doesn't count if there are only dots before it.
+    let mut before = dot
+    while before > 0 && bytes[before - 1] == DOT { before -= 1 }
+    return before == 0 || bytes[before - 1] == SLASH ? none : dot
 }
 
 /// Returns where the last part of the path before `end` starts.
 fn last_part(path: &str, end: usize) -> usize {
+    let bytes = path.bytes()
     let mut start = end
-    while start > 0 && !is_slash(path, start - 1) { start -= 1 }
+    while start > 0 && bytes[start - 1] != SLASH { start -= 1 }
     return start
 }
 
 /// Returns the length of the first `end` bytes of `path` without the slashes at their end.
 fn end_without_slashes(path: &str, end: usize) -> usize {
+    let bytes = path.bytes()
     let mut end = end
-    while end > 0 && is_slash(path, end - 1) { end -= 1 }
+    while end > 0 && bytes[end - 1] == SLASH { end -= 1 }
     return end
-}
-
-fn is_slash(path: &str, i: usize) -> bool {
-    return (path.slice(i, i + 1) else "") == "/"
 }
