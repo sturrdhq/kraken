@@ -6,7 +6,7 @@ mod pure {
     include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
 }
 
-static STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, stderr, random bytes, and process exit.
+static STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, collected output, stderr, random bytes, and process exit.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns the command-line arguments passed to this program, starting with the program name.
@@ -107,9 +107,53 @@ pub fn random_bytes(len: usize) -> [u8] {
 
 /// Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255).
 pub fn exit(code: int) {}
+
+/// Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`.
+/// ```
+/// let mut out = os.output()
+/// for n in 0..400000 { out.write_str(f"{n}\n") }
+/// ```
+pub fn output() -> Writer {
+    return Writer(raw: 0)
+}
+
+/// Returns a writer for standard error that collects what it gets, see `output`.
+pub fn errors() -> Writer {
+    return Writer(raw: 0)
+}
+
+/// Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when
+/// the program ends, also through `exit` or a panic. If somebody stops the program from outside, such as with
+/// ctrl-C or `kill`, what is still collected is lost.
+///
+/// When it is full, it only writes whole lines, so lines of several tasks don't mix, unless one is longer than 64 KB.
+/// `print`, `eprint` and `read_line` first write what the same task has collected, so everything comes in the right order.
+/// C code that writes by itself doesn't do that, so call `flush` before it.
+pub struct Writer {
+    raw: usize
+
+    /// Adds `text`. It can't tell an error, such as a full disk, but the next `flush` does.
+    pub fn write_str(&mut self, text: &str) {}
+
+    /// Adds all bytes of `data`, which don't have to be text. It can't tell an error, but the next `flush` does.
+    pub fn write_all(&mut self, data: &[u8]) {}
+
+    /// Writes what is collected now. Fails with the first error since the writer was made. After an error, nothing more
+    /// is written, and every `flush` fails.
+    pub fn flush(&mut self) fails str {}
+
+    /// Writes what is collected (also runs automatically at end of scope). If that fails, or an earlier write has, and no
+    /// `flush` has told it, there is a message on standard error, and the program doesn't end with exit code 0. As for
+    /// `print`, it is no reason for a message if nobody reads the output any more, as with `| head`.
+    pub auto fn close(self) {}
+}
+
+impl Debug for Writer {
+    fn string(&self) -> str { return f"Writer(..)" }
+}
 "#;
 
-static STD_C_KR: &str = r#"/// Texts and bytes for functions that are written in C, which `extern "C"` declares.
+static STD_C_KR: &str = r#"/// Texts, bytes and other values for functions that are written in C, which `extern "C"` declares.
 
 /// Returns `s` with the zero byte after it that ends every text in C. Pass it to a `*u8` with `&`.
 /// Returns `none` if `s` has a zero byte in it, because the text would end there for C.
@@ -129,6 +173,11 @@ pub fn read_text(p: *u8) -> str? {
 /// Copies `len` bytes that start at `p`.
 pub fn read_bytes(p: *u8, len: usize) -> [u8] {
     return []
+}
+
+/// Copies the value that `p` points to, such as a struct of C or a number.
+pub fn read[T](p: *T) -> T {
+    while true {}
 }
 "#;
 
@@ -537,9 +586,28 @@ pub enum WakeReason {
     TimedOut
     /// Graceful shutdown was requested via `stop()` or `stop_on_signals()`.
     Stopped
-    /// The socket was closed before any event arrived.
+    /// The socket was closed before any event arrived, or the system had no room to wait for one, such as with too many
+    /// open files. Either way, let go of the connection.
     Closed
 }
+
+/// Adds what is there to the end of `buf`, at most `max` bytes, and returns how many. `0` is the end of the connection, and
+/// `-1` says that nothing is there yet. It never waits.
+fn read_now(stream: &mut TcpStream, buf: &mut [u8], max: usize) -> int fails str { return -1 }
+
+/// `TcpStream.park_with` for a `handler` that first reads without waiting, and parks again if nothing is there. So nobody asks
+/// the system before the task starts. A report can come late, when somebody has already read what it was about.
+fn park_to_try[A](stream: TcpStream, timeout_ms: int, state: A, handler: fn(TcpStream, A, WakeReason)) {}
+
+/// One more handle of `stream`, as nothing but the number of the connection. `stream_of` has to give it back, or the
+/// connection never closes. It is for whoever keeps one for a long time, because a whole stream also has the address.
+fn number_of(stream: &TcpStream) -> int { return -1 }
+
+/// How many handles this connection has. If it is only this one, nobody else can make another.
+fn handles_of(stream: &TcpStream) -> int { return 1 }
+
+/// The handle that `number_of` has made, without the address.
+fn stream_of(number: int) -> TcpStream { return TcpStream(fd: number, peer_ip: str(""), peer_port: 0) }
 
 /// A connected TCP stream. Closed automatically when it goes out of scope.
 /// Two tasks can share one connection via `clone_handle` (one reading and one writing).
@@ -600,25 +668,25 @@ pub struct TcpStream {
 
     /// Parks an idle connection without holding a task stack while waiting.
     /// Process any data already read before calling this; the runtime only watches for unread data.
-    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
-    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
-    pub fn park(self, timeout_ms: int, handler: fn(TcpStream, WakeReason)) fails str {}
+    /// Moves `self` into the runtime, and `handler(stream, reason)` runs exactly once in a new task
+    /// (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(TcpStream, WakeReason)) {}
 
     /// Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
     /// Process any data already read before calling this; the runtime only watches for unread data.
-    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
-    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// Moves `self` and `state` into the runtime, and `handler(stream, state, reason)` runs exactly once
+    /// in a new task (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
         self,
         timeout_ms: int,
         state: A,
         handler: fn(TcpStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
-    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
-    /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
-    /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime, and
+    /// `handler(stream, state, reason)` runs exactly once in a new task (`sync.wait_all` waits for it). Pass a negative
+    /// `timeout_ms` for no limit.
     ///
     /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
     /// more before you give up.
@@ -630,7 +698,7 @@ pub struct TcpStream {
         timeout_ms: int,
         state: A,
         handler: fn(TcpStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Returns another handle to the same TCP connection so one task can read while others write. Two that write at
     /// once wait for each other. Only one of them should read, because whoever reads first gets the next bytes.
@@ -724,20 +792,20 @@ pub struct UnixStream {
 
     /// Parks an idle connection without holding a task stack while waiting.
     /// Process any data already read before calling this; the runtime only watches for unread data.
-    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
-    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
-    pub fn park(self, timeout_ms: int, handler: fn(UnixStream, WakeReason)) fails str {}
+    /// Moves `self` into the runtime, and `handler(stream, reason)` runs exactly once in a new task
+    /// (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(UnixStream, WakeReason)) {}
 
     /// Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
     /// Process any data already read before calling this; the runtime only watches for unread data.
-    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
-    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// Moves `self` and `state` into the runtime, and `handler(stream, state, reason)` runs exactly once
+    /// in a new task (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
         self,
         timeout_ms: int,
         state: A,
         handler: fn(UnixStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Drains and closes the connection immediately, waiting up to `timeout_ms`.
     pub fn close_now(&mut self, timeout_ms: int) {}
@@ -824,6 +892,13 @@ pub fn stop() fails str {}
 /// Returns `true` if a graceful stop has been requested.
 pub fn stopping() -> bool {
     return false
+}
+
+/// How many milliseconds ago a graceful stop was requested, or `none` as long as `stopping()` is `false`.
+/// Only the first request counts, also if others follow. A task that hears of the stop late can use this
+/// to count its time limit from the stop itself.
+pub fn stopping_ms() -> int? {
+    return none
 }
 "#;
 
@@ -1557,6 +1632,9 @@ pub struct Trust {
         return Trust(raw: 0)
     }
 
+    /// Whether both are handles of the same list. Two lists with the same certificates in them are not the same.
+    pub fn is_same(&self, other: &Trust) -> bool { return self.raw == other.raw }
+
     /// Releases this handle (also runs automatically at end of scope).
     /// Existing connections keep their own reference until they close.
     pub auto fn close(self) {}
@@ -1701,25 +1779,25 @@ pub struct TlsStream {
 
     /// Parks an idle TLS connection without holding a task stack while waiting.
     /// Process any data already read before calling this; buffered decrypted bytes inside TLS wake immediately.
-    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
-    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
-    pub fn park(self, timeout_ms: int, handler: fn(TlsStream, WakeReason)) fails str {}
+    /// Moves `self` into the runtime, and `handler(stream, reason)` runs exactly once in a new task
+    /// (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(TlsStream, WakeReason)) {}
 
     /// Parks an idle TLS connection with one extra owned value `state` (which cannot contain borrows).
     /// Process any data already read before calling this; buffered decrypted bytes inside TLS wake immediately.
-    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
-    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// Moves `self` and `state` into the runtime, and `handler(stream, state, reason)` runs exactly once
+    /// in a new task (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
         self,
         timeout_ms: int,
         state: A,
         handler: fn(TlsStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
-    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
-    /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
-    /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime, and
+    /// `handler(stream, state, reason)` runs exactly once in a new task (`sync.wait_all` waits for it). Pass a negative
+    /// `timeout_ms` for no limit.
     ///
     /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
     /// more before you give up.
@@ -1731,7 +1809,7 @@ pub struct TlsStream {
         timeout_ms: int,
         state: A,
         handler: fn(TlsStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Returns another handle to the same TLS connection so one task can read while another writes.
     /// The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
@@ -1948,8 +2026,12 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() { return false }
     let mut difference = 0u8
     for i in 0..a.len() { difference |= a[i] ^ b[i] }
-    return difference == 0
+    return hidden(difference as u64) == 0
 }
+
+/// The same number, but clang doesn't know that. Without this, it could stop at the first byte that is different. The
+/// compiler writes the body, see `HIDDEN` in `codegen_c.rs`.
+fn hidden(n: u64) -> u64 { return n }
 "#;
 
 static RUNTIME_FILES: &[(&str, &str, &str)] = &[

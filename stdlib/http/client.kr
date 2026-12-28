@@ -1,4 +1,3 @@
-import "std/clock"
 import "std/compress"
 import "std/encoding"
 import "std/json"
@@ -22,6 +21,8 @@ pub fn get(address: &str) -> Answer fails CallError { return try Call.get(addres
 /// - An answer such as 404 or 500 is an error, `CallError.Status`, with the whole answer in it. See `any_status`.
 /// - `GET` and `HEAD` follow up to 10 redirects. To another server, no headers go along that you have set, apart from
 ///   `accept`, `accept-language` and `user-agent`.
+/// - After a call, its connection stays open for a while, and the next call to the same server uses it. All of the program
+///   shares these connections, also the libraries in it. A call with `trust` only gets one that was made with the same list.
 /// - If something is wrong with the address or a header, `send` says so, and nothing is sent.
 pub struct Call {
     method: Method
@@ -198,14 +199,12 @@ pub struct Call {
     /// Sends the call, and waits for the whole answer. The same call can be sent again.
     pub fn send(&self) -> Answer fails CallError {
         if let wrong = &self.wrong { fail CallError.WrongCall(wrong.copy()) }
-        let ends_at = self.limit_ms < 0 ? -1 : clock.monotonic_ns() / 1000000 + self.limit_ms
+        let ends_at = self.limit_ms < 0 ? -1 : now_ms() + self.limit_ms
         let mut address = self.address.copy()
         let mut keeps_headers = true
         let mut count = 0
         while true {
-            // Starting a TLS connection needs the most of a task's stack, so nothing else is on it by then.
-            let wire = try self.connect(&address, ends_at)
-            let answer = try self.exchange(wire, &address, keeps_headers, ends_at)
+            let answer = try self.ask(&address, keeps_headers, ends_at)
             let next = (try self.next_address(&answer, &address, count)) else {
                 if self.takes_every_status || answer.status / 100 == 2 { return answer }
                 fail CallError.Status(answer)
@@ -254,10 +253,46 @@ pub struct Call {
         fail CallError.Moved(next.full(), reason)
     }
 
+    /// Sends it to one address, over a connection that is there already, or over a new one.
+    fn ask(&self, address: &Address, keeps_headers: bool, ends_at: int) -> Answer fails CallError {
+        if let answer = try self.ask_kept(address, keeps_headers, ends_at) { return answer }
+        // Starting a TLS connection needs the most of a task's stack, so not much else is on it by then.
+        let wire = try self.connect(address, ends_at)
+        let mut reader = AnswerReader.new(self.method == Method.Head, false, self.most)
+        return try self.exchange(wire, &mut reader, address, keeps_headers, ends_at)
+    }
+
+    /// Returns `none` if a new connection is needed. The server can close an old one at any moment, also while the call is
+    /// on its way.
+    fn ask_kept(
+        &self,
+        address: &Address,
+        keeps_headers: bool,
+        ends_at: int,
+    ) -> Answer? fails CallError {
+        let wire = take_kept(address, &self.own_trust) else { return none }
+        let mut reader = AnswerReader.new(self.method == Method.Head, false, self.most)
+        return self.exchange(wire, &mut reader, address, keeps_headers, ends_at) else err {
+            if reader.has_started() { fail err }
+            when err {
+                Broken(host, reason) {
+                    // Doing one of the others twice makes no difference. This is a rule of HTTP.
+                    if self.method != Method.Post && self.method != Method.Patch { return none }
+                    fail CallError.Broken(
+                        host,
+                        f"{reason}, and the server may have received the call already",
+                    )
+                }
+                _ { fail err }
+            }
+        }
+    }
+
     /// Sends it over this connection, and reads the answer.
     fn exchange(
         &self,
         wire: Wire,
+        reader: &mut AnswerReader,
         address: &Address,
         keeps_headers: bool,
         ends_at: int,
@@ -266,17 +301,19 @@ pub struct Call {
         let unpacks = self.headers.get("accept-encoding").is_none() &&
             self.headers.get("range").is_none()
         let head = self.head_for(address, keeps_headers, unpacks)
-        let mut reader = AnswerReader.new(self.method == Method.Head, false, self.most)
         // If this fails, the server can still have said why, such as that the body is too large.
         let reason = wire.write(&head, &self.body, ends_at)
-        self.receive(&mut wire, &mut reader, ends_at) else err {
+        self.receive(&mut wire, reader, ends_at) else err {
             if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
             when err {
                 TooLarge { fail CallError.TooLarge(address.place(), self.most) }
-                Broken(text) {
-                    fail CallError.Broken(address.place(), reason else text)
-                }
+                Broken(text) { fail CallError.Broken(address.place(), reason else text) }
             }
+        }
+        let logs_in = logs_in_connection(&self.headers, "authorization") ||
+            logs_in_connection(&reader.headers, "www-authenticate")
+        if reader.can_stay && reason.is_none() && !logs_in {
+            keep_open(wire, address, &self.own_trust, &reader.headers)
         }
         return try self.finish(reader, address, unpacks)
     }
@@ -375,16 +412,16 @@ pub struct Call {
     /// Unpacks the body, if the server has packed it for us.
     fn finish(
         &self,
-        reader: AnswerReader,
+        reader: &mut AnswerReader,
         address: &Address,
         unpacks: bool,
     ) -> Answer fails CallError {
         let mut answer = Answer(
             status: reader.status,
-            headers: reader.headers,
-            body: reader.body,
+            headers: replace(&mut reader.headers, Headers.new()),
+            body: replace(&mut reader.body, []),
             address: address.full(),
-            reason: reader.reason,
+            reason: replace(&mut reader.reason, str("")),
         )
         if !unpacks || answer.body.is_empty() { return answer }
         let coding = (answer.headers.get("content-encoding") else "").to_lower()
@@ -420,6 +457,15 @@ enum Wire {
         return none
     }
 
+    /// Whether the connection is still open, and nothing has arrived that nobody has asked for.
+    fn is_quiet(&self) -> bool {
+        when self {
+            Plain(stream) { stream.wait(0) else _ { return true } }
+            Safe(stream) { stream.wait(0) else _ { return true } }
+        }
+        return false
+    }
+
     fn read(&mut self, into: &mut [u8], most: usize, timeout_ms: int) -> usize fails str {
         return when self {
             Plain(stream) { try stream.read(into, most, timeout_ms) }
@@ -431,7 +477,7 @@ enum Wire {
 /// How much of the time is left. A negative number is no limit.
 fn left_ms(ends_at: int) -> int {
     if ends_at < 0 { return -1 }
-    let left = ends_at - clock.monotonic_ns() / 1000000
+    let left = ends_at - now_ms()
     return left < 0 ? 0 : left
 }
 

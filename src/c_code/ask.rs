@@ -18,6 +18,7 @@ use super::{Answered, FilesRead, Object, Problem, Settings, Temporary, flags, in
 use crate::json::Json;
 use crate::modules::Project;
 use crate::names::without_modules;
+use crate::objects::Binary;
 use crate::parallel_build::not_written;
 use crate::span::Diagnostic;
 use crate::arm_numbers::{Seen, order_of};
@@ -51,6 +52,8 @@ pub const OWN_FUNCTION: &str =
 struct Answers {
     consts: Vec<(String, ConstVal)>,
     layouts: Vec<(String, CLayout)>,
+    /// Whether a program can call a function by its name.
+    by_name: Vec<(String, bool)>,
 }
 
 /// Where answers come from.
@@ -85,6 +88,7 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Res
                     }
                 }
                 registry.c_layouts.extend(answers.layouts);
+                registry.c_by_name.extend(answers.by_name.into_iter().filter(|(_, is)| *is).map(|(name, _)| name));
             }
             Err(Problem::InProgram(found)) => mistakes.extend(found),
             Err(other) => return Err(other),
@@ -140,21 +144,28 @@ impl Answers {
     fn to_json(&self) -> Json {
         let consts = self.consts.iter().map(|(_, value)| value_to_json(value));
         let layouts = self.layouts.iter().map(|(_, layout)| layout_to_json(layout));
-        Json::obj([("consts", Json::Arr(consts.collect())), ("structs", Json::Arr(layouts.collect()))])
+        let by_name = self.by_name.iter().map(|(_, is)| Json::Bool(*is));
+        Json::obj([
+            ("consts", Json::Arr(consts.collect())),
+            ("structs", Json::Arr(layouts.collect())),
+            ("functions", Json::Arr(by_name.collect())),
+        ])
     }
 }
 
 impl CFile<'_> {
     /// Whether clang has to answer something about it.
     pub fn has_questions(&self) -> bool {
-        !self.consts.is_empty() || self.has_fields()
+        !self.consts.is_empty() || self.has_fields() || self.has_asked_functions()
     }
 
     /// The answers that `to_json` has written. Nothing if this is something else.
     fn answers_in(&self, kept: &Json) -> Option<Answers> {
         let (values, layouts) = (kept.get("consts").as_arr(), kept.get("structs").as_arr());
         let structs: Vec<_> = self.structs.iter().filter(|s| s.is_asked()).filter_map(|s| Some((s, s.layout?))).collect();
-        if (values.len(), layouts.len()) != (self.consts.len(), structs.len()) {
+        let mut by_name = self.called_by_name(&HashMap::new(), &HashSet::new());
+        let functions = kept.get("functions").as_arr();
+        if (values.len(), layouts.len(), functions.len()) != (self.consts.len(), structs.len(), by_name.len()) {
             return None;
         }
         let consts = self.consts.iter().zip(values).map(|(c, value)| Some((c.full_name.clone(), c.value_in(value)?)));
@@ -162,7 +173,8 @@ impl CFile<'_> {
             let layout = layout_in(layout, declared).filter(|layout| layout.fields.len() == s.fields.len())?;
             Some((s.full_name.clone(), layout))
         });
-        Some(Answers { consts: consts.collect::<Option<_>>()?, layouts: layouts.collect::<Option<_>>()? })
+        by_name.iter_mut().zip(functions).for_each(|((_, is), kept)| *is = *kept == Json::Bool(true));
+        Some(Answers { consts: consts.collect::<Option<_>>()?, layouts: layouts.collect::<Option<_>>()?, by_name })
     }
 
     /// Whether clang, asked now, gives the answers that the program has, apart from the ones in `unchecked`.
@@ -180,10 +192,13 @@ impl CFile<'_> {
                 .filter(|s| s.is_asked())
                 .filter_map(|s| Some((String::new(), s.layout?.clone())))
                 .collect(),
+            by_name: Vec::new(),
         };
         let as_text = |mut answers: Answers| {
             let consts = answers.consts.iter_mut().enumerate().filter(|(i, _)| unchecked.contains(i));
             consts.for_each(|(_, (_, value))| *value = ConstVal::InC);
+            // This only depends on the headers, and `build` finds out if one has changed.
+            answers.by_name.clear();
             // NaN isn't equal to itself, but its text is.
             answers.to_json().to_string()
         };
@@ -202,9 +217,14 @@ impl CFile<'_> {
         for (i, c) in self.consts.iter().enumerate().filter(|(i, _)| !wrong.contains_key(i)) {
             lines.add(Some(Place::Const(i)), &c.question(i));
         }
+        if self.has_fields() || self.has_asked_functions() {
+            RULES.iter().flat_map(|rule| rule.lines()).for_each(|rule| lines.add(None, rule));
+        }
+        if self.has_asked_functions() {
+            self.ask_for_functions(&mut lines, guesses);
+        }
         if self.has_fields() {
             self.add_structs(&mut lines, guesses);
-            RULES.iter().flat_map(|rule| rule.lines()).for_each(|rule| lines.add(None, rule));
             for (i, s) in self.structs.iter().enumerate().filter(|(_, s)| s.is_asked()) {
                 let number = self.consts.len() + i;
                 if !wrong.contains_key(&number) {
@@ -262,16 +282,20 @@ impl CFile<'_> {
                 return Err(Problem::InProgram(wrong.collect()));
             }
             // The others can have a wrong type, and all mistakes come at once.
-            let before = wrong.len();
+            let before = wrong.len() + guesses.not_by_name.len();
             for error in errors {
                 let number = match error.place {
                     Some(Place::Const(i)) => i,
                     Some(Place::Field(i, _) | Place::Whole(i)) => self.consts.len() + i,
+                    Some(Place::ByName(i)) => {
+                        guesses.not_by_name.insert(i);
+                        continue;
+                    }
                     _ => continue,
                 };
                 wrong.entry(number).or_insert_with(Vec::new).push(error);
             }
-            if wrong.len() == before {
+            if wrong.len() + guesses.not_by_name.len() == before {
                 return Err(Problem::from("clang didn't answer the questions about C".to_string()));
             }
         };
@@ -287,6 +311,11 @@ impl CFile<'_> {
         let object = fs::read(&made.object.0).map_err(|err| not_written(&made.object.0, &err))?;
         let texts = Texts::new(&warnings);
         let mut found = Answers::default();
+        if self.has_asked_functions() {
+            let read = Binary::read(object.clone());
+            let needed = read.as_ref().map(Binary::needed).unwrap_or_default();
+            found.by_name = self.called_by_name(&texts.functions, &needed);
+        }
         let is_text = |number: usize| self.consts.get(number).is_some_and(|c| c.ty == Type::StrView);
         for (number, answer) in answers(&object, is_text) {
             if let Some(c) = self.consts.get(number) {

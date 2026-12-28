@@ -3,6 +3,8 @@
 //!
 //! The program itself never includes a C header, because the names in it could be in the way. It calls the small
 //! functions, which only exist here. They include the header, so clang compares each declaration with the real one.
+//! A function that takes or gives a struct is called by its name instead, if clang says that this is the same. Its small
+//! function is then only there for the comparison, see `TypeRegistry::calls_itself`.
 
 mod ask;
 mod callbacks;

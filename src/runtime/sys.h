@@ -204,6 +204,13 @@ KR_UNUSED static void kr_sys_more_files(void) {
     pthread_once(&once, kr_sys_more_files_now);
 }
 
+/* How many files and connections this program can have open at once. */
+KR_UNUSED static uint64_t kr_sys_most_files(void) {
+    kr_sys_more_files();
+    struct rlimit r;
+    return getrlimit(RLIMIT_NOFILE, &r) == 0 ? (uint64_t)r.rlim_cur : 256;
+}
+
 /* ---- Random bytes ---- */
 
 /* From the system's generator for secrets, so nobody can guess them from earlier ones or

@@ -3,12 +3,13 @@ use std::fmt::Write;
 
 use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
+use crate::c_results::write_straight;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE, RESULT_BY_ADDRESS,
     SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, has_unknown_ty, is_bytes, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
@@ -1100,7 +1101,11 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         }
     }
     keep_used_shows(registry, &mut functions, &tests);
-    let functions = with_ways_from_c(functions);
+    let mut functions = with_ways_from_c(functions);
+    if RESULT_BY_ADDRESS {
+        let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
+        all.for_each(|f| write_straight(f, |name| registry.gives_in_memory(name)));
+    }
 
     IrModule {
         structs,
@@ -2849,8 +2854,17 @@ impl<'a> FnLowerer<'a> {
     fn keep_value(&mut self, name: &Ident, ty: Type, value: LocalId) -> LocalId {
         let value = self.coerce_if_needed(value, &ty);
         self.consume_temp(value);
+        let is_struct = matches!(ty, Type::Struct(_));
         let variable = self.new_local(&name.name, ty);
-        self.emit(IrInst::CopyLocal { dst: variable, src: value });
+        match self.blocks[self.cur_bb].insts.last_mut() {
+            // C can write a struct right into the variable.
+            Some(IrInst::Call { dst: Some(dst), callee: IrCallee::Function(function), .. })
+                if is_struct && *dst == value && self.registry.calls_itself(function) =>
+            {
+                *dst = variable;
+            }
+            _ => self.emit(IrInst::CopyLocal { dst: variable, src: value }),
+        }
         variable
     }
 
@@ -6886,6 +6900,7 @@ impl<'a> FnLowerer<'a> {
         let declared = given_to_c.iter().map(|(i, _)| &sig.params[*i].1);
         let types: Vec<&Type> = args.iter().zip(declared).map(|(arg, ty)| given(arg).unwrap_or(ty)).collect();
         // In the order of C. A `clicked.data` is the closure that is given for `clicked`.
+        let start = (self.cur_bb, self.blocks[self.cur_bb].insts.len());
         let parts = self.registry.c_params.get(&sig.name).cloned().unwrap_or_default();
         let mut values: Vec<Option<LocalId>> = vec![None; sig.params.len()];
         let mut kept: HashMap<usize, KeptForC> = HashMap::new();
@@ -6919,7 +6934,8 @@ impl<'a> FnLowerer<'a> {
                 CParam::Given | CParam::Function { .. } => {}
             }
         }
-        let args = values.into_iter().collect::<Option<Vec<LocalId>>>()?;
+        let mut args = values.into_iter().collect::<Option<Vec<LocalId>>>()?;
+        self.pass_in_place(&mut args, &start);
         // From here on, C has what it keeps.
         for i in 0..parts.len() {
             if let Some(given) = kept.get(&i).filter(|_| sig.params[i].1.in_sum().as_closure().is_none()) {
@@ -6953,6 +6969,40 @@ impl<'a> FnLowerer<'a> {
         let dst = self.new_local("_c_ptr", pointer);
         self.emit(IrInst::UnwrapSome { dst, opt: given, opt_ty });
         Some(dst)
+    }
+
+    /// A large struct is copied by the call itself, or the small function only reads it through a pointer. So the call can
+    /// have the variable and not a copy of it, if nothing after `start` could change the variable before the call.
+    fn pass_in_place(&mut self, values: &mut [LocalId], start: &(BlockId, usize)) {
+        if self.cur_bb != start.0 || !values.iter().any(|value| self.registry.is_large_in_c(&self.locals[*value].ty)) {
+            return;
+        }
+        let new = &self.blocks[self.cur_bb].insts[start.1..];
+        let only_reads =
+            |inst: &IrInst| matches!(inst, IrInst::Const { .. } | IrInst::CopyLocal { .. } | IrInst::LoadPlace { .. });
+        if !new.iter().all(only_reads) {
+            return;
+        }
+        let copies: HashMap<LocalId, LocalId> = new
+            .iter()
+            .filter_map(|inst| match inst {
+                IrInst::CopyLocal { dst, src } if self.registry.is_large_in_c(&self.locals[*dst].ty) => {
+                    Some((*dst, *src))
+                }
+                _ => None,
+            })
+            .collect();
+        let is_copy = |inst: &IrInst| matches!(inst, IrInst::CopyLocal { dst, .. } if copies.contains_key(dst));
+        let mut at = 0;
+        self.blocks[self.cur_bb].insts.retain(|inst| {
+            at += 1;
+            at <= start.1 || !is_copy(inst)
+        });
+        for value in values {
+            while let Some(own) = copies.get(value) {
+                *value = *own;
+            }
+        }
     }
 
     /// Lowers the name of a function or a closure that C is going to call. C gets the address of a function that calls it.

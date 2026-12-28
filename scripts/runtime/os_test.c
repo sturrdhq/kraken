@@ -1748,7 +1748,7 @@ int main(int argc, char** argv) {
         kr_str_drop(&line);
     } else if (strcmp(mode, "exit") == 0 && argc > 2) {
         printf("printed");
-        kr_os_write_error(lit("error"));
+        kr_print_error(lit("error"));
         kr_os_exit(atoll(argv[2]));
     } else {
         fprintf(stderr, "usage: see the top of os_test.c\n");

@@ -1,0 +1,18 @@
+import "shapes"
+import "std/c"
+
+// The structs are the ones of the other file. In C they go to these functions by themselves, in registers or not.
+extern "C" from "shapes.h" {
+    fn tadd(a: shapes.two, b: shapes.two) -> shapes.two
+    fn more(a: shapes.big, n: i64) -> shapes.big
+    fn next(p: shapes.plain) -> shapes.plain
+}
+
+fn main() {
+    let v = shapes.vadd(shapes.vec2(x: 1.0, y: 2.0), shapes.vec2(x: 3.0, y: 4.5))
+    let t = tadd(shapes.two(a: 1, b: 2), shapes.two(a: 30, b: 40))
+    print(v.x, v.y, t.a, t.b, next(shapes.plain(n: 4)).n)
+    let mut b = c.read(shapes.where())
+    b = more(b, 100)
+    print(b.all, b.on, c.read(shapes.where()).all)
+}
