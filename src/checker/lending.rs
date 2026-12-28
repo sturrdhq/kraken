@@ -1,5 +1,6 @@
 //! The errors for a value where a pointer to it is needed, such as `greet(ada)` for `greet(&ada)`.
 
+use super::numbers::number_behind;
 use super::wording::Wanted;
 use super::stmts::is_assignable;
 use super::written::{Edits, at, copied, in_front, is_place, name_of, with_sign};
@@ -151,6 +152,8 @@ impl FnChecker<'_> {
     pub(super) fn with_star(&self, found: Diagnostic, target: &Expr, given: &Type, value: &Expr) -> Diagnostic {
         let copy = (", and give it a copy", copied(value));
         let (and, more) = match given {
+            // `*n = other` reads the number.
+            _ if number_behind(given).is_some() => ("", Vec::new()),
             Type::Ref { mutable: false, .. } if self.registry.is_auto_copy(given.behind_pointers()) => (" of both", in_front(value, "*")),
             Type::Ref { mutable: false, .. } => copy,
             // A text that is only read becomes a `str` of its own.

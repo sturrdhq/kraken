@@ -10,6 +10,7 @@
 //! the same as the one with the signs.
 
 use super::quoted::Values;
+use super::written::is_place;
 use super::*;
 
 /// The signs that are written into a function in front of its numbers. See `Findings`.
@@ -153,5 +154,32 @@ impl<'a> FnChecker<'a> {
         self.findings.signs.stars.insert(span, count);
         *unwrapped = ExprInfo { diverges: unwrapped.diverges, ..ExprInfo::primitive(number) };
         true
+    }
+
+    /// The help for `best = 5` or `best += 1` after `let mut best = &xs[0]`: a `given` number goes where a pointer to one is.
+    pub(super) fn own_number(&self, target: &Expr, value: &Expr, given: &Type) -> Option<String> {
+        let ExprKind::Ident(name) = &target.kind else { return None };
+        let var = &self.vars[self.lookup_var(name)?];
+        if can_change(&var.ty) || number_behind(&var.ty) != Some(given) {
+            return None;
+        }
+        let first = self.first_values.get(&var.decl_span)?;
+        let first = first.behind_ref().unwrap_or(first).text_before_dot()?;
+        let own = format!("`let mut {name}: {given} = {first}`");
+        Some(match value.text_before_dot().filter(|_| is_place(value)) {
+            Some(text) => {
+                format!("to let `{name}` point at `{text}`, write `&{text}`. For a number of its own, make it with {own}")
+            }
+            None => format!("`{name}` only points at a value. For a value of its own, make it with {own}"),
+        })
+    }
+
+    /// The help for `*n += 1` after `let old = n`, where `n` is a `&mut int` that moved into `old` at `moved_at`.
+    pub(super) fn number_before(&self, name: &str, ty: &Type, moved_at: Span) -> Option<String> {
+        let number = number_behind(ty).filter(|_| can_change(ty))?;
+        let (at, _) = self.first_values.iter().find(|(_, value)| value.span == moved_at)?;
+        let new = self.vars.iter().find(|var| var.decl_span == *at)?;
+        let (word, new) = (if new.mutable { "let mut" } else { "let" }, &new.name);
+        Some(format!("`{new}` has the pointer now. To keep only the value from before, write `{word} {new}: {number} = {name}`"))
     }
 }

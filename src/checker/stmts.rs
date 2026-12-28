@@ -671,6 +671,12 @@ impl<'a> FnChecker<'a> {
                     self.report(found);
                 }
                 val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
+            } else if let Some(help) = self.own_number(target, value, &val_info.ty) {
+                self.take_back(target.span, &["not-mutable"]);
+                let types = format!("expected `{}`, found `{}`", target_info.ty, val_info.ty);
+                let found = Diagnostic::error(format!("type mismatch: {types}"), value.span).with_code("type-mismatch");
+                self.report(found.with_help(help));
+                val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
             } else if has_help && matches!(&target_info.ty, Type::Ref { inner, .. } if **inner == val_info.ty) {
                 val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
             }
@@ -1311,6 +1317,11 @@ impl<'a> FnChecker<'a> {
                 .with_code("cannot-apply")
                 .with_some_help(how_to_fit(target_ty, &val_info.ty));
             let is_number = matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric());
+            if let Some(help) = self.own_number(target, value, &val_info.ty) {
+                self.take_back(target.span, &["not-mutable"]);
+                self.report(found.with_help(help));
+                return val_info;
+            }
             let found = match is_number && self.is_meant_behind(target_ty, &val_info.ty, value) {
                 true => {
                     self.take_back(target.span, &["not-mutable"]);

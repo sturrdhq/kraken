@@ -1334,7 +1334,7 @@ impl<'a> FnChecker<'a> {
         if self.registry.result_of_task(ty).is_some() {
             return found.with_help("a task gives its result once: keep it in a variable");
         }
-        let help = self.help_after_closure(name, ty, moved_at, span);
+        let help = self.help_after_closure(name, ty, moved_at, span).or_else(|| self.number_before(name, ty, moved_at));
         found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
     }
 

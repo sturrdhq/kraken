@@ -3,6 +3,7 @@
 
 use super::json::{self, Way, is_json};
 use super::lending::pointed_at;
+use super::numbers::number_behind;
 use super::stmts::is_assignable;
 use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
 use super::*;
@@ -1061,6 +1062,21 @@ impl<'a> FnChecker<'a> {
         {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
             return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
+        }
+        if let (Type::Optional(wanted), Type::Optional(pointer)) = (expected, &actual.ty)
+            && number_behind(pointer) == Some(&**wanted)
+        {
+            let what = if wanted.is_numeric() { "number" } else { "value" };
+            let form = value.and_then(Expr::text_before_dot).map_or("`.copy()`".to_string(), |text| format!("`{text}.copy()`"));
+            return Some(format!("the {what} can be missing, so it isn't copied by itself: use {form}"));
+        }
+        // A `&int` where a `float` is needed.
+        if let Some(number) = number_behind(&actual.ty)
+            && number.is_numeric()
+            && expected.is_numeric()
+        {
+            let text = value.map(|value| value.behind_ref().unwrap_or(value)).and_then(Expr::text_before_dot);
+            return Some(text.map_or(format!("convert it with `as {expected}`"), |text| format!("write `{text} as {expected}`")));
         }
         if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here)) {
             return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());
