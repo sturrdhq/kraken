@@ -369,6 +369,13 @@ fn with_errors(
     // What a comment says about the block would be lost, or be in the wrong place.
     let has_comment = |at: Span| comments.iter().any(|c| at.start <= c.start && c.start < at.end);
     lints.retain(|l| l.rule != "long-else" || !has_comment(l.span));
+    for lint in lints.iter_mut().filter(|l| l.rule == "long-else") {
+        let whole = lint.span;
+        for (span, text) in lint.fix.iter_mut().flat_map(|fix| &mut fix.edits) {
+            *text = src[span.start..span.end].to_string();
+            *span = whole;
+        }
+    }
     let tokens = without_lines(lines.clone());
     let repair = Repair {
         src,
@@ -3662,6 +3669,39 @@ fn use_all(l: L) {
                 .iter()
                 .all(|l| l.help.as_deref() != Some("did you mean `out`?"))
         );
+    }
+
+    #[test]
+    fn a_block_that_only_gives_a_value() {
+        const START: &str = "fn load() -> int fails str { return 1 }\nfn both() -> int? fails str { return 1 }\nfn find() -> int? { return 1 }\n";
+        let main = |body: &str| format!("{START}fn main() {{\n    let n = 2\n    let mut m = n\n    {body}\n    print(m)\n}}\n");
+        for (before, after) in [
+            ("m = load() else _ { 0 }", "m = load() else 0"),
+            ("m = load() else err { -1 }", "m = load() else -1"),
+            ("m = load() else _ {\n        n\n    }", "m = load() else n"),
+            ("m = load() else _ { (n) }", "m = load() else (n)"),
+            ("m = find() else { 3 }", "m = find() else 3"),
+            ("let a = load() else _ { 0 }\n    m = a", "let a = load() else 0\n    m = a"),
+        ] {
+            assert_eq!(fixed(&main(before), "long-else"), main(after));
+        }
+        for body in [
+            // `both() else 0` isn't allowed, and the others would lose something or mean something else.
+            "let a = both() else _ { 0 }\n    print(a)",
+            "let a = both() else _ { none }\n    print(a)",
+            "m = load() else _ { 0 } + 1",
+            "m = load() else _ {\n        // Nothing to load.\n        0\n    }",
+            "m = load() else _ { /* c */ 0 }",
+            "m = load() else err { err.len() as int }",
+            "m = load() else _ { print(n); 0 }",
+            "m = load() else _ { return }",
+            "m = load() else err { print(err); 0 }",
+            "load() else _ { }",
+            "m = load() else 0",
+        ] {
+            let found = lints(&main(body));
+            assert!(found.is_empty(), "{body}: {found:?}");
+        }
     }
 
     #[test]

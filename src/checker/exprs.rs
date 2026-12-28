@@ -2681,7 +2681,7 @@ impl<'a> FnChecker<'a> {
         if hides_error {
             let found = Diagnostic::error("this block goes on, but doesn't say that there was an error", block.span)
                 .with_code("wrong-else")
-                .with_help("write `else err { .. }` to use the error, or `else _ { .. }` if it doesn't matter");
+                .with_help("write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter");
             self.report(found);
         }
         if !expect_value {
@@ -2726,7 +2726,7 @@ impl<'a> FnChecker<'a> {
             _ => None,
         };
         let help = match simple {
-            Some(value) => format!("write the value in its last line, such as `else {name}{{ ..; {value} }}`"),
+            Some(value) => format!("write the value in its last line, such as `else {name}{{ ...; {value} }}`"),
             None => "write the value in its last line".to_string(),
         };
         Diagnostic::error(message, block.span)

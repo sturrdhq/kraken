@@ -759,6 +759,17 @@ impl Expr {
         }
     }
 
+    /// The `b` of `a else b`.
+    pub fn name_after_else(&self) -> Option<&str> {
+        match &self.kind {
+            ExprKind::ElseValue { fallback, .. } => match &fallback.kind {
+                ExprKind::Ident(name) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The block of `let x = value else { .. }`, if this is what comes after the `=`. New values made for `value` are
     /// closed before it. With `else e { .. }`, `e` can point into them, so they stay until the block is done.
     pub fn let_else_block(&self) -> Option<&Block> {

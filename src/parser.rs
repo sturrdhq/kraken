@@ -2255,6 +2255,9 @@ impl<'a> Parser<'a> {
         let cond_h = self.expr_height;
         self.skip_newlines();
         let body = self.parse_block()?;
+        if let Some(name) = cond.name_after_else() {
+            self.expect_no_operator("while", name)?;
+        }
         let h = cond_h.max(self.expr_height) + 1;
         self.check_expr_height(h)?;
         self.expr_height = h;
@@ -3046,7 +3049,24 @@ impl<'a> Parser<'a> {
             return self.parse_if_let(start);
         }
         let cond = self.parse_cond_expr()?;
-        self.parse_branches(start, cond)
+        let name = cond.name_after_else().map(str::to_string);
+        let found = self.parse_branches(start, cond)?;
+        if let (Some(name), ExprKind::If { else_branch: None, .. }) = (name, &found.kind) {
+            self.expect_no_operator("if", &name)?;
+        }
+        Ok(found)
+    }
+
+    /// Reports `if load() else err { 0 } == 0 { .. }`. The first block belongs to the `if` here, see `names_an_error`.
+    fn expect_no_operator(&mut self, word: &str, name: &str) -> Result<(), ()> {
+        if self.peek_infix_binary().is_none() {
+            return Ok(());
+        }
+        let next = self.peek().clone();
+        let sign = next.kind.describe();
+        let help = format!("if `{name}` is the error, put it in parentheses: `{word} (... else {name} {{ ... }}) {} ...`", sign.trim_matches('`'));
+        self.error_with_help(format!("expected the end of the `{word}`, found {sign}"), next.span, help);
+        Err(())
     }
 
     /// Parses what comes after the `if` of `if let x = f(); x < 50 { .. }` or of `if let x = f() { .. }`. The first

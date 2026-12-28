@@ -4957,7 +4957,7 @@ impl Walker {
     fn check_else_goes_on(&mut self, block: &Block, hides_error: bool, types: Option<(&Ty, &Ty)>) {
         if hides_error {
             self.error("unhandled-error", "this block goes on, but doesn't say that there was an error", block.span);
-            self.help("write `else err { .. }` to use the error, or `else _ { .. }` if it doesn't matter");
+            self.help("write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter");
         }
         if let Some((needed, Ty::Void)) = types
             && !matches!(needed, Ty::Void | Ty::Unknown)
@@ -4976,21 +4976,23 @@ impl Walker {
             return;
         };
         let is_name = |e: &Expr| matches!(&e.kind, ExprKind::Ident(name) if binding.as_ref().is_some_and(|b| b.name == *name));
-        let has_none_too = matches!(self.type_of_value(expr), Ty::Fails(ok, _) if matches!(*ok, Ty::Opt(_)));
-        if has_none_too || !matches!(only.kind, ExprKind::Literal(_) | ExprKind::Ident(_)) || is_name(only) {
+        // For an `int? fails str`, a plain `else 0` isn't allowed.
+        let is_clear = match self.type_of_value(expr) {
+            Ty::Fails(ok, _) => !matches!(*ok, Ty::Opt(_) | Ty::Unknown),
+            ty => matches!(ty, Ty::Opt(_)),
+        };
+        let number = match &only.kind {
+            ExprKind::Unary { op: UnaryOp::Neg, expr } => expr,
+            _ => only,
+        };
+        if !is_clear || !matches!(number.kind, ExprKind::Literal(_) | ExprKind::Ident(_)) || is_name(number) {
             return;
         }
         let start = binding.as_ref().map_or(block.span.start, |b| b.span.start);
         self.warn("long-else", "this block only gives a value", Span::new(start, block.span.end));
         self.help("write the value right after `else`");
-        self.fix(
-            "Write the value right after `else`",
-            true,
-            vec![
-                (Span::new(start, only.span.start), String::new()),
-                (Span::new(only.span.end, block.span.end), String::new()),
-            ],
-        );
+        // `lint::check` has the text of the value, and puts it in the place of the block.
+        self.fix("Write the value right after `else`", true, vec![(only.span, String::new())]);
     }
 
     fn check_zero(&mut self, divisor: &Expr) {
