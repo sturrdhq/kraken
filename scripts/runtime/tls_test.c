@@ -558,6 +558,7 @@ typedef struct Relay {
     int pause_ms;
     size_t passed;
     pthread_t thread;
+    bool late; /* it had a limit, and nothing came */
 } Relay;
 
 static void* relay(void* arg) {
@@ -570,6 +571,7 @@ static void* relay(void* arg) {
     while (r->passed < r->most) {
         size_t want = r->most - r->passed < r->step ? r->most - r->passed : r->step;
         ssize_t n = read(r->from, part, want);
+        r->late = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
         if (n <= 0 || write(r->to, part, (size_t)n) != n) break;
         r->passed += (size_t)n;
         if (r->pause_ms > 0) kr_time_sleep_ms(r->pause_ms);
@@ -588,8 +590,8 @@ static int start_with_relay(Server* s, SSL_CTX* with, Does does, Relay r[2], siz
     int far = start(s, with, does);
     pair(&client, &near);
     plain(far);
-    r[0] = (Relay){near, far, step, SIZE_MAX, 0, 0, s->thread};
-    r[1] = (Relay){far, near, step, most, ms, 0, s->thread};
+    r[0] = (Relay){near, far, step, SIZE_MAX, 0, 0, s->thread, false};
+    r[1] = (Relay){far, near, step, most, ms, 0, s->thread, false};
     for (int i = 0; i < 2; i++) CHECK(pthread_create(&r[i].thread, NULL, relay, &r[i]) == 0, "thread");
     return client;
 }
@@ -2884,6 +2886,8 @@ static int alerts_at(KrTlsServer* server, SSL_CTX* with, int version, int at, in
     int far = server != NULL ? arrives(&v) : start(&s, with, ENDS);
     pair(&fd, &near);
     plain(far);
+    struct timeval limit = {10, 0};
+    CHECK(setsockopt(near, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0, "a limit");
     Relay out = {.from = near, .to = far, .step = 4096, .most = SIZE_MAX};
     Sneak in = {.from = far, .to = near, .at = at, .alert = {21, 3, 3, 0, 2, (uint8_t)level, (uint8_t)alert}};
     CHECK(pthread_create(&out.thread, NULL, relay, &out) == 0, "thread");
@@ -2901,11 +2905,13 @@ static int alerts_at(KrTlsServer* server, SSL_CTX* with, int version, int at, in
     kr_tls_finish(&t, 100);
     soon(from, "an alert in the middle");
     pthread_join(out.thread, NULL);
+    CHECK(!out.late, "the other side hears that we have closed");
+    if (server != NULL) gone(&v);
+    else ended(&s);
+    shutdown(far, SHUT_RDWR);
     pthread_join(in.thread, NULL);
     close(near);
     close(far);
-    if (server != NULL) gone(&v);
-    else ended(&s);
     return err;
 }
 
