@@ -22,8 +22,10 @@ import { Mutex, Shared } from "std/sync"
 /// }
 /// ```
 ///
-/// A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
-/// needs less than 1 KB for each. The connection closes when its last handle goes out of scope.
+/// A task that waits needs about 12 KB, and more if its functions keep much on the stack. For many connections that are
+/// silent most of the time, use `park_with`, which needs less than 1 KB for each. The connection closes when its last
+/// handle goes out of scope. One from the server does that in two steps, so that the other side still gets all that was
+/// written, see `Response.take_over`.
 pub struct Connection {
     stream: net.TcpStream
     common: Common
@@ -144,7 +146,8 @@ pub struct Connection {
     pub fn shutdown(&self) { self.stream.shutdown() }
 
     /// Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
-    /// the other side has got everything.
+    /// the other side has got everything. For a connection from the server, it doesn't have to wait, because the server
+    /// does that without a task.
     pub fn close_now(&mut self, timeout_ms: int) {
         self.stream.close_now(timeout_ms)
         self.common = Common(early: none, place: none)
@@ -214,18 +217,33 @@ struct Common {
 /// A place among the connections that can be taken over. It goes back when the last handle is gone.
 struct TakenPlace {
     waiting: Mutex[Waiting]
+    // One more handle, so that the connection is still open then.
+    stream: net.TcpStream
 
-    auto fn close(self) { self.waiting.update(|waiting| waiting.taken -= 1) }
+    /// If the server closed the connection while there is something that nobody has read, the system would take the end
+    /// of what was written away from the visitor. So this only says that no more comes, and then waits for them to leave.
+    auto fn close(self) {
+        self.waiting.update(|waiting| waiting.taken -= 1)
+        let mut stream = self.stream.clone_handle()
+        stream.shutdown_write() else _ { return }
+        let mut ignored: [u8] = []
+        // Most have left already, or do it soon.
+        let is_there = (stream.read(&mut ignored, READ_BYTES, 0) else 1) > 0
+        if !is_there { return }
+        let ends_at = clock.monotonic_ns() + LAST_MS * 1000000
+        stream.park_with(LAST_MS, ends_at, leave) else _ { return }
+    }
 }
 
 /// Returns `none` if there are `most` already.
-fn take_place(waiting: Mutex[Waiting], most: int) -> Shared[TakenPlace]? {
+fn take_place(stream: &net.TcpStream, waiting: Mutex[Waiting], most: int) -> Shared[TakenPlace]? {
     let has_room: bool = waiting.with_lock(|waiting| {
         if waiting.taken >= most { return false }
         waiting.taken += 1
         return true
     })
-    return has_room ? sync.shared(TakenPlace(waiting: waiting)) : none
+    if !has_room { return none }
+    return sync.shared(TakenPlace(waiting: waiting, stream: stream.clone_handle()))
 }
 
 struct Early {
@@ -267,15 +285,20 @@ fn wake[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
 }
 
 /// What a page wants to do with the connection instead of the next request. The server only calls these two functions. So
-/// a program that doesn't use `Response.take_over` has no code for it.
+/// a program that uses neither `Response.take_over` nor `Response.stream` has no code for them.
 struct Leaving {
     // Gets the response, this, the request and whether that came with HTTP/1.0. Returns the response with this in it
     // again, or what the visitor gets instead.
     check: fn(Response, Leaving, &Request, bool) -> Response
-    leave: fn(Leaver)
+    leave: fn(Leaver, fn(Connection))
+    run: fn(Connection)
 
     fn after_upgrade(run: fn(Connection)) -> Leaving {
-        return Leaving(check: check_upgrade, leave: |visitor| visitor.start(&run))
+        return Leaving(check: check_upgrade, leave: hand_over, run: run)
+    }
+
+    fn for_stream(run: fn(Connection)) -> Leaving {
+        return Leaving(check: check_stream, leave: hand_over, run: run)
     }
 }
 
@@ -288,26 +311,35 @@ struct Leaver {
     reader: RequestReader
     waiting: Mutex[Waiting]
     config: ServerConfig
-
-    /// Sends the start of the response and calls `run`, or says that there is no room.
-    fn start(self, run: &fn(Connection)) {
-        let mut stream = self.stream
-        let place = take_place(self.waiting, self.config.max_taken_connections) else {
-            refuse(stream, &self.config)
-            return
-        }
-        stream.write_all(&self.start, self.config.write_timeout_ms) else _ { return }
-        run(connection_of(stream, self.reader, place))
-    }
 }
 
-/// The reader is freed here, because the function that gets the connection can run for days.
-fn connection_of(
-    stream: net.TcpStream,
-    reader: RequestReader,
-    place: Shared[TakenPlace],
-) -> Connection {
-    return Connection.with_place(stream, reader.rest(), place)
+/// Sends the start of the response, and starts a task that calls `run`. Or tells the visitor that there is no room.
+fn hand_over(visitor: Leaver, run: fn(Connection)) {
+    let mut stream = visitor.stream
+    let place = take_place(&stream, visitor.waiting, visitor.config.max_taken_connections) else {
+        refuse(stream, &visitor.config)
+        return
+    }
+    stream.write_all(&visitor.start, visitor.config.write_timeout_ms) else _ { return }
+    // `run` can go on for days. In this task, the functions that have read the request would keep up to 4 KB of the
+    // stack for all that time. `spawn` would keep this task until there is room for another, and if all tasks do that at
+    // once, none ever ends. A parked connection waits for its task without one.
+    stream.park_with(
+        0,
+        Started(early: visitor.reader.rest(), place: place, run: run),
+        start,
+    ) else _ { return }
+}
+
+/// What a new task needs to begin with a connection.
+struct Started {
+    early: [u8]
+    place: Shared[TakenPlace]
+    run: fn(Connection)
+}
+
+fn start(stream: net.TcpStream, started: Started, _reason: WakeReason) {
+    (started.run)(Connection.with_place(stream, started.early, started.place))
 }
 
 /// Returns `response` with `leaving` in it, or what the visitor gets if the connection can't change to what it wants.
@@ -336,4 +368,26 @@ fn check_upgrade(
     response = Response.error(Status.UpgradeRequired)
     response.headers.items.push(Header(name: str("upgrade"), value: protocol))
     return response
+}
+
+/// Returns `response` with `leaving` in it. After a HEAD request, the visitor only gets the start.
+fn check_stream(
+    response: Response,
+    leaving: Leaving,
+    request: &Request,
+    _is_old: bool,
+) -> Response {
+    assert(response.has_body(), "`Response.stream` needs a status that can have content")
+    let mut response = response
+    let mut leaving = leaving
+    if request.method == Method.Head { leaving.leave = end_after_start }
+    response.then = leaving
+    return response
+}
+
+fn end_after_start(visitor: Leaver, _run: fn(Connection)) {
+    let mut stream = visitor.stream
+    stream.write_all(&visitor.start, visitor.config.write_timeout_ms) else _ { return }
+    stream.shutdown_write() else _ { return }
+    leave(stream, clock.monotonic_ns() + LAST_MS * 1000000, WakeReason.Ready)
 }

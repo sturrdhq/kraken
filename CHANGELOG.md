@@ -23,6 +23,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
 - On Linux with x86-64, a change in one place of a program can no longer make a loop in another function up to 10% slower or faster. That happened because the loop was then at another place in memory. Programs don't get faster by this on average, and their code gets about 2% larger. This was measured on processors from AMD, not on Intel.
 - **`Response.take_over(protocol, run)`** in `std/http`: a page can leave HTTP, such as for a WebSocket. The server answers with `101 Switching Protocols`, and `run` gets the `Connection`. A request that didn't ask for this protocol gets a 426, and above `ServerConfig.max_taken_connections`, normally 10,000, it is a 503. For `kraken reach`, this function is the network.
+- **`Response.stream(type, run)`** in `std/http`: a page can send its answer bit by bit, such as news for a browser with `text/event-stream`. `run` gets the `Connection` and writes until it returns. It counts as the network for `kraken reach` too.
 - Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 
