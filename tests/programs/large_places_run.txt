@@ -1,0 +1,421 @@
+# Large values that are taken out of an optional, a result or an enum. They stay where they are, and the variable is only a
+# name for that place.
+
+=== the_old_value_is_used_again
+fn moved(by: int) -> [int; 4]? {
+    if by < 0 { return none }
+    return [by, by + 1, by + 2, by + 3]
+}
+
+fn main() {
+    let kept = moved(1)
+    let mut p = kept else { return }
+    p[0] = 100
+    let again = kept else { return }
+    print(p, again)
+
+    // Each round has a value of its own, and the last one stays.
+    let mut last: [int; 4] = [0, 0, 0, 0]
+    let mut now = moved(5)
+    for i in 0..3 {
+        let mut q = now else { break }
+        let before = now else { break }
+        q[1] += i
+        now = i == 1 ? none : moved(q[1])
+        last = q
+        q[2] = 0
+        print(i, q, before, now)
+    }
+    print(last)
+}
+//> [100, 2, 3, 4] [1, 2, 3, 4]
+//> 0 [5, 6, 0, 8] [5, 6, 7, 8] [6, 7, 8, 9]
+//> 1 [6, 8, 0, 9] [6, 7, 8, 9] none
+//> [6, 8, 8, 9]
+
+=== a_state_that_is_made_out_of_the_old_one
+struct Job { name: str, steps: int, left: int, done: int }
+
+enum State {
+    Waiting(Job)
+    Running(Job, int)
+    Both(Job, Job)
+    Done(str)
+}
+
+fn next(state: State) -> State {
+    when state {
+        Waiting(job) { return State.Running(job, 1) }
+        Running(job, round) {
+            let mut job = job
+            job.left -= 1
+            job.done += round
+            if job.left > 0 { return State.Running(job, round + 1) }
+            let other = Job(name: f"{job.name}2", steps: job.steps, left: 0, done: 0)
+            return State.Both(job, other)
+        }
+        Both(a, b) {
+            if a.left > b.left { return State.Done(a.name) }
+            if b.done == 0 {
+                let mut b = b
+                b.done = 9
+                return State.Both(b, a)
+            }
+            return State.Done(f"{a.name} {a.done} and {b.name} {b.done}")
+        }
+        Done(text) { return State.Done(text) }
+    }
+}
+
+fn main() {
+    let mut state = State.Waiting(Job(name: "a", steps: 3, left: 3, done: 0))
+    for i in 0..8 {
+        state = next(state)
+        when &state {
+            Waiting(job) { print(i, "waiting", job.name) }
+            Running(job, round) { print(i, "running", job.name, job.left, job.done, round) }
+            Both(a, b) { print(i, "both", a.name, a.done, b.name, b.done) }
+            Done(text) { print(i, "done", text) }
+        }
+    }
+    let mut here = State.Both(Job(name: "x", steps: 1, left: 2, done: 3), Job(name: "y", steps: 4, left: 5, done: 6))
+    for i in 0..3 {
+        when here {
+            Both(a, b) { here = State.Both(b, a) }
+            Waiting(_) { return }
+            Running(_, _) { return }
+            Done(_) { return }
+        }
+        when &here {
+            Both(a, b) { print(a.name, a.steps, a.done, b.name, b.steps, b.done) }
+            Waiting(_) {}
+            Running(_, _) {}
+            Done(_) {}
+        }
+    }
+}
+//> 0 running a 3 0 1
+//> 1 running a 2 1 2
+//> 2 running a 1 3 3
+//> 3 both a 6 a2 0
+//> 4 both a2 9 a 6
+//> 5 done a2 9 and a 6
+//> 6 done a2 9 and a 6
+//> 7 done a2 9 and a 6
+//> y 4 6 x 1 3
+//> x 1 3 y 4 6
+//> y 4 6 x 1 3
+
+=== errors_and_one_in_the_other
+struct Wrong { text: str, line: int, column: int, file: str }
+
+struct User { name: str, id: int, age: int }
+
+fn check(n: int) fails Wrong {
+    if n > 1 { fail Wrong(text: f"no {n}", line: n, column: n * 2, file: "a.kr") }
+}
+
+fn find(n: int) -> User? fails Wrong {
+    try check(n)
+    if n < 0 { return none }
+    return User(name: f"user {n}", id: n, age: n + 20)
+}
+
+fn maybe(n: int) -> User? {
+    let user = find(n) else err { return none }
+    return user
+}
+
+fn both(n: int) -> str fails Wrong {
+    let user = try find(n) else { return str("nobody") }
+    let mut other = user
+    other.age += 1
+    return f"{other.name} {other.age}"
+}
+
+fn main() {
+    for n in -1..3 {
+        let text = both(n) else err {
+            let mut wrong = err
+            wrong.line += 100
+            print("wrong:", wrong.text, wrong.line, wrong.column, wrong.file)
+            continue
+        }
+        print(text)
+        check(n + 1) else err {
+            print("check:", err.text, err.line)
+            continue
+        }
+    }
+    let all = [maybe(0), maybe(1), maybe(2)]
+    for user in all {
+        let user = user else {
+            print("none")
+            continue
+        }
+        print(user.name, user.id)
+    }
+}
+//> nobody
+//> user 0 21
+//> user 1 22
+//> check: no 2 2
+//> wrong: no 2 102 4 a.kr
+//> user 0 0
+//> user 1 1
+//> none
+
+=== where_the_value_goes
+import "std/sync"
+
+struct User {
+    name: str
+    id: int
+    tags: [str]
+    age: int
+    pub fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+struct Note {
+    text: str
+    size: int
+    more: int
+    auto fn close(self) { print("closed", self.text) }
+}
+
+enum Found {
+    Person(User)
+    Two(User, User)
+    Text(Note)
+    Nobody
+}
+
+fn found(n: int) -> Found {
+    let user = User(name: f"u{n}", id: n, tags: [f"t{n}"], age: 40 + n)
+    if n == 1 { return Found.Person(user) }
+    if n == 2 { return Found.Two(user, User(name: "second", id: 0, tags: [], age: 1)) }
+    if n == 3 { return Found.Text(Note(text: f"note {n}", size: n, more: 0)) }
+    return Found.Nobody
+}
+
+fn same(user: User) -> User { return user }
+
+fn main() {
+    let mut all: [User] = []
+    let mut names: [str] = []
+    let mut notes: [Note] = []
+    for n in 0..5 {
+        when found(n) {
+            Person(user) {
+                let count = [1, 2, 3].map(|k| k * user.id + user.tags.len() as int)
+                print(count[2], user.tags[0])
+                all.push(user)
+            }
+            Two(a, b) {
+                // Only a part of the first one goes on.
+                names.push(a.name)
+                print(a.tags.len(), a.age)
+                all.push(same(b))
+            }
+            Text(note) {
+                print("text", note.text)
+                if note.size > 2 { notes.push(note) }
+            }
+            Nobody { print("nobody", n) }
+        }
+    }
+    print(all.len(), names[0], all[1].name)
+    when found(3) {
+        Text(note) {
+            let task = sync.spawn(|| {
+                let mine = note
+                return mine.size + 1
+            })
+            print(task.wait())
+        }
+        Person(_) {}
+        Two(_, _) {}
+        Nobody {}
+    }
+    let first = all.pop() else { return }
+    let mut second = all.pop() else { return }
+    second.age += first.age
+    print(first.name, second.name, second.age, all.pop() == none)
+    print(notes.len())
+}
+//> nobody 0
+//> 4 t1
+//> 1 42
+//> text note 3
+//> nobody 4
+//> 2 u2 second
+//> closed note 3
+//> 4
+//> second u1 42 true
+//> 1
+//> closed note 3
+
+=== a_block_of_memory_and_a_loop
+struct Leaf { a: int, b: int, c: int }
+
+enum Tree {
+    End(Leaf)
+    Node(Leaf, Tree, Tree)
+    Empty
+}
+
+struct Chain { value: Leaf, next: Chain? }
+
+fn grown(depth: int, n: int) -> Tree {
+    let leaf = Leaf(a: n, b: depth, c: n * depth)
+    if depth == 0 { return Tree.End(leaf) }
+    if n % 5 == 4 { return Tree.Empty }
+    return Tree.Node(leaf, grown(depth - 1, n * 2), grown(depth - 1, n * 2 + 1))
+}
+
+fn sum(tree: Tree) -> int {
+    when tree {
+        End(leaf) { return leaf.a + leaf.b + leaf.c }
+        Node(leaf, left, right) { return sum(left) + leaf.c + sum(right) }
+        Empty { return 1 }
+    }
+}
+
+fn most(all: &[[int; 3]?], nums: &[int]) -> int {
+    let mut most = 0
+    for i in 0..all.len() {
+        let one = all[i]
+        let mut leaf = one else { continue }
+        for k in 0..nums.len() { leaf[0] += nums[k] * leaf[1] }
+        if leaf[0] > most { most = leaf[0] }
+    }
+    return most
+}
+
+fn main() {
+    print(sum(grown(5, 1)))
+    let mut chain: Chain? = none
+    for i in 0..4 { chain = Chain(value: Leaf(a: i, b: i, c: i), next: chain) }
+    let mut total = 0
+    while true {
+        let link = chain else { break }
+        total = total * 10 + link.value.a
+        chain = link.next
+    }
+    print(total)
+    print(most(&[[1, 2, 3], none, [5, 1, 1]], &[1, 2, 3]))
+}
+//> 1338
+//> 3210
+//> 13
+
+=== somebody_looks_at_the_optional
+fn moved(by: int) -> [int; 4]? {
+    if by < 0 { return none }
+    return [by, by + 1, by + 2, by + 3]
+}
+
+fn sum(o: &([int; 4]?)) -> int {
+    let all = o else { return -1 }
+    return all[0] + all[1] + all[2] + all[3]
+}
+
+fn main() {
+    // `q` leads to the optional while the value that came out of it changes.
+    let kept = moved(1)
+    let q = &kept
+    let mut p = kept else { return }
+    p[0] = 100
+    print(sum(q), p)
+}
+//> 10 [100, 2, 3, 4]
+
+=== the_optional_gets_another_value
+struct Plain {
+    a: int
+    b: int
+    c: int
+    d: int
+}
+
+enum Shape {
+    One(Plain)
+    Two(Plain, Plain)
+    Nothing
+}
+
+fn plain(n: int) -> Plain? {
+    if n < 0 { return none }
+    return Plain(a: n, b: n + 1, c: n + 2, d: n + 3)
+}
+
+fn shape(n: int) -> Shape? {
+    if n < 0 { return none }
+    let one = plain(n) else { return Shape.Nothing }
+    let two = plain(n * 2) else { return Shape.Nothing }
+    return n % 2 == 0 ? Shape.One(one) : Shape.Two(one, two)
+}
+
+fn sum(it: &Plain) -> int {
+    return it.a + it.b + it.c + it.d
+}
+
+fn main() {
+    // Only `q` uses `x` after `now` has its next value.
+    let mut now = plain(1)
+    let x = now else { return }
+    let q = &x
+    now = plain(50)
+    print(sum(q))
+    let y = now else { return }
+    print(sum(&y))
+
+    // The same for a value that is two steps inside.
+    let mut deep = shape(3)
+    for i in 0..3 {
+        let it = deep else { break }
+        when it {
+            One(a) {
+                let look = &a
+                deep = shape(i + 7)
+                print("one", sum(look))
+            }
+            Two(a, b) {
+                deep = shape(i * 2 + 4)
+                print("two", a.a, a.d, sum(&b))
+            }
+            Nothing { deep = none }
+        }
+    }
+
+    // The next value is made out of the one before.
+    let mut state = shape(5)
+    for i in 0..4 {
+        let it = state else { break }
+        state = when it {
+            One(a) { Shape.Two(Plain(a: a.d, b: a.c, c: a.b, d: a.a), a) }
+            Two(a, b) { i == 2 ? Shape.Two(b, a) : Shape.One(b) }
+            Nothing { none }
+        }
+        let next = &state
+        print(i, words(next))
+    }
+}
+
+fn words(o: &(Shape?)) -> str {
+    let it = o else { return "none" }
+    when it {
+        One(a) { return f"one {a.a} {a.b} {a.c} {a.d}" }
+        Two(a, b) { return f"two {a.a} {a.b} {a.c} {a.d} and {b.a} {b.b} {b.c} {b.d}" }
+        Nothing { return "nothing" }
+    }
+}
+//> 10
+//> 206
+//> two 3 6 30
+//> one 22
+//> one 38
+//> 0 one 10 11 12 13
+//> 1 two 13 12 11 10 and 10 11 12 13
+//> 2 two 10 11 12 13 and 13 12 11 10
+//> 3 one 13 12 11 10

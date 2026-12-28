@@ -29,7 +29,7 @@ use crate::ir::{
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
     Printed, SHOW, is_way_from_c,
 };
-use crate::joined::given_for_good;
+use crate::joined::{given_for_good, stays_inside, taken};
 use crate::kept_blocks::{Blocks, Kept, kept_blocks};
 use crate::kept_branches::kept_branches;
 use crate::names::{module_of, outermost, without_modules};
@@ -745,6 +745,8 @@ struct CGenerator<'a> {
     declared_later: HashSet<LocalId>,
     /// The arguments that a function of the program gets itself, and not a copy, see `joined`.
     given_for_good: HashSet<(BlockId, usize, LocalId)>,
+    /// The locals of this function that are only a name for a part of another one, see `joined::stays_inside`.
+    inside: BTreeMap<LocalId, LocalId>,
     /// The structs of C that are copied in pieces on their way from one call to the next, see `emit_copies`.
     in_pieces: HashSet<&'a str>,
     /// The locals of this function that hold such a struct.
@@ -941,6 +943,7 @@ impl<'a> CGenerator<'a> {
             has_struct: false,
             declared_later: HashSet::new(),
             given_for_good: HashSet::new(),
+            inside: BTreeMap::new(),
             in_pieces: HashSet::new(),
             on_the_way: HashSet::new(),
             given_away: HashSet::new(),
@@ -1311,7 +1314,7 @@ impl<'a> CGenerator<'a> {
                 if self.needs_no_system_header(f) || !self.try_emit_std_runtime_fn(f) {
                     user_fns.push(f);
                 } else {
-                    self.name_params(f, start);
+                    self.name_values(f, start);
                 }
             }
             self.emit_c_main_if_present();
@@ -7017,6 +7020,20 @@ impl<'a> CGenerator<'a> {
         format!("{never_inline}{keeps_caller}{linkage}{hint}{ret_ct} {}({plist})", c_fn_name(&f.name))
     }
 
+    /// Where the value is that `inst` takes out of an enum, an optional or a result, if it has no block of memory of its own.
+    fn taken_from(&self, inst: &IrInst) -> String {
+        match inst {
+            IrInst::EnumField { scrutinee, variant_idx, field_idx, is_ref, .. } => {
+                format!("v{scrutinee}{}u.c{variant_idx}.f{field_idx}", if *is_ref { "->" } else { "." })
+            }
+            IrInst::UnwrapSome { opt, .. } => format!("v{opt}.val"),
+            IrInst::UnwrapOk { res, .. } => format!("v{res}.u.ok"),
+            IrInst::UnwrapErr { res, res_ty: Type::Fallible { ok, .. }, .. } if **ok == Type::Void => format!("v{res}.err"),
+            IrInst::UnwrapErr { res, .. } => format!("v{res}.u.err"),
+            _ => unreachable!("this takes nothing out of a value"),
+        }
+    }
+
     /// Whether a function of the program gets the address of a value of this type, and not the value. All of them do this in
     /// the same way, so that a function value can be any of them.
     fn is_given_by_address(&self, ty: &Type) -> bool {
@@ -7037,18 +7054,23 @@ impl<'a> CGenerator<'a> {
         format!("{} KR_ITS_OWN p{id}", self.c_type(ty))
     }
 
-    /// Makes `v3` stand for the value behind the address `p3` in the code of `f`, which starts at `start`.
-    fn name_params(&mut self, f: &IrFunction, start: usize) {
+    /// In the code of `f`, which starts at `start`: makes `v3` stand for the value behind the address `p3`, and `v5` for the
+    /// part of another variable where its value is.
+    fn name_values(&mut self, f: &IrFunction, start: usize) {
         if f.is_called_by_c() {
             return;
         }
         let by_address = f.params.iter().filter(|(_, _, ty)| self.is_given_by_address(ty));
-        let ids: Vec<LocalId> = by_address.map(|(id, _, _)| *id).collect();
-        if ids.is_empty() {
+        let mut places: Vec<(LocalId, String)> = by_address.map(|(id, _, _)| (*id, format!("*p{id}"))).collect();
+        if !self.inside.is_empty() {
+            let insts = f.blocks.iter().flat_map(|block| &block.insts);
+            places.extend(insts.filter_map(|inst| taken(inst).filter(|(id, _)| self.inside.contains_key(id)).map(|(id, _)| (id, self.taken_from(inst)))));
+        }
+        if places.is_empty() {
             return;
         }
-        let names: String = ids.iter().map(|id| format!("#define v{id} (*p{id})\n")).collect();
-        let ends: String = ids.iter().map(|id| format!("#undef v{id}\n")).collect();
+        let names: String = places.iter().map(|(id, place)| format!("#define v{id} ({place})\n")).collect();
+        let ends: String = places.iter().map(|(id, _)| format!("#undef v{id}\n")).collect();
         let code = self.out.split_off(start);
         // The version of it with `restrict` pointers comes first, and has the same parameters.
         let (own, other) = (self.fn_sig_string(f), format!(" {}{NOALIAS}(", c_fn_name(&f.name)));
@@ -7430,14 +7452,16 @@ impl<'a> CGenerator<'a> {
     /// clang starts that place at a multiple of 64 too. It takes up to 63 bytes of stack for each variable.
     ///
     /// Two fields of 8 bytes are often copied at once, which is slower if they don't start at a multiple of 16. clang does
-    /// this by itself for a struct that starts as zero, but not for one that is declared with its value.
+    /// this by itself for a struct that starts as zero, but not for one that is declared with its value. But a variable with
+    /// an alignment of its own can't be in the place for the result from the start, so what the function returns gets none.
     fn declared_type(&self, f: &IrFunction, id: LocalId) -> String {
         let ty = self.local_c_type(f, id);
         let is_long = || self.size_in_c(self.local_type(id)) > MOST_ANYWHERE;
         let is_struct = || matches!(&f.locals[id].ty, Type::Struct(_)) && self.registry.is_large(&f.locals[id].ty);
+        let is_returned = || f.blocks.iter().any(|block| matches!(block.term, IrTerm::Return(Some(result)) if result == id));
         if self.by_value.contains(&id) && is_long() {
             format!("_Alignas(64) {ty}")
-        } else if self.declared_later.contains(&id) && is_struct() {
+        } else if self.declared_later.contains(&id) && is_struct() && !is_returned() {
             format!("_Alignas(16) {ty}")
         } else {
             ty
@@ -7933,7 +7957,7 @@ impl<'a> CGenerator<'a> {
     fn emit_fn(&mut self, f: &'a IrFunction) {
         let (start, before) = (self.out.len(), self.callers.len());
         self.emit_code_of(f);
-        self.name_params(f, start);
+        self.name_values(f, start);
         let uses = functions_in(&self.out[start..]);
         match self.callers.get_mut(before) {
             Some(caller) => caller.uses = uses,
@@ -7943,6 +7967,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_code_of(&mut self, f: &'a IrFunction) {
         self.locals = &f.locals;
+        self.inside.clear();
         self.map_loops = map_loops(f);
         self.kept_branches = kept_branches(f);
         if f.is_called_by_c() {
@@ -8103,7 +8128,25 @@ impl<'a> CGenerator<'a> {
         }
         let place = |id| in_braces.get(&id).copied().unwrap_or(Place { braces: None, order: (id, 0) });
         let (from_c, large) = (self.structs_from_c(f), self.large_results(f));
-        self.declared_later = declared_later(f, &targeted_bbs, &from_c, &large, place);
+        self.on_the_way = self.structs_on_the_way(f);
+        self.by_value = self.structs_by_value(f);
+        // A loop that is a function of its own has variables of its own, and C functions get their structs in another way.
+        let is_elsewhere = |id: &LocalId| {
+            let in_loop = |outline: &LoopOutlinePlan| {
+                [&outline.local_vars, &outline.live_ins, &outline.live_outs].iter().any(|ids| ids.contains(id))
+            };
+            self.on_the_way.contains(id)
+                || self.by_value.contains(id)
+                || self.hoisted_bufs.contains_key(id)
+                || loop_outlines.iter().flatten().any(in_loop)
+        };
+        let mut inside = stays_inside(f, self.registry);
+        inside.retain(|id, outer| !is_elsewhere(id) && !is_elsewhere(outer));
+        let inside = inside;
+        // What a crash has to close needs its place from the start of the function on, and then the place around it too.
+        let is_guarded = |id: &LocalId| guards.iter().any(|guard| guard.local == *id);
+        let not_guarded = inside.iter().filter(|(id, _)| !is_guarded(id)).map(|(id, outer)| (*id, *outer)).collect();
+        self.declared_later = declared_later(f, &targeted_bbs, &from_c, &large, &not_guarded, place);
         self.declared_later.retain(|id| {
             !param_ids.contains(id)
                 && !hoisted_alias_ids.contains(id)
@@ -8111,6 +8154,12 @@ impl<'a> CGenerator<'a> {
                 && !guards.iter().any(|guard| guard.local == *id)
                 && !loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id))
         });
+        let is_in_struct = many_to_close(&guards);
+        let outermost = |id: LocalId| std::iter::successors(Some(id), |inner| inside.get(inner).copied()).last();
+        let is_possible = |id: &LocalId| {
+            !is_guarded(id) || !is_in_struct && !outermost(*id).is_some_and(|outer| self.declared_later.contains(&outer))
+        };
+        self.inside = inside.iter().filter(|(id, _)| is_possible(id)).map(|(id, outer)| (*id, *outer)).collect();
         // The values of a loop that is a function of its own are guarded there.
         let (loop_guards, guards): (Vec<Guard>, Vec<Guard>) = guards.into_iter().partition(|guard| {
             loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
@@ -8123,10 +8172,8 @@ impl<'a> CGenerator<'a> {
             HashSet::new()
         };
 
-        self.on_the_way = self.structs_on_the_way(f);
         self.given_away = self.structs_given_away(f);
         self.given_for_good = if ARGUMENT_BY_ADDRESS { given_for_good(f, self.registry) } else { HashSet::new() };
-        self.by_value = self.structs_by_value(f);
         let can_move = |id: &LocalId| {
             !param_ids.contains(id)
                 && !hoisted_alias_ids.contains(id)
@@ -8337,6 +8384,7 @@ impl<'a> CGenerator<'a> {
                 || guards.in_struct.contains(&loc.id)
                 || (use_noalias_worker && hoisted_alias_ids.contains(&loc.id))
                 || self.declared_later.contains(&loc.id)
+                || self.inside.contains_key(&loc.id)
             {
                 continue;
             }
@@ -9079,6 +9127,9 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_inst(&mut self, f: &IrFunction, inst: &IrInst) {
+        if taken(inst).is_some_and(|(dst, _)| self.inside.contains_key(&dst)) {
+            return;
+        }
         match inst {
             IrInst::Const { dst, value: IrConst::StrViewPlace(text) } => {
                 let id = self.list_const_counter;
@@ -9313,29 +9364,15 @@ impl<'a> CGenerator<'a> {
                 let value = if *is_ref { format!("(*v{scrutinee})") } else { format!("v{scrutinee}") };
                 writeln!(self.out, "    v{dst} = {};", self.tag(enum_name, &value)).unwrap();
             }
-            IrInst::EnumField {
-                dst,
-                scrutinee,
-                enum_name,
-                variant_idx,
-                field_idx,
-                is_ref,
-                borrow_field,
-                ..
-            } => {
-                let acc = if *is_ref { "->" } else { "." };
+            IrInst::EnumField { dst, enum_name, variant_idx, field_idx, borrow_field, .. } => {
+                let mut field = self.taken_from(inst);
                 if let Some(fty) = self.boxed_field(enum_name, *variant_idx, *field_idx).cloned().as_ref() {
                     if *borrow_field {
-                        writeln!(
-                            self.out,
-                            "    v{dst} = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx};"
-                        )
-                        .unwrap();
+                        writeln!(self.out, "    v{dst} = {field};").unwrap();
                     } else {
-                        self.take_from_block(fty, &format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}"), *dst);
+                        self.take_from_block(fty, &field, *dst);
                     }
                 } else {
-                    let mut field = format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}");
                     if *borrow_field {
                         field = match self.local_type(*dst) {
                             view if is_view(view) => self.ref_to(behind_refs(view), &field),
@@ -9381,7 +9418,7 @@ impl<'a> CGenerator<'a> {
                     };
                     self.take_from_block(inner, &format!("v{opt}"), *dst);
                 } else {
-                    writeln!(self.out, "    v{dst} = v{opt}.val;").unwrap();
+                    writeln!(self.out, "    v{dst} = {};", self.taken_from(inst)).unwrap();
                 }
             }
             IrInst::UnwrapSomeRef {
@@ -9432,15 +9469,8 @@ impl<'a> CGenerator<'a> {
             IrInst::IsOk { dst, res, .. } => {
                 writeln!(self.out, "    v{dst} = v{res}.is_ok;").unwrap();
             }
-            IrInst::UnwrapOk { dst, res, .. } => {
-                writeln!(self.out, "    v{dst} = v{res}.u.ok;").unwrap();
-            }
-            IrInst::UnwrapErr { dst, res, res_ty } => {
-                if matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void) {
-                    writeln!(self.out, "    v{dst} = v{res}.err;").unwrap();
-                } else {
-                    writeln!(self.out, "    v{dst} = v{res}.u.err;").unwrap();
-                }
+            IrInst::UnwrapOk { dst, .. } | IrInst::UnwrapErr { dst, .. } => {
+                writeln!(self.out, "    v{dst} = {};", self.taken_from(inst)).unwrap();
             }
             IrInst::ListNew { dst, elem_ty } => {
                 let m = self.mangle(elem_ty);

@@ -6,7 +6,7 @@
 //! function takes. A crash leaves the function, and nothing reads a local after that unless it has to be closed. Those
 //! aren't asked for here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::codegen_c::{term_targets, visit_inst_defs, visit_inst_reads, visit_term_reads};
 use crate::ir::{BlockId, IrCallee, IrFunction, IrInst, IrTerm, LocalId};
@@ -96,6 +96,7 @@ pub fn declared_later(
     blocks: &HashSet<BlockId>,
     from_c: &HashSet<LocalId>,
     large: &HashSet<LocalId>,
+    inside: &BTreeMap<LocalId, LocalId>,
     place: impl Fn(BlockId) -> Place,
 ) -> HashSet<LocalId> {
     let runs = |id: BlockId| id == 0 || blocks.contains(&id);
@@ -119,6 +120,8 @@ pub fn declared_later(
         return HashSet::new();
     }
     let mut others = HashSet::new();
+    // Who reads a value that stays in another variable reads that one.
+    let outermost = |local| std::iter::successors(Some(local), |inner| inside.get(inner).copied()).last().unwrap_or(local);
     // Whether what is declared in the block `from` is there in another block.
     let is_seen = |local: LocalId, from: BlockId, to: BlockId| {
         let (from, to) = (place(from), place(to));
@@ -133,6 +136,7 @@ pub fn declared_later(
                 }
             });
             visit_inst_reads(inst, &mut |local| {
+                let local = outermost(local);
                 let is_before = |(id, call)| if id == block.id { at <= call } else { !is_seen(local, id, block.id) };
                 if found.get(&local).is_some_and(|&call| is_before(call)) {
                     others.insert(local);
@@ -140,6 +144,7 @@ pub fn declared_later(
             });
         }
         visit_term_reads(&block.term, &mut |local| {
+            let local = outermost(local);
             if found.get(&local).is_some_and(|&(id, _)| id != block.id && !is_seen(local, id, block.id)) {
                 others.insert(local);
             }
@@ -237,7 +242,7 @@ mod tests {
     fn later(blocks: Vec<(Vec<IrInst>, IrTerm)>, from_c: &[LocalId], large: &[LocalId]) -> bool {
         let set = |locals: &[LocalId]| locals.iter().copied().collect::<HashSet<_>>();
         let place = |id| Place { braces: (id >= 2).then_some(0), order: (id, 0) };
-        declared_later(&function(blocks), &set(&[0, 1, 2, 3]), &set(from_c), &set(large), place).contains(&0)
+        declared_later(&function(blocks), &set(&[0, 1, 2, 3]), &set(from_c), &set(large), &BTreeMap::new(), place).contains(&0)
     }
 
     /// Local 0 is a struct that a function of the program gives.

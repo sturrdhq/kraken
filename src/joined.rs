@@ -11,6 +11,7 @@
 //! After a crash, the values close in the opposite order of their flags. So the flags of two variables only become one if
 //! that changes the order of nothing that can be seen.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -91,6 +92,62 @@ pub fn given_for_good(f: &IrFunction, registry: &TypeRegistry) -> HashSet<(Block
         !uses.captured.contains(&arg) && (is_replaced || !uses.is_read_after(f, arg, (b, i + 1))) && !is_seen()
     };
     given.into_iter().filter(is_last).map(|(b, i, arg, _)| (b, i, arg)).collect()
+}
+
+/// The large variables that get their value out of an enum, an optional or a result, where nothing needs that one any more:
+/// `let user = find(id) else { return }`, or `Person(user)` in a `when`. The value can stay where it is, and the variable is
+/// only a name for this place. Each has the variable with it that the value stays in, which can be such a name itself.
+pub fn stays_inside(f: &IrFunction, registry: &TypeRegistry) -> BTreeMap<LocalId, LocalId> {
+    let mut found = BTreeMap::new();
+    let mut sites = Vec::new();
+    for (b, block) in f.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if let Some((dst, src)) = taken(inst)
+                && registry.is_large(&f.locals[dst].ty)
+                && !has_own_block(f, registry, inst, dst)
+                && !f.captured().contains(&src)
+            {
+                sites.push((dst, src, (b, i)));
+            }
+        }
+    }
+    if f.starts.is_some() || sites.is_empty() {
+        return found;
+    }
+    let uses = Uses::of(f, registry, sites.iter().flat_map(|&(dst, src, _)| [dst, src]));
+    let around = |found: &BTreeMap<LocalId, LocalId>, local: LocalId| -> Vec<LocalId> {
+        std::iter::successors(Some(local), |inner| found.get(inner).copied()).collect()
+    };
+    for &(dst, src, site) in &sites {
+        // What is taken out of this one again is in the same place then.
+        let is_inside = |&&(inner, _, _): &&(LocalId, LocalId, Site)| found.contains_key(&inner) && around(&found, inner).contains(&dst);
+        let inner = sites.iter().filter(is_inside).map(|&(inner, _, site)| (inner, site)).chain([(dst, site)]);
+        let outer = around(&found, src);
+        if inner.into_iter().all(|(inner, site)| outer.iter().all(|outer| uses.can_stay(f, registry, inner, *outer, site))) {
+            found.insert(dst, src);
+        }
+    }
+    found
+}
+
+/// The variable that gets a value out of an enum, an optional or a result, and the variable that this one is in.
+pub fn taken(inst: &IrInst) -> Option<(LocalId, LocalId)> {
+    match inst {
+        IrInst::UnwrapSome { dst, opt: src, .. }
+        | IrInst::UnwrapOk { dst, res: src, .. }
+        | IrInst::UnwrapErr { dst, res: src, .. }
+        | IrInst::EnumField { dst, scrutinee: src, is_ref: false, borrow_field: false, .. } => Some((*dst, *src)),
+        _ => None,
+    }
+}
+
+/// Whether the value that `inst` takes out is in a block of memory of its own.
+fn has_own_block(f: &IrFunction, registry: &TypeRegistry, inst: &IrInst, dst: LocalId) -> bool {
+    match inst {
+        IrInst::EnumField { enum_name, .. } => registry.is_boxed_enum_field(enum_name, &f.locals[dst].ty),
+        IrInst::UnwrapSome { .. } => registry.is_boxed_optional(&f.locals[dst].ty),
+        _ => false,
+    }
 }
 
 /// The variable that gets a copy, and the one that it comes from.
@@ -282,6 +339,36 @@ impl Uses {
         }
     }
 
+    /// Whether `inner` can be a name for a part of `outer`, which it gets at `site`.
+    fn can_stay(&self, f: &IrFunction, registry: &TypeRegistry, inner: LocalId, outer: LocalId, site: Site) -> bool {
+        // Another value of the same variant is at another place.
+        let is_other = |other: &IrInst| match (&f.blocks[site.0].insts[site.1], other) {
+            (
+                IrInst::EnumField { scrutinee, variant_idx, field_idx, .. },
+                IrInst::EnumField { scrutinee: from, variant_idx: variant, field_idx: field, borrow_field: false, .. },
+            ) => (scrutinee, variant_idx) == (from, variant) && field_idx != field,
+            _ => false,
+        };
+        let after = (site.0, site.1 + 1);
+        if self.odd.contains(&outer) || self.is_needed_after(f, outer, after, |inst| !is_other(inst)) {
+            return false;
+        }
+        let ([_], sets) = (&self.sets(f, inner)[..], self.sets(f, outer)) else { return false };
+        // Something that is made out of the inner value can't be written over it.
+        let needs_inner = |&(b, i): &Site| self.is_read_after(f, inner, (b, i)) || i > 0 && self.at(f, (b, i - 1), inner).reads;
+        if sets.iter().any(needs_inner) {
+            return false;
+        }
+        // The same as in `can_be_one`.
+        let is_copied = registry.is_auto_copy(&f.locals[outer].ty);
+        if is_copied && self.has(f, outer, |on| on.is_seen) && self.has(f, inner, |on| on.changes) {
+            return false;
+        }
+        sets.len() == 1
+            || !self.has(f, inner, |on| on.is_seen)
+            || sets.iter().all(|set| self.is_over(f, inner, *set) || !reaches(f, after, *set))
+    }
+
     /// The places right after something gave `local` a whole new value.
     fn sets(&self, f: &IrFunction, local: LocalId) -> Vec<Site> {
         let is_set = |&&site: &&Site| self.at(f, site, local).sets;
@@ -338,14 +425,37 @@ impl Uses {
 
     /// Whether something needs the value that `local` has at `from`.
     fn is_read_after(&self, f: &IrFunction, local: LocalId, from: Site) -> bool {
-        let sites = &self.sites[&local];
+        self.is_needed_after(f, local, from, |_| true)
+    }
+
+    /// The same, where only the instructions count for which `counts` is true.
+    fn is_needed_after(&self, f: &IrFunction, local: LocalId, from: Site, counts: impl Fn(&IrInst) -> bool) -> bool {
+        // If the flag of the value is off here, it stays off until something turns it on. The ways through a `when` often
+        // end at one instruction that closes the value, and there it is on for some of them.
+        let off = self.flags.get(&local).copied().filter(|flag| !self.odd.contains(flag) && !self.is_on(f, *flag, from));
+        let mut sites = Cow::from(&self.sites[&local]);
+        if let Some(flag) = off {
+            sites.to_mut().extend(&self.sites[&flag]);
+            sites.to_mut().sort_unstable();
+        }
         let mut seen = HashSet::new();
         let mut open = vec![from];
         'ways: while let Some((b, start)) = open.pop() {
             let first = sites.partition_point(|site| *site < (b, start));
             for site in sites[first..].iter().take_while(|site| site.0 == b) {
+                let inst = f.blocks[b].insts.get(site.1);
+                match inst {
+                    Some(IrInst::SetFlag { flag, active }) if off == Some(*flag) => {
+                        if *active {
+                            return true;
+                        }
+                        continue;
+                    }
+                    Some(IrInst::Drop { flag, .. }) if off.is_some() && *flag == off => continue,
+                    _ => {}
+                }
                 let here = self.at(f, *site, local);
-                if here.reads {
+                if here.reads && inst.is_none_or(&counts) {
                     return true;
                 }
                 if here.sets {
@@ -884,5 +994,54 @@ mod tests {
             end(),
         )];
         stays(&Type::Str, again, "the old value is still there when the new one is made");
+    }
+
+    /// Takes field `at` of the first variant out of `src`.
+    fn take(dst: LocalId, src: LocalId, at: usize) -> IrInst {
+        let enum_name = String::new();
+        IrInst::EnumField { dst, scrutinee: src, enum_name, variant_idx: 0, field_idx: at, is_ref: false, borrow_field: false, borrow_mut: false }
+    }
+
+    fn inside(ty: &Type, blocks: Blocks) -> Vec<(LocalId, LocalId)> {
+        stays_inside(&function(ty, &blocks), &TypeRegistry::default()).into_iter().collect()
+    }
+
+    #[test]
+    fn a_value_stays_in_the_one_that_it_comes_from() {
+        let text = &Type::Str;
+        let two = vec![make(A), take(B, A, 0), take(C, A, 1), read(B), read(C)];
+        assert_eq!(inside(text, vec![(two, end())]), [(B, A), (C, A)], "two values of one variant");
+        let deep = vec![make(A), take(B, A, 0), take(C, B, 0), read(C)];
+        assert_eq!(inside(text, vec![(deep, end())]), [(B, A), (C, B)], "one in the other");
+        // The arms of a `when` meet at an instruction that closes what nobody took.
+        let when = vec![
+            (vec![make(A), set(FLAG_A, true)], split(1, 2)),
+            (vec![set(FLAG_A, false), take(B, A, 0), read(B)], IrTerm::Jump(3)),
+            (vec![], IrTerm::Jump(3)),
+            (vec![close(A, FLAG_A)], split(0, 4)),
+            (vec![], end()),
+        ];
+        assert_eq!(inside(text, when), [(B, A)], "the flag is off on this way");
+    }
+
+    #[test]
+    fn a_value_gets_its_own_place_if_somebody_needs_the_old_one() {
+        let text = &Type::Str;
+        let apart = |ty: &Type, insts: Vec<IrInst>, why: &str| assert_eq!(inside(ty, vec![(insts, end())]), [], "{why}");
+        apart(text, vec![make(A), take(B, A, 0), read(A), read(B)], "all of it is read later");
+        let twice = vec![make(A), take(B, A, 0), take(C, A, 0), read(B), read(C)];
+        assert_eq!(inside(text, vec![(twice, end())]), [(C, A)], "only the last one can stay");
+        apart(text, vec![make(A), take(B, A, 0), make(A), read(B)], "the outer one gets a new value");
+        let mut other = take(C, A, 1);
+        if let IrInst::EnumField { variant_idx, .. } = &mut other { *variant_idx = 1 }
+        let variants = vec![make(A), take(B, A, 0), other, read(B), read(C)];
+        assert_eq!(inside(text, vec![(variants, end())]), [(C, A)], "another variant has its values at the same place");
+        apart(text, vec![make(A), take(B, A, 0), call(Some(A), &[B])], "the new value is made out of the inner one");
+        apart(text, vec![make(A), take(B, A, 0), make(B), read(B)], "the inner one gets a new value");
+        let array = &Type::Array(Box::new(Type::Int(IntType::I64)), 4);
+        let part = IrInst::StorePlace { place: item(IrPlace::Local(B)), val: N };
+        apart(array, vec![make(A), borrow(A, false), take(B, A, 0), part, call(None, &[N])], "a pointer leads to the outer one");
+        let deep = vec![make(A), take(B, A, 0), take(C, B, 0), make(A), read(C)];
+        assert_eq!(inside(text, vec![(deep, end())]), [(B, A)], "the outermost one gets a new value");
     }
 }

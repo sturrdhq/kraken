@@ -96,6 +96,23 @@ fn first_of(a: Note, b: Note, n: usize) -> Note {
     return a
 }
 
+fn maybe(name: &str) -> Pair? {
+    if name == "no" { return none }
+    return two(name)
+}
+
+enum Held {
+    One(Note)
+    Two(Note, Pair)
+    Nothing
+}
+
+fn held(n: int) -> Held {
+    if n == 0 { return Held.One(note("one")) }
+    if n == 1 { return Held.Two(note("first"), two("second")) }
+    return Held.Nothing
+}
+
 fn two(name: &str) -> Pair {
     return Pair(left: note(f"{name} left"), right: note(f"{name} right"))
 }
@@ -307,6 +324,44 @@ const CRASHES: &[Crash] = &[
     let c = b
     print(item(n), c.name)"#,
         closed: &["a"],
+    },
+    Crash {
+        name: "taken_out_of_an_optional",
+        body: r#"let before = note("before")
+    let p = maybe("p") else { return }
+    let after = note("after")
+    print(item(n), p.left.name, before.name, after.name)"#,
+        closed: &["after", "p left", "p right", "before"],
+    },
+    Crash {
+        name: "taken_out_of_an_enum_in_a_round",
+        body: r#"for i in 0..2 {
+        when held(i) {
+            One(a) { print(a.name) }
+            Two(a, pair) {
+                let left = pair.left
+                print(item(n), a.name, left.name, pair.right.name)
+            }
+            Nothing {}
+        }
+    }"#,
+        closed: &["one", "second left", "second right", "first"],
+    },
+    Crash {
+        name: "put_back_into_the_same_enum",
+        body: r#"let mut now = held(0)
+    for i in 0..3 {
+        when now {
+            One(a) { now = Held.Two(a, two(f"{i}")) }
+            Two(a, pair) {
+                print(a.name, pair.left.name)
+                now = Held.One(pair.right)
+                if i == 1 { print(item(n)) }
+            }
+            Nothing { return }
+        }
+    }"#,
+        closed: &["0 left", "one", "0 right"],
     },
     Crash {
         name: "moved_on_one_way_only",
