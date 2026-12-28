@@ -1789,6 +1789,57 @@ static void after_each_turn(int tasks, KrKind kind) {
     CHECK(longest <= tasks, "everybody has a turn before the first one has another");
 }
 
+#define TAKEN 40
+static int taken_order[TAKEN];
+static atomic_bool taken_left; /* the worker had some that it had taken when it had to sleep */
+
+/* The tasks begin in order. One of them sees that the worker has taken some that come after it, and then the worker has
+ * to sleep. */
+static void begins_in_order(void* args) {
+    int me;
+    memcpy(&me, args, sizeof(me));
+    taken_order[atomic_fetch_add(&back_next, 1)] = me;
+    if (atomic_load(&back_step) == 0 && !kr_queue_is_empty(&kr_worker_here()->ready[KR_TAKEN])) {
+        atomic_store(&taken_left, true);
+        workers_alone(0);
+        atomic_store(&back_step, 1);
+    }
+    atomic_fetch_add(&ended, 1);
+}
+
+static void waits_for_the_rest(void* args) {
+    (void)args;
+    while (atomic_load(&back_step) != 0) sched_yield();
+    atomic_fetch_add(&ended, 1);
+}
+
+/* New ones that a worker has taken in advance were ready before all in the shared list. If it has to sleep, they go
+ * back to the front, and with one worker all begin in the order in which they were started. */
+static void puts_back_taken(void) {
+    int times = 0;
+    for (int round = 0; round < 200 && times < 20; round++) {
+        workers_alone(1);
+        atomic_store(&back_next, 0);
+        atomic_store(&back_step, -1);
+        atomic_store(&taken_left, false);
+        kr_spawn(waits_for_the_rest, NULL, 0);
+        for (int i = 0; i < TAKEN; i++) kr_spawn(begins_in_order, &i, sizeof(i));
+        atomic_store(&back_step, 0);
+        /* If the system stops the worker at the wrong moment, it takes only one at a time. */
+        while (atomic_load(&ended) < TAKEN + 1 && atomic_load(&back_step) == 0) kr_time_sleep_ms(0);
+        if (atomic_load(&back_step) == 1) {
+            while (atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(0);
+            CHECK(atomic_load(&back_next) < TAKEN, "some have not begun yet");
+            workers_alone(1);
+            kr_tasks_look();
+        }
+        all_end(TAKEN + 1);
+        times += atomic_load(&taken_left);
+        for (int i = 0; i < TAKEN; i++) CHECK(taken_order[i] == i, "whoever was started first begins first");
+    }
+    CHECK(times == 20, "a worker takes several small ones");
+}
+
 /* A worker that has to sleep gives its tasks to the others. They were ready first, so they also go first. */
 static void put_back(void) {
     workers_alone(1);
@@ -1819,6 +1870,7 @@ static void put_back(void) {
     }
     const KrKind kinds[] = {KR_FIRST, KR_IN_TURN, KR_YIELDED};
     for (int round = 0; round < 10; round++) three_parts(KR_NEW);
+    puts_back_taken();
     for (int i = 0; i < 3; i++) {
         for (int round = 0; round < 10; round++) three_parts(kinds[i]);
         for (int tasks = 2; tasks <= 10; tasks++) after_each_turn(tasks, kinds[i]);

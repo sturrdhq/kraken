@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Faster
+
+- **Many small tasks are faster**: on Linux, starting 200,000 tasks that only calculate a number and waiting for them needs 126 ms of the processor instead of 200 (Rust with tokio: 141). If each of them sends its result through a channel of its own, it is 138 ms instead of 208 (Rust: 489). Before, each new task was taken alone from a list that all threads share.
+
 ## 0.5.1
 
 The compiler no longer crashes on some programs with a mistake, and large programs build faster. No change breaks programs.
