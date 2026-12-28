@@ -5309,9 +5309,9 @@ def trickled_requests(program):
 
 
 def receive_until_closed_or_quiet(visitor):
-    """What arrives until the end, or until nothing has come for a second."""
+    """What arrives until the end, or until nothing has come for 3 seconds."""
     got, before = bytearray(), visitor.gettimeout()
-    visitor.settimeout(1)
+    visitor.settimeout(3)
     try:
         while part := visitor.recv(1_000_000):
             got += part
