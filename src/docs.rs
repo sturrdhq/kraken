@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use crate::diagnostics::{Failure, suggest_similar};
+use crate::diagnostics::{self, Failure, suggest_similar};
 
 mod libraries;
 
@@ -87,7 +87,9 @@ impl Entry<'_> {
 /// Runs `kraken docs` with these arguments and gives the text to print.
 pub fn run(args: &[String]) -> Result<String, Failure> {
     let whole_page = args.iter().any(|arg| arg == "--page");
-    let words: Vec<&str> = args.iter().map(String::as_str).filter(|arg| *arg != "--page").collect();
+    // The name comes back in a message, so nothing in it can change the terminal.
+    let words: Vec<&String> = args.iter().filter(|arg| *arg != "--page").collect();
+    let words: Vec<String> = words.iter().map(|word| word.chars().map(diagnostics::shown).collect()).collect();
     let own = libraries::pages();
     let of_libraries = own.as_deref().unwrap_or_default();
     let entries = entries(of_libraries);
@@ -695,6 +697,7 @@ fn parse_int(&self) -> int?
             failure("qqqqqqqq"),
             "error: the docs have nothing called `qqqqqqqq`\nhelp: `kraken docs --page` lists all pages\n"
         );
+        assert!(!failure("a\u{1b}[31mb").contains('\u{1b}'));
         for nothing in ["#", "a#", "#b", ".", "..", "()", "`", "std/", "é", "a.é", "ref-text#nope", "[", "]("] {
             let _ = run(&[nothing.to_string()]);
         }
