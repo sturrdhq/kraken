@@ -280,6 +280,18 @@ fn shown_names(text: &str, show: impl Fn(&str, &str) -> Option<String>) -> Strin
     out + rest
 }
 
+/// The function that somebody has written, for one that the compiler has made inside of it: `main` for
+/// `closure 1 in task 1 in main`.
+pub fn outermost(mut name: &str) -> &str {
+    const MADE: [&str; 4] = ["closure ", "task ", "start of task ", "catch "];
+    while let Some((made, rest)) = name.split_once(" in ")
+        && MADE.iter().any(|start| made.starts_with(start))
+    {
+        name = rest;
+    }
+    name
+}
+
 /// True for something that is written in the standard library.
 pub fn is_std(full: &str) -> bool {
     module_of(full).starts_with("std/")
@@ -1821,6 +1833,19 @@ mod tests {
     fn found(project: &Project, errors: &[Diagnostic]) -> Vec<String> {
         let place = |e: &Diagnostic| project.place(e.span.start).replace("/no-such-folder/", "");
         errors.iter().map(|e| format!("{} {}", place(e), e.message)).collect()
+    }
+
+    #[test]
+    fn what_the_compiler_makes_belongs_to_the_function_around_it() {
+        for made in
+            ["closure 1", "closure 2 of a function", "catch 1", "task 3", "start of task 3", "closure 1 in task 1"]
+        {
+            assert_eq!(outermost(&format!("{made} in std/http::Server.run")), "std/http::Server.run");
+            assert_eq!(outermost(&format!("{made} in main")), "main");
+        }
+        // This one is made for a closure, and not in it.
+        let version = "std/http::Leaver.start for closure 1 in main";
+        assert_eq!(outermost(version), version);
     }
 
     #[test]
