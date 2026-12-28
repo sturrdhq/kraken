@@ -33,8 +33,8 @@ print(data.read_u16_be(0), data.read_u32_le(4))
 The name says what is there:
 
 - **`u16`, `u32` or `u64`** is the type of the number, so 2, 4 or 8 bytes.
-- **`be`** has the largest part first. The network and many files do it like this.
-- **`le`** has the smallest part first, as most computers do in their memory.
+- **`be`** has the largest part first. The network and many files do it like this. It is also called big-endian.
+- **`le`** has the smallest part first, as most computers do in their memory. It is also called little-endian.
 
 If you take the wrong one of the two, the number is another one: 443 becomes 47873.
 

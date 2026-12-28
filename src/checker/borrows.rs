@@ -10,6 +10,9 @@ pub(super) enum View {
     Through,
 }
 
+/// The label at a call, if only the types say that it could have made a `&` out of a `&mut`.
+pub(super) const COULD_HAVE_KEPT: &str = "this call could have kept a `&` to it";
+
 /// The label of the place that still needs a borrow.
 pub(super) const STILL_USED: &str = "borrow is still used here";
 
@@ -137,7 +140,10 @@ impl<'a> FnChecker<'a> {
     ) -> Option<(VarId, &BorrowEntry)> {
         let mut live = None;
         self.vars.iter().enumerate().find_map(|(id, var)| {
-            let entry = var.holds_borrows.iter().find(&wanted)?;
+            // A pointer into the variable's own data that a call could have put there is no reason to leave the variable alone.
+            // It is only one for whoever takes it out.
+            let is_own = |b: &&BorrowEntry| b.assumed.is_some() && b.target == id;
+            let entry = var.holds_borrows.iter().filter(|b| !is_own(b)).find(&wanted)?;
             let live = live.get_or_insert_with(|| self.live_vars(&moving.concat()));
             live[id].then_some((id, entry))
         })
@@ -203,9 +209,13 @@ impl<'a> FnChecker<'a> {
         (!matches!(ty, Type::Unknown | Type::Error)).then_some(ty)
     }
 
-    /// True if each lock in the borrows of a value of type `held` comes with a borrow of data that isn't locked only. After a
+    /// True if each lock in the borrows of a value of type `held` comes with a borrow of data that isn't locked only. The same
+    /// goes for a borrow of a variable that the pointers in there can't point at: it only leads to the data. After a
     /// mistake that was reported, there can be data behind a lock that came there later than the value was taken out. And if
     /// the function needs a version of a generic one that isn't there yet, some types are unknown and it is checked again.
+    ///
+    /// It only sees what is missing if the variable itself says what is behind it, and if the entry can't be the data. Of 11
+    /// programs in which a closure gave too little, it stopped at two.
     pub(super) fn has_data_behind_locks(&self, held: &Type, borrows: &[BorrowEntry]) -> bool {
         let aims = self.registry.direct_pointees(held);
         let leads_on = |lock: &BorrowEntry| {
@@ -223,11 +233,15 @@ impl<'a> FnChecker<'a> {
             let locked = self.registry.direct_pointees(self.locked_field(lock).as_ref().unwrap_or(&var.ty));
             let is_direct = locked.iter().any(|(_, data)| aims.iter().any(|(_, aim)| aim == data));
             let is_there = |e: &BorrowEntry| paths_overlap(e.path_in(&var.ty), lock.path_in_target()) && !is_on_the_way(e);
-            is_direct && var.holds_borrows.iter().any(|e| e.points_at_target() && is_there(e))
+            let mut data = var.holds_borrows.iter().filter(|e| e.points_at_target() && is_there(e)).peekable();
+            is_direct && data.peek().is_some() && !data.any(|e| borrows.iter().any(|b| b.target == e.target))
         };
-        let knows_data = borrows.iter().any(BorrowEntry::points_at_target);
+        let is_data = |b: &BorrowEntry| {
+            let is_at = || self.stand_in_param(b.target).is_some() || self.points_into(held, self.ty_of_target(b));
+            b.points_at_target() && is_at()
+        };
         let is_final = self.diagnostics.is_empty() && self.needs.is_empty();
-        knows_data || !is_final || !borrows.iter().any(leads_on)
+        !is_final || !borrows.iter().filter(|b| !is_data(b)).any(leads_on)
     }
 
     /// Works out for every mutable entry of a value of the type `ty` whether a `&` in there goes through it, and gives that
@@ -241,6 +255,18 @@ impl<'a> FnChecker<'a> {
                 }
                 Some(View::None) => borrows[at].only_mut = true,
                 Some(View::ToData) | None => {}
+            }
+        }
+    }
+
+    /// The same after the call at `call`, which could keep a `&` to everything it got to.
+    pub(super) fn add_views_after(&self, ty: &Type, borrows: &mut Vec<BorrowEntry>, call: Span) {
+        self.add_views(ty, borrows);
+        for at in 0..borrows.len() {
+            let entry = BorrowEntry { only_mut: false, ..borrows[at].clone() };
+            let is_through = || matches!(self.view_in(ty, &entry), Some(View::Through));
+            if borrows[at].only_mut && is_through() {
+                push_borrow_unique(borrows, BorrowEntry { assumed: Some(call), ..entry.view() });
             }
         }
     }
@@ -272,10 +298,13 @@ impl<'a> FnChecker<'a> {
         let mut found = View::None;
         for holder in holders {
             for leaf in self.leaves_of(holder).iter().filter(|leaf| leaf.is_shared) {
-                if self.goes_beyond(*leaf, &types) {
+                // The data of a lock is behind the pointer that the lock is about. So a `&` to that data goes through it as
+                // well: `&w.items` through `w`.
+                let is_there = self.fits(*leaf, &types);
+                if self.goes_beyond(*leaf, &types) || is_there && !b.points_at_target() {
                     return Some(View::Through);
                 }
-                if b.points_at_target() && self.fits(*leaf, &types) {
+                if is_there {
                     found = View::ToData;
                 }
             }
@@ -283,7 +312,9 @@ impl<'a> FnChecker<'a> {
         Some(found)
     }
 
-    /// A mistake in this checker: an entry that a `&` goes through, without a lock of its own.
+    /// A mistake in this checker: an entry that a `&` goes through, without a lock of its own. It asks the same function as
+    /// `add_views`, so it finds a value whose locks were never worked out, but not a wrong answer of `view_kept_in`, and not a
+    /// wrong `only_mut`.
     fn lacks_view<'b>(&self, ty: &Type, borrows: &'b [BorrowEntry]) -> Option<&'b BorrowEntry> {
         borrows.iter().find(|b| {
             let is_lock = |other: &BorrowEntry| {
@@ -316,6 +347,7 @@ impl<'a> FnChecker<'a> {
             new_value: Some(Rc::new(NewValue { ty: info.ty.clone(), depth: self.block_depth + 1 })),
             held_in: None,
             only_mut: false,
+            assumed: None,
             // Nothing else can point at it, so it needs no lock.
             mutable: false,
             span,
@@ -326,6 +358,7 @@ impl<'a> FnChecker<'a> {
     /// The types of the data at a borrow.
     pub(super) fn types_at_borrow(&self, b: &BorrowEntry) -> Vec<Type> {
         match self.stand_in_param(b.target) {
+            // Any type can be further in, and `Unknown` fits everything.
             Some(_) if hops(&b.fields) >= MAX_HOPS => vec![Type::Unknown],
             Some(param) => self.registry.types_at(self.param_ty(param), &b.fields),
             None => {
@@ -458,14 +491,22 @@ impl<'a> FnChecker<'a> {
         if risky.peek().is_none() {
             return false;
         }
-        if !new {
-            let kept = self.registry.types_at(ty, &from.fields[..last_hop]);
-            let kept: Vec<(bool, Type)> = kept.iter().flat_map(|t| self.registry.aims(t)).collect();
-            if cut_off || risky.all(|pointer| kept.contains(pointer)) {
-                return false;
-            }
+        if new {
+            return true;
         }
-        true
+        let at = self.registry.types_at(ty, &from.fields[..last_hop]);
+        if !cut_off {
+            let kept: Vec<(bool, Type)> = at.iter().flat_map(|t| self.registry.aims(t)).collect();
+            return !risky.all(|pointer| kept.contains(pointer));
+        }
+        // The path stands for everything from there on, so any pointer further in can be the one that was moved. But one that
+        // can also have been made out of another `&mut` there counts as new.
+        let kept = self.registry.aims_further_in(&at);
+        let is_made = |(mutable, aim): &(bool, Type)| {
+            let others = kept.iter().filter(|(can_change, t)| *can_change && !(*mutable && t == aim));
+            others.into_iter().any(|(_, t)| self.registry.holds_inline(t, aim))
+        };
+        !risky.all(|pointer| kept.contains(pointer) && !is_made(pointer))
     }
 
     /// The struct or enum that has the pointer to `b`, if a parameter leads to a list, a map or an optional of them. A
@@ -849,6 +890,8 @@ impl<'a> FnChecker<'a> {
         if let Some(note) = self.closing_holder(&lock.entry, label) {
             return found.with_note(note);
         }
+        let call = lock.entry.assumed.filter(|call| *call != Span::default() && *call != span);
+        let found = found.with_label(call.unwrap_or_default(), COULD_HAVE_KEPT);
         let Some((id, next)) = lock.holder.and_then(|holder| self.next_read_through(holder, target)) else {
             return found;
         };
@@ -867,6 +910,7 @@ impl<'a> FnChecker<'a> {
             _ => None,
         });
         let copied = copied.map(|item| format!(", or copy the element with `let {} = {item}`", var.name));
+        let copied = copied.or_else(|| call.map(|_| format!(", or keep copies in `{}` instead of pointers", var.name)));
         found.with_help(format!("finish using `{}` before {before}{}", var.name, copied.unwrap_or_default()))
     }
 
@@ -1035,6 +1079,7 @@ impl<'a> FnChecker<'a> {
                         new_value: None,
                         held_in: None,
                         only_mut: false,
+                        assumed: None,
                         mutable,
                         span,
                     },
@@ -1057,6 +1102,7 @@ impl<'a> FnChecker<'a> {
                         new_value: None,
                         held_in: None,
                         only_mut: false,
+                        assumed: None,
                         mutable,
                         span,
                     },
@@ -1086,6 +1132,7 @@ impl<'a> FnChecker<'a> {
                         new_value: None,
                         held_in: None,
                         only_mut: false,
+                        assumed: None,
                         mutable,
                         span,
                     },
@@ -1148,7 +1195,7 @@ impl<'a> FnChecker<'a> {
             let part = part.as_ref().unwrap_or(b);
             let mut content = self.content_of(part);
             // The first is the pointer that the caller put there. The path to it is known, unless `b` only says that
-            // it leads somewhere into that data, such as the result of a call.
+            // it leads somewhere into that data, such as the result of a call, or the path is cut off.
             let is_known = !b.deep && !b.several && hops(&part.fields) < MAX_HOPS;
             if follows
                 && is_known
@@ -1197,6 +1244,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn stand_in_content(&self, param: usize, b: &BorrowEntry) -> Option<BorrowEntry> {
         // `came_in` is about the pointer to `b`, and not about the ones kept there.
         let mut further = BorrowEntry { deep: true, came_in: None, held_in: None, ..b.clone() };
+        // The same path again: it stands for that pointer too, and can change whatever `b` can.
         if hops(&b.fields) >= MAX_HOPS {
             return Some(further);
         }
@@ -1538,6 +1586,7 @@ impl<'a> FnChecker<'a> {
                 new_value: None,
                 held_in: None,
                 only_mut: false,
+                assumed: None,
                 mutable: true,
                 span: Span::default(),
             });
