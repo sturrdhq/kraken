@@ -68,7 +68,7 @@ fn main() {{
 /// A `Uuid` can be the key of a map, without anything to write for it.
 #[test]
 fn a_uuid_is_a_key() {
-    let source = "import \"std/uuid\"\n\nfn main() {\n    let mut names: [uuid.Uuid: str] = [:]\n    let ada = uuid.v4()\n    names[ada] = \"Ada\"\n    names[uuid.v4()] = \"Alan\"\n    print(names.len(), names[ada], names.contains(uuid.v4()))\n}\n";
+    let source = "import \"std/uuid\"\n\nfn main() {\n    let mut names: [uuid.Uuid: str] = [:]\n    let ada = uuid.v4()\n    names[ada.copy()] = \"Ada\"\n    names[uuid.v4()] = \"Alan\"\n    print(names.len(), names[ada], names.contains(uuid.v4()))\n}\n";
     let out = Folder::new("key").run("--release", source);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2 Ada false\n", "{}", String::from_utf8_lossy(&out.stderr));
 }

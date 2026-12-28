@@ -110,7 +110,7 @@ def program(seed):
         when step % 8 {{
             0 {{ m[key] = n }}
             1 {{ *m.get_or_insert(key, 100) += 1 }}
-            2 {{ print(m.get(key) else -1) }}
+            2 {{ print(m.get(key).copy() else -1) }}
             3 {{ print(m.contains(key), m.len()) }}
             4 {{ print(m.remove(key) else -2) }}
             5 {{ if m.contains(&key) {{ m[key] += 3 }} }}
