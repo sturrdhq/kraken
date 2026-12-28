@@ -335,7 +335,7 @@ impl<'a> FnLowerer<'a> {
         });
 
         self.switch_to(slow_bb);
-        self.lower_plain_while(cond, body, exit_bb);
+        self.lower_plain_while(cond, body, Some(exit_bb));
         self.switch_to(exit_bb);
         true
     }

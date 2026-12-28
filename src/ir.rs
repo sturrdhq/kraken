@@ -3128,8 +3128,7 @@ impl<'a> FnLowerer<'a> {
 
             StmtKind::While { cond, body } => {
                 if !self.lower_window_loop(cond, body) {
-                    let exit_bb = self.new_block();
-                    self.lower_plain_while(cond, body, exit_bb);
+                    self.lower_plain_while(cond, body, None);
                 }
             }
 
@@ -3148,10 +3147,11 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    /// A `while` with a check for everything in it.
-    fn lower_plain_while(&mut self, cond: &Expr, body: &Block, exit_bb: BlockId) {
+    /// A `while` with a check for everything in it. Afterwards the program goes on at `exit`, or at a new block.
+    fn lower_plain_while(&mut self, cond: &Expr, body: &Block, exit: Option<BlockId>) {
         let cond_bb = self.new_block();
         let body_bb = self.new_block();
+        let exit_bb = exit.unwrap_or_else(|| self.new_block());
 
         self.terminate(IrTerm::Jump(cond_bb));
 
