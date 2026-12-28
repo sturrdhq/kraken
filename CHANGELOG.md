@@ -18,7 +18,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`kraken check` needs a quarter to a half less time for most larger programs**, and so do the first part of `kraken build` and the errors in the editor. On Linux, the server of the playground takes 160 ms instead of 221, and a program with 15,000 lines 133 ms instead of 214. One with 1,000 `if` in a row takes 34 ms instead of 485. The messages are the same, and the memory differs by less than 1 MB.
 - **`BTreeMap` is faster to read**: on Linux, the lookup of a number takes 6.5 ns instead of 13.6 in a map with 10 keys (Rust: 14.3), and 81 instead of 104 with 300,000 (Rust: 113). There, a range of 10 keys takes 145 ns instead of 259 (Rust: 159), and a loop 2.0 instead of 3.1 for each key (Rust: 2.9).
 - **`Set` is faster in two places**: `Set.of` takes 7 ns for each value instead of 15, for a list of 300,000 numbers on a Mac. And `a.union(&b)` copies the larger one of both and adds the smaller one, whichever comes first: a set with 3,000 numbers and one with 300,000 take 0.14 ms instead of 5.4.
-- **`std/path` is faster**: on Linux, `path.clean` takes 25 ns instead of 48 for a path that is clean already (Rust: 62), and it is faster for all others too. On a Mac, `path.extension` takes 4 ns instead of 29, `path.stem` 8 instead of 30, and `path.basename` 6 instead of 17.
+- **`std/path` is faster**: on Linux, `path.clean` takes 27 ns instead of 48 for a path that is clean already (Rust: 60), and 15 to 43 % less time for all other kinds of paths that we measured. For a path with 54 letters, `path.extension` takes 3.4 ns instead of 43.5 (Rust: 16.4), and `path.basename` 8.9 instead of 30.4 (Rust: 14.5).
 
 ### Repaired
 
