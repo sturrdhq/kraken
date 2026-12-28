@@ -11931,19 +11931,19 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
-            "std/fs::open" => fallible_fd(&ret_ct, &format!("kr_fs_open_read(v{}, &_fd)", p(0))),
+            "std/fs::open" => fallible_file(&ret_ct, &format!("kr_fs_open_read(v{}, &_fd)", p(0))),
             "std/fs::File.read" => {
                 let call = format!("kr_fs_read_next((int)v{}->f_fd, &_tmp, v{}, &_got)", p(0), p(2));
                 read_piece(&ret_ct, p(0), p(1), "size_t", &call)
             }
-            "std/fs::create" => fallible_fd(&ret_ct, &format!("kr_fs_create(v{}, &_fd)", p(0))),
-            "std/fs::open_append" => fallible_fd(&ret_ct, &format!("kr_fs_open_append(v{}, &_fd)", p(0))),
+            "std/fs::create" => fallible_file(&ret_ct, &format!("kr_fs_create(v{}, &_fd, &_is_pipe)", p(0))),
+            "std/fs::open_append" => fallible_file(&ret_ct, &format!("kr_fs_open_append(v{}, &_fd, &_is_pipe)", p(0))),
             "std/fs::File.write_all" => {
                 let data = format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1));
-                fallible_unit(&ret_ct, &format!("kr_fs_write_more((int)v{}->f_fd, {data})", p(0)))
+                fallible_unit(&ret_ct, &format!("kr_fs_write_more((int)v{0}->f_fd, v{0}->f_is_pipe, {data})", p(0)))
             }
             "std/fs::File.write_str" => {
-                fallible_unit(&ret_ct, &format!("kr_fs_write_more((int)v{}->f_fd, v{})", p(0), p(1)))
+                fallible_unit(&ret_ct, &format!("kr_fs_write_more((int)v{0}->f_fd, v{0}->f_is_pipe, v{1})", p(0), p(1)))
             }
             "std/fs::File.truncate" => {
                 fallible_unit(&ret_ct, &format!("kr_fs_resize((int)v{}->f_fd, v{})", p(0), p(1)))
@@ -13686,6 +13686,25 @@ fn fallible_fd(ret_ct: &str, call: &str) -> String {
     _res.is_ok = _err == 0;
     if (_err == 0) _res.u.ok.f_fd = _fd;
     else _res.u.err = kr_err_text(_err);
+    return _res;"
+    )
+}
+
+/// The same for a file of `std/fs`. `call` can also set `_is_pipe`.
+fn fallible_file(ret_ct: &str, call: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    int _fd = -1;
+    bool _is_pipe = false;
+    int _err = {call};
+    _res.is_ok = _err == 0;
+    if (_err == 0) {{
+        _res.u.ok.f_fd = _fd;
+        _res.u.ok.f_is_pipe = _is_pipe;
+    }} else {{
+        _res.u.err = kr_err_text(_err);
+    }}
     return _res;"
     )
 }

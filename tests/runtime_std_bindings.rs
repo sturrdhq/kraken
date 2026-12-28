@@ -701,9 +701,23 @@ fn many() fails str {
     print((try fs.read_file("many.txt")).len() - text.len())
 }
 
+/// Whoever read the pipe has gone. That must not end the program.
+fn into_a_pipe() fails str {
+    let waits = sync.spawn_os(|| try fs.open("pipe"))
+    let mut pipe = try fs.open_append("pipe")
+    let mut reader = try waits.wait()
+    show("somebody reads the pipe:", write_to(&mut pipe))
+    let mut part: [u8] = []
+    print(try reader.read(&mut part, 9))
+    reader.close()
+    show("nobody reads the pipe:", write_to(&mut pipe))
+    show("and again:", write_to(&mut pipe))
+}
+
 fn main() fails str {
     try logs()
     try places()
+    try into_a_pipe()
     try wrong_use()
     try many()
     for name in ["places.txt", "new.txt", "many.txt"] { try fs.remove(name) }
@@ -712,10 +726,13 @@ fn main() fails str {
 "#;
     let want = "[\"one\", \"two\"]\none\ntwo\nthree\n\n[\"one\", \"two\", \"three\", \"four\", \"five\"]\n[] true\n\
         abé\nread 1 write, read 0 abéend\n0\n\
+        somebody reads the pipe: no error\n1\nnobody reads the pipe: Broken pipe\nand again: Broken pipe\n\
         write to one from open: The file is only open for reading\ncut one from open: The file is only open for reading\n\
         read one from create: The file is only open for writing\nwrite to one that nobody may read: no error\n\
         create: No such file or directory\nopen_append: Is a directory\n\
         [50, 50, 50, 50, 50, 50, 50, 50]\n500\n";
+    let made = Command::new("mkfifo").arg(dir.join("pipe")).status().expect("mkfifo");
+    assert!(made.success());
     runs_with_few_files(&dir, src, want);
     let _ = fs::remove_dir_all(&dir);
 }

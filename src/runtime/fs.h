@@ -10,6 +10,7 @@
 #define KR_STD_FS
 
 #include <dirent.h>
+#include <sys/uio.h>
 
 /* If it makes a new file, that gets the permissions `mode`, without those that the system
  * takes away for this user (see umask). */
@@ -78,29 +79,38 @@ KR_UNUSED static int kr_fs_open_read(KrStrView path, int* fd) {
     return err;
 }
 
-/* Makes a file, or empties the one that is there, for `kr_fs_write_more`. Every write goes to
- * the end of the file, wherever that is by then, so it never leaves a hole after `kr_fs_resize`,
- * and two programs that write to the same file do not overwrite each other. */
-KR_UNUSED static int kr_fs_create(KrStrView path, int* fd) {
+/* Opens a file for `kr_fs_write_more`, which has to know whether it is a pipe. */
+KR_UNUSED static int kr_fs_open_out(KrStrView path, int flags, int* fd, bool* is_pipe) {
+    struct stat st;
+    int err = kr_fs_open(path, flags, fd);
+    if (err != 0) return err;
+    *is_pipe = fstat(*fd, &st) == 0 && S_ISFIFO(st.st_mode);
+    return 0;
+}
+
+/* Makes a file, or empties the one that is there. Every write goes to the end of the file,
+ * wherever that is by then, so it never leaves a hole after `kr_fs_resize`, and two programs
+ * that write to the same file do not overwrite each other. */
+KR_UNUSED static int kr_fs_create(KrStrView path, int* fd, bool* is_pipe) {
     *fd = -1;
-    return kr_fs_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, fd);
+    return kr_fs_open_out(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, fd, is_pipe);
 }
 
 /* Opens a file to read it from its start and to add to its end, and makes it first if needed.
  * It is only open for writing if this user may not read it, and for a pipe: with a reader of
  * its own, the program would never notice that the other one has gone. A pipe has to be known
  * before it is opened, because whoever waits for it takes the first close for the end. */
-KR_UNUSED static int kr_fs_open_append(KrStrView path, int* fd) {
+KR_UNUSED static int kr_fs_open_append(KrStrView path, int* fd, bool* is_pipe) {
     const int flags = O_CREAT | O_APPEND;
     *fd = -1;
     KrStr name;
     int err = kr_sys_name(path, &name);
     if (err != 0) return err;
     struct stat st;
-    bool is_pipe = stat((const char*)name.ptr, &st) == 0 && S_ISFIFO(st.st_mode);
+    bool only_write = stat((const char*)name.ptr, &st) == 0 && S_ISFIFO(st.st_mode);
     kr_str_drop(&name);
-    err = is_pipe ? EACCES : kr_fs_open(path, O_RDWR | flags, fd);
-    return err == EACCES ? kr_fs_open(path, O_WRONLY | flags, fd) : err;
+    err = only_write ? EACCES : kr_fs_open_out(path, O_RDWR | flags, fd, is_pipe);
+    return err == EACCES ? kr_fs_open_out(path, O_WRONLY | flags, fd, is_pipe) : err;
 }
 
 /* What went wrong in the last call, or `text` if the file is only open for `other`. For that,
@@ -113,9 +123,15 @@ KR_UNUSED static int kr_fs_error(int fd, int other, int text) {
 }
 
 /* Adds to the end of the file, in the same way as `print` and `os.output()` write. After an
- * error, part of the data can be there. */
-KR_UNUSED static int kr_fs_write_more(int fd, KrStrView data) {
+ * error, part of the data can be there. If nobody reads the pipe any more, that is an error too. */
+KR_UNUSED static int kr_fs_write_more(int fd, bool is_pipe, KrStrView data) {
     struct iovec part = {(uint8_t*)(uintptr_t)data.ptr, data.len};
+    if (is_pipe) {
+        KrSysHeld held = kr_sys_hold_sigpipe(fd);
+        int err = kr_out_all(fd, &part, 1);
+        kr_sys_let_sigpipe(fd, &held, err);
+        return err;
+    }
     if (kr_out_all(fd, &part, 1) == 0) return 0;
     return kr_fs_error(fd, O_RDONLY, KR_ERR_ONLY_READS);
 }
@@ -134,10 +150,10 @@ KR_UNUSED static int kr_fs_sync(int fd) {
     for (;;) {
 #if defined(__APPLE__)
         /* There, `fsync` only gives the data to the disk, which may keep it in a memory of its
-         * own for a while. Some disks of the network only know that one. */
+         * own for a while. Some disks of the network and /dev/null only know that one. */
         if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
         if (errno == EINTR) continue;
-        if (errno != ENOTSUP && errno != ENOTTY && errno != EINVAL) return errno;
+        if (errno != ENOTSUP && errno != ENOTTY && errno != EINVAL && errno != ENODEV) return errno;
 #endif
         if (fsync(fd) == 0) return 0;
         if (errno != EINTR) return errno;

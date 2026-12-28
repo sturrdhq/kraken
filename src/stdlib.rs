@@ -392,6 +392,7 @@ pub fn read_bytes(path: &str) -> [u8] fails str {
 /// Closed automatically when it goes out of scope.
 pub struct File {
     fd: int
+    is_pipe: bool
 
     /// Adds the next bytes of the file to the end of `buf`, at most `max`, and returns how many.
     /// That can be fewer than `max`, also before the end of the file. It returns `0` only at the end.
@@ -443,13 +444,13 @@ pub struct File {
 /// }
 /// ```
 pub fn open(path: &str) -> File fails str {
-    return File(fd: -1)
+    return File(fd: -1, is_pipe: false)
 }
 
 /// Creates the file at `path` for writing, and keeps it open. If it exists, everything in it is removed.
 /// To write everything at once, use `write_file`.
 pub fn create(path: &str) -> File fails str {
-    return File(fd: -1)
+    return File(fd: -1, is_pipe: false)
 }
 
 /// Opens the file at `path` for reading and for adding to its end, and creates it if it does not exist.
@@ -483,7 +484,7 @@ pub fn create(path: &str) -> File fails str {
 /// }
 /// ```
 pub fn open_append(path: &str) -> File fails str {
-    return File(fd: -1)
+    return File(fd: -1, is_pipe: false)
 }
 
 /// Creates or replaces the file at `path` with `text`.

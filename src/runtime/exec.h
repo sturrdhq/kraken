@@ -348,29 +348,13 @@ KR_UNUSED static bool kr_exec_ended(pid_t pid, bool wait) {
  * must not end this program with SIGPIPE. */
 KR_UNUSED static void kr_exec_feed(int* fd, KrStrView input, size_t* sent) {
     int err = 0;
-#if defined(__linux__)
-    sigset_t only_pipe;
-    sigset_t before;
-    sigset_t waiting;
-    sigemptyset(&only_pipe);
-    sigaddset(&only_pipe, SIGPIPE);
-    pthread_sigmask(SIG_BLOCK, &only_pipe, &before);
-    sigpending(&waiting);
-    bool was_waiting = sigismember(&waiting, SIGPIPE) == 1;
-#endif
+    KrSysHeld held = kr_sys_hold_sigpipe(*fd);
     while (*sent < input.len && err == 0) {
         ssize_t n = kr_sys_write(*fd, input.ptr + *sent, input.len - *sent);
         if (n < 0) err = errno;
         else *sent += (size_t)n;
     }
-#if defined(__linux__)
-    if (err == EPIPE && !was_waiting) {
-        /* Take the signal away again. */
-        const struct timespec now = {0, 0};
-        while (sigtimedwait(&only_pipe, NULL, &now) < 0 && errno == EINTR) {}
-    }
-    pthread_sigmask(SIG_SETMASK, &before, NULL);
-#endif
+    kr_sys_let_sigpipe(*fd, &held, err);
     if (err != EAGAIN) kr_sys_close(fd);
 }
 
@@ -461,9 +445,6 @@ KR_UNUSED static int kr_exec(const KrExec* job, KrExecDone* done) {
     if (err == 0) err = kr_sys_no_wait(in[1]);
     if (err == 0) err = kr_sys_no_wait(out[0]);
     if (err == 0) err = kr_sys_no_wait(errors[0]);
-#if defined(__APPLE__)
-    if (err == 0 && fcntl(in[1], F_SETNOSIGPIPE, 1) != 0) err = errno;
-#endif
     if (err == 0) {
         /* If whoever started us ignores SIGCHLD, the system throws exit codes away. */
         struct sigaction child;

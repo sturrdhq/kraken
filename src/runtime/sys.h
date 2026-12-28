@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -268,6 +269,57 @@ KR_UNUSED static int kr_sys_write_all(int fd, KrStrView data) {
 KR_UNUSED static void kr_sys_close(int* fd) {
     if (*fd >= 0) close(*fd);
     *fd = -1;
+}
+
+/* ---- A pipe that nobody reads any more ----
+ *
+ * Writing to it is an error, and it also sends SIGPIPE, which ends the program. Between these
+ * two calls, it is only an error. On Linux, the thread holds the signal back and takes it away
+ * before it lets signals in again. On macOS, the signal can go to any thread, but the pipe can
+ * leave it out. That is not for ever, because a pipe such as /dev/stdout is also that of `print`. */
+typedef struct KrSysHeld {
+#if defined(__linux__)
+    sigset_t before;
+    bool was_waiting;
+#else
+    int before;
+#endif
+} KrSysHeld;
+
+KR_UNUSED static KrSysHeld kr_sys_hold_sigpipe(int fd) {
+    KrSysHeld held;
+#if defined(__linux__)
+    sigset_t only_pipe;
+    sigset_t waiting;
+    (void)fd;
+    sigemptyset(&only_pipe);
+    sigaddset(&only_pipe, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &only_pipe, &held.before);
+    sigpending(&waiting);
+    held.was_waiting = sigismember(&waiting, SIGPIPE) == 1;
+#else
+    held.before = fcntl(fd, F_GETNOSIGPIPE);
+    if (held.before == 0) (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+#endif
+    return held;
+}
+
+/* `err` is what the write gave. */
+KR_UNUSED static void kr_sys_let_sigpipe(int fd, const KrSysHeld* held, int err) {
+#if defined(__linux__)
+    (void)fd;
+    if (err == EPIPE && !held->was_waiting) {
+        sigset_t only_pipe;
+        const struct timespec now = {0, 0};
+        sigemptyset(&only_pipe);
+        sigaddset(&only_pipe, SIGPIPE);
+        while (sigtimedwait(&only_pipe, NULL, &now) < 0 && errno == EINTR) {}
+    }
+    pthread_sigmask(SIG_SETMASK, &held->before, NULL);
+#else
+    (void)err;
+    if (held->before == 0) (void)fcntl(fd, F_SETNOSIGPIPE, 0);
+#endif
 }
 
 /* From now on, reading and writing return EAGAIN instead of waiting. */
