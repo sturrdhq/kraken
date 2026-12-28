@@ -385,6 +385,18 @@ fn int_cases(cases: &mut Cases, random: &mut Random) {
             add(&format!("-000{}", (edge + near).unsigned_abs()));
         }
     }
+    // Several digits are read at once, so there is a wrong one at each place of each length.
+    for len in 1..=20 {
+        for at in 0..len {
+            for wrong in "/:0 -+٣\u{0}\u{7f}\u{80}\u{ff}".chars() {
+                let mut text: Vec<char> = (0..len).map(|_| random.pick(&['0', '1', '8', '9'])).collect();
+                text[at] = wrong;
+                add(&text.iter().collect::<String>());
+                text[0] = '-';
+                add(&text.into_iter().collect::<String>());
+            }
+        }
+    }
     for _ in 0..20_000 {
         let n = random.next() >> random.below(64);
         add(&n.to_string());

@@ -1267,6 +1267,7 @@ KR_CALM extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView t
 KR_CALM extern KrStr kr_rt_text_to_lower(KrStrView s);
 KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
 KR_CALM extern KrParse kr_rt_parse_float(KrStrView s, double* out);
+KR_CALM extern KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out);
 
 KR_CALM extern void kr_rt_stack_guard_start(void);
 KR_CALM extern void kr_rt_stack_guard_end(void);
@@ -1393,6 +1394,7 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #define kr_text_to_lower kr_rt_text_to_lower
 #define kr_text_to_upper kr_rt_text_to_upper
 #define kr_parse_float kr_rt_parse_float
+#define kr_parse_digits kr_rt_parse_digits
 #define kr_stack_guard_start kr_rt_stack_guard_start
 #define kr_stack_guard_end kr_rt_stack_guard_end
 
@@ -1819,37 +1821,21 @@ KR_UNUSED static inline void kr_text_add_bool(KrStr* b, bool v) {
     kr_text_add(b, v ? (KrStrView){(const uint8_t*)"true", 4} : (KrStrView){(const uint8_t*)"false", 5});
 }
 KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
-    size_t len = s.len;
-    if (KR_UNLIKELY(len == 0)) return KR_PARSE_EMPTY;
-    const uint8_t* p = s.ptr;
-    uint8_t first = p[0];
-    bool negative = first == '-';
-    size_t i = (negative || first == '+') ? 1u : 0u;
-    size_t digits = len - i;
-    if (KR_UNLIKELY(digits == 0)) return KR_PARSE_BAD;
-    if (KR_LIKELY(digits <= 18u)) {
-        uint64_t value = 0;
-        const uint8_t* cur = p + i;
-        const uint8_t* end = p + len;
-        do {
-            uint64_t digit = (uint64_t)(uint8_t)(*cur++ - (uint8_t)'0');
-            if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
-            value = value * 10u + digit;
-        } while (cur < end);
-        *out = (int64_t)(negative ? 0u - value : value);
-        return KR_PARSE_OK;
-    }
-    uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u);
-    uint64_t value = 0;
-    bool too_large = false;
-    for (; i < len; i++) {
-        uint64_t digit = (uint64_t)(uint8_t)(p[i] - (uint8_t)'0');
+    if (KR_UNLIKELY(s.len == 0)) return KR_PARSE_EMPTY;
+    const uint8_t* at = s.ptr;
+    const uint8_t* end = at + s.len;
+    bool negative = *at == '-';
+    if (negative || *at == '+') at++;
+    size_t n = (size_t)(end - at);
+    if (n > 3u) return kr_parse_digits(at, n, negative, out);
+    if (KR_UNLIKELY(n == 0)) return KR_PARSE_BAD;
+    int64_t value = 0;
+    do {
+        uint8_t digit = (uint8_t)(*at++ - (uint8_t)'0');
         if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
-        if (value > (limit - digit) / 10u) too_large = true;
-        if (!too_large) value = value * 10u + digit;
-    }
-    if (too_large) return KR_PARSE_TOO_LARGE;
-    *out = (int64_t)(negative ? 0u - value : value);
+        value = value * 10 + digit;
+    } while (at < end);
+    *out = negative ? -value : value;
     return KR_PARSE_OK;
 }
 "#,
@@ -1955,6 +1941,7 @@ KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_
 KrStr kr_rt_text_to_lower(KrStrView s) { return kr_text_to_lower(s); }
 KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
 KrParse kr_rt_parse_float(KrStrView s, double* out) { return kr_parse_float(s, out); }
+KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out) { return kr_parse_digits(at, n, negative, out); }
 
 void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }
 void kr_rt_stack_guard_end(void) { kr_stack_guard_end(); }
