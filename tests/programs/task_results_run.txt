@@ -705,3 +705,163 @@ fn main() {
 //> failed: half
 //> 0
 //> 5
+
+=== loops_over_a_receiver
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+
+struct Pool {
+    jobs: Receiver[str]
+    done: int
+}
+
+struct Loud {
+    name: str
+
+    auto fn close(self) { print("closes", self.name) }
+}
+
+struct Entry {
+    key: str
+    value: int
+}
+
+fn fill(out: Sender[int]) { for i in 1..=5 { out.send(i) } }
+
+fn length(jobs: &Receiver[str]) -> int {
+    let mut n = 0
+    for job in jobs { n += job.len() as int }
+    return n
+}
+
+fn ended(jobs: &mut Receiver[str]) -> bool {
+    for job in jobs { print("got", job) }
+    return jobs.has_ended()
+}
+
+fn first_long(pool: &Pool) -> str? {
+    for job in pool.jobs { if job.len() > 3 { return job } }
+    return none
+}
+
+fn show_all[T: Debug](from: Receiver[T]) { for x in from { print(x) } }
+
+fn until_bad(from: &Receiver[int]) -> int fails str {
+    let mut sum = 0
+    for x in from {
+        if x < 0 { fail f"bad: {x}" }
+        sum += x
+    }
+    return sum
+}
+
+fn three_texts() -> Receiver[str] {
+    let c = sync.channel[str](4)
+    for text in ["a", "long", "bc"] { c.sender.send(str(text)) }
+    return c.receiver
+}
+
+fn main() {
+    // Another task sends, and its sender is gone when it ends.
+    let c = sync.channel[int](2)
+    sync.spawn1(fill, c.sender)
+    let mut sum = 0
+    for x in c.receiver { sum += x }
+    print(sum, c.receiver.has_ended())
+    for x in c.receiver { print("never", x) }
+
+    // What is not read after a `break` is still there.
+    let d = sync.channel[int](8)
+    for i in 0..6 { d.sender.send(i) }
+    d.sender.close()
+    for x in d.receiver { if x == 1 { break } }
+    for i, x in d.receiver {
+        print(i, x, d.receiver.recv() else -1)
+    }
+
+    print(length(&three_texts()))
+    let mut texts = three_texts()
+    print(ended(&mut texts))
+    let pool = Pool(jobs: three_texts(), done: 0)
+    print(first_long(&pool) else "none", length(&pool.jobs), pool.done)
+
+    // A `none` that was sent is a value.
+    let e = sync.channel[int?](4)
+    e.sender.send(1)
+    e.sender.send(none)
+    e.sender.send(2)
+    e.sender.close()
+    for x in e.receiver { print(x) }
+    show_all(three_texts())
+
+    let f = sync.channel[int](4)
+    for x in [4, 5, -1, 6] { f.sender.send(x) }
+    f.sender.close()
+    print(
+        until_bad(&f.receiver) else err {
+            print(err)
+            0
+        },
+    )
+    print(until_bad(&f.receiver) else 0)
+
+    // Each value is closed at the end of its round, and those that nobody took with the last receiver.
+    let g = sync.channel[Loud](4)
+    for name in ["one", "two", "three"] { g.sender.send(Loud(name: str(name))) }
+    g.sender.close()
+    for loud in g.receiver.share() {
+        print("has", loud.name)
+        if loud.name == "two" { break }
+    }
+    print("after the loop")
+    g.receiver.close()
+
+    // Two tasks loop over one channel, and each value goes to one of them.
+    let h = sync.channel[int](3)
+    let from = h.receiver.share()
+    let one = sync.spawn(|| {
+        let mut n = 0
+        for x in from { n += x }
+        n
+    })
+    let other = h.receiver.share()
+    let two = sync.spawn(|| {
+        let mut n = 0
+        for x in other { n += x }
+        n
+    })
+    for i in 0..=1000 { h.sender.send(i) }
+    h.sender.close()
+    print(one.wait() + two.wait())
+
+    let k = sync.channel[Entry](1)
+    k.sender.send(Entry(key: str("k"), value: 7))
+    k.sender.close()
+    for entry in k.receiver { print(entry.key, entry.value) }
+}
+//> 15 true
+//> 0 2 3
+//> 1 4 5
+//> 7
+//> got a
+//> got long
+//> got bc
+//> true
+//> long 2 0
+//> 1
+//> none
+//> 2
+//> a
+//> long
+//> bc
+//> bad: -1
+//> 0
+//> 6
+//> has one
+//> closes one
+//> has two
+//> closes two
+//> after the loop
+//> closes three
+//> 500500
+//> k 7

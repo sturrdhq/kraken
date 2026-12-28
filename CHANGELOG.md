@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **`for x in c.receiver` reads a channel to its end.** The loop ends when all senders are closed and everything is read, as `while true` with `recv() else { break }` does. The receiver can still be used after the loop.
+
 ### Faster
 
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.

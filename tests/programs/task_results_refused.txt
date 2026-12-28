@@ -361,3 +361,59 @@ fn main() {
     print(twice(|| task.wait()))
 }
 //> this closure can't give `task` away
+
+=== loop_over_a_channel
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for x in c { print(x) }
+}
+//> cannot iterate over `std/sync.Channel[int]`
+//> write `c.receiver`
+
+=== loop_over_a_pointer_to_a_channel
+import "std/sync"
+import { Channel } from "std/sync"
+
+struct Work { jobs: Channel[int] }
+
+fn all(work: &Work) { for x in &work.jobs { print(x) } }
+
+fn main() { all(&Work(jobs: sync.channel[int](4))) }
+//> cannot iterate over `&std/sync.Channel[int]`
+//> write `work.jobs.receiver`
+
+=== loop_over_a_sender
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for x in c.sender { print(x) }
+}
+//> cannot iterate over `std/sync.Sender[int]`
+//> write `c.receiver`
+
+=== loop_closes_its_receiver
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for x in c.receiver { if x == 3 { c.receiver.close() } }
+}
+//> cannot move `c.receiver` while it is borrowed
+
+=== loop_over_a_receiver_with_a_key_and_a_value
+import "std/sync"
+
+struct Entry {
+    key: str
+    value: int
+}
+
+fn main() {
+    let c = sync.channel[Entry](4)
+    for a, b in c.receiver { print(a, b.value) }
+}
+//> each round gives one `Entry`, with a `key` and a `value`
+//> write `for entry in`, and then `entry.key` and `entry.value`
