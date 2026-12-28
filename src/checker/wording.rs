@@ -6,7 +6,7 @@ use super::lending::pointed_at;
 use super::stmts::is_assignable;
 use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
 use super::*;
-use crate::analysis::{METHODS, On};
+use crate::analysis::{METHODS, Method, On};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
@@ -212,6 +212,15 @@ pub(super) fn takes_no_self(name: &str, owner: &str, span: Span) -> Diagnostic {
 
 /// The names of the built-in methods of a type.
 pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> {
+    methods_on(ty).map(|m| m.name)
+}
+
+/// True if `name` is a built-in method of this type that doesn't change the value.
+pub(crate) fn only_reads(ty: &Type, name: &str) -> bool {
+    methods_on(ty).any(|m| m.name == name && !m.changes)
+}
+
+fn methods_on(ty: &Type) -> impl Iterator<Item = &'static Method> {
     let on: &[On] = match ty.behind_pointers() {
         Type::Str | Type::StrView => &[On::Text],
         Type::List(item) if item.is_text() => &[On::List, On::TextList],
@@ -229,7 +238,7 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
         _ => &[],
     };
     let on_all: &[On] = if on == [On::Optional] { &[On::Any] } else { &[On::Any, On::Value] };
-    METHODS.iter().filter(move |m| on_all.contains(&m.on) || on.contains(&m.on)).map(|m| m.name)
+    METHODS.iter().filter(move |m| on_all.contains(&m.on) || on.contains(&m.on))
 }
 
 /// True if the language gives the built-in type `owner` something with this name: a constant such as `int.max`, a

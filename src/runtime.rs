@@ -225,6 +225,14 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg)
     kr_show_cut();
 }
 
+/* A crash without a message, because it comes from another one that had one. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_quiet(void) {
+    kr_writers_before_crash(kr_show_is_open());
+    if (KR_C_PRINTED) fflush(stdout);
+    kr_show_cut();
+    kr_crash();
+}
+
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const char* msg) {
     kr_panic_show(msg);
     kr_crash();

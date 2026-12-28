@@ -758,8 +758,23 @@ KR_UNUSED static const KrInstead kr_text_in_html[16] = {
 /* Adds a text so that HTML shows it as it is. The same as `add_escaped` in stdlib/markdown/text.kr. */
 KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) { kr_text_change(b, s, kr_text_not_in_html, kr_text_in_html); }
 
-/* Adds a text with each `"` twice, for a value in quotes. The same as `add_doubled` in stdlib/csv/write.kr. */
-KR_UNUSED static void kr_text_add_doubled(KrStr* b, KrStrView s) {
+/* Adds a text with each `"` twice, for a value in quotes. The same as `add_doubled` in stdlib/csv/write.kr. It is never put into
+ * the loop over the values: that made the ones without quotes, which don't come here, up to an eighth slower. */
+KR_UNUSED KR_NOINLINE static void kr_text_add_doubled(KrStr* b, KrStrView s) {
+    if (s.len - 1u < 8u) {
+        /* The way below takes longer to start than this takes for a few bytes. */
+        kr_text_reserve(b, 2u * s.len);
+        uint8_t* at = b->ptr + b->len;
+        for (size_t i = 0; i < s.len; i++) {
+            const uint8_t c = s.ptr[i];
+            const size_t again = c == '"';
+            at[0] = c;
+            at[again] = c;
+            at += 1u + again;
+        }
+        b->len = (size_t)(at - b->ptr);
+        return;
+    }
     static const uint8_t quote[16] = {[0] = 255, [2] = '"'}; /* without the zero byte */
     static const KrInstead two[16] = {[2] = {"\"\"", 2}};
     kr_text_change(b, s, quote, two);
