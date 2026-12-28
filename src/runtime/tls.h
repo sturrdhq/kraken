@@ -1067,8 +1067,12 @@ KR_UNUSED static int kr_tls_receive(BIO* bio, char* to, int most) {
             now->ended = true;
             return 0;
         }
-        if ((size_t)n < want) kr_poll_has_read(t->fd, now->seen.state[0], (size_t)n);
-        else if (direct) SSL_set_default_read_buffer_len(t->ssl, KR_TLS_READ_MORE);
+        if ((size_t)n < want) {
+            kr_poll_has_read(t->fd, now->seen.state[0], (size_t)n);
+        } else {
+            now->must_ask = true; /* the rest of the message can be there, and events.h may not know about it yet */
+            if (direct) SSL_set_default_read_buffer_len(t->ssl, KR_TLS_READ_MORE);
+        }
         if (direct) return (int)n;
     }
     size_t n = t->ahead.len - t->ahead_used;
@@ -1712,7 +1716,7 @@ KR_UNUSED static int kr_tls_read(KrTls* t, KrStr* to, size_t most, int64_t timeo
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
     if (most > KR_NET_PART) most = KR_NET_PART;
-    KrTlsTry now = {0};
+    KrTlsTry now = {.must_ask = timeout_ms == 0, .last = timeout_ms == 0};
     for (;;) {
         int n = kr_tls_take(t, to, most, &now);
         if (n > 0) {
@@ -1827,10 +1831,14 @@ KR_UNUSED static bool kr_tls_goes_on(const KrTls* t, KrStrView first, KrStrView 
     return t->kept <= first.len + rest.len && kr_tls_hash(first, rest, 0, t->kept) == t->kept_hash;
 }
 
+/* About as much as the systems keep for a connection. */
+#define KR_TLS_LATE ((size_t)4 << 20)
+
 KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView first, KrStrView rest, KrNetPace* pace) {
-    KrTlsTry now = {.writes = true};
+    KrTlsTry now = {.writes = true, .last = pace->timeout_ms == 0};
     const size_t all = first.len + rest.len;
     size_t done = t->kept;
+    size_t late = 0; /* so many bytes after the limit */
     if (done > 0) {
         /* `kr_tls_write_some` has encrypted these already. */
         int err = kr_tls_goes_on(t, first, rest) ? kr_tls_flush(t, &now, pace) : EINVAL;
@@ -1863,8 +1871,11 @@ KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView first, KrStrView rest,
             flushed = done;
         }
         /* The last try goes on until there is no more room, or it would only send what was left of the
-         * bytes before. A limit for everything has no such try. */
-        if (err == 0 && done < all && pace->part == SIZE_MAX && kr_time_left(pace->limit) == 0) err = ETIMEDOUT;
+         * bytes before. With a limit for everything, it also ends for somebody who reads as fast as this writes. */
+        if (err == 0 && n > 0 && done < all && pace->part == SIZE_MAX && kr_time_left(pace->limit) == 0) {
+            late += (size_t)n;
+            if (late > KR_TLS_LATE) err = ETIMEDOUT;
+        }
         if (err != 0) {
             /* A part of a message may be on its way, so nothing else can follow. */
             kr_tls_stop_writing(t, err);
@@ -1951,8 +1962,8 @@ KR_UNUSED static int kr_tls_write(KrTls* t, KrStrView data, int64_t timeout_ms) 
 
 KR_UNUSED static int kr_tls_goodbye(KrTls* t, int64_t limit) {
     KrMutex turn = {&t->turn};
-    KrTlsTry now = {.writes = true};
     kr_mutex_lock(turn);
+    KrTlsTry now = {.writes = true, .last = kr_time_left(limit) == 0};
     /* In the middle of a text, a goodbye would be wrong. The other side takes this for a cut. */
     int err = t->kept > 0 ? EPIPE : 0;
     while (err == 0) {

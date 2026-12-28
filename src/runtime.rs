@@ -3182,6 +3182,7 @@ mod tests {
                 ("compress.h", KRAKEN_COMPRESS_H),
                 ("calls.c", KRAKEN_CALLS_C),
                 ("most_memory.h", include_str!("../scripts/runtime/most_memory.h")),
+                ("looked.h", include_str!("../scripts/runtime/looked.h")),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }

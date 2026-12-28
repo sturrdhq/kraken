@@ -1574,6 +1574,7 @@ fn connections_work() {
         "handles",
         "wait",
         "late",
+        "now",
         "ends",
         "busy",
         "lookups",
@@ -2204,7 +2205,7 @@ fn encrypted_connections_work() {
     all.extend(["many", "system", "texts", "alerts"]);
     all.extend(["serve_talks", "serve_hosts", "serve_alpn", "serve_certs"]);
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
-    all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside", "late"]);
+    all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside", "late", "now"]);
     all.extend(["shared_both_ways", "shared_writers", "shared_ends"]);
     all.extend(["shared_keys", "gathers", "parts", "some"]);
     if cfg!(target_os = "macos") {

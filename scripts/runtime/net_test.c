@@ -17,6 +17,7 @@
  *   net_test pollers      who waits for connections, with few visitors and with many
  *   net_test order        those who wait in a task do not go before those who have parked
  *   net_test late         what comes just before the limit
+ *   net_test now          a limit of 0 asks the system only once
  *   net_test turns        with one processor, visitors who come back do not overtake the others. Only by hand and
  *                         without other programs: the system decides that too, and then it fails by chance
  *   net_test quick        visitors who need no lock do not wait for many others who do
@@ -47,53 +48,10 @@ static atomic_size_t sys_most = KR_SYS_MOST;
 #undef KR_SYS_MOST
 #define KR_SYS_MOST atomic_load(&sys_most)
 
-#include <errno.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-/* The next time that somebody looks at this connection and finds nothing, `look_then` runs before they know it, as if
- * the thread had to stop there. See `late`. */
-static atomic_int look_at = -1;
-static void (*look_then)(void);
-
-/* ThreadSanitizer must not look at a write to `errno`, see `kr_errno_set`. */
-__attribute__((no_sanitize("thread"))) static void set_errno(int v) { errno = v; }
-
-static ssize_t looked(int fd, ssize_t found) {
-    int why = errno;
-    int wanted = fd;
-    if (fd < 0 || found >= 0 || (why != EAGAIN && why != EWOULDBLOCK)) return found;
-    if (atomic_compare_exchange_strong(&look_at, &wanted, -1)) {
-        look_then();
-        set_errno(why);
-    }
-    return found;
-}
-#define read(fd, to, len) looked(fd, read(fd, to, len))
-#define recv(fd, to, len, flags) looked(fd, recv(fd, to, len, flags))
-#define recvmsg(fd, m, flags) looked(fd, recvmsg(fd, m, flags))
-#define recvfrom(fd, to, len, flags, from, from_len) looked(fd, recvfrom(fd, to, len, flags, from, from_len))
-#define accept(fd, from, from_len) (int)looked(fd, accept(fd, from, from_len))
-#define accept4(fd, from, from_len, flags) (int)looked(fd, accept4(fd, from, from_len, flags))
-
+#include "looked.h"
 #include "sys.h"
 #include "clock.h"
-#include <poll.h>
 #include <sched.h>
-
-/* How often the runtime asks `poll`, see `wait_asks`. */
-static atomic_int polls;
-
-static int counted_poll(struct pollfd* p, nfds_t n, int ms) {
-    atomic_fetch_add(&polls, 1);
-    int ready = poll(p, n, ms);
-    if (ready == 0 && ms == 0) {
-        set_errno(EAGAIN);
-        looked(p[0].fd, -1);
-    }
-    return ready;
-}
-#define poll(p, n, ms) counted_poll(p, n, ms)
 
 /* Whoever comes to this place in tasks.h first stops there until `may_go_on`. */
 static atomic_int pause_at;
@@ -120,8 +78,8 @@ static int test_getaddrinfo(const char* host, const char* port, const struct add
 
 /* How often the runtime sends. */
 static atomic_int sends;
-#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), send(fd, data, len, flags))
-#define sendmsg(fd, message, flags) (atomic_fetch_add(&sends, 1), sendmsg(fd, message, flags))
+#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), looked(fd, send(fd, data, len, flags)))
+#define sendmsg(fd, message, flags) (atomic_fetch_add(&sends, 1), looked(fd, sendmsg(fd, message, flags)))
 
 #include "net.h"
 #include "most_memory.h"
@@ -3588,8 +3546,17 @@ static void wait_writes(void* args) {
     atomic_store(&wait_wrote, true);
 }
 
-/* From now on the system reports nothing that arrives at `fd`. Somebody has to have waited for it before. */
+/* From now on the system reports nothing that arrives at `fd`. Nothing may be there yet. */
 static void no_reports(int fd) {
+    /* It has to have been asked for reports before. On a busy computer, a short wait can end without that. */
+    for (bool asked = false; !asked;) {
+        CHECK(kr_net_wait(fd, 1) == ETIMEDOUT, "nothing yet");
+        KrPollFile* f = kr_poll_known(fd);
+        if (f == NULL) continue;
+        kr_sys_lock(&f->lock);
+        asked = (f->asked & KR_POLL_IN) != 0;
+        kr_sys_unlock(&f->lock);
+    }
 #if defined(__linux__)
     struct epoll_event e = {0, {0}};
     CHECK(epoll_ctl(atomic_load(&kr_poll_all.fd), EPOLL_CTL_DEL, fd, &e) == 0, "no reports");
@@ -3881,11 +3848,87 @@ static void late_in_task(void* args) {
     }
 }
 
+/* Room that came before the limit counts, for one part and for everything. */
+static void gap_in_task(void* args) {
+    (void)args;
+    static const uint8_t data[1000];
+    for (int how = 0; how < 6;) {
+        int fd;
+        if (how % 2 == 0) {
+            pair(&fd, &gap.from);
+        } else {
+            int two[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, two) == 0, "socketpair");
+            for (int i = 0; i < 2; i++) CHECK(kr_net_prepare(two[i], AF_UNIX) == 0, "prepare");
+            fd = two[0];
+            gap.from = two[1];
+        }
+        gap_closes(fd);
+        gap.reads = how < 4;
+        size_t part = how / 2 == 1 ? 65536 : SIZE_MAX;
+        gap_starts(fd, LATE_MS);
+        errno = kr_net_write_parts(fd, (KrStrView){data, sizeof(data)}, (KrStrView){NULL, 0}, part, LATE_MS);
+        bool again;
+        CHECK(gap_ended(errno, &again), "there was room in time");
+        if (!again) how++;
+        kr_net_close(&fd);
+        kr_net_close(&gap.from);
+    }
+}
+
 /* What has come before the limit counts, also if the system reports it later, or if the thread had to stop for a while
  * and only then looks at the clock. A busy server would send visitors away who were in time. */
 static void lates(void) {
     kr_spawn(late_in_task, NULL, 0);
     CHECK(kr_tasks_wait(120000), "it ends");
+    kr_spawn(gap_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(120000), "it ends");
+}
+
+/* With a limit of 0, the first look begins after the limit. So it is the last one too. This also counts for every
+ * connection that a program closes. */
+static void now_in_task(void* args) {
+    (void)args;
+    int a, b, own, visitor;
+    uint16_t port;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    KrNetAddress from;
+    for (int waited = 0; waited < 2; waited++) {
+        pair(&a, &b);
+        CHECK(kr_net_udp_bind(lit("127.0.0.1"), 0, &own) == 0, "udp");
+        int listener = listen_on("127.0.0.1", &port);
+        if (waited) CHECK(kr_net_wait(a, 1) == ETIMEDOUT && kr_net_wait(listener, 1) == ETIMEDOUT, "nothing yet");
+        for (int again = 0; again < 2; again++) {
+            now_starts();
+            CHECK(kr_net_read(a, &got, 100, 0, &n) == ETIMEDOUT, "nothing to read");
+            now_ends("read", 1);
+            now_starts();
+            CHECK(kr_net_accept(listener, 0, &visitor, &from) == ETIMEDOUT, "no visitor");
+            now_ends("accept", 1);
+            now_starts();
+            CHECK(kr_net_udp_recv_from(own, 100, 0, false, &got, &from) == ETIMEDOUT, "no message");
+            now_ends("udp", 1);
+        }
+        gap_closes(b);
+        now_starts();
+        CHECK(kr_net_write(b, lit("x"), 0) == ETIMEDOUT, "no room");
+        now_ends("write", 1);
+        kr_net_close(&a);
+        kr_net_close(&b);
+        pair(&a, &b);
+        now_starts();
+        kr_net_finish(&a, 0);
+        now_ends("close", 1);
+        kr_net_close(&b);
+        kr_net_close(&own);
+        kr_net_close(&listener);
+    }
+}
+
+static void asks_now(void) {
+    kr_spawn(now_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(20000), "it ends");
 }
 
 static void waiting(void) {
@@ -4777,6 +4820,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "handles") == 0) handles();
     else if (strcmp(mode, "wait") == 0) waiting();
     else if (strcmp(mode, "late") == 0) lates();
+    else if (strcmp(mode, "now") == 0) asks_now();
     else if (strcmp(mode, "ends") == 0) ends();
     else if (strcmp(mode, "udp") == 0) udp();
     else if (strcmp(mode, "unix") == 0) unix_sockets();

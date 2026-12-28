@@ -4,6 +4,7 @@
 #define KR_TLS_SYSTEM
 #include "kraken_rt.h"
 #include "text.h"
+#include "looked.h"
 #include "sys.h"
 #include "clock.h"
 #include "sync.h"
@@ -22,7 +23,7 @@
 
 /* How often the runtime sends. */
 static atomic_int sends;
-#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), send(fd, data, len, flags))
+#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), looked(fd, send(fd, data, len, flags)))
 #include "tls.h"
 #undef send
 
@@ -2075,7 +2076,15 @@ static void late_reports_in_task(void* args) {
     Hand h;
     size_t n;
     KrTls* t = hand_start(&h, TLS1_3_VERSION);
-    IS(kr_tls_wait_to_read(t, 1), ETIMEDOUT, "nothing yet");
+    /* It has to have been asked for reports before. On a busy computer, a short wait can end without that. */
+    for (bool asked = false; !asked;) {
+        IS(kr_tls_wait_to_read(t, 1), ETIMEDOUT, "nothing yet");
+        KrPollFile* f = kr_poll_known(t->fd);
+        if (f == NULL) continue;
+        kr_sys_lock(&f->lock);
+        asked = (f->asked & KR_POLL_IN) != 0;
+        kr_sys_unlock(&f->lock);
+    }
 #if defined(__linux__)
     struct epoll_event e = {0, {0}};
     CHECK(epoll_ctl(atomic_load(&kr_poll_all.fd), EPOLL_CTL_DEL, t->fd, &e) == 0, "no reports");
@@ -2114,14 +2123,108 @@ static void late_reports_in_task(void* args) {
         kr_str_drop(&later.bytes);
         if (err == 0) how++;
     }
+
+    /* A long message is more than the runtime reads at once, and events.h knows of nothing. */
+    static uint8_t much[KR_NET_PART];
+    KrStr all = hand_message(&h, (KrStrView){much, sizeof(much)});
+    CHECK(all.len > KR_NET_PART, "in two steps");
+    for (int how = 0; how < 3; how++) {
+        KrStr long_one = how == 0 ? all : hand_message(&h, (KrStrView){much, sizeof(much)});
+        IS(kr_tls_read(t, &woken.got, 100, 0, &n), ETIMEDOUT, "nothing yet");
+        hand_sends(&h, long_one.ptr, long_one.len);
+        for (int there = 0; there < (int)long_one.len;) {
+            CHECK(ioctl(t->fd, FIONREAD, &there) == 0, "how much is there");
+            kr_task_sleep_ms(1);
+        }
+        woken.got.len = 0;
+        if (how == 0) IS(kr_tls_wait_to_read(t, 0), 0, "a long message is there");
+        IS(kr_tls_read(t, &woken.got, sizeof(much), how == 2 ? 10 : 0, &n), 0, "read a long message");
+        CHECK(n == sizeof(much), "the whole message");
+        kr_str_drop(&long_one);
+    }
     kr_tls_close(&t);
     hand_end(&h);
+}
+
+/* Room that came before the limit counts, for one part and for everything, and also for a text that goes out in several
+ * steps. */
+static void gap_in_task(void* args) {
+    (void)args;
+    static const uint8_t data[1 << 20];
+    static const size_t lens[] = {1000, 100000, sizeof(data)};
+    for (int how = 0; how < 9;) {
+        Hand h;
+        KrTls* t = hand_start(&h, TLS1_3_VERSION);
+        /* There has to be room for everything. */
+        int most = 4 * (int)sizeof(data);
+        CHECK(setsockopt(t->fd, SOL_SOCKET, SO_SNDBUF, &most, sizeof(most)) == 0, "room");
+        gap_closes(t->fd);
+        size_t len = lens[how % 3];
+        if (len > gap.full / 2) len = gap.full / 2;
+        gap.from = h.fd;
+        gap.reads = how < 6;
+        size_t part = how / 3 == 1 ? 65536 : SIZE_MAX;
+        gap_starts(t->fd, 100);
+        int err = kr_tls_write_parts(t, (KrStrView){data, len}, (KrStrView){NULL, 0}, part, 100);
+        bool again;
+        if (!gap_ended(err, &again)) {
+            fprintf(stderr, "%zu bytes, %zu kept, limit for %s\n", len, gap.full, part == SIZE_MAX ? "everything" : "a part");
+            IS(err, gap.reads ? 0 : ETIMEDOUT, "there was room in time");
+        }
+        if (!again) how++;
+        kr_tls_close(&t);
+        hand_end(&h);
+    }
+}
+
+/* With a limit of 0, everything asks the system only once, also when a program closes a connection. */
+static void now_in_task(void* args) {
+    (void)args;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    for (int full = 0; full < 2; full++) {
+        Hand h;
+        KrTls* t = hand_start(&h, TLS1_3_VERSION);
+        for (int again = 0; again < 3; again++) {
+            now_starts();
+            IS(kr_tls_read(t, &got, 100, 0, &n), ETIMEDOUT, "nothing to read");
+            now_ends("read", 1);
+            now_starts();
+            IS(kr_tls_wait_to_read(t, 0), ETIMEDOUT, "nothing to read");
+            now_ends("wait", 1);
+            if (again == 0) IS(kr_tls_wait_to_read(t, 1), ETIMEDOUT, "nothing yet");
+            if (again == 1) kr_poll_event(t->fd, KR_POLL_IN, 5, NULL); /* as if something had come */
+        }
+        if (full == 1) {
+            gap_closes(t->fd);
+            now_starts();
+            IS(kr_tls_write(t, lit("no room"), 0), ETIMEDOUT, "no room");
+            now_ends("write", 1);
+            kr_tls_close(&t);
+            hand_end(&h);
+            t = hand_start(&h, TLS1_3_VERSION);
+            gap_closes(t->fd);
+        }
+        now_starts();
+        kr_tls_finish(&t, 0);
+        now_ends("close", 2); /* the goodbye, and what was still there */
+        hand_end(&h);
+    }
+}
+
+static void asks_now(void) {
+    meet_start();
+    kr_spawn(now_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    meet_end();
 }
 
 static void late_reports(void) {
     kr_text_reserve(&woken.got, 1000);
     meet_start();
     kr_spawn(late_reports_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    kr_spawn(gap_in_task, NULL, 0);
     CHECK(kr_tasks_wait(60000), "it ends");
     meet_end();
     kr_str_drop(&woken.got);
@@ -3831,6 +3934,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "pieces") == 0) pieces();
     else if (strcmp(mode, "waits_outside") == 0) waits_outside();
     else if (strcmp(mode, "late") == 0) late_reports();
+    else if (strcmp(mode, "now") == 0) asks_now();
     else if (strcmp(mode, "task_pieces") == 0) {
         void (*run)(void) = pieces;
         kr_spawn(in_task, &run, sizeof(run));
