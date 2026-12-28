@@ -227,3 +227,52 @@ void always(int (*f)(int, void *), void *data) { ever.f = f, ever.data = data; }
 int call_always(int n) { return ever.f(n, ever.data); }
 
 int maybe(int (*f)(int)) { return f ? f(20) : -1; }
+
+static input make(int kind) { return (input){.kind = kind, .at = {kind * 1.5f, -kind}, .down = kind % 2, .key = "key", .when = 1000 + kind}; }
+int send_inputs(bool (*f)(void *, const input *), void *user) {
+    int n = 0;
+    for (int kind = 1; kind <= 4; kind++) {
+        input one = make(kind);
+        n += f(user, &one);
+    }
+    return n;
+}
+float move_input(void (*f)(input *, int *)) {
+    input one = make(3);
+    int count = 1;
+    f(&one, &count);
+    return one.at.x * 100 + one.at.y * 10 + count + (one.down ? 0.5f : 0);
+}
+int ask_input(int (*f)(const input *), bool has_one) {
+    input one = make(7);
+    return f(has_one ? &one : NULL);
+}
+int same_input(void (*f)(input *, float *)) {
+    input one = make(2);
+    f(&one, &one.at.y);
+    return one.kind;
+}
+static struct { bool (*f)(void *, input *); void *user; void (*done)(void *); } watching;
+void watch(bool (*f)(void *, input *), void *user, void (*done)(void *)) {
+    if (watching.done) watching.done(watching.user);
+    watching.f = f, watching.user = user, watching.done = done;
+}
+bool send_input(int kind) {
+    input one = make(kind);
+    return watching.f && watching.f(watching.user, &one) && one.kind == 0;
+}
+
+int32_t send_any(bool (*f)(void *user, any_input *input), void *user, int32_t count) {
+    int32_t all = 0;
+    for (int32_t i = 0; i < count; i++) {
+        any_input input = {0};
+        if (i % 2 == 1) {
+            input.key = (key_input){.kind = 1, .code = i * 10};
+            memset(&input.key.down, 96, 1);
+        } else {
+            input.text = (text_input){.kind = 2, .text = "typed"};
+        }
+        if (f(user, &input)) all += input.kind == 1 ? input.key.code : 1000;
+    }
+    return all;
+}
