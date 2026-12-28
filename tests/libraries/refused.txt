@@ -1169,3 +1169,17 @@ pub fn make() -> Color { return Color(y: 1) }
 $ shop run
 ! `util.Color of x`
 ! `util.Color of y`
+
+=== a_folder_with_the_name_of_the_library
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/examples/show.kr
+import "colors/more"
+fn main() { print(more.two()) }
+--- colors/examples/colors/more/m.kr
+pub fn two() -> int { return 2 }
+$ colors check examples/show.kr
+! cannot find module "colors/more"
+! note: `colors` is the library itself, not the folder `examples/colors`

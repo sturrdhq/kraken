@@ -1305,7 +1305,8 @@ The compiler lists for each module of a program, and for each library, whether i
 
 - **It goes by names.** Each function and type that names something from the list has it too, through other modules as well. It counts that the code is there, not that it is called, so code can't hide by never being called in a test.
 - **Where it begins**: the parts of `std` whose code is in the runtime (`by_runtime` in `src/reach.rs`), each `extern "C"` block, and `sources`, `link` and `frameworks` in `kraken.toml`. A test compares the first with the functions of the system that the C code of the runtime calls. It fails for a function of the system that nobody has looked at.
-- **C code can do everything.** So the list only says that there is some, and where.
+- **C code can do everything.** So the list only says that there is some, and where: the header in the module with the `extern` block, and that module's name in every other one that uses its `pub` names of C.
+- **What the program gives to a library isn't in the library's list**, if the library's code doesn't name it: a closure that reads a file, or an open database behind a trait. It is in the program's list, because the program decides what it gives. But a library that names `sqlite.Db` as the type of a parameter has files in its own list.
 - **It costs programs nothing.** The compiler makes the list, and nothing of it is in the program.
 - **When it may grow.** If a later Kraken finds more in a library than the one that wrote `kraken.lock`, each project with this library stops until somebody allows it. So for what is there already, the list only grows in a version such as 0.5.0, and not in 0.4.1, and `CHANGELOG.md` says it. The one exception is a hole through which a library reaches something without the question. That is repaired at once, and `CHANGELOG.md` says that too.
 

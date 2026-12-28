@@ -641,7 +641,7 @@ fn main() {
     }
     let lists = [
         "by_value at @by_value@, call at @call@, values at @values@, main at @main_values@",
-        "Shown.string$show at @string@, show, main at @main_show@",
+        "Shown.string at @string@, show, main at @main_show@",
         "Same.equals at @equals@, compare, main at @main_compare@",
         "File.close at @close@, close, main at @main_close@",
     ];
