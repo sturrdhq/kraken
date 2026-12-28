@@ -526,3 +526,25 @@ fn only_programs_with_tls_have_it() {
     ));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// `std/http` gets an error of the runtime as a text, and finds out from that what has happened.
+#[test]
+fn http_calls_know_the_texts_of_the_runtime() {
+    let client = include_str!("../stdlib/http/client.kr");
+    let runtime = [include_str!("../src/runtime/sys.h"), include_str!("../src/runtime/tls.h")].concat();
+    for text in ["No address found for this name", "Larger than allowed"] {
+        assert!(client.contains(&format!("err == \"{text}\"")), "client.kr doesn't look for: {text}");
+        assert!(runtime.contains(&format!("text = \"{text}\";")), "the runtime doesn't say: {text}");
+    }
+    // Each problem with a certificate has this word in it, and nothing else that can happen to a client.
+    let about = |kind: &str| {
+        let line = runtime.lines().find(|line| line.contains(&format!("case KR_ERR_TLS_{kind}: text = "))).expect(kind);
+        line.contains("certificate")
+    };
+    for kind in ["ISSUER", "EXPIRED", "HOST", "CERT", "NO_LIST"] {
+        assert!(about(kind), "{kind}");
+    }
+    for kind in ["CUT", "NOT_TLS", "VERSION", "BROKEN", "PROTOCOL"] {
+        assert!(!about(kind), "{kind}");
+    }
+}

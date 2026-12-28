@@ -195,7 +195,9 @@ pub struct Call {
         let mut keeps_headers = true
         let mut count = 0
         while true {
-            let answer = try self.exchange(&address, keeps_headers, ends_at)
+            // Starting a TLS connection needs the most of a task's stack, so nothing else is on it by then.
+            let wire = try self.connect(&address, ends_at)
+            let answer = try self.exchange(wire, &address, keeps_headers, ends_at)
             let next = (try self.next_address(&answer, &address, count)) else {
                 if self.takes_every_status || answer.status / 100 == 2 { return answer }
                 fail CallError.Status(answer)
@@ -244,14 +246,15 @@ pub struct Call {
         fail CallError.Moved(next.full(), reason)
     }
 
-    /// Sends it to one address, and reads the answer.
+    /// Sends it over this connection, and reads the answer.
     fn exchange(
         &self,
+        wire: Wire,
         address: &Address,
         keeps_headers: bool,
         ends_at: int,
     ) -> Answer fails CallError {
-        let mut wire = try self.connect(address, ends_at)
+        let mut wire = wire
         let unpacks = self.headers.get("accept-encoding").is_none() &&
             self.headers.get("range").is_none()
         let head = self.head_for(address, keeps_headers, unpacks)
