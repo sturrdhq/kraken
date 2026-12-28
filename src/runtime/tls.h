@@ -1877,11 +1877,11 @@ KR_UNUSED static int kr_tls_write_some_now(KrTls* t, KrStrView first, KrStrView 
  * start with the byte after `sent`, with this or with `kr_tls_write_parts`. Both leave out what is
  * encrypted already. With another text they return EINVAL, and nothing more can be written.
  *
- * Returns EBUSY if another task is writing. */
+ * Returns KR_ERR_WRITING if another task is writing. */
 KR_UNUSED static int kr_tls_write_some(KrTls* t, KrStrView first, KrStrView rest, size_t* sent) {
     *sent = 0;
     KrMutex turn = {&t->turn};
-    if (!kr_mutex_try(turn)) return EBUSY;
+    if (!kr_mutex_try(turn)) return KR_ERR_WRITING;
     int err = kr_tls_write_some_now(t, first, rest, sent);
     if (err != 0) kr_tls_stop_writing(t, err);
     else if (t->kept == 0) kr_tls_out_done(t);
@@ -1938,9 +1938,9 @@ KR_UNUSED static int kr_tls_end_writing(KrTls* t, int64_t timeout_ms) {
  * goes away. */
 KR_UNUSED static void kr_tls_finish(KrTls** at, int64_t timeout_ms) {
     KrTls* t = *at;
-    int64_t limit = kr_time_limit(timeout_ms);
     *at = NULL;
     if (t == NULL || atomic_fetch_sub(&t->users, 1) != 1) return;
+    int64_t limit = kr_time_limit(timeout_ms);
     if (!t->closed) {
         kr_tls_goodbye(t, limit);
         kr_net_finish_by(&t->fd, limit);
