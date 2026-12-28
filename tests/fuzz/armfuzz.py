@@ -15,7 +15,7 @@ import collections, concurrent.futures as cf, os, random, re, sys
 
 from jobs import JOBS
 from storefuzz import build_and_run
-from traitfuzz import SOURCES, Version, after_text, answer, base, close_of, owners, same_some_time, split
+from traitfuzz import SOURCES, Version, after_text, answer, base, close_of, compare_parts, owners, split
 
 VERSIONS = 3
 KRAKEN = '''struct Tag {
@@ -222,7 +222,7 @@ def one(K, D, seed, source):
     if good:
         v = Dead(t2, r, 1); n['arms'] += sum(v.kinds.values()); g = f'{f}_run.kr'; h = f'{f}_run_dead.kr'; open(g, 'w').write(t2); open(h, 'w').write(v.text); (out, wrong), (out2, wrong2) = build_and_run(K, g), build_and_run(K, h)
         if wrong: bad.append(f'{seed} {wrong} in {g}')
-        elif wrong2 or out2 != out and (source != 'for' or not same_some_time(K, g, h, out, out2)):
+        elif wrong2 or out2 != out and (source != 'for' or compare_parts(lambda: build_and_run(K, g)[0], out, out2)[0]):
             a, b = out.split('\n'), out2.split('\n'); k = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))); at = [l for l in a[:k + 1] if l.startswith('@')][-1:]
             bad.append(f'{seed} ANOTHER OUTPUT of {h} in {"".join(at)}: {wrong2 or repr(b[k:k + 2])}, but {g} prints {a[k:k + 2]!r} in line {k + 1}')
         else: n['ran'] += len(good); os.remove(g); os.remove(h)

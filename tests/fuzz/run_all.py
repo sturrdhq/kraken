@@ -383,14 +383,14 @@ def check_lets(out):
 
 
 def check_split(out):
-    """For splitfuzz.py. Each project has 24 programs, and at least a third of them are right."""
+    """For splitfuzz.py. Each project has 24 programs, and at least a third of them are right. Few of them print something else in each run."""
     m = re.search(r"^(\d+) programs accepted and (\d+) refused in the same way in more than one file, (\d+) ran in `kraken test`, (\d+) private names refused, "
-        r"(\d+) calls of two traits with one name, (\d+) wrong `impl`s in another file refused; (\d+) problems$", out, re.M)
+        r"(\d+) calls of two traits with one name, (\d+) wrong `impl`s in another file refused, (\d+) programs with an order of their own; (\d+) problems$", out, re.M)
     if not m:
         return ["missing summary line"]
-    accepted, refused, tests, private, two, wrong, bad = map(int, m.groups())
+    accepted, refused, tests, private, two, wrong, own, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    if accepted * 3 < accepted + refused or not tests or not private or not two or not wrong or bad and not problems:
+    if accepted * 3 < accepted + refused or not tests or not private or not two or not wrong or own > 3 + accepted // 20 or bad and not problems:
         problems.append(m.group(0))
     return problems
 
