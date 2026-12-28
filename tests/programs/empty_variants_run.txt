@@ -45,7 +45,11 @@ fn main() {
     let mut rounds = 0
     while Light.Red.turn() == 34 && rounds < 3 { rounds += 1 }
     print(rounds, early(34), early(35))
-    print(f"{Light.Red.turn()}", [Light.Red.turn(), Light.Red.after()], Light.Red.chain().chain().turn())
+    print(
+        f"{Light.Red.turn()}",
+        [Light.Red.turn(), Light.Red.after()],
+        Light.Red.chain().chain().turn(),
+    )
     let later = || Light.Red.turn()
     print(later() + later())
     print((if n > 0 { Light.Red } else { Light.Off(why: str("a")) }).turn())
@@ -86,13 +90,18 @@ fn passed(n: int) -> int fails str {
 
 fn main() {
     for n in 0..2 {
-        print(passed(n) else err {
-            print(err)
-            -1
-        })
+        print(
+            passed(n) else err {
+                print(err)
+                -1
+            },
+        )
         print(Light.Red.may_fail(n) else 7)
     }
-    print(sync.catch_panic(|| Light.Red.at(1)) else -1, sync.catch_panic(|| Light.Red.at(5)) else -1)
+    print(
+        sync.catch_panic(|| Light.Red.at(1)) else -1,
+        sync.catch_panic(|| Light.Red.at(5)) else -1,
+    )
 }
 //> even
 //> -1
@@ -132,7 +141,10 @@ enum Maybe[T] {
 
 fn main() {
     print(Light.Red.turn(), Light.Red.twice())
-    print(Maybe[str].Nothing.put(str("long enough for a block of its own")), Maybe[int].Nothing.put(5))
+    print(
+        Maybe[str].Nothing.put(str("long enough for a block of its own")),
+        Maybe[int].Nothing.put(5),
+    )
     print(Maybe[[str]].Nothing.put([str("a"), str("long enough for a block of its own")]))
 }
 //> 1 2
