@@ -11,6 +11,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Faster
 
 - **`return try f()`** hands on the result of `f` in one piece if both functions have the same types. Before, the value or the error was copied out of it and into a new one. Three such functions in a row take 14 cycles on a Mac instead of 80, and a recursion needs 32 bytes of stack a level instead of 272. The same goes for `let x = try f()` right before `return x`, and for `try f()` at the end of a function that gives back nothing.
+- **Large values are copied less often**: a struct, an array, an enum or an optional of more than 16 bytes goes straight from a function into its variable. One that comes out of a `T?`, a result or an enum stays where it is, if nothing else needs that place any more, as in `let user = find(id) else { .. }` or `when shape { Circle(c) { .. } }`. On Linux with x86-64, a function also gets such an argument without a copy. There, with an AMD processor and a struct of 72 bytes, `let user = try load()` takes 2.9 ns instead of 12.0 (Rust: 7.8), and reading a request in `std/http` takes 12% less time. Programs don't need more memory for it.
 
 ## 0.5.0
 

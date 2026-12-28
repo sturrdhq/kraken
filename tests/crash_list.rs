@@ -929,3 +929,39 @@ fn main() {
 ";
     check(program, wanted);
 }
+
+/// The same, if the other function also gets a large argument. On x86-64, that is only the address of the one that this
+/// function has got, or of a part of it, so nothing here has to stay on the stack for it.
+#[test]
+fn a_function_that_hands_on_a_result_and_a_large_argument_is_in_the_list() {
+    let program = r#"struct Big { a: int, b: int, c: int, d: int }
+
+fn read(big: Big, n: int) -> [int] fails str {
+    if n > 9 { fail str("too many") }
+    if n > 0 { return try @read@itself(big, n - 1) }
+    let xs = [1, 2, 3]
+    return [xs[@index@big.a]]
+}
+
+fn itself(big: Big, n: int) -> [int] fails str { return try @itself@read(big, n) }
+
+fn out_of(big: Big?, n: int) -> [int] fails str {
+    let found = big else { fail str("nothing") }
+    return try @out_of@read(found, n)
+}
+
+fn main() {
+    let xs = @main@out_of(Big(a: 7, b: 1, c: 2, d: 3), 1) else [0]
+    print(xs)
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 7, len 3
+  --> @index@
+     in read
+     called by itself at @itself@
+     called by read at @read@
+     called by out_of at @out_of@
+     called by main at @main@
+";
+    check(program, wanted);
+}

@@ -419,3 +419,90 @@ fn words(o: &(Shape?)) -> str {
 //> 1 two 13 12 11 10 and 10 11 12 13
 //> 2 two 10 11 12 13 and 13 12 11 10
 //> 3 one 13 12 11 10
+
+=== what_was_inside_goes_on_and_the_result_is_handed_on
+struct Text {
+    name: str
+    all: [int]
+    n: int
+}
+
+enum Kind {
+    Person(Text)
+    Both(Text, Text)
+    Nobody
+}
+
+fn text(n: int) -> Text { return Text(name: f"t{n}", all: [n, n + 1], n: n) }
+
+// It changes what it gets, and gives it back.
+fn grow(it: Text, by: int) -> Text fails str {
+    let mut it = it
+    if by > 5 { fail f"{it.name} is too large" }
+    it.n += by
+    it.all.push(by)
+    return it
+}
+
+fn itself(it: Text, by: int) -> Text fails str { return try grow(it, by) }
+
+fn of_optional(it: Text?, by: int) -> Text fails str {
+    let found = it else { fail str("nobody") }
+    return try grow(found, by)
+}
+
+fn of_enum(it: Kind, by: int) -> Text fails str {
+    when it {
+        Person(one) { return try itself(one, by) }
+        Both(one, two) {
+            // `one` is still needed while `two` goes on.
+            let more = one.n
+            return try of_optional(two, by + more)
+        }
+        Nobody { fail str("nobody") }
+    }
+}
+
+fn of_result(n: int, by: int) -> Text fails str {
+    let first = try of_enum(Kind.Both(text(n), text(n + 1)), by)
+    let other = first.copy()
+    let last = try itself(first, 1)
+    print(other.n, other.all, last.n, last.all)
+    return try grow(last, by)
+}
+
+fn show(it: &Text) { print(it.name, it.all, it.n) }
+
+fn main() {
+    for by in [2, 4, 6] {
+        let a = of_optional(text(1), by) else err {
+            print(err)
+            continue
+        }
+        show(&a)
+        let b = of_enum(Kind.Person(text(2)), by) else err {
+            print(err)
+            continue
+        }
+        show(&b)
+        let c = of_result(3, by) else err {
+            print(err)
+            continue
+        }
+        show(&c)
+    }
+    let d = of_enum(Kind.Nobody, 1) else err {
+        print(err)
+        return
+    }
+    show(&d)
+}
+//> t1 [1, 2, 2] 3
+//> t2 [2, 3, 2] 4
+//> 9 [4, 5, 5] 10 [4, 5, 5, 1]
+//> t4 [4, 5, 5, 1, 2] 12
+//> t1 [1, 2, 4] 5
+//> t2 [2, 3, 4] 6
+//> t4 is too large
+//> t1 is too large
+//> nobody
