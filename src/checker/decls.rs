@@ -1161,6 +1161,9 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
         return traits::no_self_here(span);
     }
     let found = Diagnostic::error(format!("cannot find type `{name}`"), span).with_code("unknown-type");
+    if matches!(short(name), "number" | "Number") {
+        return found.with_help("a whole number has the type `int`, and a number with a point has the type `float`");
+    }
     if let Some(here) = slips::type_name(short(name)) {
         return found.with_help(format!("this type is called `{here}`")).with_change(span, here);
     }

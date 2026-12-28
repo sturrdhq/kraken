@@ -1,6 +1,7 @@
 //! What the errors say that are found in more than one place, and what somebody probably meant with a
 //! name that doesn't exist.
 
+use super::fitting::plain_text;
 use super::json::{self, Way, is_json};
 use super::lending::pointed_at;
 use super::stmts::is_assignable;
@@ -386,6 +387,13 @@ impl<'a> FnChecker<'a> {
             let help = if is_one { format!("write {better}") } else { format!("only a `char` and a `u8` have {better}") };
             return found.with_help(help);
         }
+        // In other languages, this takes out a value, and here `remove` gets the number of the item.
+        if matches!(ty.behind_pointers(), Type::List(_)) && matches!(name.as_str(), "Remove" | "delete" | "erase") {
+            let list = simple_place(object).unwrap_or_else(|| "list".to_string());
+            return found.with_help(format!(
+                "`{list}.remove(i)` takes out the item with the number `i`. To take out a value, look for it first: `if let i = {list}.index_of(&value) {{ {list}.remove(i) }}`"
+            ));
+        }
         if let Some(here) = own_method(ty, name).filter(|_| own.is_empty()) {
             return found.with_help(format!("this is `.{here}()` in Kraken")).with_change(method.span, here);
         }
@@ -601,12 +609,44 @@ impl<'a> FnChecker<'a> {
         })
     }
 
+    /// What to write for a field or a function of the type around this function, if there is no `self.` or `User.` before its
+    /// `name`.
+    fn needs_owner(&self, name: &str, is_function: bool, span: Span) -> Option<(String, Edits)> {
+        let (own, name) = (self.lookup_var("self"), short(name));
+        let owner = match own {
+            Some(id) => TypeRegistry::named(&self.vars[id].ty)?,
+            None => self.fn_name.split_once('.')?.0,
+        };
+        let has = |known: Vec<Known>| known.iter().any(|(known, _)| *known == name);
+        let is_there = match is_function {
+            true => has(self.known_methods(owner, true)) || has(self.functions_by_traits(owner, true, span)),
+            false => self.registry.structs.get(owner).is_some_and(|def| def.fields.iter().any(|(field, ..)| field == name)),
+        };
+        let before = |new: String| vec![(Span::new(span.start, span.start), new)];
+        if !is_there {
+            let ty = short(self.registry.declared_name(owner));
+            let is_of_type = is_function && has(self.known_methods(owner, false));
+            return is_of_type.then(|| (format!("`{name}` is a function of `{ty}`"), before(format!("{ty}."))));
+        }
+        let what = if is_function { "method" } else { "field" };
+        Some(match own {
+            Some(_) => (format!("`{name}` is a {what} of `self`"), before("self.".to_string())),
+            None => {
+                let help = format!("`{name}` is a {what}, and this function has no `self`. Take `&self` as its first parameter, and write `self.{name}`");
+                (help, Vec::new())
+            }
+        })
+    }
+
     /// The error for a name that isn't there. If it `is_assigned`, a constant can't be meant.
     pub(super) fn unknown_variable(&self, name: &str, span: Span, is_assigned: bool) -> Diagnostic {
         if let Some(found) = self.trait_as_value(name, span) {
             return found;
         }
         let found = Diagnostic::error(format!("cannot find variable `{name}`"), span).with_code("unknown-variable");
+        if let Some((help, change)) = self.needs_owner(name, false, span) {
+            return Diagnostic { help: Some(help), change, ..found };
+        }
         let variables = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
         let consts = self.constants_near(module_of(name), span).filter(|_| !is_assigned);
         if let Some(here) = slips::value_name(short(name)).filter(|_| !is_assigned) {
@@ -628,6 +668,9 @@ impl<'a> FnChecker<'a> {
         if self.named_closure.as_deref() == Some(name) {
             return found.with_help("a closure can't call itself: write a function with a name for that");
         }
+        if let Some((help, change)) = self.needs_owner(name, true, span) {
+            return Diagnostic { help: Some(help), change, ..found };
+        }
         if let Some(here) = slips::function_name(short(name)) {
             return found.with_help(format!("this is `{here}` in Kraken")).with_change(span, here);
         }
@@ -646,7 +689,26 @@ impl<'a> FnChecker<'a> {
 
     /// The error for a call of a function that isn't there. In other languages, `len(xs)` is one, and here it is a method.
     pub(super) fn unknown_call(&self, name: &str, args: &[CallArg], callee: Span, span: Span) -> Diagnostic {
-        let found = self.unknown_function(name, callee);
+        let mut found = self.unknown_function(name, callee);
+        if self.needs_owner(name, true, callee).is_some() {
+            return found;
+        }
+        if slips::function_name(name) == Some("print")
+            && let Some(CallArg { value, .. }) = args.first()
+            && let ExprKind::Literal(Literal::Str(text)) = &value.kind
+        {
+            let is_c = name == "printf";
+            if slips::has_places(text) || (is_c && text.contains('%')) {
+                return Diagnostic { change: Vec::new(), ..found.with_help(slips::VALUES_IN_TEXT) };
+            }
+            if is_c {
+                let end = value.span.end;
+                if text.ends_with('\n') && plain_text(value).is_some() {
+                    found.change.push((Span::new(end - 3, end - 1), String::new()));
+                }
+                return found.with_help("this is `print` in Kraken, and it ends the line by itself");
+            }
+        }
         let is_simple = |arg: &CallArg| {
             arg.name.is_none()
                 && !arg.value.span.is_hidden()
@@ -672,6 +734,11 @@ impl<'a> FnChecker<'a> {
             ("range", [_, _]) => ("the numbers from one to another are written `a..b`".to_string(), around("", "..", "")),
             ("int" | "Int" | "parseInt" | "Atoi" | "Number", [arg]) => self.as_number(arg, "int", "parse_int", around),
             ("float" | "Float" | "parseFloat", [arg]) => self.as_number(arg, "float", "parse_float", around),
+            ("max" | "min", [_]) => {
+                let (larger, largest) = if name == "max" { ("larger", "largest") } else { ("smaller", "smallest") };
+                let help = format!("`a.{name}(b)` is the {larger} one of two numbers. For a list, go over it with a `for`, and keep the {largest} one");
+                (help, Vec::new())
+            }
             ("max" | "min", [_, _]) => (format!("this is a method: `a.{name}(b)`"), around("", &format!(".{name}("), ")")),
             (_, [_]) => match slips::method_names(name) {
                 [here, ..] => (format!("this is a method: `x.{here}()`"), around("", "", &format!(".{here}()"))),
@@ -752,7 +819,8 @@ impl<'a> FnChecker<'a> {
     /// The error for changing the variable `id`, which was made without `mut`.
     fn made_without_mut(&self, change: Change, id: VarId, span: Span) -> Diagnostic {
         let VarInfo { name, ty, decl_span, .. } = &self.vars[id];
-        let (is_let, is_param) = (self.first_values.contains_key(decl_span), self.is_param(id));
+        let is_let = self.first_values.get(decl_span).is_some_and(|value| !generics::is_from_iterator(value));
+        let is_param = self.is_param(id);
         let [without, parameter, other] = WITHOUT_MUT;
         let why = match is_param {
             true => parameter,
@@ -838,13 +906,18 @@ impl<'a> FnChecker<'a> {
             OptionalUse::Itself(verb) => format!("cannot {verb} optional `{ty}` directly"),
         };
         let found = Diagnostic::error(message, span).with_code("optional-value");
-        let Some(VarInfo { name, decl_span, .. }) = variable else {
+        let Some(VarInfo { name, decl_span, declared_depth, .. }) = variable else {
             return found.with_help("it can be `none`. Put it in a variable first: `let value = ... else { return }`");
         };
         let found = found
             .with_label(*decl_span, format!("has type `{ty}` (may be `none`)"))
             .with_primary_label(format!("`{name}` can be `none` here"));
         let help = "say what happens if it is `none`";
+        // There, a `return` would leave out all the rounds that come after this one.
+        let is_in_loop = |scope: &RemainingScope| scope.loop_depth.is_some_and(|depth| depth <= *declared_depth);
+        if !self.in_closure() && self.remaining_scopes.iter().any(is_in_loop) {
+            return found.with_help(format!("{help}, such as `let {name} = ... else {{ continue }}` to go on with the next round"));
+        }
         let value = self.first_values.get(decl_span).filter(|value| !value.span.is_hidden() && value.let_else_block().is_none());
         // `let user: User? = find(1)` would need another type too.
         let is_short = self.return_type == Type::Void && !self.in_closure() && self.env.is_empty() && !self.with_type.contains(decl_span);

@@ -3445,7 +3445,7 @@ fn main() {
     let names = ["a", "b"]
     let n: int = find(1)
     show(find(2))
-    print(find(3) + 1, 2 * find(3), find(4) == 4, names[find(0)], n)
+    print(find(3) + 1, 2 * find(3), find(4) == 4, n)
 }
 //> error: type mismatch: expected `int`, found `int?`
 //>  --> main.kr:7:18
@@ -3469,34 +3469,26 @@ fn main() {
 //> error: cannot apply `+` to `int?` and `int`
 //>  --> main.kr:9:11
 //>   |
-//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, names[find(0)], n)
+//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, n)
 //>   |           ^^^^^^^^^^^
 //>   = help: `find(3)` can be `none`, so say what to use then:
-//>               print((find(3) else 0) + 1, 2 * find(3), find(4) == 4, names[find(0)], n)
+//>               print((find(3) else 0) + 1, 2 * find(3), find(4) == 4, n)
 //>
 //> error: cannot apply `*` to `int` and `int?`
 //>  --> main.kr:9:24
 //>   |
-//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, names[find(0)], n)
+//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, n)
 //>   |                        ^^^^^^^^^^^
 //>   = help: `find(3)` can be `none`, so say what to use then:
-//>               print(find(3) + 1, 2 * (find(3) else 0), find(4) == 4, names[find(0)], n)
+//>               print(find(3) + 1, 2 * (find(3) else 0), find(4) == 4, n)
 //>
 //> error: cannot compare `int?` and `int` with `==`
 //>  --> main.kr:9:37
 //>   |
-//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, names[find(0)], n)
+//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, n)
 //>   |                                     ^^^^^^^^^^^^
 //>   = help: `find(4)` can be `none`, so say what to use then:
-//>               print(find(3) + 1, 2 * find(3), (find(4) else 0) == 4, names[find(0)], n)
-//>
-//> error: list index must be an integer, found `int?`
-//>  --> main.kr:9:57
-//>   |
-//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, names[find(0)], n)
-//>   |                                                         ^^^^^^^
-//>   = help: `find(0)` can be `none`, so say what to use then:
-//>               print(find(3) + 1, 2 * find(3), find(4) == 4, names[find(0) else 0], n)
+//>               print(find(3) + 1, 2 * find(3), (find(4) else 0) == 4, n)
 
 === a function without a return
 fn next(n: int) -> int { n + 1 }
@@ -4275,3 +4267,451 @@ fn main() {
     print(math.cos(2.0))
     fs.write_file("a.txt", "a") else _ {}
 }
+
+=== a pointer to the variable of a loop
+struct User { name: str }
+
+fn bump(n: &mut int) { *n += 1 }
+
+fn rename(user: &mut User) { user.name = "new" }
+
+fn main() {
+    let xs = [1, 2]
+    for x in xs { bump(&mut x) }
+    let mut users = [User(name: "a")]
+    for user in users { rename(&mut user) }
+    print(xs, users)
+}
+//> error: cannot use `&mut` on `x`, because it was not made with `let mut`
+//>  --> main.kr:9:24
+//>   |
+//> 9 |     for x in xs { bump(&mut x) }
+//>   |         -              ^^^^^^
+//>   |         |
+//>   |         made here
+//>   = help: to change the values in `xs`, loop with `for x in &mut xs`, and make `xs` with `let mut`:
+//>               let mut xs = [1, 2]
+//>               for x in &mut xs { bump(x) }
+//>
+//> error: cannot use `&mut` on `user`, because it was not made with `let mut`
+//>   --> main.kr:11:32
+//>    |
+//> 11 |     for user in users { rename(&mut user) }
+//>    |         ----                   ^^^^^^^^^
+//>    |         |
+//>    |         made here
+//>    = help: to change the values in `users`, loop with `for user in &mut users`:
+//>                for user in &mut users { rename(user) }
+
+=== a loop over an iterator
+struct Count { n: int
+    fn next(&mut self) -> int? {
+        self.n += 1
+        return self.n < 4 ? self.n : none
+    }
+}
+
+fn main() {
+    let count = Count(n: 0)
+    for x in count {
+        x += 1
+        print(x)
+    }
+    print(count.n)
+}
+//> error: cannot change `x`, because it was not made with `let mut`
+//>   --> main.kr:11:9
+//>    |
+//> 10 |     for x in count {
+//>    |         - made here
+//> 11 |         x += 1
+//>    |         ^
+//>    = help: make a variable from it first: `let mut x = x`
+//>
+//> error: `count` was already moved
+//>   --> main.kr:14:11
+//>    |
+//> 10 |     for x in count {
+//>    |              ----- moved here
+//> ...
+//> 14 |     print(count.n)
+//>    |           ^^^^^ used here after move
+//>    = note: each `Count` has one owner at a time, and since then that isn't `count` any more
+//>    = help: this loop changes `count`. To go on with `count` after it, write `&mut count` there, and make `count` with `let mut`. To change only a copy, write `count.copy()` there
+//=
+struct Count { n: int
+    fn next(&mut self) -> int? {
+        self.n += 1
+        return self.n < 4 ? self.n : none
+    }
+}
+
+fn main() {
+    let mut count = Count(n: 0)
+    for x in count.copy() {
+        let mut x = x
+        x += 1
+        print(x)
+    }
+    for x in &mut count { print(x) }
+    print(count.n)
+}
+
+=== a field and a method without self
+struct User { age: int
+    fn get(&self) -> int { return age }
+
+    fn show(&self) { print(get()) }
+
+    fn birthday(&mut self) {
+        age += 1
+        age = 9
+    }
+
+    fn new() -> User { return User(age: 0) }
+
+    fn other() -> User { return new() }
+}
+
+fn main() {
+    let mut user = User(age: 1)
+    user.birthday()
+    user.show()
+}
+//> error: cannot find variable `age`
+//>  --> main.kr:2:35
+//>   |
+//> 2 |     fn get(&self) -> int { return age }
+//>   |                                   ^^^
+//>   = help: `age` is a field of `self`:
+//>               fn get(&self) -> int { return self.age }
+//>
+//> error: cannot find function `get`
+//>  --> main.kr:4:28
+//>   |
+//> 4 |     fn show(&self) { print(get()) }
+//>   |                            ^^^
+//>   = help: `get` is a method of `self`:
+//>               fn show(&self) { print(self.get()) }
+//>
+//> error: cannot find variable `age`
+//>  --> main.kr:7:9
+//>   |
+//> 7 |         age += 1
+//>   |         ^^^
+//>   = help: `age` is a field of `self`:
+//>               self.age += 1
+//>
+//> error: cannot find variable `age`
+//>  --> main.kr:8:9
+//>   |
+//> 8 |         age = 9
+//>   |         ^^^
+//>   = help: `age` is a field of `self`:
+//>               self.age = 9
+//>
+//> error: cannot find function `new`
+//>   --> main.kr:13:33
+//>    |
+//> 13 |     fn other() -> User { return new() }
+//>    |                                 ^^^
+//>    = help: `new` is a function of `User`:
+//>                fn other() -> User { return User.new() }
+
+=== a field in a function that has no self
+struct User { age: int
+    fn show() { print(age) }
+}
+
+fn main() { User.show() }
+//> error: cannot find variable `age`
+//>  --> main.kr:2:23
+//>   |
+//> 2 |     fn show() { print(age) }
+//>   |                       ^^^
+//>   = help: `age` is a field, and this function has no `self`. Take `&self` as its first parameter, and write `self.age`
+//=
+struct User { age: int
+    fn show(&self) { print(self.age) }
+}
+
+fn main() {
+    let user = User(age: 1)
+    user.show()
+}
+
+=== an item that is not there
+fn main() {
+    let xs = [10, 20]
+    print(xs[xs.index_of(&30)])
+}
+//> error: list index must be an integer, found `usize?`
+//>  --> main.kr:3:14
+//>   |
+//> 3 |     print(xs[xs.index_of(&30)])
+//>   |              ^^^^^^^^^^^^^^^^
+//>   = help: `xs.index_of(&30)` can be `none`, and then there is no such item. Ask first, with `if let i = ... { ... }`
+//=
+fn main() {
+    let xs = [10, 20]
+    if let i = xs.index_of(&30) { print(xs[i]) } else { print("none") }
+}
+
+=== a value that can be none, in a loop
+struct User { name: str }
+
+fn find(id: int) -> User? {
+    if id == 2 { return none }
+    return User(name: "a")
+}
+
+fn main() {
+    for id in [1, 2, 3] {
+        let user = find(id)
+        print(user.name)
+    }
+}
+//> error: cannot access `.name` on optional value `user`
+//>   --> main.kr:11:20
+//>    |
+//> 10 |         let user = find(id)
+//>    |             ---- has type `User?` (may be `none`)
+//> 11 |         print(user.name)
+//>    |                    ^^^^ `user` can be `none` here
+//>    = help: say what happens if it is `none`, such as `let user = ... else { continue }` to go on with the next round
+//=
+struct User { name: str }
+
+fn find(id: int) -> User? {
+    if id == 2 { return none }
+    return User(name: "a")
+}
+
+fn main() {
+    for id in [1, 2, 3] {
+        let user = find(id) else { continue }
+        print(user.name)
+    }
+}
+
+=== taking a value out of a list
+fn main() {
+    let mut xs = [2, 1, 3]
+    xs.Remove(2)
+    print(xs)
+}
+//> error: `[int]` has no method `Remove`
+//>  --> main.kr:3:8
+//>   |
+//> 3 |     xs.Remove(2)
+//>   |        ^^^^^^
+//>   = help: `xs.remove(i)` takes out the item with the number `i`. To take out a value, look for it first: `if let i = xs.index_of(&value) { xs.remove(i) }`
+//=
+fn main() {
+    let mut xs = [2, 1, 3]
+    let value = 2
+    if let i = xs.index_of(&value) { xs.remove(i) }
+    print(xs)
+}
+
+=== the number of a letter
+fn main() {
+    let c = '5'
+    let digit: int = c
+    let code: int = 'a'
+    print(digit, code)
+}
+//> error: type mismatch: expected `int`, found `char`
+//>  --> main.kr:3:22
+//>   |
+//> 3 |     let digit: int = c
+//>   |                      ^
+//>   = help: each letter has a number, and `c as int` gives it: for `'5'` it is 53. To get the 5, write `c as int - '0' as int`
+//>
+//> error: type mismatch: expected `int`, found `char`
+//>  --> main.kr:4:21
+//>   |
+//> 4 |     let code: int = 'a'
+//>   |                     ^^^
+//>   = help: each letter has a number, and `as` gives it:
+//>               let code: int = 'a' as int
+//=
+fn main() {
+    let c = '5'
+    let digit: int = c as int - '0' as int
+    let code: int = 'a' as int
+    print(digit, code)
+}
+
+=== the largest item of a list
+fn main() {
+    let xs = [1, 9, 3]
+    print(max(xs), min(xs))
+}
+//> error: cannot find function `max`
+//>  --> main.kr:3:11
+//>   |
+//> 3 |     print(max(xs), min(xs))
+//>   |           ^^^
+//>   = help: `a.max(b)` is the larger one of two numbers. For a list, go over it with a `for`, and keep the largest one
+//>
+//> error: cannot find function `min`
+//>  --> main.kr:3:20
+//>   |
+//> 3 |     print(max(xs), min(xs))
+//>   |                    ^^^
+//>   = help: `a.min(b)` is the smaller one of two numbers. For a list, go over it with a `for`, and keep the smallest one
+//=
+fn main() {
+    let xs = [1, 9, 3]
+    let mut a = xs[0]
+    let mut b = xs[0]
+    for x in xs {
+        a = a.max(x)
+        b = b.min(x)
+    }
+    print(a, b, a.max(b), a.min(b))
+}
+
+=== a number of any kind
+fn main() {
+    let a: number = 2
+    let b: number = 2.5
+    print(a, b)
+}
+//> error: cannot find type `number`
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     let a: number = 2
+//>   |            ^^^^^^
+//>   = help: a whole number has the type `int`, and a number with a point has the type `float`
+//>
+//> error: cannot find type `number`
+//>  --> main.kr:3:12
+//>   |
+//> 3 |     let b: number = 2.5
+//>   |            ^^^^^^
+//>   = help: a whole number has the type `int`, and a number with a point has the type `float`
+//=
+fn main() {
+    let a: int = 2
+    let b: float = 2.5
+    print(a, b)
+}
+
+=== a printed text from C
+fn main() {
+    let n = 5
+    printf("n is %d\n", n)
+    println("n is {}", n)
+}
+//> error: cannot find function `printf`
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     printf("n is %d\n", n)
+//>   |     ^^^^^^
+//>   = help: a text with values in it starts with an `f`: `print(f"n is {n}")`
+//>
+//> error: cannot find function `println`
+//>  --> main.kr:4:5
+//>   |
+//> 4 |     println("n is {}", n)
+//>   |     ^^^^^^^
+//>   = help: a text with values in it starts with an `f`: `print(f"n is {n}")`
+//=
+fn main() {
+    let n = 5
+    print(f"n is {n}")
+}
+
+=== a printed line from C
+fn main() {
+    printf("hi\n")
+    printf("ho")
+}
+//> error: cannot find function `printf`
+//>  --> main.kr:2:5
+//>   |
+//> 2 |     printf("hi\n")
+//>   |     ^^^^^^
+//>   = help: this is `print` in Kraken, and it ends the line by itself:
+//>               print("hi")
+//>
+//> error: cannot find function `printf`
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     printf("ho")
+//>   |     ^^^^^^
+//>   = help: this is `print` in Kraken, and it ends the line by itself:
+//>               print("ho")
+
+=== changing the items of a part
+fn bump(n: &mut int) { *n += 1 }
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    for x in xs[0..2] { x += 1 }
+    for x in xs[0..2] { bump(&mut x) }
+    print(xs)
+}
+//> error: cannot change `x`, because it was not made with `let mut`
+//>  --> main.kr:5:25
+//>   |
+//> 5 |     for x in xs[0..2] { x += 1 }
+//>   |         -               ^
+//>   |         |
+//>   |         made here
+//>   = help: `x` comes from `xs[0..2]`, and a part of a list can only be read. To change the items, go over their numbers, and change them through the list itself. To change only a copy, write `let mut x = x` first
+//>
+//> error: cannot use `&mut` on `x`, because it was not made with `let mut`
+//>  --> main.kr:6:30
+//>   |
+//> 6 |     for x in xs[0..2] { bump(&mut x) }
+//>   |         -                    ^^^^^^
+//>   |         |
+//>   |         made here
+//>   = help: `x` comes from `xs[0..2]`, and a part of a list can only be read. To change the items, go over their numbers, and change them through the list itself. To change only a copy, write `let mut x = x` first
+//=
+fn bump(n: &mut int) { *n += 1 }
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    for i in 0..2 { bump(&mut xs[i]) }
+    for x in xs[0..2] {
+        let mut x = x
+        x += 1
+        print(x)
+    }
+    print(xs)
+}
+
+=== a text and a value with no space between them
+fn main() {
+    let b = 5
+    print("5" + 3)
+    print("a\n" + b)
+    print("a" + "b" + b + "c")
+}
+//> error: cannot apply `+` to `&str` and `int`
+//>  --> main.kr:3:11
+//>   |
+//> 3 |     print("5" + 3)
+//>   |           ^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"5{3}")
+//>
+//> error: cannot apply `+` to `&str` and `int`
+//>  --> main.kr:4:11
+//>   |
+//> 4 |     print("a\n" + b)
+//>   |           ^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"a\n{b}")
+//>
+//> error: cannot apply `+` to `&str` and `&str`
+//>  --> main.kr:5:11
+//>   |
+//> 5 |     print("a" + "b" + b + "c")
+//>   |           ^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"ab{b}c")

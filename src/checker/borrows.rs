@@ -1400,7 +1400,11 @@ impl<'a> FnChecker<'a> {
                 Some(root) => format!(", and make `{}` with `let mut`", root.name),
                 None => String::new(),
             };
-            let itself = format!("to change `{name}` itself through `{new}`, write `&mut {name}` there{make}");
+            // A loop over an iterator changes it, and nobody wrote the variable that has it then.
+            let itself = match new == generics::ITERATOR {
+                true => format!("this loop changes `{name}`. To go on with `{name}` after it, write `&mut {name}` there{make}"),
+                false => format!("to change `{name}` itself through `{new}`, write `&mut {name}` there{make}"),
+            };
             return found.with_help(match self.registry.can_explicit_copy(ty) {
                 true => format!("{itself}. To change only a copy, write `{name}.copy()` there"),
                 false => itself,

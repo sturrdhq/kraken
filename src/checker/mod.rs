@@ -1153,7 +1153,9 @@ impl<'a> FnChecker<'a> {
         match self.same_error(&diagnostic.message, diagnostic.span) {
             None => self.diagnostics.push(diagnostic),
             // Two checks can find one mistake, and only one of them can know what to do about it.
-            Some(i) if self.diagnostics[i].help.is_none() => self.diagnostics[i].help = diagnostic.help,
+            Some(i) if self.diagnostics[i].help.is_none() => {
+                (self.diagnostics[i].help, self.diagnostics[i].change) = (diagnostic.help, diagnostic.change);
+            }
             Some(_) => {}
         }
     }

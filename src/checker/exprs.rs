@@ -942,6 +942,14 @@ impl<'a> FnChecker<'a> {
         if found.code == Some(CHANGED_TEMPORARY) {
             found = found.with_some_help(self.name_it_first(expr, as_str, |name| format!("`&mut {name}`")));
         }
+        // `&mut x` for the `x` of a loop: with a `&mut` in the loop, `x` is the pointer itself.
+        let id = place.and_then(|place| place.root).filter(|_| found.code == Some("not-mutable") && matches!(expr.kind, ExprKind::Ident(_)));
+        if let Some((help, mut change)) = id.and_then(|id| self.needs_source(id, Some(expr), false)) {
+            if !change.is_empty() {
+                change.push((Span::new(span.start, expr.span.start), String::new()));
+            }
+            (found.help, found.change) = (Some(help), change);
+        }
         self.report(found);
     }
 

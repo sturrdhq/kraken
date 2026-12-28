@@ -585,9 +585,20 @@ pub(super) enum Hold {
 }
 
 /// The variable that holds the iterator. No name in a program can have spaces in it.
-const ITERATOR: &str = "the iterator of this loop";
+pub(super) const ITERATOR: &str = "the iterator of this loop";
 /// The variable with the number of the next round.
 const COUNT: &str = "the number of the next round";
+
+/// Whether `value` is what a loop over an iterator gives to its own variables, and nothing that the program says.
+pub(super) fn is_from_iterator(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Ident(name) => name == ITERATOR || name == COUNT,
+        ExprKind::ElseBlock { expr, .. } => is_from_iterator(expr),
+        ExprKind::Call { callee, .. } => is_from_iterator(callee),
+        ExprKind::Field { object, .. } => is_from_iterator(object),
+        _ => false,
+    }
+}
 
 /// Writes out loops that call `next`, so that every rule for borrows, moves and closing comes from
 /// code that could also be written by hand:

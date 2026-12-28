@@ -606,6 +606,10 @@ fn before_a_value(gone: &str, after: &str) -> bool {
 
 /// The fix with edits that leave the comments and the parentheses alone, if that works.
 fn aimed(src: &str, tokens: &[Token], mut fix: Fix) -> Option<Fix> {
+    // Nothing can go around a comment in the middle of two texts that become one.
+    if fix.edits.iter().any(|(span, _)| cuts_a_word(tokens, *span) && !has_only_spaces(src, tokens, *span)) {
+        return None;
+    }
     let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
     let is_long = fix.edits.iter().any(has_lines);
     let edits = fix.edits.into_iter();
@@ -614,6 +618,28 @@ fn aimed(src: &str, tokens: &[Token], mut fix: Fix) -> Option<Fix> {
     // A comment stays where it is, and what is left of these lines may not work with it there.
     let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
     (!is_long || parses(&apply(src, fix.edits.clone()))).then_some(fix)
+}
+
+/// Whether an edit starts or ends in the middle of a word or a text. For `"a" + "b"`, that is the edit from the end of the `a`
+/// to the start of the `b`.
+fn cuts_a_word(tokens: &[Token], edit: Span) -> bool {
+    let is_inside = |at: usize| {
+        let i = tokens.partition_point(|t| t.span.end <= at);
+        tokens.get(i).is_some_and(|t| t.span.start < at)
+    };
+    is_inside(edit.start) || is_inside(edit.end)
+}
+
+/// Whether there is no comment between the words of an edit.
+fn has_only_spaces(src: &str, tokens: &[Token], edit: Span) -> bool {
+    let from = tokens.partition_point(|t| t.span.end <= edit.start);
+    let to = tokens.partition_point(|t| t.span.start < edit.end);
+    let mut at = edit.start;
+    tokens[from..to].iter().all(|t| {
+        let before = &src[at..t.span.start.max(at)];
+        at = t.span.end;
+        before.trim().is_empty()
+    })
 }
 
 /// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
@@ -650,6 +676,10 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         return vec![(Span::new(at, at), text)];
     }
 
+    // This is exact already.
+    if cuts_a_word(tokens, span) {
+        return vec![(span, text)];
+    }
     let inside = tokens[from..].iter().take_while(|t| t.span.end <= span.end);
     let inside: Vec<&Token> = inside.collect();
     if !text.is_empty() {
@@ -1146,8 +1176,8 @@ mod tests {
     use super::*;
 
     fn lints(src: &str) -> Vec<Lint> {
-        let tokens = lexer::lex(src).expect("lexes");
-        let program = parser::parse(&tokens).expect("parses");
+        let tokens = lexer::lex(src).unwrap_or_else(|errors| panic!("{errors:?}\n{src}"));
+        let program = parser::parse(&tokens).unwrap_or_else(|errors| panic!("{errors:?}\n{src}"));
         check(src, &program, &Analysis::new(&program))
     }
 
@@ -3692,6 +3722,16 @@ fn use_all(l: L) {
             }
         }
         assert!(used > 40, "{used}");
+    }
+
+    #[test]
+    fn a_sum_with_a_text_becomes_one_text() {
+        let src = "fn main() {\n    let n = 1\n    print(n + \"x\")\n}\n";
+        assert_eq!(fixed(src, "error"), "fn main() {\n    let n = 1\n    print(f\"{n}x\")\n}\n");
+        // The comment would be lost.
+        let src = "fn main() {\n    let n = 1\n    print(\n        n + // the number\n            \"x\",\n    )\n}\n";
+        let all = lints(src);
+        assert_eq!(all.iter().map(|l| (l.rule, l.fix.is_some())).collect::<Vec<_>>(), [("error", false)]);
     }
 
     #[test]

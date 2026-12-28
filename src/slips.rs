@@ -68,7 +68,7 @@ fn slip_at(tokens: &[Token], error: &Diagnostic) -> Option<Slip> {
 pub fn type_name(name: &str) -> Option<&'static str> {
     Some(match name {
         "string" | "String" | "Str" | "text" | "Text" => "str",
-        "integer" | "Integer" | "Int" | "long" | "Long" | "number" | "Number" => "int",
+        "integer" | "Integer" | "Int" | "long" | "Long" => "int",
         "boolean" | "Boolean" | "Bool" => "bool",
         "double" | "Double" | "Float" => "float",
         "byte" | "Byte" => "u8",
@@ -132,6 +132,21 @@ fn slip(help: impl Into<String>, change: Change) -> Slip {
 fn at(place: usize) -> Span {
     Span::new(place, place)
 }
+
+/// Where a text of another language has its values: the start and the end of each `{}`, `{name}` or `{:?}`.
+fn places(text: &str) -> Vec<(usize, usize)> {
+    let is_inside = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':' | '?' | '.' | '#');
+    let starts = text.match_indices('{').map(|(i, _)| i);
+    starts.filter_map(|i| Some((i, i + 1 + text[i + 1..].find(|c: char| !is_inside(c))?))).filter(|(_, end)| text[*end..].starts_with('}')).collect()
+}
+
+/// Whether a text of another language has places for values in it.
+pub fn has_places(text: &str) -> bool {
+    !places(text).is_empty()
+}
+
+/// The help for that, if nothing shows the whole line.
+pub const VALUES_IN_TEXT: &str = "a text with values in it starts with an `f`: `print(f\"n is {n}\")`";
 
 /// The token number `at`, and what is around it.
 #[derive(Clone, Copy)]
@@ -289,7 +304,7 @@ impl<'a> Place<'a> {
                 Some(Slip { until: line.end, ..found.without(own, word) })
             }
             _ if has_name && self.is(2, TokenKind::LParen) => {
-                let help = "a function starts with `fn`, and its result stands behind `->`: `fn add(a: int, b: int) -> int { ... }`";
+                let help = "a function starts with `fn`, and its result stands after `->`: `fn add(a: int, b: int) -> int { ... }`";
                 Some(Slip { until: line.end, ..slip(help, Vec::new()).at(own, "a function can't start with a type") })
             }
             _ if matches!(self.kind(1)?, TokenKind::LParen | TokenKind::Dot | TokenKind::Eq | TokenKind::Bang) => Some(main(word)),
@@ -332,7 +347,7 @@ impl<'a> Place<'a> {
         is_whole.then(|| slip("the name of a library stands in quotes, and the ones that come with Kraken start with `std/`", change))
     }
 
-    /// `for (let i = 0; i < 3; i++)`, `for i := 0; i < 3; i++` and `for (const x of xs)`.
+    /// `for (let i = 0; i < 3; i++)`, `for i := 0; i < 3; i++`, `for (const x of xs)` and `for (int x : xs)`.
     fn loop_head(&self) -> Option<Slip> {
         let start = self.tokens[..=self.at].iter().rposition(|token| token.kind == TokenKind::For)?;
         let has_brackets = self.tokens.get(start + 1)?.kind == TokenKind::LParen;
@@ -347,15 +362,42 @@ impl<'a> Place<'a> {
         if is_count {
             let help = "a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`";
             let found = slip(help, self.counting(first, end, has_brackets).unwrap_or_default());
-            return Some(Slip { until: whole.end, ..found }.at(whole, "a `for` can't count like this"));
+            // The `)` in `i--)` is a mistake of its own for the parser.
+            let until = whole.end + usize::from(has_brackets);
+            return Some(Slip { until, ..found }.at(whole, "a `for` can't count like this"));
         }
-        // The name is the last word before `of` or `in`.
         let is_word = |token: &Token| token.kind == TokenKind::In || matches!(&token.kind, TokenKind::Ident(word) if word == "of" || word == "range");
-        let middle = head.iter().position(is_word)?;
-        let name = head.get(middle.checked_sub(1)?)?.span;
+        // `for (int x : xs)` in Java and in C++.
+        let is_colon = |token: &Token| has_brackets && token.kind == TokenKind::Colon;
+        let middle = head.iter().position(is_word).or_else(|| head.iter().position(is_colon))?;
+        let is_range = matches!(&head[middle].kind, TokenKind::Ident(word) if word == "range");
+        let is_go = is_range && middle >= 2 && head[middle - 2].kind == TokenKind::Colon && head[middle - 1].kind == TokenKind::Eq;
+        let end_of_names = if is_go { middle - 2 } else { middle };
+        // The names are the last words before that, with a `,` between them.
+        let name = |i: usize| match &head.get(i)?.kind {
+            TokenKind::Ident(name) => Some(name.as_str()),
+            _ => None,
+        };
+        let words = |help: &str| Some(Slip { until: whole.end, ..slip(help, Vec::new()) }.at(whole, "a `for` isn't written like this"));
+        let last = end_of_names.checked_sub(1)?;
+        if name(last).is_none() {
+            return words("the names stand there without brackets: `for i, x in list { ... }`, or `for key, value in map { ... }`");
+        }
+        let has_two = last >= 2 && head[last - 1].kind == TokenKind::Comma && name(last - 2).is_some();
+        // In Go and in JavaScript, one name is the number of the item, and here it is the item.
+        let is_number = match has_two {
+            true => is_range && name(last) == Some("_"),
+            false => is_range || (has_brackets && last > 0 && head[middle].kind == TokenKind::In),
+        };
+        if is_number {
+            return words("`for x in list` gives the items, `for i, x in list` gives their numbers too, and `for i in 0..3` only counts");
+        }
+        let first_name = if has_two && name(last - 2) != Some("_") { last - 2 } else { last };
         let open = self.tokens[start].span.end;
-        let mut change = vec![(Span::new(open, name.start), " ".to_string())];
-        if head[middle].kind != TokenKind::In {
+        let mut change = vec![(Span::new(open, head[first_name].span.start), " ".to_string())];
+        if is_go {
+            change.push((Span::new(head[last].span.end, head[middle].span.end), " in".to_string()));
+        } else if head[middle].kind != TokenKind::In {
             change.push((head[middle].span, "in".to_string()));
         }
         if has_brackets {
@@ -407,13 +449,13 @@ impl<'a> Place<'a> {
         match self.kind(0)? {
             TokenKind::Ident(word) if word == "and" || word == "or" => self.words_for_signs(),
             TokenKind::Ident(word) if matches!(word.as_str(), "catch" | "except" | "finally") => Some(slip(
-                "an error is handled right behind the call that can fail: `load() else err { ... }`",
+                "an error is handled right after the call that can fail: `load() else err { ... }`",
                 Vec::new(),
             )
             .without(self.span(0), word)),
             TokenKind::If if !self.starts_line(0) => {
                 let found = slip("the condition comes first: `x > 0 ? 1 : 2`, or `if x > 0 { 1 } else { 2 }`", Vec::new());
-                Some(found.at(self.span(0), "an `if` can't stand behind a value"))
+                Some(found.at(self.span(0), "an `if` can't stand after a value"))
             }
             TokenKind::Eq if self.is(1, TokenKind::Gt) => self.closure_with_arrow(),
             TokenKind::Colon if matches!(self.kind(-1), Some(TokenKind::Str(_))) && self.is(-2, TokenKind::LBrace) => {
@@ -455,8 +497,18 @@ impl<'a> Place<'a> {
                 }
                 (word, TokenKind::LParen) => {
                     let name = function_name(word).unwrap_or(word);
-                    let found = slip(format!("`{name}` is a function here, so it has no `!`"), vec![(whole, name.to_string())]);
-                    Some(found.without(whole, &format!("{word}!")))
+                    let sign = format!("{word}!");
+                    if matches!(self.kind(2), Some(TokenKind::Str(text)) if has_places(text)) {
+                        let line = Span::new(own.start, self.tokens[self.last()].span.end);
+                        let found = match self.with_values(whole).filter(|_| name == "print") {
+                            Some(change) => slip("a text with values in it starts with an `f`, and each value stands in `{ }`", change),
+                            None => slip(VALUES_IN_TEXT, Vec::new()),
+                        };
+                        return Some(Slip { until: line.end, ..found.without(whole, &sign) });
+                    }
+                    let ends = if word == "print" { ", and it ends the line by itself" } else { "" };
+                    let found = slip(format!("`{name}` is a function here, so it has no `!`{ends}"), vec![(whole, name.to_string())]);
+                    Some(found.without(whole, &sign))
                 }
                 _ => None,
             };
@@ -497,6 +549,39 @@ impl<'a> Place<'a> {
         })
     }
 
+    /// `println!("{} is {n}", name)`, where `name` is the word with its `!`. The values can only be names and fields.
+    fn with_values(&self, name: Span) -> Option<Change> {
+        let TokenKind::Str(text) = self.kind(2)? else { return None };
+        let (own, close) = (self.span(2), self.closing(self.at + 1)?);
+        // With a `\n` in it, the text is longer in the program.
+        if own.end - own.start != text.len() + 2 || text.contains("{{") || text.contains("}}") {
+            return None;
+        }
+        let rest = self.tokens.get(self.at + 3..close)?;
+        let values = rest.split(|token| token.kind == TokenKind::Comma).skip(1).map(|value| {
+            let parts = value.iter().map(|token| match &token.kind {
+                TokenKind::Ident(name) => Some(name.as_str()),
+                TokenKind::Dot => Some("."),
+                _ => None,
+            });
+            parts.collect::<Option<String>>().filter(|value| !value.is_empty())
+        });
+        let mut values = values.collect::<Option<Vec<String>>>()?.into_iter();
+        let mut change = vec![(name, "print".to_string()), (at(own.start), "f".to_string())];
+        for (start, end) in places(text) {
+            match &text[start + 1..end] {
+                "" => change.push((at(own.start + start + 2), values.next()?)),
+                name if name.contains([':', '?', '.', '#']) || name.starts_with(|c: char| c.is_ascii_digit()) => return None,
+                _ => {}
+            }
+        }
+        let gap = Span::new(own.end, self.tokens[close].span.start);
+        if gap.start < gap.end {
+            change.push((gap, String::new()));
+        }
+        values.next().is_none().then_some(change)
+    }
+
     /// `and`, `or` and `not`, in the whole condition.
     fn words_for_signs(&self) -> Option<Slip> {
         let mut change = Vec::new();
@@ -507,17 +592,44 @@ impl<'a> Place<'a> {
         for i in self.first()..end {
             let TokenKind::Ident(word) = &self.tokens[i].kind else { continue };
             let span = self.tokens[i].span;
-            change.push(match word.as_str() {
+            let new = match word.as_str() {
                 "and" => (span, "&&".to_string()),
                 "or" => (span, "||".to_string()),
-                "not" => (Span::new(span.start, self.tokens.get(i + 1)?.span.start), "!".to_string()),
+                "not" => {
+                    let gap = Span::new(span.start, self.tokens.get(i + 1)?.span.start);
+                    // `not a > b` is `!(a > b)`.
+                    let compared = self.compared(i + 1, end);
+                    change.extend(compared.map(|last| (at(last), ")".to_string())));
+                    (gap, if compared.is_some() { "!(" } else { "!" }.to_string())
+                }
                 _ => continue,
-            });
+            };
+            change.push(new);
             first = first.or(Some((span, word)));
         }
         let (span, word) = first?;
         change.dedup();
         Some(slip("`and` is written `&&`, `or` is `||`, and `not` is `!`", change).without(span, word))
+    }
+
+    /// The end of the comparison that starts with token number `from`, if there is one before the next `and` or `or`.
+    fn compared(&self, from: usize, end: usize) -> Option<usize> {
+        let (mut depth, mut is_there, mut last) = (0, false, from);
+        for i in from..end {
+            match &self.tokens[i].kind {
+                TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket if depth == 0 => break,
+                TokenKind::RParen | TokenKind::RBracket => depth -= 1,
+                TokenKind::Comma | TokenKind::AmpAmp | TokenKind::PipePipe if depth == 0 => break,
+                TokenKind::Ident(word) if depth == 0 && (word == "and" || word == "or") => break,
+                TokenKind::EqEq | TokenKind::BangEq | TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => {
+                    is_there |= depth == 0;
+                }
+                _ => {}
+            }
+            last = i;
+        }
+        is_there.then(|| self.tokens[last].span.end)
     }
 
     /// `(x) => x + 1` and `x => x + 1`.
@@ -543,14 +655,26 @@ impl<'a> Place<'a> {
         match (self.kind(-1)?, self.kind(0)?) {
             (TokenKind::Plus, TokenKind::Plus) => {
                 let name = self.word(-2).unwrap_or("x");
-                Some(slip(format!("this is written `{name} += 1`"), vec![(both, " += 1".to_string())]).without(both, "++"))
+                let is_place = |token: &Token| {
+                    matches!(
+                        token.kind,
+                        TokenKind::Ident(_) | TokenKind::Dot | TokenKind::LBracket | TokenKind::RBracket | TokenKind::Int { .. } | TokenKind::Str(_)
+                    )
+                };
+                let ends = matches!(self.kind(1)?, TokenKind::Newline | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof);
+                if ends && self.tokens.get(self.first()..self.at - 1)?.iter().all(is_place) {
+                    return Some(slip(format!("this is written `{name} += 1`"), vec![(both, " += 1".to_string())]).without(both, "++"));
+                }
+                let help = format!("write `{name} += 1` on a line of its own, after the one that uses `{name}`");
+                let line = self.tokens[self.last()].span.end;
+                Some(Slip { until: line, ..slip(help, Vec::new()).without(both, "++") })
             }
             (sign @ (TokenKind::EqEq | TokenKind::BangEq), TokenKind::Eq) => {
                 let (long, short) = if *sign == TokenKind::EqEq { ("===", "==") } else { ("!==", "!=") };
                 Some(slip(format!("a comparison is written `{short}`"), vec![(self.span(0), String::new())]).without(both, long))
             }
             (TokenKind::Question, TokenKind::Question) => {
-                Some(slip("what to use instead of `none` stands behind `else`", vec![(both, "else".to_string())]).without(both, "??"))
+                Some(slip("what to use instead of `none` stands after `else`", vec![(both, "else".to_string())]).without(both, "??"))
             }
             _ => None,
         }
@@ -558,17 +682,18 @@ impl<'a> Place<'a> {
 
     fn before_block(&self) -> Option<Slip> {
         let own = self.span(0);
-        let result = "what a function gives back stands behind `->`";
+        let result = "what a function gives back stands after `->`";
         if self.is_after_parameters() {
             return match self.kind(0)? {
                 TokenKind::Colon if !self.is(1, TokenKind::Newline) => Some(slip(result, vec![(own, " ->".to_string())])),
-                TokenKind::Colon => Some(slip("the body of a function stands in `{ }`, and not behind a `:`", Vec::new())),
+                TokenKind::Colon => Some(slip("the body of a function stands in `{ }`, and not after a `:`", Vec::new())),
                 TokenKind::Ident(_) | TokenKind::LBracket => Some(slip(result, vec![(at(own.start), "-> ".to_string())])),
                 _ => None,
             };
         }
         match self.kind(0)? {
             TokenKind::Ident(word) if word == "and" || word == "or" => self.words_for_signs(),
+            _ if self.word(-1) == Some("not") => self.words_for_signs(),
             TokenKind::Eq if self.is(1, TokenKind::Gt) => {
                 let arrow = Span::new(own.start, self.span(1).end);
                 let help = "what an arm of a `when` does stands in `{ }`";
@@ -581,7 +706,7 @@ impl<'a> Place<'a> {
                 Some(slip(help, vec![(arrow, "{".to_string()), (end, " }".to_string())]).without(arrow, "=>"))
             }
             TokenKind::Eq => Some(slip("`=` gives a variable a new value, and `==` compares", vec![(own, "==".to_string())])),
-            TokenKind::Colon => Some(slip("a block stands in `{ }`, and not behind a `:`", Vec::new())),
+            TokenKind::Colon => Some(slip("a block stands in `{ }`, and not after a `:`", Vec::new())),
             TokenKind::Newline | TokenKind::Eof | TokenKind::Semicolon => None,
             _ => {
                 let first = &self.tokens[self.first()].kind;
@@ -718,6 +843,8 @@ mod tests {
             "from math import sin, cos\nfrom\nfrom a\nuse a::b;\ntype A struct {\n    x: int\n}\nint add(int a) { }",
             "for i := 0; i < 3; i++ { }\nlet x = 1\n) ]",
             "fn f() {\n    for (let i = 0; i <= 3; i += 1) { }\n    for (const x of xs) { }\n    let a, b = 1, 2\n    let y = 1 if x else 2\n}",
+            "fn f() {\n    for i, x := range xs { }\n    for _, x := range xs { }\n    for i := range xs { }\n    for (const [k, v] of m) { }\n    x.y[2]++\n    let a = b++\n}",
+            "fn f() {\n    println!(\"{} is {n}\", a.b)\n    println!(\"{:?}\", a)\n    println!(\"{}\")\n    print!(\"a\", b)\n    if not a { }\n}",
             "fn f() -> (int, int) {\n    try { } catch e { }\n    println!(1)\n    let v = vec![1]\n    let z = a ?? b\n    print 1\n}",
         ];
         let all = include_str!("../tests/programs/slips.txt").split("\n=== ").skip(1);

@@ -299,6 +299,10 @@ impl FnChecker<'_> {
             Origin::IfLet => format!(". To change only `{name}`, write `if let mut {name} = {text}`"),
             _ => format!(". To change only a copy, write `let mut {name} = {name}` first"),
         };
+        if from.is_part() {
+            let help = format!("`{name}` comes from `{text}`, and a part of a list can only be read. To change the items, go over their numbers, and change them through the list itself{own}");
+            return Some((help, Vec::new()));
+        }
         // The items can be pointers themselves, as in `[&ada, &ben]`.
         let holds_reads = match self.type_of_place(from).as_ref().map(Type::behind_pointers) {
             Some(Type::List(item) | Type::Array(item, _) | Type::Map(_, item) | Type::Optional(item)) => {
