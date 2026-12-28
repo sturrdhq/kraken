@@ -1,0 +1,295 @@
+// Answers that are read while the server still writes them, and files.
+import { Call, Event } from "http"
+import "std/fs"
+import "std/net"
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+
+const EVENTS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+
+/// A server that sends these pieces to each call. Before a piece that starts with `!`, it waits until the test says so.
+struct Script {
+    address: str
+    go: Sender[bool]
+
+    fn start(pieces: [str]) -> Script fails str {
+        let listener = try net.TcpListener.bind("127.0.0.1", 0)
+        let port = listener.port()
+        let go = sync.channel[bool](10)
+        sync.spawn3(play, listener, pieces, go.receiver)
+        return Script(address: f"http://127.0.0.1:{port}/", go: go.sender)
+    }
+
+    fn call(&self) -> Call { return Call.get(&self.address).timeout_ms(20000) }
+}
+
+fn play(listener: net.TcpListener, pieces: [str], go: Receiver[bool]) {
+    while true {
+        let mut stream = listener.accept(20000) else _ { return }
+        let mut asked: [u8] = []
+        let _size = stream.read(&mut asked, 65536, 20000) else _ { return }
+        for piece in &pieces {
+            let waits = piece.starts_with("!")
+            if waits {
+                let _yes = go.recv() else { return }
+            }
+            stream.write_str(waits ? piece[1..piece.len()] : piece, 20000) else _ { break }
+        }
+    }
+}
+
+/// Puts each piece into a chunk of its own.
+fn in_chunks(pieces: &[&str]) -> [str] {
+    let mut all = [f"{EVENTS}Transfer-Encoding: chunked\r\n\r\n"]
+    for piece in pieces {
+        let waits = piece.starts_with("!")
+        let text = waits ? piece[1..piece.len()] : piece
+        all.push(f"{waits ? "!" : ""}{text.len():x}\r\n{text}\r\n")
+    }
+    all.push(str("0\r\n\r\n"))
+    return all
+}
+
+fn show_events(title: &str, server: &Script, call: &Call) {
+    print(f"{title}:")
+    let mut answer = call.open() else err {
+        print("  not opened:", without_port(&f"{err}"))
+        return
+    }
+    while true {
+        let next = answer.next_event() else err {
+            print("  error:", without_port(&f"{err}"))
+            break
+        }
+        let event = next else {
+            print("  the end")
+            break
+        }
+        print(f"  {event.name} `{event.data}`, id `{event.id}`")
+        server.go.send(true)
+    }
+    // After the end it stays the end, and after an error an error.
+    let more = answer.next_event() else err {
+        print("  still:", without_port(&f"{err}"))
+        return
+    }
+    if more.is_some() { print("  not expected") }
+}
+
+fn without_port(text: &str) -> str {
+    let mut out = str("")
+    let mut is_port = false
+    for c in text {
+        if is_port && c >= '0' && c <= '9' { continue }
+        is_port = false
+        out.push(c)
+        if out.ends_with("127.0.0.1:") {
+            out.push_str("PORT")
+            is_port = true
+        }
+    }
+    return out
+}
+
+fn events() fails str {
+    // If the first event didn't come at once, this would wait for ever.
+    let at_once = try Script.start(in_chunks(
+        &["event: a\nda", "ta: 1\n\n", "!data: x\r\ndata: y\r\n\r\n", "!id: 7\ndata: z"],
+    ))
+    show_events("at once", &at_once, &at_once.call())
+    // The last event can be half of one, so it is left out.
+    let no_end = try Script.start([
+        f"{EVENTS}\r\ndata: 1\n\ndata: a mistake\n",
+        str(": nobody sees this\ndata: 2"),
+    ])
+    show_events("until the connection ends", &no_end, &no_end.call())
+    let cut = try Script.start([f"{EVENTS}Content-Length: 90\r\n\r\ndata: 1\n\ndata: 2"])
+    show_events("cut off", &cut, &cut.call())
+    let large = try Script.start(in_chunks(
+        &["data: 1\n\n", "data: 0123456789", "0123456789", "0123456789"],
+    ))
+    show_events("too large", &large, &large.call().max_bytes(20))
+    let many = try Script.start(in_chunks(
+        &["data: 01234\n", "data: 01234\n", "data: 01234\n", "data: 01234\n"],
+    ))
+    show_events("too large in many lines", &many, &many.call().max_bytes(20))
+    // An empty chunk is the end.
+    let slow = try Script.start(in_chunks(&["data: 1\n\n", "!data: 2\n\n", "!", "!data: 3\n\n"]))
+    show_events("nothing after the end", &slow, &slow.call())
+    let refused = try Script.start([str("HTTP/1.1 529 Busy\r\nContent-Length: 5\r\n\r\nlater")])
+    show_events("refused", &refused, &refused.call())
+    show_events("any status", &refused, &refused.call().any_status())
+}
+
+/// The limit for the time counts again for each wait.
+fn time() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let port = listener.port()
+    sync.spawn1(drip, listener)
+    let mut answer = Call.get(&f"http://127.0.0.1:{port}/").timeout_ms(1000).open() else err {
+        fail f"{err}"
+    }
+    while true {
+        let line = answer.next_line() else err {
+            print("time:", without_port(&f"{err}"))
+            return
+        }
+        print("time:", line else "the end")
+    }
+}
+
+fn drip(listener: net.TcpListener) {
+    let mut stream = listener.accept(20000) else _ { return }
+    let mut asked: [u8] = []
+    let _size = stream.read(&mut asked, 65536, 20000) else _ { return }
+    stream.write_str("HTTP/1.1 200 OK\r\n\r\n", 1000) else _ { return }
+    for i in 0..4 {
+        sync.sleep_ms(400)
+        stream.write_str(&f"{i}\n", 1000) else _ { return }
+    }
+    // Now nothing more comes.
+    stream.wait(20000) else _ { return }
+}
+
+fn lines() fails str {
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 31\r\n\r\n"
+    let server = try Script.start([
+        str(head),
+        str("{\"a\":1}\n{\"a\""),
+        str(":2}\r\n\n\rx\ry\nthe rest"),
+    ])
+    let mut answer = server.call().open() else err { fail f"{err}" }
+    print(f"lines: {answer.status} {answer.headers.get("content-length") else "?"}")
+    while true {
+        let line = (answer.next_line() else err { fail f"{err}" }) else { break }
+        print(" ", [line])
+    }
+    let mut both = server.call().open() else err { fail f"{err}" }
+    let mut bytes: [u8] = []
+    let first = both.next_line() else err { fail f"{err}" }
+    while (both.read(&mut bytes, 5) else err { fail f"{err}" }) > 0 {}
+    print(f"  {first else "?"} and then {bytes.len()} bytes")
+    let nothing = both.read(&mut bytes, 0) else err {
+        print(f"  {err}")
+        return
+    }
+    print("not expected", nothing)
+}
+
+/// Shows what `save` leaves behind in the folder.
+fn save(title: &str, call: &Call, folder: &str, name: &str) fails str {
+    print(f"{title}: {result_of(call, &f"{folder}/{name}").split(folder).join("FOLDER")}")
+    for name in try fs.list_dir(folder) {
+        let path = f"{folder}/{name}"
+        if fs.is_dir(&path) { continue }
+        let text = try fs.read_file(&path)
+        print(f"  {name} has {text.len()} bytes `{text.split("\n")[0]}`")
+    }
+}
+
+fn result_of(call: &Call, path: &str) -> str {
+    call.save(path) else err { return without_port(&f"{err}") }
+    return str("saved")
+}
+
+fn files() fails str {
+    let folder = try fs.make_temp_dir()
+    let mut large: [str] = [str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")]
+    let mut piece = str("")
+    for i in 0..10000 { piece.push_str(&f"line {10000 + i}\n") }
+    for _ in 0..10 { large.push(f"{piece.len():x}\r\n{piece}\r\n") }
+    large.push(str("0\r\n\r\n"))
+    let server = try Script.start(large)
+    try save("all of it", &server.call(), &folder, "file")
+    let mut whole = str("")
+    for _ in 0..10 { whole.push_str(&piece) }
+    print("the same:", (try fs.read_file(&f"{folder}/file")) == whole)
+    try save("too large", &server.call().max_bytes(1099999), &folder, "file")
+    try save("just right", &server.call().max_bytes(1100000), &folder, "file")
+    let empty = try Script.start([str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")])
+    try save("empty", &empty.call(), &folder, "file")
+    let cut = try Script.start([str("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf")])
+    try save("cut off", &cut.call(), &folder, "file")
+    let gone = try Script.start([str("HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n\r\nno\n")])
+    try save("not found", &gone.call(), &folder, "file")
+    try save("no folder", &empty.call(), &folder, "nowhere/file")
+    try fs.mkdir(&f"{folder}/taken")
+    try save("a folder", &empty.call(), &folder, "taken")
+    try fs.remove_all(&folder)
+}
+
+/// What a server sends for an event comes out as the same event.
+fn as_text() {
+    let event = Event(name: str("a\nb"), data: str("1\n2\r\n3\r\r4\n"), id: str("7\r\ndata: x"))
+    print([event.to_text(), Event.new("").to_text(), Event.new("ä b").to_text()])
+}
+
+fn main() {
+    as_text()
+    for part in [events, time, lines, files] {
+        part() else err {
+            print("failed:", err)
+            return
+        }
+    }
+}
+
+//> ["event: ab\nid: 7data: x\ndata: 1\ndata: 2\ndata: 3\ndata: \ndata: 4\ndata: \n\n", "data: \n\n", "data: ä b\n\n"]
+//> at once:
+//>   a `1`, id ``
+//>   message `x
+//> y`, id ``
+//>   message `z`, id `7`
+//>   the end
+//> until the connection ends:
+//>   message `1`, id ``
+//>   the end
+//> cut off:
+//>   message `1`, id ``
+//>   error: the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
+//>   still: the answer of 127.0.0.1:PORT can't be used: reading it has failed before
+//> too large:
+//>   message `1`, id ``
+//>   error: the answer of 127.0.0.1:PORT is larger than 20 bytes. `max_bytes` changes the limit
+//>   still: the answer of 127.0.0.1:PORT can't be used: reading it has failed before
+//> too large in many lines:
+//>   error: the answer of 127.0.0.1:PORT is larger than 20 bytes. `max_bytes` changes the limit
+//>   still: the answer of 127.0.0.1:PORT can't be used: reading it has failed before
+//> nothing after the end:
+//>   message `1`, id ``
+//>   message `2`, id ``
+//>   the end
+//> refused:
+//>   not opened: 529 Busy from http://127.0.0.1:PORT/: later
+//> any status:
+//>   the end
+//> time: 0
+//> time: 1
+//> time: 2
+//> time: 3
+//> time: 127.0.0.1:PORT took longer than 1 second. `timeout_ms` changes the limit
+//> lines: 200 31
+//>   ["{\"a\":1}"]
+//>   ["{\"a\":2}"]
+//>   [""]
+//>   ["\rx\ry"]
+//>   ["the rest"]
+//>   {"a":1} and then 23 bytes
+//>   `most` has to be at least 1
+//> all of it: saved
+//>   file has 1100000 bytes `line 10000`
+//> the same: true
+//> too large: the answer of 127.0.0.1:PORT is larger than 1099999 bytes. `max_bytes` changes the limit
+//>   file has 1100000 bytes `line 10000`
+//> just right: saved
+//>   file has 1100000 bytes `line 10000`
+//> empty: saved
+//>   file has 0 bytes ``
+//> cut off: the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
+//>   file has 0 bytes ``
+//> not found: 404 Not Found from http://127.0.0.1:PORT/: no
+//>   file has 0 bytes ``
+//> no folder: can't write `FOLDER/nowhere/file`: No such file or directory
+//>   file has 0 bytes ``
+//> a folder: can't write `FOLDER/taken`: Is a directory
+//>   file has 0 bytes ``

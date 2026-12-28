@@ -85,8 +85,8 @@ struct EventReader {
         return none
     }
 
-    /// Returns the event that has been read, if it has data. The end of a stream also ends its last event. A browser
-    /// drops that one, because it can't tell an end from a connection that was cut off, but we can.
+    /// Returns the event that has been read, if it has data. The end of an answer also ends its last event, if we know
+    /// that it is the end and not a connection that was cut off.
     fn finish(&mut self) -> Event? {
         let name = replace(&mut self.name, str(""))
         let data = replace(&mut self.data, str(""))

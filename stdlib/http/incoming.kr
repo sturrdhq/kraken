@@ -20,6 +20,8 @@ pub struct Incoming {
     talk: Talk?
     place: str
     has_failed: bool
+    // The server hasn't said how long the answer is. It ends when the server ends the connection.
+    has_open_end: bool
     // What has arrived, and nobody has read yet.
     lines: LineReader
     events: EventReader
@@ -37,6 +39,7 @@ pub struct Incoming {
             talk: none,
             place: talk.address.place(),
             has_failed: false,
+            has_open_end: talk.reader.stage == AnswerStage.Rest,
             lines: lines,
             events: EventReader.new(),
             limit_ms: call.limit_ms,
@@ -54,6 +57,7 @@ pub struct Incoming {
     /// the end of the answer.
     pub fn read(&mut self, into: &mut [u8], most: usize) -> usize fails CallError {
         if most == 0 { fail CallError.WrongCall(str("`most` has to be at least 1")) }
+        try self.check_failed()
         if self.lines.size() == 0 && !(try self.fill()) { return 0 }
         return self.lines.take(into, most)
     }
@@ -61,6 +65,7 @@ pub struct Incoming {
     /// Returns the next line without its end, or `none` at the end of the answer. Some services send one JSON value in each
     /// line.
     pub fn next_line(&mut self) -> str? fails CallError {
+        try self.check_failed()
         self.lines.ends_with_return = false
         while true {
             if let line = self.lines.next() {
@@ -74,6 +79,7 @@ pub struct Incoming {
 
     /// Returns the next event of a stream with the type `text/event-stream`, or `none` at the end of the answer.
     pub fn next_event(&mut self) -> Event? fails CallError {
+        try self.check_failed()
         self.lines.ends_with_return = true
         while true {
             while true {
@@ -84,6 +90,8 @@ pub struct Incoming {
             try self.check_size(self.lines.size() + self.events.size())
             if !(try self.fill()) { break }
         }
+        // If the server has only left, this can be half an event. Browsers leave it out too.
+        if self.has_open_end { return none }
         if let line = self.lines.rest() {
             if let event = self.events.add(&line) { return event }
         }
@@ -107,6 +115,12 @@ pub struct Incoming {
         }
     }
 
+    /// After an error nothing more comes, also not what had arrived before it.
+    fn check_failed(&self) fails CallError {
+        if !self.has_failed { return }
+        fail CallError.Broken(self.place.copy(), str("reading it has failed before"))
+    }
+
     fn check_size(&mut self, size: usize) fails CallError {
         if size <= self.most { return }
         self.talk = none
@@ -116,9 +130,6 @@ pub struct Incoming {
 
     /// Waits until more has arrived. Returns false at the end of the answer.
     fn fill(&mut self) -> bool fails CallError {
-        if self.has_failed {
-            fail CallError.Broken(self.place.copy(), str("reading it has failed before"))
-        }
         let ends_at = self.limit_ms < 0 ? -1 : now_ms() + self.limit_ms
         while true {
             // It comes back only if nothing goes wrong.
