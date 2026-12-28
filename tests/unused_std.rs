@@ -70,6 +70,32 @@ fn modules_that_are_only_imported_are_left_out() {
     );
 }
 
+/// A closure in a function that nobody calls is not used either, although its name begins with `closure 1 in`.
+#[test]
+fn a_closure_of_the_library_belongs_to_the_library() {
+    let folder = Folder::new("closures");
+    let c = folder.kraken(&["emit-c", "main.kr"], "import \"std/http\"\n\nfn main() { print(http.Status.Ok) }\n");
+    for unused in ["kr_g_closure_", "Waiting", "TakenPlace", "#define KR_CLEANS_UP"] {
+        assert!(!c.contains(unused), "{unused}");
+    }
+    // The server can hand over a connection, but no page of this one does.
+    let server = r#"import { Request, Response, Server, Status } from "std/http"
+
+fn hello(_request: &Request) -> Response { return Response.text(Status.Ok, "hello") }
+
+fn main() fails str {
+    let mut server = Server.new()
+    try server.get("/", hello)
+    try server.listen("127.0.0.1", 8080u16)
+}
+"#;
+    let c = folder.kraken(&["emit-c", "main.kr"], server);
+    assert!(c.contains("Waiting"));
+    for unused in ["TakenPlace", "after__upgrade"] {
+        assert!(!c.contains(unused), "{unused}");
+    }
+}
+
 /// The C code must also be right without the types that only the other modules use.
 #[test]
 fn a_program_can_import_every_module() {

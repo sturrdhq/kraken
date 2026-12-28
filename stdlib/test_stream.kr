@@ -32,6 +32,23 @@ fn parts(app: &App, _request: &Request) -> Response {
     })
 }
 
+/// A large answer in many pieces, for a visitor who may be slow.
+fn much(_app: &App, _request: &Request) -> Response {
+    return Response.stream("text/plain", write_much)
+}
+
+/// The same after the visitor has left HTTP.
+fn much_in_echo(_app: &App, _request: &Request) -> Response {
+    return Response.take_over("echo", write_much)
+}
+
+fn write_much(conn: Connection) {
+    let mut conn = conn
+    let mut piece: [u8] = []
+    for _ in 0..50000 { piece.push(122u8) }
+    for _ in 0..20 { conn.write_all(&piece, 10000) else _ { return } }
+}
+
 /// News until the visitor leaves or the server stops.
 fn ticks(app: &App, _request: &Request) -> Response {
     let ends = app.ends.clone_handle()
@@ -112,6 +129,32 @@ fn it_ends_with_the_connection(port: u16) fails str {
     print(try all_of(port, "GET /changed HTTP/1.1\r\nhost: a\r\n\r\n"))
 }
 
+/// The visitor sends something that nobody reads, and still gets everything, although they read slowly. If the server
+/// just closed the connection, the system would throw the rest away.
+fn the_end_never_gets_lost(port: u16) fails str {
+    for path in ["/much", "/much-in-echo"] {
+        for _ in 0..3 {
+            let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+            let request = f"GET {path} HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: echo\r\n\r\n"
+            try stream.write_str(&request, 5000)
+            sync.sleep_ms(2)
+            try stream.write_str(&request, 5000)
+            let mut got = 0
+            while true {
+                let mut data: [u8] = []
+                let size = stream.read(&mut data, 20000, 5000) else err {
+                    print(path, "ends with", err)
+                    break
+                }
+                if size == 0 { break }
+                for byte in &data { if byte == 122u8 { got += 1 } }
+                sync.sleep_ms(1)
+            }
+            print(path, got)
+        }
+    }
+}
+
 fn a_head_gets_only_the_start(port: u16, app: &App) fails str {
     let before = value_of(&app.runs)
     print(try all_of(port, "HEAD /parts HTTP/1.1\r\nhost: a\r\n\r\n"))
@@ -176,6 +219,7 @@ fn visit_all(port: u16, app: &App, ended: Receiver[str]?) fails str {
         return
     }
     try it_ends_with_the_connection(port)
+    try the_end_never_gets_lost(port)
     try a_head_gets_only_the_start(port, app)
     try news_until_one_leaves(port, &mut ended)
     try news_until_the_server_stops(port, &mut ended)
@@ -204,6 +248,8 @@ fn main() fails str {
     config.max_taken_connections = 1
     let mut server = ServerWith.with_config(App(runs: runs, ends: ends.sender), config)
     try server.get("/parts", parts)
+    try server.get("/much", much)
+    try server.get("/much-in-echo", much_in_echo)
     try server.get("/ticks", ticks)
     try server.get("/parked", parked)
     try server.get("/changed", changed)
@@ -239,6 +285,12 @@ fn main() fails str {
 //> part 3
 //>
 //> HTTP/1.1 404 Not Found|content-type: text/plain|x-content-type-options: nosniff|connection: close||one two three
+//> /much 1000000
+//> /much 1000000
+//> /much 1000000
+//> /much-in-echo 1000000
+//> /much-in-echo 1000000
+//> /much-in-echo 1000000
 //> HTTP/1.1 200 OK|content-type: text/plain|x-content-type-options: nosniff|connection: close||
 //> true
 //> HTTP/1.1 503 Service Unavailable|content-type: text/plain; charset=utf-8|x-content-type-options: nosniff|content-length: 24|connection: close||503 Service Unavailable
