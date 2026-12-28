@@ -526,22 +526,27 @@ fn take_visitors[A](taking: Taking[A], ended: Sender[bool]) {
 fn accept_all[A](taking: Taking[A]) {
     let site = &taking.site
     let read_timeout_ms = site.get().config.read_timeout_ms
-    let mut quiet_until = 0
     while !net.stopping() {
         // Many connect some time before they send something, or never do.
         accept_one(site, &taking.listener, read_timeout_ms) else err {
             if net.stopping() { break }
-            // This can be over in a moment, such as when too many files are open, and then come again with the next
-            // visitor. So it goes on, and says it only now and then.
-            let now = clock.monotonic_ns()
-            if now >= quiet_until {
-                os.eprint(&f"the server can't take new connections: {err}")
-                quiet_until = now + REPEAT_MS * 1000000
-            }
+            cannot_take(&site.get().waiting, &err)
             sync.sleep_ms(50)
             continue
         }
     }
+}
+
+/// This can be over in a moment, such as when too many files are open, and then come again with the next visitor. So the
+/// server goes on, and says it only now and then.
+fn cannot_take(waiting: &Mutex[Waiting], why: &str) {
+    let speaks: bool = waiting.with_lock(|waiting| {
+        let now = clock.monotonic_ns()
+        if now < waiting.quiet_until { return false }
+        waiting.quiet_until = now + REPEAT_MS * 1000000
+        return true
+    })
+    if speaks { os.eprint(&f"the server can't take new connections: {why}") }
 }
 
 fn accept_one[A](
@@ -560,7 +565,13 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
         Ready {}
         // A request can have arrived just before that, and it still gets an answer.
         Stopped { stream.wait(0) else _ { return } }
-        _ { return }
+        Closed {
+            // Nobody else can have closed it, so the system had no room to wait for it.
+            let why = "the system has no room to wait for one more"
+            if visitor.count == 0 { cannot_take(&visitor.site.get().waiting, why) }
+            return
+        }
+        TimedOut { return }
     }
     let now = clock.monotonic_ns()
     let is_busy = visitor.count > 0 && now - visitor.quiet_since < BUSY_MS * 1000000

@@ -542,7 +542,7 @@ typedef struct KrNote {
     KrTask task;       /* without a stack */
     KrSpawnWait place; /* first for what it waits for, and then maybe for a place */
     KrPollWait poll;
-    KrPollFile* file;
+    KrPollFile* file; /* or NULL, see `kr_note_spawn` */
     unsigned version; /* of the file. If that has another one now, `fd` is not ours */
     int fd;
     int won; /* 0 until there is a reason to start */
@@ -644,6 +644,41 @@ KR_UNUSED static int kr_note_late(KrNote* n) {
     return won != 0 ? won : KR_WAIT_TIMED_OUT;
 }
 
+/* A note that waits for nothing yet. It has a copy of `args`. */
+KR_UNUSED static KrNote* kr_note_new(int64_t limit, bool counts, void (*run)(void* args), const void* args, size_t size) {
+    if (size > SIZE_MAX - sizeof(KrNote)) kr_fatal("out of memory");
+    KrNote* n = (KrNote*)kr_xmalloc(sizeof(KrNote) + size);
+    memset(n, 0, sizeof(*n));
+    memcpy(n->args, args, size);
+    n->task.run = run;
+    n->task.args = n->args;
+    n->task.size = size;
+    n->task.is_note = true;
+    n->place.wait.task = &n->task;
+    n->place.wait.limit = limit;
+    n->poll.wait = &n->place.wait;
+    n->counts = counts;
+    kr_tasks_open();
+    if (counts) atomic_fetch_add(&kr_tasks.left, 1u);
+    /* If there was no task yet, nobody waits for connections or limits. */
+    if (!atomic_load(&kr_tasks.watched)) {
+        kr_sys_lock(&kr_tasks.lock);
+        if (!atomic_load(&kr_tasks.watched)) kr_tasks_add_worker();
+        kr_sys_unlock(&kr_tasks.lock);
+    }
+    return n;
+}
+
+/* Starts `run` in a new task now, as after the end of a wait. If there are as many tasks as there can be, the note
+ * waits for a place, and not the caller. `kr_spawn` keeps the caller for that, and if all tasks do it at once, none ever
+ * ends. It needs nothing from the system but memory. `args` stay as they are, so the first number has to be right. */
+KR_UNUSED static void kr_note_spawn(void (*run)(void* args), const void* args, size_t size) {
+    KrNote* n = kr_note_new(KR_TIME_NEVER, true, run, args, size);
+    atomic_store(&n->task.state, KR_TASK_WAITS);
+    kr_wait_win(&n->place.wait, KR_POLL_LOOK);
+    kr_wait_wake(&n->place.wait);
+}
+
 /* Starts `run` in a new task when there is something to read, or for KR_POLL_OUT when there is room
  * to write. Also at the end, after an error, after the limit, or if `stop` is set and somebody
  * calls `kr_poll_stop_all`. The first bytes of `args` are an `int` that says why, see `kr_note_why`.
@@ -656,31 +691,12 @@ KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const at
     if (err != 0) return err;
     KrPollFile* f = kr_poll_file(fd);
     if (f == NULL) return fd < 0 ? EBADF : EMFILE;
-    if (size > SIZE_MAX - sizeof(KrNote)) kr_fatal("out of memory");
-    KrNote* n = (KrNote*)kr_xmalloc(sizeof(KrNote) + size);
-    memset(n, 0, sizeof(*n));
-    memcpy(n->args, args, size);
-    n->task.run = run;
-    n->task.args = n->args;
-    n->task.size = size;
-    n->task.is_note = true;
-    n->place.wait.task = &n->task;
-    n->place.wait.limit = limit;
-    n->poll.wait = &n->place.wait;
+    KrNote* n = kr_note_new(limit, counts, run, args, size);
     n->poll.what = stop != NULL ? what | KR_POLL_STOPS : what;
     n->file = f;
     n->fd = fd;
-    n->counts = counts;
     n->looks = looks;
     n->stop = stop;
-    kr_tasks_open();
-    if (counts) atomic_fetch_add(&kr_tasks.left, 1u);
-    /* If there was no task yet, nobody waits for connections or limits. */
-    if (!atomic_load(&kr_tasks.watched)) {
-        kr_sys_lock(&kr_tasks.lock);
-        if (!atomic_load(&kr_tasks.watched)) kr_tasks_add_worker();
-        kr_sys_unlock(&kr_tasks.lock);
-    }
     bool is_late = kr_time_left(limit) == 0;
     kr_sys_lock(&f->lock);
     n->version = f->version;
@@ -712,15 +728,10 @@ KR_UNUSED static void kr_poll_stop_all(void) {
     kr_ready_end(&ready);
 }
 
-/* A worker has taken this note out of a queue. Returns a real task for it. Or NULL if there is
- * nothing more to do now: it waits again, for the same or because there are too many tasks, or it
- * needed no task. */
-KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
-    KrTasks* p = &kr_tasks;
-    KrNote* n = (KrNote*)(void*)t;
+/* Why this note starts, or 0 if it waits again. Then it can be gone already. */
+KR_UNUSED static int kr_note_won(KrNote* n, bool has_place) {
     KrWait* w = &n->place.wait;
     KrPollFile* f = n->file;
-    bool has_place = n->won != 0; /* it had a reason before, and has waited for a place */
     int won = n->won;
     /* Whoever closes the connection needs this lock. So while we have it, `fd` cannot become
      * the connection of somebody else. */
@@ -737,15 +748,27 @@ KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
         won = kr_poll_peek(n->fd, kr_note_what(n));
         /* If the report came late, somebody has already used what it was about. */
         if (won == 0) won = kr_note_wait(n);
-        if (won == 0) {
-            kr_sys_unlock(&f->lock);
-            return NULL;
-        }
         if (won < 0) won = KR_POLL_LOOK; /* the task finds the error itself */
     }
     kr_sys_unlock(&f->lock);
-    int why = kr_note_why(won);
-    memcpy(n->args, &why, sizeof(why));
+    return won;
+}
+
+/* A worker has taken this note out of a queue. Returns a real task for it. Or NULL if there is
+ * nothing more to do now: it waits again, for the same or because there are too many tasks, or it
+ * needed no task. */
+KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
+    KrTasks* p = &kr_tasks;
+    KrNote* n = (KrNote*)(void*)t;
+    KrWait* w = &n->place.wait;
+    bool has_place = n->won != 0; /* it had a reason before, and has waited for a place */
+    int won = KR_POLL_LOOK;
+    if (n->file != NULL) {
+        won = kr_note_won(n, has_place);
+        if (won == 0) return NULL;
+        int why = kr_note_why(won);
+        memcpy(n->args, &why, sizeof(why));
+    }
     if (!n->counts) {
         /* This is a short part of the runtime. It cannot wait for a place, because others
          * may only give theirs back after it has run. */

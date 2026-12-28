@@ -10529,7 +10529,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
     _a.why = {closed} ? EBADF : {start}, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
     /* The system has no room for it, or the connection was closed before. The handler still has to run once. */
-    if (_a.why != 0) kr_spawn(_kr_park_tramp_{cname}, &_a, sizeof(_a));
+    if (_a.why != 0) kr_note_spawn(_kr_park_tramp_{cname}, &_a, sizeof(_a));
 }}
 ",
             own = self.own_value(handler_ty, "_a.handler"),
@@ -11754,6 +11754,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
+            "std/net::handles_of" => format!("    return kr_net_handles((int)v{}->f_fd);", p(0)),
             "std/net::number_of" => format!("    return kr_net_share((int)v{}->f_fd);", p(0)),
             "std/net::TcpStream.clone_handle" => format!(
                 "\

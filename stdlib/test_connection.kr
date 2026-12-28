@@ -193,8 +193,28 @@ fn it_keeps_an_error() fails str {
     print(plain == parked)
 }
 
-/// Another handle reads at the same time. Whoever comes too late goes on waiting, and hears of nothing.
+/// The report of the system can come after the bytes have been read. Then it goes on waiting, and hears of nothing.
 fn it_never_wakes_for_nothing() fails str {
+    let back = sync.channel[Woken](1)
+    let mut wrong = 0
+    for _ in 0..200 {
+        let mut ends = try connect("")
+        ends.conn.park_with(-1, back.sender.clone_handle(), give_back)
+        try ends.other.write_str("one", 5000)
+        let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+        if next(&mut woken.conn, 100) != "one" { wrong += 1 }
+        try ends.other.write_str("two", 5000)
+        if next(&mut woken.conn, 100) != "two" { wrong += 1 }
+        woken.conn.park_with(2, back.sender.clone_handle(), give_back)
+        let woken = back.receiver.recv() else { fail str("nothing came back") }
+        if woken.reason != WakeReason.TimedOut { wrong += 1 }
+    }
+    print(wrong, "wrong")
+}
+
+/// Another handle reads at the same time. Whoever reads first gets the bytes, and the other one can wake up for nothing.
+/// But none get lost.
+fn two_can_read_at_once() fails str {
     let back = sync.channel[Woken](1)
     let mut wrong = 0
     for i in 0..100 {
@@ -209,13 +229,9 @@ fn it_never_wakes_for_nothing() fails str {
             early = back.receiver.try_recv()
             let _ = reader.read(&mut data, 100, 0) else _ { continue }
         }
-        if !data.is_empty() && !has_limit { try ends.other.write_str("two", 5000) }
+        if !data.is_empty() { try ends.other.write_str("two", 5000) }
         let mut woken = early else (back.receiver.recv() else { fail str("nothing came back") })
-        let is_late = !data.is_empty() && has_limit
-        if woken.reason != (is_late ? WakeReason.TimedOut : WakeReason.Ready) { wrong += 1 }
-        if !is_late && next(&mut woken.conn, 100) != (data.is_empty() ? "one" : "two") {
-            wrong += 1
-        }
+        if next(&mut woken.conn, 100) != (data.is_empty() ? "one" : "two") { wrong += 1 }
     }
     print(wrong, "wrong")
 }
@@ -317,6 +333,7 @@ fn main() fails str {
     try it_has_the_first_bytes()
     try it_keeps_an_error()
     try it_never_wakes_for_nothing()
+    try two_can_read_at_once()
     try it_waits_until_it_can_write()
     try it_hears_of_the_end()
     print(sync.wait_all(5000))
@@ -350,6 +367,7 @@ fn main() fails str {
 //> Ready
 //> Ready
 //> true
+//> 0 wrong
 //> 0 wrong
 //> TimedOut
 //> true Ready early
