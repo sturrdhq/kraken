@@ -11996,6 +11996,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 f.name == "std/fs::metadata"
             ),
             "std/fs::chmod" => fallible_unit(&ret_ct, &format!("kr_fs_chmod(v{}, v{})", p(0), p(1))),
+            "std/fs::make_private" => fallible_unit(&ret_ct, &format!("kr_fs_make_private(v{})", p(0))),
             "std/fs::mkdir" => fallible_unit(&ret_ct, &format!("kr_fs_make_folder(v{})", p(0))),
             "std/fs::symlink" => {
                 fallible_unit(&ret_ct, &format!("kr_fs_symlink(v{}, v{})", p(0), p(1)))

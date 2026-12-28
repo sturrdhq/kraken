@@ -1,0 +1,161 @@
+/// An answer that is still coming, from `Call.open`:
+///
+/// ```
+/// let mut answer = try Call.post(address).bearer(&key).json(&question).open()
+/// while true {
+///     let event = (try answer.next_event()) else { break }
+///     print(event.data)
+/// }
+/// ```
+///
+/// If the connection ends too early, that is an error. There is one exception: with `http`, an answer without a length and
+/// without chunks is over when the connection ends, so nobody can know if that was too early. With `https`, it's an error.
+pub struct Incoming {
+    pub status: int
+    pub headers: Headers
+    /// Where it comes from, after all redirects.
+    pub address: str
+    // `none` after the end.
+    talk: Talk?
+    place: str
+    has_failed: bool
+    // The server hasn't said how long the answer is. It ends when the server ends the connection.
+    has_open_end: bool
+    // What has arrived, and nobody has read yet.
+    lines: LineReader
+    events: EventReader
+    limit_ms: int
+    most: usize
+
+    fn new(talk: Talk, call: &Call) -> Incoming {
+        let mut talk = talk
+        let mut lines = LineReader.new(false)
+        lines.input = replace(&mut talk.reader.body, [])
+        let mut incoming = Incoming(
+            status: talk.reader.status,
+            headers: replace(&mut talk.reader.headers, Headers.new()),
+            address: talk.address.full(),
+            talk: none,
+            place: talk.address.place(),
+            has_failed: false,
+            has_open_end: talk.reader.stage == AnswerStage.Rest,
+            lines: lines,
+            events: EventReader.new(),
+            limit_ms: call.limit_ms,
+            most: call.most,
+        )
+        if talk.reader.is_done() {
+            talk.end(&incoming.headers)
+        } else {
+            incoming.talk = talk
+        }
+        return incoming
+    }
+
+    /// Adds the next bytes of the answer to the end of `into`, at most `most`, and returns how many. It returns `0` only at
+    /// the end of the answer.
+    pub fn read(&mut self, into: &mut [u8], most: usize) -> usize fails CallError {
+        if most == 0 { fail CallError.WrongCall(str("`most` has to be at least 1")) }
+        try self.check_failed()
+        if self.lines.size() == 0 {
+            if most >= READ_BYTES {
+                // No more than that arrives at once, so all of it can go straight to the end of `into`.
+                let before = into.len()
+                self.lines.skips_newline = false
+                let _is_there = try self.receive(into)
+                return into.len() - before
+            }
+            if !(try self.fill()) { return 0 }
+        }
+        return self.lines.take(into, most)
+    }
+
+    /// Returns the next line without its end, or `none` at the end of the answer. Some services send one JSON value in each
+    /// line.
+    pub fn next_line(&mut self) -> str? fails CallError {
+        try self.check_failed()
+        self.lines.ends_with_return = false
+        while true {
+            if let line = self.lines.next() {
+                try self.check_size(line.len())
+                return line
+            }
+            try self.check_size(self.lines.size())
+            if !(try self.fill()) { return self.lines.rest() }
+        }
+    }
+
+    /// Returns the next event of a stream with the type `text/event-stream`, or `none` at the end of the answer.
+    pub fn next_event(&mut self) -> Event? fails CallError {
+        try self.check_failed()
+        self.lines.ends_with_return = true
+        while true {
+            while true {
+                let line = self.lines.next() else { break }
+                if let event = self.events.add(&line) { return event }
+                try self.check_size(self.events.size())
+            }
+            try self.check_size(self.lines.size() + self.events.size())
+            if !(try self.fill()) { break }
+        }
+        // If the server has only left, this can be half an event. Browsers leave it out too.
+        if self.has_open_end { return none }
+        if let line = self.lines.rest() {
+            if let event = self.events.add(&line) { return event }
+        }
+        return self.events.finish()
+    }
+
+    /// After an error nothing more comes, also not what had arrived before it.
+    fn check_failed(&self) fails CallError {
+        if !self.has_failed { return }
+        fail CallError.Broken(self.place.copy(), str("reading it has failed before"))
+    }
+
+    fn check_size(&mut self, size: usize) fails CallError {
+        if size <= self.most { return }
+        self.talk = none
+        self.has_failed = true
+        fail CallError.TooLarge(self.place.copy(), self.most)
+    }
+
+    /// Waits until more has arrived, for `lines`. Returns false at the end of the answer.
+    fn fill(&mut self) -> bool fails CallError {
+        let mut bytes: [u8] = []
+        let is_there = try self.receive(&mut bytes)
+        self.lines.add(&mut bytes)
+        return is_there
+    }
+
+    /// Waits until more has arrived, and adds it to the end of `into`, at most `READ_BYTES`. Returns false at the end of the
+    /// answer.
+    fn receive(&mut self, into: &mut [u8]) -> bool fails CallError {
+        let ends_at = self.limit_ms < 0 ? -1 : now_ms() + self.limit_ms
+        let before = into.len()
+        while into.len() == before {
+            // The connection comes back only if nothing goes wrong.
+            let mut talk = self.talk.take() else { return false }
+            // While it waits, the list of the caller is the body of the reader. So nothing has to be copied.
+            talk.reader.body = replace(into, [])
+            talk.wire.receive(&mut talk.reader, ends_at) else err {
+                *into = replace(&mut talk.reader.body, [])
+                into.truncate(before)
+                self.has_failed = true
+                if ends_at >= 0 && left_ms(ends_at) == 0 {
+                    fail CallError.TooSlow(self.place.copy(), self.limit_ms)
+                }
+                when err {
+                    TooLarge { fail CallError.TooLarge(self.place.copy(), self.most) }
+                    Broken(reason) { fail CallError.Broken(self.place.copy(), reason) }
+                }
+            }
+            *into = replace(&mut talk.reader.body, [])
+            if talk.reader.is_done() {
+                talk.end(&self.headers)
+            } else {
+                self.talk = talk
+            }
+        }
+        return true
+    }
+}

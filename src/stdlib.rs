@@ -437,6 +437,10 @@ pub fn append_file(path: &str, text: &str) fails str {}
 /// Appends raw `data` bytes to the file at `path`, creating it if it does not exist.
 pub fn append_bytes(path: &str, data: &[u8]) fails str {}
 
+/// Makes an empty file that only its owner can read and write, for `http.save`. If there already is something with this
+/// name, also a link, it fails.
+fn make_private(path: &str) fails str {}
+
 /// Copies the regular file at `from` to `to`, replacing `to` if it exists.
 /// Preserves permissions when creating a new file and fails if both paths refer to the same file
 /// (including through symbolic links). If copying fails partway through, partial data may remain in `to`.

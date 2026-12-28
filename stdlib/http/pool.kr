@@ -10,6 +10,9 @@ const KEPT_MS: int = 50000
 /// the system allows only a few open files, see `new_pool`.
 const MOST_KEPT: usize = 1000
 
+/// How many old connections a call closes by itself.
+const MOST_CLOSED: usize = 20
+
 /// The connections that wait for the next call. All parts of the program share them, also its libraries. So nothing of
 /// one call can stay with a connection: only one whose answer has been read to its end gets here.
 struct Pool {
@@ -90,10 +93,15 @@ fn take_kept(place: &Address, trust: &(Trust?)) -> Wire? {
     let pool = the_pool(new_pool)
     while true {
         let mut picked: Picked = pool.with_lock(|all| all.take(place, trust, now_ms()))
+        // With a few, starting a task isn't worth it.
+        if picked.old.len() > MOST_CLOSED { sync.spawn1(close, replace(&mut picked.old, [])) }
         let wire = picked.wire.take() else { return none }
         if wire.is_quiet() { return wire }
     }
 }
+
+/// Closing 1,000 connections takes about 20 ms. Without this, all of it would count for the call that finds them.
+fn close(_old: [Kept]) {}
 
 /// Keeps a connection for the next call. `answer` is what the server has just sent, all of it.
 fn keep_open(wire: Wire, place: &Address, trust: &(Trust?), answer: &Headers) {

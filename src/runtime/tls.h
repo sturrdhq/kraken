@@ -56,6 +56,9 @@ void SSL_CTX_free(SSL_CTX*);
 int SSL_CTX_set_min_proto_version(SSL_CTX*, uint16_t);
 uint32_t SSL_CTX_set_mode(SSL_CTX*, uint32_t);
 int SSL_CTX_set_session_cache_mode(SSL_CTX*, int);
+int SSL_CTX_set_read_ahead(SSL_CTX*, int);
+int SSL_CTX_set_default_read_buffer_len(SSL_CTX*, size_t);
+int SSL_set_default_read_buffer_len(SSL*, size_t);
 void SSL_CTX_set_verify(SSL_CTX*, int, int (*)(int, X509_STORE_CTX*));
 X509_STORE* SSL_CTX_get_cert_store(const SSL_CTX*);
 X509_VERIFY_PARAM* SSL_CTX_get0_param(SSL_CTX*);
@@ -295,12 +298,22 @@ KR_UNUSED static void kr_tls_leave(void) {
     if (w != NULL) kr_order_give(kr_tls_parts[w - kr_workers]);
 }
 
+/* AWS-LC reads up to so much at once, or one message if that is more. It only has a buffer of this size while a message
+ * is on its way. Most answers are small, so this is just above KR_TLS_DIRECT. */
+#define KR_TLS_READ_FIRST ((size_t)4200)
+
+/* The same for a connection where more has arrived than that: two of the largest messages, which have 16,406 bytes with
+ * TLS 1.3. */
+#define KR_TLS_READ_MORE ((size_t)33000)
+
 /* What clients and servers have in common. Use it between `kr_tls_enter` and `kr_tls_leave`. */
 KR_UNUSED static SSL_CTX* kr_tls_settings(const SSL_METHOD* method) {
     SSL_CTX* c = (SSL_CTX*)kr_tls_need(SSL_CTX_new(method));
     SSL_CTX_set_min_proto_version(c, KR_TLS1_2_VERSION);
     SSL_CTX_set_mode(c, KR_SSL_MODE_ENABLE_PARTIAL_WRITE | KR_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL_CTX_set_session_cache_mode(c, KR_SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_read_ahead(c, 1);
+    SSL_CTX_set_default_read_buffer_len(c, KR_TLS_READ_FIRST);
     return c;
 }
 
@@ -999,8 +1012,9 @@ typedef struct KrTls {
     bool stops;        /* `kr_net_stop` ends waiting */
     KrTlsTry* now;     /* while AWS-LC works */
 
-    /* AWS-LC first wants 5 bytes, then the rest. We ask the system for everything and keep what
-     * was too much here. An idle connection has nothing here. */
+    /* Mostly, AWS-LC asks for as much as it has room for, and gets it from the system itself. If it wants only a few
+     * bytes, or files can come with them, we ask the system for more and keep what was too much here. An idle
+     * connection has nothing here, and AWS-LC has no buffer for it either. */
     KrStr ahead;
     size_t ahead_used;
     KrStr out; /* messages that still have to be sent, only while somebody writes, or after
@@ -1054,6 +1068,7 @@ KR_UNUSED static int kr_tls_receive(BIO* bio, char* to, int most) {
             return 0;
         }
         if ((size_t)n < want) kr_poll_has_read(t->fd, now->seen.state[0], (size_t)n);
+        else if (direct) SSL_set_default_read_buffer_len(t->ssl, KR_TLS_READ_MORE);
         if (direct) return (int)n;
     }
     size_t n = t->ahead.len - t->ahead_used;
@@ -1661,8 +1676,11 @@ KR_UNUSED static KrStr kr_tls_alpn(const KrTls* t) {
 
 KR_UNUSED static int kr_tls_take_with(KrTls* t, KrStr* to, size_t most, uint8_t* part, KrTlsTry* now) {
     if (!kr_tls_start(t, now)) return -1;
-    int n = SSL_read(t->ssl, part, (int)most);
-    if (n > 0) kr_text_add(to, (KrStrView){part, (size_t)n});
+    /* A program that reads a lot mostly has enough room. Then the bytes don't have to go through `part`. */
+    bool has_room = to->cap - to->len >= most;
+    int n = SSL_read(t->ssl, has_room ? to->ptr + to->len : part, (int)most);
+    if (n > 0 && has_room) to->len += (size_t)n;
+    else if (n > 0) kr_text_add(to, (KrStrView){part, (size_t)n});
     kr_tls_end(t, now, n);
     return n;
 }
