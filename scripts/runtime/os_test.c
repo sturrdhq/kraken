@@ -308,6 +308,18 @@ static int how_it_ends(pid_t pid) {
 
 static bool ends_well(pid_t pid) { return how_it_ends(pid) == 0; }
 
+/* Another process that waits for `pipe`, takes the first `len` bytes, and leaves. If a signal interrupts whoever opens
+ * the other end, there is an end here before anything has come. */
+static pid_t takes_from_pipe(size_t len) {
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+    char text[8];
+    ssize_t n;
+    int fd = open("pipe", O_RDONLY);
+    while ((n = read(fd, text, sizeof(text))) == 0) kr_time_sleep_ms(1);
+    _exit(n == (ssize_t)len ? 0 : 1);
+}
+
 static void fs_open_files(void) {
     int fd;
     int other;
@@ -392,12 +404,7 @@ static void fs_open_files(void) {
     kr_str_drop(&large);
     close(reader);
     /* Whoever waits at the other end gets all of it, and no end before that. */
-    pid = fork();
-    if (pid == 0) {
-        reader = open("pipe", O_RDONLY);
-        char text[8];
-        _exit(read(reader, text, sizeof(text)) == 2 ? 0 : 1);
-    }
+    pid = takes_from_pipe(2);
     kr_time_sleep_ms(50); /* then it waits */
     CHECK(kr_fs_open_append(lit("pipe"), &fd, &can_signal) == 0, "somebody waits for the pipe");
     CHECK(kr_fs_write_more(fd, can_signal, lit("hi")) == 0, "somebody waits for the pipe");
@@ -418,17 +425,13 @@ static void fs_open_files(void) {
     }
     int status = how_it_ends(pid);
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE, "the output of the program");
-    /* A reader that only takes the start of it. */
+    /* A reader that only takes the start of it. The pipe is closed in between, so nothing old is in it. */
+    kr_sys_close(&fd);
     kr_text_reserve(&large, 1 << 20);
     memset(large.ptr, 'x', large.len = 1 << 20);
     CHECK(kr_fs_write(lit("o"), kr_str_as_view(&large)) == 0, "a large file");
     for (int way = 0; way < 3; way++) {
-        pid = fork();
-        if (pid == 0) {
-            char text[8];
-            reader = open("pipe", O_RDONLY);
-            _exit(read(reader, text, sizeof(text)) == sizeof(text) ? 0 : 1);
-        }
+        pid = takes_from_pipe(8);
         int err = way == 0   ? kr_fs_write(lit("pipe"), kr_str_as_view(&large))
                   : way == 1 ? kr_fs_append(lit("pipe"), kr_str_as_view(&large))
                              : kr_fs_copy_file(lit("o"), lit("pipe"));
@@ -436,7 +439,6 @@ static void fs_open_files(void) {
         CHECK(ends_well(pid), "the reader");
     }
     kr_str_drop(&large);
-    kr_sys_close(&fd);
 #if defined(__linux__)
     CHECK(kr_fs_create(lit("/dev/full"), &fd, &can_signal) == 0, "a full disk");
     CHECK(kr_fs_write_more(fd, false, lit("x")) == ENOSPC, "a full disk");
@@ -1341,6 +1343,13 @@ static void exec_clean(void) {
     signal(SIGINT, SIG_DFL);
     signal(SIGPIPE, SIG_DFL);
     pthread_sigmask(SIG_SETMASK, &before, NULL);
+    /* Now the signal would end this program, if `kr_exec` did not look at the setting each time. */
+    KrStrView much = {calloc(1, 1u << 20), 1u << 20};
+    CHECK(much.ptr != NULL, "memory");
+    d = run("no-input", NULL, much, EXEC_LIMIT_MS, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && is(d.out, "fine"), "SIGPIPE was set back to normal");
+    kr_exec_done_drop(&d);
+    free((void*)(uintptr_t)much.ptr);
 }
 
 static void exec_all(void) {

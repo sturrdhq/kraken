@@ -451,6 +451,9 @@ KR_UNUSED static int kr_exec(const KrExec* job, KrExecDone* done) {
         if (sigaction(SIGCHLD, NULL, &child) == 0 && child.sa_handler == SIG_IGN) {
             signal(SIGCHLD, SIG_DFL);
         }
+#if defined(__linux__)
+        kr_sys_catch_sigpipe(); /* again, because C code in this program can have set it back */
+#endif
         const int fds[3] = {in[0], out[1], errors[1]};
         err = kr_exec_start(&pid, job->dir, fds, kr_exec_list_items(&args), kr_exec_list_items(&env));
     }
