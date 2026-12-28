@@ -3895,6 +3895,11 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
     assert_eq!(none.0, "cannot infer type of `none`");
     let src = "fn may() -> int fails int { fail 1 }\nfn main() {\n    let mut a = 1\n    let n = may() else e {\n        a = e\n        0\n    }\n    print(a, n)\n}\n";
     assert_eq!(errors(src).into_iter().map(|e| e.0).collect::<Vec<_>>(), ["`else` block must exit with `return`, `fail`, `break`, or `continue`"]);
+    // A value that closes itself doesn't close on such a line either, but at the end of its block.
+    let src = "struct Lock {\n    id: int\n    auto fn close(self) { print(self.id) }\n}\nstruct Holder { lock: Lock }\n\
+               fn main() {\n    let a = Lock(id: 1)\n    let h = Holder(lock: Lock(id: 2))\n    a\n    h.lock\n    print(3)\n}\n";
+    let found: Vec<String> = errors(src).into_iter().map(|e| e.0).collect();
+    assert_eq!(found, ["nothing uses this name", "nothing uses this field"]);
     // In a closure, the last line is the value already.
     check_ok("fn main() {\n    let f = |x: int| {\n        let y = x * 2\n        y + 1\n    }\n    print(f(1))\n}\n");
     // A call does something, also with `try`, `else` or `? :` around it, and so does the value that a block gives.
