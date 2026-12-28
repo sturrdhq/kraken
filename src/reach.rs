@@ -117,10 +117,13 @@ fn by_runtime(module: &str, item: &str) -> Option<Kind> {
 /// would reach the network. They have no `self`, so the type is always written in front of them.
 const BY_FUNCTION: [(&str, Kind); 1] = [("std/http::Response.take_over", Kind::Network)];
 
-/// The full name of `function` of the type `ty`, if it is one of those.
-pub fn with_more_than_its_type(ty: &str, function: &str) -> Option<&'static str> {
-    let is_it = |name: &&str| name.strip_prefix(ty).and_then(|rest| rest.strip_prefix('.')) == Some(function);
-    BY_FUNCTION.iter().map(|(name, _)| *name).find(is_it)
+/// The full name of `function` of the type `ty`, if it is one of those. `is_any` says that `ty` is a type parameter, which
+/// can stand for each of their types.
+pub fn with_more_than_its_type(ty: &str, function: &str, is_any: bool) -> Option<&'static str> {
+    BY_FUNCTION
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| name.rsplit_once('.').is_some_and(|(owner, last)| last == function && (is_any || owner == ty)))
 }
 
 /// Whether `item` names `other` only because of that place.
@@ -475,6 +478,18 @@ mod tests {
                  impl Red for Response { fn a(&self) -> Response { return Self.take_over(\"x\", |conn| {}) } }",
                 "the network: std/http 3:58",
             ),
+            // `T` can stand for `Response`, and nothing else has to say so in this library.
+            ("fn a[T](x: T) -> T { return T.take_over(\"x\", |conn| {}) }", "the network: std/http 1:29"),
+            ("fn a[T](x: T) { let f = T.take_over }", "the network: std/http 1:25"),
+            (
+                "struct Red[T] { x: T\n fn a(&self) -> T { return T.take_over(\"x\", |conn| {}) } }",
+                "the network: std/http 2:28",
+            ),
+            (
+                "struct Red[T] { x: T }\ntrait Blue { fn a(&self) }\n\
+                 impl Blue for Red[T] { fn a(&self) { let f = T.take_over } }",
+                "the network: std/http 3:46",
+            ),
             ("import { Connection } from \"std/http\"\npub fn a(conn: &Connection) {}", "the network: std/http 2:17"),
             // Every kind, and more than one.
             ("import \"std/tls\"\npub fn a(s: &tls.TlsStream) {}", "the network: std/tls 2:18"),
@@ -518,10 +533,12 @@ mod tests {
             ("import \"pages\"\nfn a() { let _ = pages.live }", "the network: pages 2:24"),
             ("import \"pages\"\nfn a() { pages.live_as_value() }", "the network: pages 2:16"),
             ("import \"pages\"\nfn a() { let _ = pages.plain() }", ""),
+            ("import \"pages\"\nfn a() { let _ = pages.any(pages.plain()) }", "the network: pages 2:24"),
         ];
         let pages = "--- pages/p.kr\nimport { Response, Status } from \"std/http\"\n\
                      pub fn live() -> Response { return Response.take_over(\"x\", |conn| {}) }\n\
                      pub fn live_as_value() { let _ = Response.take_over }\n\
+                     pub fn any[T](x: T) -> T { return T.take_over(\"x\", |conn| {}) }\n\
                      pub fn plain() -> Response { return Response.html(Status.Ok, \"<h1>x</h1>\") }\n";
         let between = "--- between/b.kr\nimport \"save\"\npub fn red() -> bool { return save.red() }\npub fn blue() -> int { return save.blue() }\n";
         for (file, want) in cases {
@@ -576,6 +593,9 @@ mod tests {
             "import { Response, Status } from \"std/http\"\nfn a() -> Response { return Response.html(Status.Ok, \"<h1>x</h1>\") }",
             // Another type with the same names.
             "struct Response { x: int\n fn take_over() -> int { return 1 } }\nfn a() -> int { return Response.take_over() }",
+            // The limit says whose function that is.
+            "trait Red { fn take_over() -> int }\nfn a[T: Red](x: T) -> int { return T.take_over() }",
+            "trait Red { fn take_over() -> int }\nstruct Blue[T: Red] { x: T\n fn a(&self) -> int { return T.take_over() } }",
             "import \"std/json\"\nimport \"std/csv\"\nimport \"std/regex\"\nimport \"std/template\"\nfn a(j: &json.Json) {}",
             "import \"std/sqlite\"\nfn a() -> str { return sqlite.fts5_quote(\"x\") }",
             "import \"std/net\"\nfn a() -> bool { return net.stopping() }",
@@ -804,6 +824,8 @@ mod tests {
             ("std/fs::make_temp_dir", Kind::Environment),
             // Only the file of its own socket.
             ("std/net::UnixListener", Kind::Files),
+            // Only what is in BY_FUNCTION, and that counts by itself.
+            ("std/http::Response", Kind::Network),
         ];
         // What the list has although the C code calls nothing for it.
         let more_in_list = [

@@ -91,6 +91,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
             impl_for: None,
             imports: HashMap::new(),
             type_params: Vec::new(),
+            limited: Vec::new(),
             scopes: Vec::new(),
             in_length: false,
             lengths: Vec::new(),
@@ -581,6 +582,8 @@ struct Names<'a> {
     /// Each with the place of its name in the `import`.
     imports: HashMap<String, (Imported, Span)>,
     type_params: Vec<String>,
+    /// Which of `type_params` have a limit, such as `T: Shape`.
+    limited: Vec<usize>,
     /// The local variables in each block around this place.
     scopes: Vec<HashSet<String>>,
     /// Whether this is inside the length of an array, where only constants count.
@@ -1078,6 +1081,7 @@ impl Names<'_> {
                         self.type_params.push(param.name.clone());
                     }
                 }
+                self.note_limits(outer, &i.type_limits);
                 self.trait_name(&mut i.of_trait);
                 i.type_limits.iter_mut().for_each(|(_, limit)| self.trait_name(limit));
                 // Each `self` has this type too, and one report for a mistake in it is enough.
@@ -1312,8 +1316,21 @@ impl Names<'_> {
             self.type_params.push(param.name.clone());
             param.name = self.full(self.module, &param.name);
         }
+        self.note_limits(outer, limits);
         limits.iter_mut().for_each(|(_, limit)| self.trait_name(limit));
         outer
+    }
+
+    /// `outer` is how many type parameters there were before the ones with these limits.
+    fn note_limits(&mut self, outer: usize, limits: &TypeLimits) {
+        self.limited.retain(|param| *param < outer);
+        self.limited.extend(limits.iter().map(|(param, _)| outer + param));
+    }
+
+    /// Whether `ty` is a type parameter that can stand for every type.
+    fn is_any_type(&self, ty: &str) -> bool {
+        let found = self.type_params.iter().rposition(|param| ty == self.full(self.module, param));
+        found.is_some_and(|param| !self.limited.contains(&param))
     }
 
     /// The name of a method stays as it is, and so do the names after `from`.
@@ -1489,7 +1506,7 @@ impl Names<'_> {
                     && self.noted.is_some()
                 {
                     let ty = self.impl_for.as_ref().filter(|_| ty == SELF).unwrap_or(ty);
-                    if let Some(function) = reach::with_more_than_its_type(ty, &field.name) {
+                    if let Some(function) = reach::with_more_than_its_type(ty, &field.name, self.is_any_type(ty)) {
                         self.note(function, span);
                     }
                 }
