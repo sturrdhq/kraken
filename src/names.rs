@@ -88,6 +88,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
             file: file_idx,
             is_bundled: file.path.starts_with("<std>"),
             in_trait: false,
+            impl_for: None,
             imports: HashMap::new(),
             type_params: Vec::new(),
             scopes: Vec::new(),
@@ -575,6 +576,8 @@ struct Names<'a> {
     is_bundled: bool,
     /// Whether this is inside a trait or an `impl`, where `Self` stands for a type.
     in_trait: bool,
+    /// The full name of the type of the `impl` around this place.
+    impl_for: Option<String>,
     /// Each with the place of its name in the `import`.
     imports: HashMap<String, (Imported, Span)>,
     type_params: Vec<String>,
@@ -1088,7 +1091,9 @@ impl Names<'_> {
                     }
                 }
                 self.in_trait = true;
+                self.impl_for = i.type_name().map(String::from);
                 i.functions.iter_mut().for_each(|f| self.function(f));
+                self.impl_for = None;
                 self.in_trait = false;
                 self.type_params.truncate(outer);
                 if self.module > 0 {
@@ -1482,9 +1487,11 @@ impl Names<'_> {
                 }
                 if let ExprKind::Ident(ty) = &object.kind
                     && self.noted.is_some()
-                    && let Some(function) = reach::with_more_than_its_type(ty, &field.name)
                 {
-                    self.note(function, span);
+                    let ty = self.impl_for.as_ref().filter(|_| ty == SELF).unwrap_or(ty);
+                    if let Some(function) = reach::with_more_than_its_type(ty, &field.name) {
+                        self.note(function, span);
+                    }
                 }
             }
             ExprKind::Index { object, index } => {

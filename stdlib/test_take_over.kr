@@ -23,6 +23,11 @@ struct App {
     kept: Mutex[[Connection]]
 }
 
+fn value_of(count: &Mutex[int]) -> int {
+    let value: int = count.with_lock(|count| *count)
+    return value
+}
+
 fn new_app() -> App { return App(runs: sync.mutex(0), kept: sync.mutex([])) }
 
 fn echo(app: &App, _request: &Request) -> Response {
@@ -69,7 +74,7 @@ fn next_message(conn: Connection, reason: WakeReason) {
 fn keeper(app: &App, _request: &Request) -> Response {
     let kept = app.kept.clone_handle()
     return Response.take_over("echo", |conn| {
-        let second = conn.clone_handle()
+        let second: Connection = conn.clone_handle()
         kept.update_with(second, |all, one| all.push(one))
     })
 }
@@ -78,7 +83,7 @@ fn keeper(app: &App, _request: &Request) -> Response {
 fn closer(app: &App, _request: &Request) -> Response {
     let kept = app.kept.clone_handle()
     return Response.take_over("echo", |conn| {
-        let mut conn = conn
+        let mut conn: Connection = conn
         conn.close_now(100)
         kept.update_with(conn, |all, one| all.push(one))
     })
@@ -225,7 +230,7 @@ fn what_comes_next_belongs_to_the_function(port: u16) fails str {
 
 /// After each of them, the connection is still good for a normal request, as long as the request allows that.
 fn wrong_requests_get_426(port: u16, app: &App) fails str {
-    let before = app.runs.with_lock(|count| *count)
+    let before = value_of(&app.runs)
     let mut visitor = try Visitor.new(port)
     for headers in [
         "", "connection: Upgrade\r\nupgrade: websocket\r\n",
@@ -244,7 +249,7 @@ fn wrong_requests_get_426(port: u16, app: &App) fails str {
     let mut old = try Visitor.new(port)
     try old.send(&f"GET /echo HTTP/1.0\r\n{ASKS}")
     print(try old.response())
-    print(app.runs.with_lock(|count| *count) == before)
+    print(value_of(&app.runs) == before)
 }
 
 /// The header `upgrade` is only for the next one who gets it, so `connection` has to name it.
@@ -375,7 +380,7 @@ fn without_a_server() fails str {
     let server = try new_server(ServerConfig.standard(), app)
     let mut request = try Request.new(Method.Get, "/echo")
     let response = server.handle(&mut request)
-    print(response.status, response.headers.get("upgrade") else "", runs.with_lock(|count| *count))
+    print(response.status, response.headers.get("upgrade") else "", value_of(&runs))
     let text = str.from_utf8(&response.to_bytes(&request)) else str("")
     print(text.replace("\r\n", "|"))
     let mut config = ServerConfig.standard()

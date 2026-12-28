@@ -135,6 +135,33 @@ fn c_can_keep_closures_and_free_them() {
     }
 }
 
+/// C gives a pointer to its own struct, and Kraken uses that without a copy.
+#[test]
+fn c_can_give_its_structs() {
+    let project = Project::new(include_str!("c_calls_back/src/structs.kr"));
+    let wanted = include_str!("c_calls_back/structs.txt");
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.kraken(&["run", mode]), (Some(0), wanted.to_string(), String::new()), "{mode}");
+    }
+    // The second pointer leads into the struct.
+    let main = r#"extern "C" from "calls.h" {
+    struct spot { x: f32, y: f32 }
+    struct input { kind: i32, at: spot, .. }
+    fn same_input(f: &fn(&mut input, &mut f32)) -> i32
+}
+
+fn main() {
+    print(same_input(|one, y| {
+        one.at.y = 1.0
+        *y = 2.0
+    }))
+}
+"#;
+    let (code, printed, wrong) = Project::new(main).kraken(&["run"]);
+    assert!(code != Some(0) && printed.is_empty(), "{printed}");
+    assert!(wrong.starts_with("kraken panic: "), "{wrong}");
+}
+
 /// Another thread frees the closure as soon as it knows that it may. The closure is only gone when it is done.
 #[test]
 fn a_closure_stays_until_it_is_done() {
@@ -477,8 +504,8 @@ fn a_declaration_is_compared_again_after_each_change() {
 
 #[test]
 fn wrong_functions_for_c_are_refused() {
-    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 17);
-    must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 15);
+    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 22);
+    must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 16);
     must_be_refused(include_str!("programs/c_calls_kept_refused.txt"), 15);
 }
 

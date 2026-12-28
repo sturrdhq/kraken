@@ -521,7 +521,7 @@ mod tests {
             ("import \"save\"\nfn a() -> int { return save.blue() }", ""),
             ("import \"between\"\nfn a() -> int { return between.blue() }", ""),
             // A page that keeps an open connection, and next to it one that is only a text.
-            ("import \"pages\"\nfn a() { let _ = pages.live }", "the network: pages 2:18"),
+            ("import \"pages\"\nfn a() { let _ = pages.live }", "the network: pages 2:24"),
             ("import \"pages\"\nfn a() { pages.live_as_value() }", "the network: pages 2:10"),
             ("import \"pages\"\nfn a() { let _ = pages.plain() }", ""),
         ];
@@ -693,7 +693,7 @@ mod tests {
         BIO_get_new_index BIO_meth_new BIO_meth_set_ctrl BIO_meth_set_read BIO_meth_set_write BIO_new BIO_new_mem_buf
         BIO_set_data BIO_set_init BIO_set_retry_read BIO_set_retry_write calloc cbrt CFArrayAppendValue
         CFArrayCreateMutable CFDataCreate CFErrorGetCode CFRelease CFStringCreateWithCString clearerr clock_gettime
-        clock_gettime_nsec_np close closedir cos cosf cosh CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 epoll_create1
+        clock_gettime_nsec_np close closedir cos cosf cosh CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 d2i_X509 epoll_create1
         epoll_ctl epoll_wait ERR_clear_error ERR_get_error ERR_peek_last_error eventfd EVP_PKEY_free exit exp exp2
         expf fclose fcntl ferror fflush fgetc flockfile fmod fprintf fread free freeaddrinfo fseek fstat ftell
         funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getauxval getc_unlocked getcwd gethostname
@@ -715,16 +715,18 @@ mod tests {
         sqlite3_db_mutex sqlite3_db_readonly sqlite3_errmsg sqlite3_errstr sqlite3_finalize sqlite3_get_autocommit
         sqlite3_initialize sqlite3_last_insert_rowid sqlite3_mutex_enter sqlite3_mutex_leave sqlite3_reset
         SSL_CTX_add0_chain_cert SSL_CTX_check_private_key SSL_CTX_free SSL_CTX_get0_certificate SSL_CTX_get0_param
-        SSL_CTX_get_cert_store SSL_CTX_new SSL_CTX_set_alpn_select_cb SSL_CTX_set_custom_verify
+        SSL_CTX_get_cert_store SSL_CTX_new SSL_CTX_set_alpn_select_cb SSL_CTX_set_cert_verify_callback SSL_CTX_set_custom_verify
         SSL_CTX_set_min_proto_version SSL_CTX_set_mode SSL_CTX_set_session_cache_mode
         SSL_CTX_set_tlsext_servername_arg SSL_CTX_set_tlsext_servername_callback SSL_CTX_set_verify
         SSL_CTX_use_certificate SSL_CTX_use_PrivateKey SSL_free SSL_get0_alpn_selected SSL_get0_param
         SSL_get0_peer_certificates SSL_get_error SSL_get_rbio SSL_get_servername SSL_get_verify_result SSL_new
         SSL_peek SSL_set1_host SSL_set_accept_state SSL_set_alpn_protos SSL_set_bio SSL_set_connect_state
         SSL_set_SSL_CTX SSL_set_tlsext_host_name SSL_shutdown stderr stdin stdout strchr strcmp strerror_r strlen
-        strncmp strrchr syscall sysconf sysctlbyname tan tanf tanh TLS_client_method TLS_server_method waitid waitpid
-        write X509_free X509_get_ext_d2i X509_STORE_add_cert X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags
-        X509_VERIFY_PARAM_set_hostflags
+        strncmp strrchr strstr syscall sysconf sysctlbyname tan tanf tanh TLS_client_method TLS_server_method waitid waitpid
+        write X509_free X509_get_ext_d2i X509_get_issuer_name X509_get_subject_name X509_NAME_get0_der X509_STORE_add_cert
+        X509_STORE_CTX_free X509_STORE_CTX_get0_cert X509_STORE_CTX_get0_param X509_STORE_CTX_get0_untrusted
+        X509_STORE_CTX_get_error X509_STORE_CTX_init X509_STORE_CTX_new X509_STORE_CTX_set_error X509_VERIFY_PARAM_set1
+        X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags X509_VERIFY_PARAM_set_hostflags X509_verify_cert
     ";
 
     fn is_harmless(function: &str) -> bool {

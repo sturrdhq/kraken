@@ -360,7 +360,8 @@ KR_UNUSED static bool kr_net_let_go(int* fd) {
 }
 
 /* Ends the connection for all handles at once, in both directions. Whoever waits for something to read finds the end,
- * and writing is an error. What has been written before still goes out. */
+ * and writing is an error. What has been written before can get lost, because Linux resets the connection if the other
+ * side sends anything after this. For a clean end there is `kr_net_end_writing`. */
 KR_UNUSED static void kr_net_end(int fd) {
     if (fd >= 0) shutdown(fd, SHUT_RDWR); /* an error means that it has ended already */
 }
@@ -874,14 +875,14 @@ KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
 
 /* Sends as much of both texts as there is room for, without waiting. `sent` is how many bytes that
  * were. 0 means that there is no room, see `kr_net_park_to_write`. After an error the connection is
- * of no more use. It returns EBUSY if another handle is writing. */
+ * of no more use. It returns KR_ERR_WRITING if another handle is writing. */
 KR_UNUSED static int kr_net_write_some(int fd, KrStrView first, KrStrView rest, size_t* sent) {
     *sent = 0;
     kr_net_left(&first, &rest, 0, KR_SYS_MOST);
     if (first.len == 0 && rest.len == 0) return 0;
     KrNetShared* s = kr_net_shared(fd);
     KrMutex turn = {s == NULL ? NULL : &s->turn};
-    if (s != NULL && !kr_mutex_try(turn)) return EBUSY;
+    if (s != NULL && !kr_mutex_try(turn)) return KR_ERR_WRITING;
     int err = s == NULL ? 0 : s->failed;
     if (err == 0) {
         ssize_t n;
@@ -964,8 +965,7 @@ KR_UNUSED static int kr_net_end_writing(int fd) {
     return err;
 }
 
-KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
-    if (kr_net_let_go(fd)) return;
+KR_UNUSED static void kr_net_finish_last(int* fd, int64_t limit) {
     /* On macOS this is ENOTCONN if the program has ended writing before. The other side can still be
      * there, and reading finds that out. */
     int err = kr_net_end_writing(*fd);
@@ -982,12 +982,17 @@ KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
     kr_net_close(fd);
 }
 
+KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
+    if (!kr_net_let_go(fd)) kr_net_finish_last(fd, limit);
+}
+
 /* Closes a connection so that the other side can still read all that was written. If
  * something it sent has not been read, a plain `kr_net_close` makes the system throw
  * away what is still on its way to them. So this first reads until they are done, but
- * not longer than the limit. If there are other handles, this only gives back this one. */
+ * not longer than the limit. If there are other handles, this only gives back this one, and
+ * doesn't even look at the clock, which takes longer than all the rest. */
 KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
-    kr_net_finish_by(fd, kr_time_limit(timeout_ms));
+    if (!kr_net_let_go(fd)) kr_net_finish_last(fd, kr_time_limit(timeout_ms));
 }
 
 /* ---- Quiet visitors ---- */

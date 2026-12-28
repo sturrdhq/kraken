@@ -23,7 +23,7 @@ import { Mutex, Shared } from "std/sync"
 /// ```
 ///
 /// A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
-/// needs less than 1 KB for each. The connection closes when it goes out of scope.
+/// needs less than 1 KB for each. The connection closes when its last handle goes out of scope.
 pub struct Connection {
     stream: net.TcpStream
     common: Common
@@ -46,6 +46,7 @@ pub struct Connection {
     /// The address of the other side, such as `127.0.0.1`. Behind a proxy, this is the address of the proxy.
     pub fn peer_ip(&self) -> &str { return &self.stream.peer_ip }
 
+    /// The port of the other side.
     pub fn peer_port(&self) -> u16 { return self.stream.peer_port }
 
     /// Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended:
@@ -74,24 +75,29 @@ pub struct Connection {
     pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
         if let early = &self.common.early {
             let size: usize = early.with_lock(|bytes| bytes.give(buf, max))
+            if !self.has_early() { self.common.early = none }
             if size > 0 { return size }
-            if max > 0 { self.common.early = none }
         }
         return try self.stream.read(buf, max, timeout_ms)
     }
 
     /// Writes all of `data` within `timeout_ms` (negative for no limit). If another handle is writing, this first waits
-    /// for its end.
+    /// for its end, and the time only starts then. So it can take much longer than `timeout_ms`, and `shutdown` ends
+    /// both.
+    ///
+    /// After an error, also when the time is over, part of `data` may have been sent. So if there are several handles,
+    /// none of them can write any more.
     pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {
         try self.stream.write_all(data, timeout_ms)
     }
 
-    /// Writes all of `text` within `timeout_ms` (negative for no limit).
+    /// Writes all of `text` within `timeout_ms`. See `write_all`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {
         try self.stream.write_str(text, timeout_ms)
     }
 
-    /// See `net.TcpStream.write_parts`.
+    /// Writes `first` and then `rest`. The time starts again after every `part` bytes. See `write_all` and
+    /// `net.TcpStream.write_parts`.
     pub fn write_parts(
         &mut self,
         first: &[u8],
@@ -102,13 +108,15 @@ pub struct Connection {
         try self.stream.write_parts(first, rest, part, timeout_ms)
     }
 
-    /// See `net.TcpStream.write_some`.
+    /// Writes as much of both as there is room for, and never waits. While another handle writes, it fails with
+    /// `Another handle is writing`, and the connection is still good. See `net.TcpStream.write_some`.
     pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
         return try self.stream.write_some(first, rest)
     }
 
     /// Says that no more will be written. Reading still works. `timeout_ms` is for an encrypted connection, which
-    /// has to send something for that.
+    /// has to send something for that. If another handle is writing, this first waits for its end, which can take
+    /// longer than `timeout_ms`.
     pub fn shutdown_write(&mut self, _timeout_ms: int) fails str {
         try self.stream.shutdown_write()
     }
@@ -129,7 +137,10 @@ pub struct Connection {
 
     /// Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. Whoever
     /// waits on it wakes up with `Ready`, as if the other side had left: `read` returns `0` or fails, on Linux after the
-    /// bytes that were already there. What was written before still goes out.
+    /// bytes that were already there. Writing fails.
+    ///
+    /// What was written before can get lost: if the other side sends anything after this, Linux resets the connection.
+    /// For a clean end, use `shutdown_write`.
     pub fn shutdown(&self) { self.stream.shutdown() }
 
     /// Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
@@ -162,7 +173,8 @@ pub struct Connection {
         // A limit of 0 also starts a new task. Calling the handler here instead could go deeper and deeper, if it
         // reads only a little each time.
         let is_ready = self.has_early()
-        let parked = Parked(common: self.common, is_ready: is_ready, state: state, handler: handler)
+        let common = is_ready ? self.common : self.common.without_early()
+        let parked = Parked(common: common, is_ready: is_ready, state: state, handler: handler)
         try self.stream.park_with(is_ready ? 0 : timeout_ms, parked, wake[A])
     }
 
@@ -173,7 +185,8 @@ pub struct Connection {
         state: A,
         handler: fn(Connection, A, WakeReason),
     ) fails str {
-        let parked = Parked(common: self.common, is_ready: false, state: state, handler: handler)
+        let common = self.has_early() ? self.common : self.common.without_early()
+        let parked = Parked(common: common, is_ready: false, state: state, handler: handler)
         try self.stream.park_writing_with(timeout_ms, parked, wake[A])
     }
 
@@ -193,6 +206,9 @@ struct Common {
     early: Mutex[Early]?
     // Only the server gives one.
     place: Shared[TakenPlace]?
+
+    /// The same for a connection that has nothing early any more, which needs less memory while it waits.
+    fn without_early(self) -> Common { return Common(early: none, place: self.place) }
 }
 
 /// A place among the connections that can be taken over. It goes back when the last handle is gone.
