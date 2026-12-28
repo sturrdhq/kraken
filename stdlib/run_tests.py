@@ -4279,7 +4279,7 @@ def who_loses_first(kraken, folder):
     with open(os.path.join(HERE, "waiting_tests.txt")) as tests, open(path, "a") as code:
         code.write(tests.read())
     code, text, err = run([kraken, "test", path])
-    return None if code == 0 and "10 passed, 0 failed" in text + err else text + err
+    return None if code == 0 and "15 passed, 0 failed" in text + err else text + err
 
 
 def build(kraken, path, out, flags):
@@ -5090,11 +5090,16 @@ def slow_download_stays(program):
 
 def few_bytes_hold_nothing(program):
     # Somebody who reads a few bytes now and then is as silent as somebody who reads nothing. When another visitor needs the
-    # room, they lose it after 2 seconds.
+    # room, they lose it after 2 seconds. This time begins when the memory is full, and on a busy computer that can take.
     server = RunningServer(program, waiting=20_000_000)
     others = [server.connect() for _ in range(100)]
     for visitor in others:
         visitor.sendall(b"GET /large/240000 HTTP/1.1\r\nhost: a\r\n\r\n" * 38)
+    end = time.monotonic() + 20
+    while b" 503 " not in server.ask(b"GET /large/240000 HTTP/1.0\r\n\r\n")[:20]:
+        if time.monotonic() > end:
+            return server.stop() or "100 visitors with large answers don't fill the memory"
+        time.sleep(0.05)
     for _ in range(6):
         time.sleep(0.5)
         for visitor in others:

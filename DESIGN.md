@@ -1233,18 +1233,23 @@ fn main() {
 
 Answers that visitors read too slowly wait in memory, up to `max_waiting_bytes` for all together. If a new one needs room, somebody who has shown no progress loses theirs, and their connection ends. If that isn't enough, nobody loses anything, and the new one gets a `503`.
 
-The server can't see for sure who reads. The system reports only in steps of up to 1 to 2 MB that there is room for more, so somebody with 40 KB/s can look silent for more than 20 seconds. So before somebody loses an answer, the server asks the system how much of it has arrived (`TcpStream.sending` in `std/net`). If that is 64 KB more than at the last look, their time starts again. This is one question for each visitor who would lose something, and only while the memory is full. It also comes in steps, of up to 100 KB on Linux and 260 KB on a Mac, so somebody who reads much more slowly can still look silent for 10 seconds. The rule therefore looks at sizes too. What waits is in 16 groups, each for sizes up to twice as large as the one before. For a new answer:
+The server can't see for sure who reads. The system reports only in steps of up to 1 to 2 MB that there is room for more, so somebody with 40 KB/s can look silent for more than 20 seconds. So before somebody loses an answer, the server asks the system how much of it has arrived (`TcpStream.sending` in `std/net`). If that is 64 KB more than at the last look, their time starts again. This is one question for each visitor who would lose something, and only while the memory is full. It also comes in steps, of up to 100 KB on Linux and 260 KB on a Mac, so somebody who reads much more slowly can still look silent for 10 seconds.
 
-1. After 2 seconds without progress, somebody in the same group can lose something, or in a group that needs at least as much memory as that one with the new answer. The group that needs the most is first.
-2. If there is nobody like that, somebody in any other group can, but only after 10 seconds.
+The rule therefore also looks at who fills the memory. Those who do it on purpose, or who leave and come again and again, are new each time and never read. What waits is in 16 groups, each for sizes up to twice as large as the one before. For a new answer:
 
-So those who fill the memory with many answers of one size can't push out a single slow download with their next one, and silent visitors don't keep others out while somebody reads in the largest group.
+1. Whoever has shown no progress for 10 seconds can lose something.
+2. After 2 seconds, somebody in the group of the new answer can, too.
+3. After 2 seconds, somebody in any other group only can if all who are that silent need at least as much memory together as the new ones. New ones are those in the group of the new answer who came less than 2 seconds ago and have never read, and what is missing for the new answer. If a silent one has lost something for a new one, that part of the new one doesn't count.
+
+Those who have been silent for 10 seconds go first, then those who have never read, and then the others. In each step, the group that needs the most is first. The server doesn't look at each visitor for this. It keeps the sums for each group up to date.
+
+So those who fill the memory with many answers of one size can't push out a slow download, and silent visitors don't keep others out who read.
 
 **What this can't prevent.**
 
 - Visitors who read less than about 10 KB a second on Linux, or 25 KB a second on a Mac, can't be told from those who read nothing. If the memory is full, they can lose an answer after 10 seconds.
-- Somebody who fills the memory on purpose can still cut off slow downloads: with several sizes, so that each group needs less than the download, or in one size, while anybody else asks for an answer of another size. Then the 2 seconds count, and in this time the system must show that the download goes on. In a test on Linux with a limit of 20 MB, a download with 120 KB a second stayed whole, and those with 60 and 30 KB a second were cut off. On a Mac, one with 120 KB a second was cut off too.
-- As long as their connections come again before 2 seconds are over and other visitors read, new visitors get a `503`.
+- Somebody who fills the memory on purpose can still cut off slow downloads: with several sizes, so that the new ones in each group need less than the download, or by reading 64 KB on each connection, or in one size, while anybody else asks for an answer of another size. Then the 2 seconds count, and in this time the system must show that the download goes on.
+- While somebody holds the memory full all the time, a few new visitors more get a `503` than without this rule.
 
 What `Response.shared_file` sends doesn't count for the limit and can't be lost like this, so it is the right way for large downloads.
 

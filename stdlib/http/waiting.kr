@@ -6,15 +6,18 @@ import { Mutex } from "std/sync"
 /// How long a visitor has shown no progress before the server may drop what waits for them. Before that, somebody who
 /// reads or sends could look the same.
 const SILENT_MS: int = 2000
-/// The same for groups that need less memory than the group of the new load, see `Waiting`.
+/// After this time, it may do so even if most of the memory went to new visitors. See `Waiting`.
 const LONG_SILENT_MS: int = 10000
 /// So much stays with its connection and doesn't count. The connection needs about as much anyway, and a normal request
 /// that arrives in two parts must never be refused.
 const SMALL_BYTES: usize = 4096
 /// How many groups of sizes there are in `Waiting`. The first one goes to 8 KB, each other one to twice as much as the
 /// one before, and the last one has no end. An array can't get its length from a constant yet, so `make_room` and
-/// `group_to_drop` have this number too.
-const SIZES: usize = 16
+/// `ring_to_drop` have this number and the next one too.
+const GROUPS: usize = 16
+/// Each group has two rings: the first `GROUPS` are for those who have read or sent something since they came, and the
+/// others for those who haven't.
+const RINGS: usize = 32
 
 /// What a connection keeps in memory while it waits without a task.
 struct Load {
@@ -48,83 +51,86 @@ enum Storage {
 /// or more. So before somebody loses an answer, the list asks the system how much of it has arrived. This also comes in
 /// steps, of up to 100 KB on Linux and 260 KB on a Mac. So a visitor with 10 KB/s can still look silent for 10 seconds,
 /// and somebody who sends slowly can too. When there is too much, these shouldn't lose their loads because of others who
-/// fill the memory on purpose. So the loads are in groups by their size. For a new load,
-/// silent ones of its own group lose something, or those of a group that needs at least as much, first in the one that
-/// needs the most. That is mostly the group of those who fill the memory on purpose. If many honest visitors need the most
-/// in one size, the longest silent of them go first, even if others have been silent for longer. A group that needs less
-/// is only next if there is nobody like that, and only those who have been silent for much longer lose something there.
+/// fill the memory on purpose.
 ///
-/// If every group could lose something after the short time, others could come again and again in one size, and a slow
-/// download would soon be the only silent one. If only the largest group could, silent ones in smaller groups would keep
-/// everybody out while a visitor in the largest one reads.
+/// Those others are new again and again, and they never read. So the loads are in groups by their size, and for a new
+/// one, those who have been silent for 2 seconds only lose something if they need at least as much memory together as the
+/// new ones. These are the ones in the group of the new load that have come in the last 2 seconds and have never read,
+/// and what is missing for the new load itself. If a silent one has lost something for a new one, that part of the new one
+/// doesn't count, because otherwise each visitor of a rush would make it harder for the next. Silent ones in the group of
+/// the new load can always lose something, and so can those in all groups who have been silent for 10 seconds.
 ///
-/// If simply the largest went first, a slow download would be lost as soon as others fill the memory with small answers.
-/// If the one that is silent for the longest time went first, a slow upload would be lost that began before them.
+/// Those who have been silent for 10 seconds go first, then those who have never read, and then the others. In each
+/// step, it begins with the group that needs the most, and there with the longest silent one.
 struct Waiting {
     most: usize
     bytes: usize
-    // Each entry knows the one before and the one after it, so the entries of a group are in a ring, in the order of
-    // their last progress. The first `SIZES` items are only the starts of the rings: after each comes the one without
-    // progress for the longest time. The `size` of a start is what its ring needs.
+    // Each entry knows the one before and the one after it, so they are in rings, in the order of their last progress.
+    // The first `RINGS` items are only the starts of the rings: after each comes the one without progress for the longest
+    // time.
     entries: [Entry]
+    rings: [Ring]
     // A place that nobody uses. Its `after` leads to the next one. 0 if there is none.
     free: usize
 
     fn new(most: usize) -> Waiting {
         let mut starts: [Entry] = []
-        for i in 0..SIZES {
-            starts.push(Entry(
-                load: none,
-                stream: none,
-                sent: 0,
-                left: 0,
-                size: 0,
-                moved_at: 0,
-                shown: 0,
-                group: i,
-                before: i,
-                after: i,
-            ))
+        let mut rings: [Ring] = []
+        for i in 0..RINGS {
+            let load: Mutex[Load?]? = none
+            starts.push(Entry.new(load, 0, i))
+            rings.push(Ring(bytes: 0, silent: 0, new: 0, mark: i))
         }
-        return Waiting(most: most, bytes: 0, entries: starts, free: 0)
+        return Waiting(most: most, bytes: 0, entries: starts, rings: rings, free: 0)
     }
 
-    /// Drops silent ones until there is room for so many bytes. Returns whether there is. If it isn't enough with all of
-    /// them, nobody loses anything.
+    /// Drops silent ones until there is room for so many bytes. Returns whether there is. If it isn't enough with all who
+    /// can lose something, nobody loses anything.
     ///
     /// All others wait for the lock meanwhile. But each silent one makes room for at least `SMALL_BYTES`, so this never asks
     /// more of them than fit into `size`, and those who have read are asked only once in 2 seconds.
     fn make_room(&mut self, size: usize, now: int, dropped: &mut [Load]) -> bool {
         if self.has_room(size) { return true }
-        // The next one in each group, and what the groups and all together would need if those in `found` were gone.
-        let mut next = [0usize; 16]
+        let short = now - SILENT_MS * 1000000
+        let long = now - LONG_SILENT_MS * 1000000
+        let mut silent = self.mark_silent(short)
+        // All others stay.
+        let stays = self.bytes - silent
+        if stays > 0 && stays + size > self.most { return false }
+        let own = group_of(size)
+        let over = self.bytes + size - self.most
+        let new = self.rings[own + GROUPS].new + (size < over ? size : over)
+        // The next one in each ring, and what the groups and all together would need if those in `found` were gone.
+        let mut next = [0usize; 32]
         let mut needs = [0usize; 16]
         let mut bytes = self.bytes
-        // If the first one in a group isn't silent, nobody in it is. The other groups may not be enough even without a look
-        // at each visitor.
-        let mut rest: usize = 0
-        for i in 0..SIZES {
+        for i in 0..RINGS {
             next[i] = self.entries[i].after
-            needs[i] = self.entries[i].size
-            let is_silent = self.entries[next[i]].moved_at <= now - SILENT_MS * 1000000
-            if next[i] >= SIZES && !is_silent { rest += needs[i] }
+            needs[i % GROUPS] += self.rings[i].bytes
         }
-        if rest > 0 && rest + size > self.most { return false }
         let mut found: [usize] = []
-        while bytes > 0 && bytes + size > self.most {
-            let group = self.group_to_drop(&next, &needs, size, now) else { return false }
-            let place = next[group]
-            let less = self.entries[place].size
-            next[group] = self.entries[place].after
-            if !self.has_load(place) { continue }
-            needs[group] -= less
-            if self.has_read(place, now) {
-                needs[group_of(less)] += less
-            } else {
-                bytes -= less
-                found.push(place)
+        // First those who have been silent for long, then those who have never read, and then the others.
+        for step in 0..3 {
+            while bytes > 0 && bytes + size > self.most {
+                let mut only: usize? = none
+                if step > 0 && silent < new { only = own }
+                let since = step == 0 ? long : short
+                let ring = self.ring_to_drop(&next, &needs, step, since, only) else { break }
+                let place = next[ring]
+                let less = self.entries[place].size
+                next[ring] = self.entries[place].after
+                if !self.has_load(place) { continue }
+                needs[ring % GROUPS] -= less
+                if self.has_read(place, now) {
+                    needs[group_of(less)] += less
+                    silent -= less
+                } else {
+                    bytes -= less
+                    found.push(place)
+                }
             }
         }
+        if bytes > 0 && bytes + size > self.most { return false }
         for place in found {
             // Its task can have taken it back since then.
             let load = self.load_of(place) else { continue }
@@ -134,43 +140,50 @@ struct Waiting {
         return self.has_room(size)
     }
 
+    /// Moves the marks behind those who have shown no progress after `since`, and returns what all silent ones need. After
+    /// each progress, an entry is behind the mark only once, so this doesn't take longer if many wait.
+    fn mark_silent(&mut self, since: int) -> usize {
+        let mut sum: usize = 0
+        for i in 0..RINGS {
+            let mut place = self.rings[i].mark
+            while place >= RINGS && self.entries[place].moved_at <= since {
+                self.entries[place].is_silent = true
+                self.rings[i].silent += self.entries[place].size
+                self.rings[i].new -= self.entries[place].own_size()
+                place = self.entries[place].after
+            }
+            self.rings[i].mark = place
+            sum += self.rings[i].silent
+        }
+        return sum
+    }
+
     /// One that is larger than everything can still come in alone.
     fn has_room(&self, size: usize) -> bool {
         return self.bytes == 0 || self.bytes + size <= self.most
     }
 
-    /// Returns the group that loses something for a new load of this size.
-    fn group_to_drop(
+    /// Returns the ring whose next entry loses something: of those with no progress after `since`, the one in the group that
+    /// needs the most memory. In step 1, only those count that have never read, and in step 2 only the others. With
+    /// `only`, the other groups don't count.
+    fn ring_to_drop(
         &self,
-        next: &[usize; 16],
+        next: &[usize; 32],
         needs: &[usize; 16],
-        size: usize,
-        now: int,
-    ) -> usize? {
-        let own = group_of(size)
-        let least = needs[own] + size
-        let found = self.largest_silent(next, needs, now - SILENT_MS * 1000000, own, least)
-        if found.is_some() { return found }
-        return self.largest_silent(next, needs, now - LONG_SILENT_MS * 1000000, own, 0)
-    }
-
-    /// Of the groups whose next entry has shown no progress after `since`, returns the one that needs the most memory.
-    /// Except for `own`, only those count that need at least `least`.
-    fn largest_silent(
-        &self,
-        next: &[usize; 16],
-        needs: &[usize; 16],
+        step: int,
         since: int,
-        own: usize,
-        least: usize,
+        only: usize?,
     ) -> usize? {
         let mut found: usize? = none
         let mut most: usize = 0
-        for i in 0..SIZES {
+        for i in 0..RINGS {
+            if step == 1 && i < GROUPS || step == 2 && i >= GROUPS { continue }
+            let group = i % GROUPS
+            if group != (only else group) { continue }
             let place = next[i]
-            if place < SIZES || self.entries[place].moved_at > since { continue }
-            if needs[i] >= most && (i == own || needs[i] >= least) {
-                most = needs[i]
+            if place < RINGS || self.entries[place].moved_at > since { continue }
+            if needs[group] >= most {
+                most = needs[group]
                 found = i
             }
         }
@@ -183,6 +196,7 @@ struct Waiting {
         let left = stream.unconfirmed() else { return false }
         if left + PART_BYTES > self.entries[place].left { return false }
         self.entries[place].left = left
+        self.entries[place].reads = true
         let size = self.entries[place].size
         self.take_out(place)
         self.put_last(place, size, now)
@@ -202,18 +216,27 @@ struct Waiting {
     }
 
     fn set_size(&mut self, place: usize, size: usize) {
-        let before = self.entries[place].size
-        let start = self.entries[place].group
-        self.bytes = self.bytes + size - before
-        self.entries[start].size = self.entries[start].size + size - before
-        self.entries[place].size = size
+        let entry = &mut self.entries[place]
+        let ring = &mut self.rings[entry.ring]
+        self.bytes = self.bytes + size - entry.size
+        ring.bytes = ring.bytes + size - entry.size
+        if entry.is_silent {
+            ring.silent = ring.silent + size - entry.size
+            entry.size = size
+        } else {
+            ring.new -= entry.own_size()
+            entry.size = size
+            ring.new += entry.own_size()
+        }
     }
 
     /// The entry doesn't count any more, but its connection still has the place.
     fn take_out(&mut self, place: usize) {
         self.set_size(place, 0)
+        let ring = self.entries[place].ring
         let before = self.entries[place].before
         let after = self.entries[place].after
+        if self.rings[ring].mark == place { self.rings[ring].mark = after }
         self.entries[before].after = after
         self.entries[after].before = before
         self.entries[place].before = place
@@ -222,17 +245,31 @@ struct Waiting {
 
     /// Puts an entry that isn't in a ring at the end of the one for its size.
     fn put_last(&mut self, place: usize, size: usize, now: int) {
-        let start = group_of(size)
-        let last = self.entries[start].before
-        self.entries[place].group = start
+        let ring = group_of(size) + (self.entries[place].reads ? 0 : GROUPS)
+        let last = self.entries[ring].before
+        self.entries[place].ring = ring
         self.entries[place].before = last
-        self.entries[place].after = start
+        self.entries[place].after = ring
         self.entries[last].after = place
-        self.entries[start].before = place
+        self.entries[ring].before = place
+        if self.rings[ring].mark == ring { self.rings[ring].mark = place }
         self.entries[place].moved_at = now
+        self.entries[place].is_silent = false
         self.entries[place].shown = size
         self.set_size(place, size)
     }
+}
+
+/// What is known about a ring without a look at each entry.
+struct Ring {
+    // What all in it need.
+    bytes: usize
+    // What the silent ones need. They are those in front of the mark.
+    silent: usize
+    // What the others need, without what silent ones have lost for them.
+    new: usize
+    // The first one that wasn't silent at the last look, or the start of the ring if there is nobody.
+    mark: usize
 }
 
 struct Entry {
@@ -247,16 +284,54 @@ struct Entry {
     // When there was progress the last time, in nanoseconds, and the size then.
     moved_at: int
     shown: usize
+    // Whether there was progress since it came. What the system of a visitor takes by itself isn't progress.
+    reads: bool
+    // Whether it is in front of the mark of its ring.
+    is_silent: bool
+    // What silent ones have lost for it.
+    freed: usize
     // By the size at the last progress. If the load has grown a little since then, it still counts here.
-    group: usize
+    ring: usize
     before: usize
     after: usize
+
+    /// It is in no ring yet, or it is the start of `ring`.
+    fn new(load: Mutex[Load?]?, freed: usize, ring: usize) -> Entry {
+        return Entry(
+            load: load,
+            stream: none,
+            sent: 0,
+            left: 0,
+            size: 0,
+            moved_at: 0,
+            shown: 0,
+            reads: false,
+            is_silent: false,
+            freed: freed,
+            ring: ring,
+            before: ring,
+            after: ring,
+        )
+    }
+
+    fn own_size(&self) -> usize {
+        return self.size > self.freed ? self.size - self.freed : 0
+    }
+}
+
+/// How long an answer has waited already.
+enum Moment {
+    // The system of the visitor takes some of it by itself. So this proves nothing.
+    First
+    // It still does so now and then.
+    Early
+    Later
 }
 
 fn group_of(size: usize) -> usize {
     let mut group: usize = 0
     let mut end = SMALL_BYTES * 2
-    while size > end && group < SIZES - 1 {
+    while size > end && group < GROUPS - 1 {
         group += 1
         end *= 2
     }
@@ -275,13 +350,12 @@ struct Ticket {
 /// Keeps a load until its connection wakes up. `ticket` is the one that it had before, if any. `moved` says whether there
 /// was progress. It is also progress if the load has grown by `PART_BYTES`. With less, somebody who sends one byte now
 /// and then could keep their place for a long time. `since` is for `reserve`, if there is no ticket. If there is no room
-/// for the load, this returns `none`, and it is gone. `stream` is there if the rest of an answer waits. `is_moving` says
-/// that this is still its first moment, in which the system of the visitor takes more by itself.
+/// for the load, this returns `none`, and it is gone. `stream` is there if the rest of an answer waits.
 fn keep(
     waiting: &Mutex[Waiting],
     load: Load,
     stream: net.Sending?,
-    is_moving: bool,
+    moment: Moment,
     ticket: Ticket?,
     moved: bool,
     since: int?,
@@ -298,7 +372,7 @@ fn keep(
         stream: stream,
         sent: sent,
         left: left,
-        is_moving: is_moving,
+        moment: moment,
         size: size,
         moved: moved,
         now: now,
@@ -355,7 +429,7 @@ struct Change {
     stream: net.Sending?
     sent: usize
     left: usize
-    is_moving: bool
+    moment: Moment
     size: usize
     moved: bool
     now: int
@@ -370,22 +444,12 @@ struct Entered {
 
 fn enter(waiting: &mut Waiting, new: New) -> Entered {
     let mut dropped: [Load] = []
+    let bytes = waiting.bytes
     if !waiting.make_room(new.size, new.now, &mut dropped) {
         return Entered(place: 0, dropped: dropped)
     }
     let mut place = waiting.free
-    let entry = Entry(
-        load: new.load,
-        stream: none,
-        sent: 0,
-        left: 0,
-        size: 0,
-        moved_at: 0,
-        shown: 0,
-        group: 0,
-        before: 0,
-        after: 0,
-    )
+    let entry = Entry.new(new.load, bytes - waiting.bytes, 0)
     if place == 0 {
         place = waiting.entries.len()
         waiting.entries.push(entry)
@@ -412,7 +476,12 @@ fn put_back(waiting: &mut Waiting, change: Change) -> Entered {
         }
     }
     let before = &mut waiting.entries[place]
-    if moved || change.is_moving || before.stream.is_none() || change.sent < before.sent {
+    if moved && change.moment != Moment.First { before.reads = true }
+    if moved ||
+        change.moment != Moment.Later ||
+        before.stream.is_none() ||
+        change.sent < before.sent
+    {
         before.left = change.left
     } else {
         // At the end of the first moment, this keeps what has arrived since the look in the middle of it. Otherwise somebody
