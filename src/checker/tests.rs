@@ -3983,11 +3983,11 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         assert_eq!(codes(&format!("fn f(x: int, c: bool) -> int {{\n{body}\n}}{main}")), [Some(want)], "{body}");
     }
     // After a line that leaves, a `return` in front of the line would never be reached: it goes on with the line before.
-    for (head, body, joined) in [
-        ("fn f(x: int) -> int {", "    return x * 2\n        - 1", "    return x * 2 -\n        1"),
-        ("fn f(x: int) -> int fails int {", "    fail 3\n        - 1", "    fail 3 -\n        1"),
+    for (head, body, joined, call) in [
+        ("fn f(x: int) -> int {", "    return x * 2\n        - 1", "    return x * 2 -\n        1", "f(1)"),
+        ("fn f(x: int) -> int fails int {", "    fail 3\n        - 1", "    fail 3 -\n        1", "f(1) else 0"),
     ] {
-        let src = format!("{head}\n{body}\n}}\nfn main() {{ print(f(1) else 0) }}\n");
+        let src = format!("{head}\n{body}\n}}\nfn main() {{ print({call}) }}\n");
         let found = all(&src);
         assert_eq!(found.iter().map(|e| (&e.message[..], e.help.as_deref())).collect::<Vec<_>>(), [("this line does nothing", Some("to go on with the line before, put the `-` at its end"))], "{body}");
         assert!(changed(&src, &found[0]).contains(joined), "{body}: {}", changed(&src, &found[0]));
