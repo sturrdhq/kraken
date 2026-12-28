@@ -558,6 +558,7 @@ typedef struct Relay {
     int pause_ms;
     size_t passed;
     pthread_t thread;
+    bool late; /* it had a limit, and nothing came */
 } Relay;
 
 static void* relay(void* arg) {
@@ -570,6 +571,7 @@ static void* relay(void* arg) {
     while (r->passed < r->most) {
         size_t want = r->most - r->passed < r->step ? r->most - r->passed : r->step;
         ssize_t n = read(r->from, part, want);
+        r->late = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
         if (n <= 0 || write(r->to, part, (size_t)n) != n) break;
         r->passed += (size_t)n;
         if (r->pause_ms > 0) kr_time_sleep_ms(r->pause_ms);
@@ -588,8 +590,8 @@ static int start_with_relay(Server* s, SSL_CTX* with, Does does, Relay r[2], siz
     int far = start(s, with, does);
     pair(&client, &near);
     plain(far);
-    r[0] = (Relay){near, far, step, SIZE_MAX, 0, 0, s->thread};
-    r[1] = (Relay){far, near, step, most, ms, 0, s->thread};
+    r[0] = (Relay){near, far, step, SIZE_MAX, 0, 0, s->thread, false};
+    r[1] = (Relay){far, near, step, most, ms, 0, s->thread, false};
     for (int i = 0; i < 2; i++) CHECK(pthread_create(&r[i].thread, NULL, relay, &r[i]) == 0, "thread");
     return client;
 }
@@ -2884,6 +2886,8 @@ static int alerts_at(KrTlsServer* server, SSL_CTX* with, int version, int at, in
     int far = server != NULL ? arrives(&v) : start(&s, with, ENDS);
     pair(&fd, &near);
     plain(far);
+    struct timeval limit = {10, 0};
+    CHECK(setsockopt(near, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0, "a limit");
     Relay out = {.from = near, .to = far, .step = 4096, .most = SIZE_MAX};
     Sneak in = {.from = far, .to = near, .at = at, .alert = {21, 3, 3, 0, 2, (uint8_t)level, (uint8_t)alert}};
     CHECK(pthread_create(&out.thread, NULL, relay, &out) == 0, "thread");
@@ -2901,11 +2905,13 @@ static int alerts_at(KrTlsServer* server, SSL_CTX* with, int version, int at, in
     kr_tls_finish(&t, 100);
     soon(from, "an alert in the middle");
     pthread_join(out.thread, NULL);
+    CHECK(!out.late, "the other side hears that we have closed");
+    if (server != NULL) gone(&v);
+    else ended(&s);
+    shutdown(far, SHUT_RDWR);
     pthread_join(in.thread, NULL);
     close(near);
     close(far);
-    if (server != NULL) gone(&v);
-    else ended(&s);
     return err;
 }
 
@@ -2988,6 +2994,119 @@ static void alerts_after(void) {
     woken.got = (KrStr){NULL, 0, 0};
 }
 
+/* The server writes a lot and closes, and an alert from the visitor is still unread. The visitor has to get everything, and
+ * then hear that it was all. */
+enum { MUCH_BYTES = 4000000, MUCH_AT_ONCE = 4 };
+static KrTlsServer* much_server;
+static uint8_t* much;
+
+typedef struct MuchVisitor {
+    int fd;
+    int version;
+    size_t got;
+    bool ended;
+    pthread_t thread;
+} MuchVisitor;
+
+static void* much_visit(void* arg) {
+    MuchVisitor* v = arg;
+    static _Thread_local uint8_t part[65536];
+    const uint8_t alert[] = {21, 3, 3, 0, 2, 2, 40};
+    sigset_t pipe_only;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_only, NULL);
+    SSL_CTX* c = SSL_CTX_new(TLS_client_method());
+    CHECK(c != NULL && SSL_CTX_set_max_proto_version(c, (uint16_t)v->version) == 1, "version");
+    SSL* s = SSL_new(c);
+    CHECK(s != NULL && SSL_set_fd(s, v->fd) == 1 && SSL_connect(s) == 1, "visitor");
+    /* From here on only the bytes count, and not what they mean. */
+    struct timeval limit = {5, 0};
+    CHECK(setsockopt(v->fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0, "a limit");
+    for (;;) {
+        ssize_t n = read(v->fd, part, sizeof(part));
+        if (n <= 0) {
+            v->ended = n == 0;
+            break;
+        }
+        if (v->got == 0) CHECK(write(v->fd, alert, sizeof(alert)) == sizeof(alert), "an alert");
+        v->got += (size_t)n;
+    }
+    SSL_free(s);
+    SSL_CTX_free(c);
+    close(v->fd);
+    return NULL;
+}
+
+static void much_serve(void* arg) {
+    int fd = *(int*)arg;
+    KrTls* t;
+    IS(kr_tls_accept(much_server, &fd, 20000, &t), 0, "accept");
+    IS(kr_tls_write(t, (KrStrView){much, MUCH_BYTES}, 20000), 0, "write a lot");
+    kr_tls_close(&t);
+}
+
+static void alerts_much(void) {
+    if (KR_SYS_MOST < 1000) return; /* it would take minutes */
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    IS(kr_tls_server(&cert, 1, lit(""), &much_server), 0, "server");
+    much = calloc(1, MUCH_BYTES);
+    CHECK(much != NULL, "memory");
+    atomic_store(&pairs, ONLY_TCP);
+    for (int i = 0; i < 60; i += MUCH_AT_ONCE) {
+        MuchVisitor all[MUCH_AT_ONCE];
+        for (int k = 0; k < MUCH_AT_ONCE; k++) {
+            int fd;
+            all[k] = (MuchVisitor){.version = k == 0 ? TLS1_3_VERSION : TLS1_2_VERSION};
+            pair(&fd, &all[k].fd);
+            CHECK(pthread_create(&all[k].thread, NULL, much_visit, &all[k]) == 0, "thread");
+            kr_spawn(much_serve, &fd, sizeof(fd));
+        }
+        CHECK(kr_tasks_wait(60000), "the server has closed all");
+        for (int k = 0; k < MUCH_AT_ONCE; k++) {
+            pthread_join(all[k].thread, NULL);
+            CHECK(all[k].ended, "the visitor hears that this was all");
+            CHECK(all[k].got > MUCH_BYTES, "everything has arrived");
+        }
+    }
+    atomic_store(&pairs, MIXED);
+    free(much);
+    kr_tls_server_drop(&much_server);
+    drop_pem(&p);
+}
+
+static void* floods(void* arg) {
+    static const uint8_t part[65536];
+    sigset_t pipe_only;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_only, NULL);
+    while (write(*(int*)arg, part, sizeof(part)) > 0) {}
+    return NULL;
+}
+
+/* Closing without any time left never waits: not for somebody who says nothing, and not for somebody who never stops. */
+static void closes_at_once(void) {
+    for (int i = 0; i < 20; i++) {
+        int fd;
+        int other;
+        pthread_t thread;
+        bool flood = i % 2 == 1;
+        pair(&fd, &other);
+        if (flood) {
+            CHECK(pthread_create(&thread, NULL, floods, &other) == 0, "thread");
+            kr_time_sleep_ms(5);
+        }
+        int64_t from = kr_time_timer_ns();
+        kr_net_finish(&fd, 0);
+        CHECK(ms_since(from) < 1000, "at once");
+        CHECK(fd == -1, "closed");
+        if (flood) CHECK(pthread_join(thread, NULL) == 0, "join");
+        close(other);
+    }
+}
+
 static void texts(void) {
     for (int err = KR_ERR_TLS_OTHER_KEY; err <= KR_ERR_TLS_CUT; err++) {
         KrStr text = kr_tls_err_text(err);
@@ -3061,6 +3180,8 @@ int main(int argc, char** argv) {
         both(alerts_start);
         both(alerts_middle);
         alerts_after();
+        alerts_much();
+        both(closes_at_once);
     } else if (strcmp(mode, "texts") == 0) texts();
 #if defined(__APPLE__)
     else if (strcmp(mode, "system_many") == 0) system_many();
