@@ -57,9 +57,32 @@ fn main() {
 | :--- | :--- |
 | `f() else 0` | Gives another value |
 | `f() else err { ... return }` | Runs the block with the error in `err`, and leaves |
-| `f() else { return }` | The same without looking at the error |
+| `f() else err { ... 0 }` | Runs the block, and its last line is the value |
+| `f() else { return }` | Leaves without looking at the error |
+| `f() else _ { ... }` | Goes on without looking at the error |
 
-The block has to end with `return`, `fail`, `break`, `continue` or [`os.exit`](std-os.md#exit).
+A block leaves with `return`, `fail`, `break`, `continue` or [`os.exit`](std-os.md#exit). If it doesn't leave, it goes on after the call. Then it has to give a value of the right type, and to name the error, or to say with `_` that it doesn't matter:
+
+```kraken
+fn load(name: &str) -> int fails str {
+    if name == "" { fail "no name" }
+    return 7
+}
+
+fn main() {
+    let count = load("") else err {
+        print("not loaded:", err)
+        0
+    }
+    print(count)
+}
+//> not loaded: no name
+//> 0
+```
+
+For a call without a result, the block needs no value: `save() else err { print(err) }`, or `save() else _ {}`.
+
+In a condition, an error with a name needs parentheses: `if (load("") else err { print(err); 0 }) == 0 { ... }`. Without a name, `if load("") else 0 == 0` compares the `0` with the `0`, so write `(load("") else 0) == 0` there too.
 
 An error that isn't handled doesn't compile:
 

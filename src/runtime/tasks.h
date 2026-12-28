@@ -232,6 +232,7 @@ typedef enum KrKind {
     KR_IN_TURN, /* those that waited for a connection or a time */
     KR_YIELDED, /* those that let others go first, and those that get a slow lock, see kr_worker_next_in_turn */
     KR_NEW,
+    KR_TAKEN, /* new ones that a worker has taken from the shared list before it needs them */
     KR_QUEUES,
     KR_GIVEN = KR_QUEUES, /* see below */
     KR_KINDS,
@@ -292,6 +293,9 @@ typedef struct KrWorker {
     int64_t new_long;  /* for so many ticks, they may follow each other */
     bool new_may;    /* a new one may begin, because one has ended */
     unsigned news;   /* so many new ones have begun here */
+    unsigned refills; /* so often there was none left in KR_TAKEN */
+    unsigned look_at; /* so many has this worker looked at, whether they have some there */
+    struct KrWorker* has_taken; /* another one with some in KR_TAKEN, seen by `kr_worker_begins_new` */
     int64_t began;   /* when the last one did that had to wait for this moment */
     int64_t sooner;  /* so much earlier than after KR_NEW_EVERY_NS the next one may begin */
     int64_t looked;  /* when this worker last read the clock for that */
@@ -893,22 +897,28 @@ KR_UNUSED static void kr_list_push_task(KrTaskList* list, KrTask* t) {
     atomic_fetch_add(&list->len, 1u);
 }
 
+/* If new tasks are small, the workers would mostly wait for the lock if each of them took one at a time. So after
+ * a small one, a worker takes up to so many. */
+#define KR_TAKEN_MOST 16u
+
 KR_UNUSED KR_NOINLINE static KrTask* kr_shared_pop_some(KrWorker* w, KrKind kind) {
     KrTaskList* list = &kr_tasks.shared[kind];
+    /* The tasks that a new one starts here are next, and not behind those that were taken. */
+    KrKind to = kind == KR_NEW ? KR_TAKEN : kind;
+    size_t most = kind == KR_GIVEN ? 1u : kind != KR_NEW ? KR_QUEUE_SIZE / 2u : w->new_follows ? KR_TAKEN_MOST : 1u;
     kr_sys_lock(&kr_tasks.lock);
     size_t n = atomic_load(&list->len);
-    /* New ones also one by one. So the tasks that a new one starts here are next, and not behind many others. */
-    size_t part = kind >= KR_NEW ? 1u : n / (atomic_load(&kr_tasks.awake) + 1u) + 1u;
-    if (part > KR_QUEUE_SIZE / 2u) part = KR_QUEUE_SIZE / 2u;
+    size_t part = n / (atomic_load(&kr_tasks.awake) + 1u) + 1u;
+    if (part > most) part = most;
     KrTask* t = list->first;
     size_t taken = 0;
     while (list->first != NULL && taken < part) {
         KrTask* next = list->first->next;
-        /* The first one runs now, so nobody asks for its mark. Writing it here would keep the lock from all others until
-         * this processor has the memory of the task. New ones come one by one, so that would be for each of them. */
+        /* The first one runs now, so nobody asks for its mark. Writing one here would keep the lock from all others until
+         * this processor has the memory of the task. Those in KR_TAKEN always go first, so they need none either. */
         if (taken > 0) {
-            list->first->goes_first = true;
-            if (!kr_queue_push(&w->ready[kind], list->first)) break;
+            if (to != KR_TAKEN) list->first->goes_first = true;
+            if (!kr_queue_push(&w->ready[to], list->first)) break;
         }
         list->first = next;
         taken++;
@@ -1605,10 +1615,11 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
      * turn of each other task. With several it can be a few times as many, because they may give back in any order. */
     for (int kind = 0; kind < KR_QUEUES; kind++) {
         KrTaskList mine = {NULL, NULL, 0};
-        KrTaskList* to = &p->shared[kind];
+        KrTaskList* to = &p->shared[kind == KR_TAKEN ? KR_NEW : kind];
         for (KrTask* t; (t = kr_queue_pop(&w->ready[kind])) != NULL;) {
             kr_order_take(t);
-            kr_list_push_task(t->goes_first || to->first == NULL ? &mine : to, t);
+            bool goes_first = kind == KR_TAKEN || t->goes_first || to->first == NULL;
+            kr_list_push_task(goes_first ? &mine : to, t);
         }
         if (mine.first == NULL) continue;
         mine.last->next = to->first;
@@ -1674,7 +1685,8 @@ KR_UNUSED static bool kr_poll_is_late(void) {
 }
 
 KR_UNUSED static bool kr_worker_has_new(KrWorker* w) {
-    return !kr_queue_is_empty(&w->ready[KR_NEW]) || atomic_load(&kr_tasks.shared[KR_NEW].len) > 0;
+    return !kr_queue_is_empty(&w->ready[KR_NEW]) || !kr_queue_is_empty(&w->ready[KR_TAKEN]) ||
+           atomic_load(&kr_tasks.shared[KR_NEW].len) > 0;
 }
 
 /* This worker does one of that kind now. */
@@ -1690,12 +1702,45 @@ KR_UNUSED static void kr_worker_takes(KrWorker* w, KrKind kind) {
     w->new_follows = false;
 }
 
+/* Takes half of the tasks of another worker, and returns one of them. The own queue of that kind is empty. For a moment
+ * they are in no queue. Whoever looks just then sees none, and can go to sleep. So once they are here, somebody has
+ * to look again, or they could wait behind the first one although a processor is free. A worker that searches does so
+ * in `kr_worker_stop_searching`. */
+KR_UNUSED static KrTask* kr_worker_steal(KrWorker* w, KrWorker* from, KrKind kind) {
+    KrTask* t = kr_queue_steal(&w->ready[kind], &from->ready[kind]);
+    if (!w->searching && !kr_queue_is_empty(&w->ready[kind])) kr_tasks_look();
+    return t;
+}
+
+/* Another worker with some in KR_TAKEN, or NULL. Most of them can sleep, if many were needed before. So this passes
+ * over a few that have none, and goes on after them the next time. */
+KR_UNUSED static KrWorker* kr_worker_with_taken(KrWorker* w) {
+    size_t slots = atomic_load(&kr_tasks.slots);
+    for (size_t i = 0; i < 8 && i < slots; i++) {
+        KrWorker* from = &kr_workers[((size_t)(w - kr_workers) + ++w->look_at) % slots];
+        if (from != w && !kr_queue_is_empty(&from->ready[KR_TAKEN])) return from;
+    }
+    return NULL;
+}
+
+KR_UNUSED static KrTask* kr_worker_next_taken(KrWorker* w) {
+    KrTask* t = kr_queue_pop(&w->ready[KR_TAKEN]);
+    if (t != NULL) return t;
+    /* Another worker can have a large task now, and those that it has taken wait behind it. They are older than
+     * the ones in the shared list. */
+    KrWorker* from = w->has_taken;
+    w->has_taken = NULL;
+    if (from == NULL && ++w->refills % 4u == 0) from = kr_worker_with_taken(w);
+    return from == NULL ? NULL : kr_worker_steal(w, from, KR_TAKEN);
+}
+
 KR_UNUSED static KrTask* kr_worker_next_of(KrWorker* w, KrKind kind) {
-    KrTask* t = NULL;
     /* If a task here starts others all the time, those that a thread has started also need a turn. */
-    if (kind == KR_NEW && ++w->news % 8u == 0) t = kr_shared_pop_tasks(w, kind);
-    if (t == NULL) t = kr_queue_pop(&w->ready[kind]);
+    bool own_last = kind == KR_NEW && ++w->news % 8u == 0;
+    KrTask* t = own_last ? NULL : kr_queue_pop(&w->ready[kind]);
+    if (t == NULL && kind == KR_NEW) t = kr_worker_next_taken(w);
     if (t == NULL) t = kr_shared_pop_tasks(w, kind);
+    if (t == NULL && own_last) t = kr_queue_pop(&w->ready[kind]);
     if (t != NULL) kr_worker_takes(w, kind);
     return t;
 }
@@ -1761,16 +1806,6 @@ KR_UNUSED static bool kr_worker_is_early(KrWorker* w) {
     return w->early;
 }
 
-/* Takes half of the tasks of another worker, and returns one of them. The own queue of that kind is empty. For a moment
- * they are in no queue. Whoever looks just then sees none, and can go to sleep. So once they are here, somebody has
- * to look again, or they could wait behind the first one although a processor is free. A worker that searches does so
- * in `kr_worker_stop_searching`. */
-KR_UNUSED static KrTask* kr_worker_steal(KrWorker* w, KrWorker* from, KrKind kind) {
-    KrTask* t = kr_queue_steal(&w->ready[kind], &from->ready[kind]);
-    if (!w->searching && !kr_queue_is_empty(&w->ready[kind])) kr_tasks_look();
-    return t;
-}
-
 /* A task from another worker. Most of the time there is none, so this looks at each worker only once. */
 KR_UNUSED static KrTask* kr_worker_search(KrWorker* w, bool* early) {
     KrWorker* has[KR_QUEUES] = {NULL};
@@ -1786,10 +1821,10 @@ KR_UNUSED static KrTask* kr_worker_search(KrWorker* w, bool* early) {
     }
     for (int kind = 0; kind < KR_QUEUES; kind++) {
         if (has[kind] == NULL) continue;
-        if (kind == KR_NEW && (*early || (*early = kr_worker_is_early(w)))) return NULL;
+        if (kind >= KR_NEW && (*early || (*early = kr_worker_is_early(w)))) return NULL;
         KrTask* t = kr_worker_steal(w, has[kind], (KrKind)kind);
         if (t == NULL) continue;
-        kr_worker_takes(w, (KrKind)kind);
+        kr_worker_takes(w, kind == KR_TAKEN ? KR_NEW : (KrKind)kind);
         return t;
     }
     return NULL;
@@ -1824,8 +1859,8 @@ KR_UNUSED KR_NOINLINE static void kr_worker_nap(KrWorker* w) {
 
 /* Whether a new task should begin now, although some can be in KR_FIRST. */
 KR_UNUSED static bool kr_worker_begins_new(KrWorker* w) {
-    if (!kr_worker_has_new(w)) return false;
-    if (w->new_may) {
+    bool here = kr_worker_has_new(w);
+    if (here && w->new_may) {
         w->new_may = false;
         return true;
     }
@@ -1842,6 +1877,9 @@ KR_UNUSED static bool kr_worker_begins_new(KrWorker* w) {
     else if (gap < KR_NEW_EVERY_NS / 16 && w->skips < 16u) w->skips = w->skips * 2u + 1u;
     int64_t wait = KR_NEW_EVERY_NS - w->sooner;
     if (now - w->began < wait) return false;
+    /* All other workers can always have somebody in KR_FIRST, like this one, and then nobody searches. But some new
+     * ones can wait behind a large task. */
+    if (!here && (w->has_taken = kr_worker_with_taken(w)) == NULL) return false;
     w->began = now;
     if (wait > kr_worker_share()) w->sooner += wait / 8;
     return true;

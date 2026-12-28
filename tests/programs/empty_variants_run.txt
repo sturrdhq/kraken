@@ -1,0 +1,184 @@
+// A method with `&mut self` on a variant without fields that is in no variable. The method can put something with memory
+// into it, and that has to be freed or closed once.
+
+=== wherever_the_call_is
+enum Light {
+    Red
+    Off(why: str)
+
+    fn turn(&mut self) -> int {
+        *self = Light.Off(why: str("long enough for a block of its own"))
+        return self.after()
+    }
+
+    fn chain(&mut self) -> &mut Light {
+        *self = Light.Off(why: str("another one, long enough for a block"))
+        return self
+    }
+
+    fn after(&self) -> int {
+        return when self {
+            Red { 1 }
+            Off(why) { why.len() as int }
+        }
+    }
+}
+
+fn early(n: int) -> int {
+    if Light.Red.turn() == n { return Light.Red.turn() }
+    return Light.Red.turn() + Light.Red.after()
+}
+
+fn main() {
+    let mut n = 0
+    for i in 0..4 {
+        n += Light.Red.turn() + (Light.Red).turn()
+        if i % 2 == 0 && Light.Red.turn() == 34 { n += 1000 }
+        when i {
+            0 { n += Light.Red.turn() }
+            1 { n += { Light.Red }.turn() }
+            2 { continue }
+            _ { break }
+        }
+    }
+    print(n)
+    let mut rounds = 0
+    while Light.Red.turn() == 34 && rounds < 3 { rounds += 1 }
+    print(rounds, early(34), early(35))
+    print(
+        f"{Light.Red.turn()}",
+        [Light.Red.turn(), Light.Red.after()],
+        Light.Red.chain().chain().turn(),
+    )
+    let later = || Light.Red.turn()
+    print(later() + later())
+    print((if n > 0 { Light.Red } else { Light.Off(why: str("a")) }).turn())
+    let mut kept = Light.Red
+    print(kept.after(), kept.turn(), kept.turn())
+}
+//> 2340
+//> 3 34 35
+//> 34 [34, 1] 34
+//> 68
+//> 34
+//> 1 34 34
+
+=== with_an_error_and_a_panic
+import "std/sync"
+
+enum Light {
+    Red
+    Off(why: str)
+
+    fn may_fail(&mut self, n: int) -> int fails str {
+        *self = Light.Off(why: str("long enough for a block of its own"))
+        if n % 2 == 0 { fail "even" }
+        return n
+    }
+
+    fn at(&mut self, n: usize) -> int {
+        *self = Light.Off(why: str("long enough for a block of its own"))
+        let all = [1, 2]
+        return all[n]
+    }
+}
+
+fn passed(n: int) -> int fails str {
+    let first = try Light.Red.may_fail(n)
+    return first + (try Light.Red.may_fail(n + 2))
+}
+
+fn main() {
+    for n in 0..2 {
+        print(
+            passed(n) else err {
+                print(err)
+                -1
+            },
+        )
+        print(Light.Red.may_fail(n) else 7)
+    }
+    print(
+        sync.catch_panic(|| Light.Red.at(1)) else -1,
+        sync.catch_panic(|| Light.Red.at(5)) else -1,
+    )
+}
+//> even
+//> -1
+//> 7
+//> 4
+//> 1
+//> 2 -1
+
+=== of_a_trait_and_a_generic_type
+trait Turns {
+    fn turn(&mut self) -> int
+
+    fn twice(&mut self) -> int { return self.turn() + self.turn() }
+}
+
+enum Light {
+    Red
+    Off(why: str)
+}
+
+impl Turns for Light {
+    fn turn(&mut self) -> int {
+        *self = Light.Off(why: str("long enough for a block of its own"))
+        return 1
+    }
+}
+
+enum Maybe[T] {
+    Nothing
+    Just(value: T)
+
+    fn put(&mut self from value, value: T) -> bool {
+        *self = Maybe.Just(value: value)
+        return true
+    }
+}
+
+fn main() {
+    print(Light.Red.turn(), Light.Red.twice())
+    print(
+        Maybe[str].Nothing.put(str("long enough for a block of its own")),
+        Maybe[int].Nothing.put(5),
+    )
+    print(Maybe[[str]].Nothing.put([str("a"), str("long enough for a block of its own")]))
+}
+//> 1 2
+//> true true
+//> true
+
+=== what_closes_itself_is_closed_once
+struct File {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum Place {
+    Empty
+    Full(file: File)
+
+    fn open(&mut self, name: &str) -> usize {
+        *self = Place.Full(file: File(name: name.copy()))
+        return name.len()
+    }
+}
+
+fn main() {
+    let size = Place.Empty.open("one")
+    print("size", size)
+    for i in 0..2 {
+        Place.Empty.open(f"in round {i}")
+        print("end of round", i)
+    }
+}
+//> close one
+//> size 3
+//> close in round 0
+//> end of round 0
+//> close in round 1
+//> end of round 1

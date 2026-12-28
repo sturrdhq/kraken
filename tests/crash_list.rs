@@ -889,3 +889,135 @@ kraken panic: the limit has to allow at least one task
     let calls: String = (0..70).map(|i| format!("    print(more_{i}(1))\n")).collect();
     check(&format!("{program}{many}fn more() {{\n{calls}}}\n"), &wanted);
 }
+
+/// A function that hands on the result of another one is still in the list, also where the call could be a jump. Here clang
+/// can't put one into the other.
+#[test]
+fn a_function_that_hands_on_a_result_is_in_the_list() {
+    let program = r#"struct Error { line: int, text: str }
+
+fn down(xs: &[int], n: int) -> [str] fails Error {
+    if n < 0 { fail Error(line: n, text: str("too deep")) }
+    if n == 0 { return [f"{xs[@index@n + 7]}"] }
+    return try @down@down(xs, n - 1)
+}
+
+fn check(xs: &[int], n: int) fails Error {
+    if n == 0 {
+        let list = try @list@down(xs, 1)
+        print(list)
+    } else {
+        try @check@check(xs, n - 1)
+    }
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    @main@check(&xs, 2) else err {
+        print(err.text, err.line)
+        return
+    }
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 7, len 3
+  --> @index@
+     in down
+     called by down at @down@
+     called by check at @list@
+     called by check at @check@ (2 times)
+     called by main at @main@
+";
+    check(program, wanted);
+}
+
+/// The same, if the other function also gets a large argument. On x86-64, that is only the address of the one that this
+/// function has got, or of a part of it, so nothing here has to stay on the stack for it.
+#[test]
+fn a_function_that_hands_on_a_result_and_a_large_argument_is_in_the_list() {
+    let program = r#"struct Big { a: int, b: int, c: int, d: int }
+
+fn read(big: Big, n: int) -> [int] fails str {
+    if n > 9 { fail str("too many") }
+    if n > 0 { return try @read@itself(big, n - 1) }
+    let xs = [1, 2, 3]
+    return [xs[@index@big.a]]
+}
+
+fn itself(big: Big, n: int) -> [int] fails str { return try @itself@read(big, n) }
+
+fn out_of(big: Big?, n: int) -> [int] fails str {
+    let found = big else { fail str("nothing") }
+    return try @out_of@read(found, n)
+}
+
+fn main() {
+    let xs = @main@out_of(Big(a: 7, b: 1, c: 2, d: 3), 1) else [0]
+    print(xs)
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 7, len 3
+  --> @index@
+     in read
+     called by itself at @itself@
+     called by read at @read@
+     called by out_of at @out_of@
+     called by main at @main@
+";
+    check(program, wanted);
+}
+
+/// The same without an error, for a function that takes a value out of its large argument. Nobody knows here which functions
+/// run, so clang can't put them into each other.
+#[test]
+fn a_function_that_gives_a_part_of_its_argument_on_is_in_the_list() {
+    let program = r#"struct Big { a: int, b: int, c: int, d: int }
+
+fn first(big: Big, n: int) -> int {
+    let xs = [1, 2, 3]
+    return xs[@index@big.a + n]
+}
+
+fn second(big: Big, n: int) -> int { return big.b + n }
+
+fn out_of(big: Big?, n: int, f: fn(Big, int) -> int) -> int {
+    let found = big else { return 0 }
+    return @out_of@f(found, n)
+}
+
+fn other(big: Big?, n: int, f: fn(Big, int) -> int) -> int { return big.is_some() ? n : 0 }
+
+fn main() {
+    let big = Big(a: 7, b: 1, c: 2, d: 3)
+    let ways: [fn(Big, int) -> int] = [first, second]
+    let around: [fn(Big?, int, fn(Big, int) -> int) -> int] = [out_of, other]
+    let mut at = 0
+    while at < 2 {
+        let f = around[at]
+        let way = ways[at]
+        print(@main@f(big.copy(), at, way))
+        at += 1
+    }
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 7, len 3
+  --> @index@
+     in first
+     called by out_of at @out_of@
+     called by main at @main@
+";
+    check(program, wanted);
+    // `when` copies the argument first, so the other function gets the address of a variable of this one.
+    let changes = [
+        ("fn first(", "enum Kind {\n    One(Big)\n    Nobody\n}\n\nfn first("),
+        ("big: Big?", "big: Kind"),
+        ("fn(Big?", "fn(Kind"),
+        ("    let found = big else { return 0 }\n    return @out_of@f(found, n)", "    return when big { One(found) { @out_of@f(found, n) } Nobody { 0 } }"),
+        ("big.is_some() ? n : 0", "when big { One(found) { found.a + n } Nobody { 0 } }"),
+        ("big.copy()", "Kind.One(big.copy())"),
+    ];
+    let with_when = changes.iter().fold(program.to_string(), |program, (from, to)| {
+        assert!(program.contains(from), "{from}");
+        program.replace(from, to)
+    });
+    check(&with_when, wanted);
+}

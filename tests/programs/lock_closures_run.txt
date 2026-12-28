@@ -659,3 +659,403 @@ fn main() {
 //> close 4
 //> close 3
 //> end
+
+=== an_error_gets_out_of_the_lock
+import "std/sync"
+
+struct Loud {
+    name: str
+
+    pub auto fn close(self) { print(f"close {self.name}") }
+}
+
+enum Wrong {
+    Empty
+    Bad(str)
+}
+
+fn number(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn checked(n: int) -> int fails Wrong {
+    if n == 0 { fail Wrong.Empty }
+    if n > 100 { fail Wrong.Bad(f"{n}") }
+    return n
+}
+
+fn add(m: &sync.Mutex[[int]], text: &str) -> usize fails str {
+    return try m.with_lock(|all| {
+        all.push(-1)
+        let n = try number(text)
+        all.push(n)
+        all.len()
+    })
+}
+
+fn add_only(m: &sync.Mutex[[int]], text: &str) fails str {
+    try m.update(|all| { all.push(try number(text)) })
+}
+
+fn close_all(m: &sync.Mutex[[Loud]], n: int) -> Loud fails Wrong {
+    let mine = Loud(name: f"mine {n}")
+    return try m.with_lock(|all| {
+        let inside = Loud(name: f"inside {n}")
+        let got = try checked(n)
+        all.push(inside)
+        if got == 7 { return mine }
+        Loud(name: f"new {got}")
+    })
+}
+
+fn add_later(m: &sync.Mutex[[int]], text: &str) fails str {
+    try m.update_with(text, |all, text| { all.push(try number(text)) })
+}
+
+fn first_and(m: &sync.Mutex[[int]], text: &str) -> int fails str {
+    return try m.with_lock_with(text, |all, text| all[0] + try number(text))
+}
+
+fn all_of(m: &sync.Mutex[[int]], text: &str) fails str {
+    print(try add(m, text))
+    try add_only(m, text)
+    try add_later(m, text)
+    print(try first_and(m, text))
+}
+
+fn main() {
+    let empty: [int] = []
+    let m = sync.mutex(empty)
+    for text in ["5", "five", "6"] {
+        all_of(&m, text) else err {
+            print(err)
+            continue
+        }
+    }
+    // The lock is free again after each error.
+    print(m.with_lock(|all| (*all).copy()))
+    let nothing: [Loud] = []
+    let loud = sync.mutex(nothing)
+    for n in [0, 7, 101, 8] {
+        let one = close_all(&loud, n) else err {
+            when err {
+                Wrong.Empty { print("empty") }
+                Wrong.Bad(text) { print(f"bad {text}") }
+            }
+            continue
+        }
+        print(f"got {one.name}")
+    }
+    print(loud.with_lock(|all| all.len()))
+}
+//> 2
+//> 4
+//> five is no number
+//> 7
+//> 5
+//> [-1, 5, 5, 5, -1, -1, 6, 6, 6]
+//> close inside 0
+//> close mine 0
+//> empty
+//> got mine 7
+//> close mine 7
+//> close inside 101
+//> close mine 101
+//> bad 101
+//> close mine 8
+//> got new 8
+//> close new 8
+//> 2
+//> close inside 7
+//> close inside 8
+
+=== without_a_result_or_an_error
+import "std/sync"
+
+fn check(n: int) fails str {
+    if n < 0 { fail "less than nothing" }
+}
+
+fn add_two(n: &mut int) { *n += 2 }
+
+fn add_all(n: &mut int, more: int) { *n += more }
+
+fn add_or(n: &mut int, more: int) fails str {
+    try check(more)
+    *n += more
+}
+
+fn reset(count: &sync.Mutex[int], least: int) -> bool {
+    count.with_lock(|n| {
+        try check(*n - least)
+        *n = 0
+    }) else err {
+        print(err)
+        return false
+    }
+    return true
+}
+
+fn main() {
+    let count = sync.mutex(0)
+    // Without a result, `with_lock` does the same as `update`.
+    count.with_lock(|n| { *n += 1 })
+    count.with_lock(|n| *n += 1)
+    count.with_lock(add_two)
+    count.with_lock_with(5, |n, more| { *n += more })
+    count.with_lock_with(5, add_all)
+    count.update(add_two)
+    count.update_with(5, add_all)
+    print(count.with_lock(|n| *n))
+    for more in [3, -3] {
+        count.with_lock_with(more, add_or) else err {
+            print(err)
+            continue
+        }
+        count.update_with(more, add_or) else { return }
+    }
+    print(reset(&count, 100))
+    print(reset(&count, 1))
+    print(count.with_lock(|n| *n))
+    // One type in brackets is still enough.
+    print(count.with_lock[int](|n| *n + 1))
+    print(count.with_lock_with[int, str](4, |n, more| f"{*n} {more}"))
+    count.update_with[int](4, |n, more| { *n -= more })
+    print(count.with_lock(|n| *n))
+}
+//> 21
+//> less than nothing
+//> less than nothing
+//> false
+//> true
+//> 0
+//> 1
+//> 0 4
+//> -4
+
+=== errors_out_of_two_locks
+import "std/sync"
+
+struct Store {
+    names: sync.Mutex[[str]]
+    count: sync.Mutex[int]
+
+    fn add(&self, name: str) -> usize fails str {
+        // One lock inside the other, and both pass on the error.
+        return try self.names.with_lock(|names| {
+            try self.count.with_lock(|n| {
+                if name.len() == 0 { fail "no name" }
+                *n += 1
+            })
+            names.push(name)
+            names.len()
+        })
+    }
+
+    fn each[E](&self, f: &fn(&str) fails E) fails E from f, self {
+        try self.names.with_lock(|names| {
+            for name in names { try f(name) }
+        })
+    }
+}
+
+fn locked[T, R, E](
+    m: &sync.Mutex[T],
+    f: &mut fn(&mut T) -> R fails E,
+) -> R from f, m fails E from f, m {
+    return try m.with_lock(|v| try f(v))
+}
+
+fn look(store: &Store, stop: &str) {
+    store.each(|name| { if *name == stop { fail 7 } }) else code {
+        print(code)
+        return
+    }
+    print("all")
+}
+
+fn main() {
+    let store = Store(names: sync.mutex(["a".copy()]), count: sync.mutex(0))
+    print(store.add("b") else 0)
+    print(store.add("") else 0)
+    print(store.count.with_lock(|n| *n))
+    store.each(|name| print(name))
+    look(&store, "b")
+    look(&store, "x")
+    let m = sync.mutex(20)
+    print(locked(&m, |n| *n + 1))
+    locked(&m, |n| { *n += 5 })
+    print(
+        locked(&m, |n| {
+            if *n == 25 { fail 25 }
+            *n
+        }) else -1,
+    )
+    let task = sync.spawn(|| try store.add("c"))
+    print(task.wait() else 0)
+}
+//> 2
+//> 0
+//> 1
+//> a
+//> b
+//> 7
+//> all
+//> 21
+//> -1
+//> 3
+
+=== a_small_database
+import "std/sync"
+
+struct Db {
+    rows: [str]
+    changes: int
+
+    fn insert(&mut self, name: &str) -> int fails str {
+        self.changes += 1
+        if name.len() == 0 { fail "no name" }
+        if self.rows.contains(&name) { fail f"{name} is there already" }
+        self.rows.push(name)
+        return self.rows.len() as int
+    }
+}
+
+fn text(ok: bool) -> &str fails &str {
+    if ok { return "fine" }
+    fail "not fine"
+}
+
+fn sign_up(db: &sync.Mutex[Db], name: &str) -> int fails str {
+    let id = try db.with_lock(|db| try db.insert(name))
+    return id * 10
+}
+
+fn some(db: &sync.Mutex[Db], names: &[str]) -> int {
+    let mut added = 0
+    for name in names {
+        // `break` and `continue` out of the `else` of a lock.
+        let id = db.with_lock(|db| try db.insert(name)) else err {
+            if err == "no name" { break }
+            continue
+        }
+        added += id
+    }
+    return added
+}
+
+fn all_or_nothing(db: &sync.Mutex[Db], names: &[str]) fails str {
+    try db.update(|db| {
+        let before = db.rows.len()
+        for name in names {
+            db.insert(name) else err {
+                db.rows.truncate(before)
+                fail f"all: {err}"
+            }
+        }
+    })
+}
+
+fn count_many(db: &sync.Mutex[Db]) -> usize {
+    return db.with_lock(|db| {
+        if db.rows.len() < 100 { fail "too few" }
+        db.rows.len()
+    }) else err {
+        print(err.len(), err)
+        return 0
+    }
+}
+
+fn main() {
+    let rows: [str] = []
+    let db = sync.mutex(Db(rows: rows, changes: 0))
+    print(sign_up(&db, "Ada") else -1)
+    print(sign_up(&db, "Ada") else -1)
+    print(some(&db, &["Bob".copy(), "Ada".copy(), "Cid".copy(), "".copy(), "Dan".copy()]))
+    for more in [["Eve".copy(), "Bob".copy()], ["Eve".copy(), "Fay".copy()]] {
+        all_or_nothing(&db, more) else err {
+            print(err)
+            continue
+        }
+        print("all in")
+    }
+    print(db.with_lock(|db| db.rows.join(" ")))
+    print(db.with_lock(|db| db.changes))
+    // An error that was a pointer to a text gets a text of its own here.
+    let one = db.with_lock(|db| {
+        try text(db.changes < 0)
+        1
+    }) else 0
+    print(one)
+    print(count_many(&db))
+    let own = db.share()
+    let good = sync.spawn(|| try sign_up(&own, "Gus"))
+    print(good.wait() else -1)
+    let bad = sync.spawn(|| try sign_up(&db, ""))
+    print(bad.wait() else -1)
+}
+//> 10
+//> -1
+//> 5
+//> all: Bob is there already
+//> all in
+//> Ada Bob Cid Eve Fay
+//> 10
+//> 0
+//> 7 too few
+//> 0
+//> 60
+//> -1
+
+=== own_functions_on_top_of_the_lock
+import "std/sync"
+
+struct Queue[T] {
+    items: sync.Mutex[[T]]
+
+    /// A function of one's own on top of the lock, with every kind of result.
+    fn with[R, E](&self, f: &mut fn(&mut [T]) -> R fails E) -> R from f, self fails E from f, self {
+        return try self.items.with_lock(|items| try f(items))
+    }
+
+    fn take(&self) -> T fails str {
+        return try self.with(|items| items.pop() else { fail "empty" })
+    }
+}
+
+fn add_one(items: &mut [int]) { items.push(1) }
+
+fn need_two(items: &mut [int]) -> int fails int {
+    if items.len() < 2 { fail 2 - items.len() as int }
+    return items[0] + items[1]
+}
+
+fn main() {
+    let queue = Queue(items: sync.mutex([5]))
+    queue.with(add_one)
+    print(queue.with(need_two) else -1)
+    print(queue.take() else -1)
+    print(queue.with(need_two) else -1)
+    print(queue.take() else -1)
+    print(queue.take() else -1)
+    let step = 7
+    let mut count = |items: &mut [int]| { items.push(items.len() as int + step) }
+    queue.with(&mut count)
+    queue.items.update(&mut count)
+    queue.items.with_lock(&mut count)
+    print(queue.items.with_lock(|items| (*items).copy()))
+    let mut find = |items: &mut [int]| {
+        if items.len() == 3 { fail 3 }
+        items.len() as int
+    }
+    print(queue.items.with_lock(&mut find) else -3)
+    print(queue.items.with_lock(find) else -3)
+}
+//> 6
+//> 1
+//> -1
+//> 5
+//> -1
+//> [7, 8, 9]
+//> -3
+//> -3
