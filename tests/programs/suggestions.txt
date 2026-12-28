@@ -456,7 +456,7 @@ fn main() {
     let m: int = &n
     let point = Point(x: &n, y: 2)
     let mut k = 1
-    k = &m
+    k = &n
     let all = [k, &n]
     print(point, all)
 }
@@ -475,6 +475,14 @@ fn main() {
 //>   |                          ^^
 //>   = help: leave out the `&`:
 //>               let point = Point(x: n, y: 2)
+//>
+//> error: type mismatch: expected `int`, found `&int`
+//>  --> main.kr:8:9
+//>   |
+//> 8 |     k = &n
+//>   |         ^^
+//>   = help: leave out the `&`:
+//>               k = n
 //>
 //> error: type mismatch: expected `int`, found `&int`
 //>  --> main.kr:9:19

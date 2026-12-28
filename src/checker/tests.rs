@@ -51,19 +51,14 @@ fn methods_and_from_refuse_unsafe_programs() {
     all.extend(programs(include_str!("../../tests/programs/borrows_refused.txt")));
     assert!(all.len() > 340);
     for (name, src, want) in all {
-        let tokens = lexer::lex(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let Err(errs) = check(&prog) else {
-            panic!("{name}: this program must be refused:\n{src}");
-        };
-        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
     }
 }
 
 fn refused(src: &str) -> Vec<Diagnostic> {
     let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("{e:?}"));
     let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}"));
-    let mut errors = check(&prog).expect_err("this program must be refused");
+    let mut errors = check(&prog).expect_err(src);
     for error in &mut errors {
         crate::names::show_types_as_written(error, |_| (src, 0));
     }

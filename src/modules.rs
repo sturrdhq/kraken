@@ -153,6 +153,14 @@ impl Project {
                 let file = self.file_at(position);
                 (file.source.src.as_str(), file.start)
             });
+            // Nobody can change a line in a library.
+            let in_library = |at: usize| {
+                let file = self.file_at(at);
+                file.path.starts_with("<std>") || self.modules[file.module].library.is_some()
+            };
+            if error.change.iter().any(|(place, _)| in_library(place.start)) {
+                error.change.clear();
+            }
             diagnostics::show_change(error, &files);
             self.show_own_code_first(error);
         }

@@ -186,6 +186,8 @@ fn places(error: &Diagnostic) -> Vec<Diagnostic> {
         own.for_each(|label| label.span = other.span);
         error.span = other.span;
         error.origin = error.origin.map(|_| other.span);
+        // It is about the first place.
+        error.change.clear();
         error
     });
     let others: Vec<Diagnostic> = others.collect();
