@@ -13,6 +13,7 @@ use super::chains::{Chains, ListCall, Places, name_the_chains};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
+use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::taken::TakenAlong;
@@ -202,6 +203,10 @@ pub(super) struct Findings {
     /// The arms of each `when` with a constant of C.
     pub(super) c_arms: Vec<Vec<ConstArm>>,
     pub(super) union_changes: Vec<UnionChange>,
+    /// See `TypeRegistry::open_errors`.
+    pub(super) open_errors: HashSet<Span>,
+    /// What a version does with nothing.
+    pub(super) nothing: Nothing,
 }
 
 // =============================================================================
@@ -383,6 +388,9 @@ impl Rewrite for Substitute<'_> {
         // With `int fails str` for the `R` in `fn() -> R`, that is `fn() -> int fails str`.
         if let TypeKind::Fn(f) = &mut ty.kind {
             split_result(&mut f.return_type, &mut f.error_type);
+        }
+        if self.0.values().any(|ty| *ty == Type::Void) {
+            nothing::leave_out_of_type(ty);
         }
     }
 }
@@ -833,7 +841,7 @@ fn fn_type_to_expr(f: &FnType, span: Span) -> FnTypeExpr {
 }
 
 /// The type that a function has as a value, as it is written.
-fn fn_type_of(decl: &FnDecl) -> TypeExpr {
+pub(super) fn fn_type_of(decl: &FnDecl) -> TypeExpr {
     let param = |p: &Param| FnTypeParam {
         name: Some(p.name.clone()),
         ty: p.ty.clone(),
@@ -990,7 +998,7 @@ fn inside_optional<'t>(written: &TypeExpr, mut expected: &'t Type) -> &'t Type {
     expected
 }
 
-fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
+pub(super) fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
     match &ty.kind {
         TypeKind::Named(name) => params(name),
         TypeKind::CPart { .. } => false,
@@ -1397,6 +1405,9 @@ impl<'p> ProgramChecker<'p> {
             walk_type(ty, &mut r);
         }
         split_result(&mut decl.return_type, &mut decl.error_type);
+        if env.values().any(|ty| *ty == Type::Void) {
+            nothing::leave_out_of_function(&mut decl);
+        }
         walk_block(&mut decl.body, &mut r);
 
         let origin = self.origin.unwrap_or(origin);
@@ -1572,6 +1583,10 @@ impl<'p> ProgramChecker<'p> {
             checker.findings.settled_sites.extend(settled_sites.drain());
             checker.findings.open_sites.extend(open_sites.drain());
             let mut found = checker.findings;
+            if !found.nothing.is_empty() && !checker.diagnostics.iter().any(nothing::is_about_nothing) {
+                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut found.nothing);
+                continue;
+            }
             if !found.own_loops.is_empty() || !found.list_calls.is_empty() {
                 (settled_sites, open_sites) = (found.settled_sites, found.open_sites);
                 let body = &mut decl.get_or_insert_with(|| f.clone()).body;
@@ -1583,9 +1598,17 @@ impl<'p> ProgramChecker<'p> {
             if checker.needs.is_empty() || !self.has_new_names() {
                 let mut findings = checker.findings;
                 let found = checker.diagnostics;
-                let found = found.into_iter().map(name_the_iterator).collect();
+                let found: Vec<Diagnostic> = found.into_iter().map(name_the_iterator).collect();
+                let found = match (kind, self.origin) {
+                    (BodyKind::Version, Some(origin)) if env.values().any(|ty| *ty == Type::Void) => {
+                        let template = self.registry.written_from.get(&f.key()).and_then(|t| self.templates.functions.get(t));
+                        nothing::explain(found, template.map_or(f, |t| t.decl), env, origin.span)
+                    }
+                    _ => found,
+                };
                 self.diagnostics.extend(name_the_chains(found, &places));
                 self.lent_by_limits.extend(findings.lent_by_limits.drain());
+                self.registry.open_errors.extend(findings.open_errors.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
                 self.registry.c_arms.append(&mut findings.c_arms);
@@ -1825,6 +1848,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
+        self.registry.open_errors = std::mem::take(&mut with_borrow.registry.open_errors);
         self.registry.taken_out = with_borrow.registry.taken_out;
         // Calls have to know which `impl`s for generic types have a mistake.
         let is_actual = |name: &String| !with_borrow.registry.stand_ins.contains(name);
@@ -2159,6 +2183,22 @@ pub(super) fn is_certain(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
     }
 }
 
+/// Fills in the results of the function type `wanted` that aren't known, with the ones that a closure has.
+fn fill_in_results(wanted: &mut Type, given: &Type) {
+    match (wanted, given) {
+        (Type::Ref { inner: wanted, .. }, Type::Ref { inner: given, .. }) => fill_in_results(wanted, given),
+        (Type::Fn(wanted), Type::Fn(given)) => {
+            if wanted.return_type == Type::Unknown && is_known_result(&given.return_type) {
+                wanted.return_type = given.return_type.clone();
+            }
+            if wanted.error_type == Some(Type::Unknown) {
+                wanted.error_type.clone_from(&given.error_type);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// True if one of these type parameters appears anywhere in the diagnostic.
 pub(super) fn is_about(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
     // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
@@ -2318,7 +2358,12 @@ impl<'a> FnChecker<'a> {
             TypeKind::Ref { mutable, inner } if matches!(&inner.kind, TypeKind::Fn(f) if f.is_closure) => {
                 (Some(*mutable), &**inner)
             }
-            TypeKind::Optional(inner) if matches!(inner.kind, TypeKind::Fn(_)) => (None, &**inner),
+            TypeKind::Optional(inner) => match &inner.kind {
+                TypeKind::Ref { mutable, inner } if matches!(&inner.kind, TypeKind::Fn(f) if f.is_closure) => {
+                    (Some(*mutable), &**inner)
+                }
+                _ => (None, &**inner),
+            },
             TypeKind::Fn(_) => (None, written),
             _ => {
                 if closure.params.iter().all(|param| param.ty.is_some()) {
@@ -2336,10 +2381,13 @@ impl<'a> FnChecker<'a> {
                 self.fit(&wanted.ty, &ty, params, found);
             }
         }
-        let known: Option<Vec<Type>> = wanted.params.iter().map(|p| self.filled_in(&p.ty, found)).collect();
+        let known: Option<Vec<Type>> = wanted.params.iter().map(|p| self.filled_in_call(&p.ty, params, found)).collect();
         let Some(known) = known else { return };
         let result = wanted.return_type.as_ref().map_or(Type::Void, |_| Type::Unknown);
-        let error = wanted.error_type.as_ref().map(|ty| self.filled_in(ty, found).unwrap_or(Type::Unknown));
+        if matches!(&wanted.return_type, Some(TypeExpr { kind: TypeKind::Named(name), .. }) if self.open_results.contains(name)) {
+            self.can_give_nothing.insert(closure.body.span);
+        }
+        let error = wanted.error_type.as_ref().map(|ty| self.filled_in_call(ty, params, found).unwrap_or(Type::Unknown));
         let f = FnType::from_written(wanted, known, result, error);
         let f = Type::Fn(Box::new(f));
         let expected = match borrowed {
@@ -2360,36 +2408,44 @@ impl<'a> FnChecker<'a> {
         written: &TypeExpr,
         arg: &Expr,
     ) {
+        if let Some(ty) = self.type_of_version(params, found, written, arg) {
+            self.fit(written, &ty, params, found);
+        }
+    }
+
+    /// The type of the version of the generic function `arg` that fits `written`. None if it isn't one, or if what is
+    /// known of `written` doesn't tell which version.
+    pub(super) fn type_of_version(
+        &self,
+        params: &[String],
+        found: &HashMap<String, Type>,
+        written: &TypeExpr,
+        arg: &Expr,
+    ) -> Option<Type> {
         // For a function that takes a `&fn(..)`, too.
         let written = match &written.kind {
             TypeKind::Ref { inner, .. } => inner,
             _ => written,
         };
         let (TypeKind::Fn(wanted), ExprKind::Ident(name)) = (&written.kind, &arg.kind) else {
-            return;
+            return None;
         };
         if self.lookup_var(name).is_some() {
-            return;
+            return None;
         }
-        let Some(t) = self.templates.functions.get(name) else {
-            return;
-        };
+        let t = self.templates.functions.get(name)?;
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
         let given = fn_type_of(t.decl);
         let TypeKind::Fn(f) = &given.kind else {
-            return;
+            return None;
         };
         let mut own_found = HashMap::new();
         for (part, wanted) in f.types().zip(wanted.types()) {
-            if let Some(ty) = self.filled_in(wanted, found) {
+            if let Some(ty) = self.filled_in_call(wanted, params, found) {
                 self.fit(part, &ty, &own, &mut own_found);
             }
         }
-        if own.iter().all(|p| own_found.contains_key(p))
-            && let Some(ty) = self.filled_in(&given, &own_found)
-        {
-            self.fit(written, &ty, params, found);
-        }
+        own.iter().all(|p| own_found.contains_key(p)).then(|| self.filled_in(&given, &own_found))?
     }
 
     /// Like `solve`. If the result can't have the expected type that way, it also tries to start from
@@ -2416,7 +2472,7 @@ impl<'a> FnChecker<'a> {
         };
         // With `copied`, a `&str` fits a `str` too.
         let fits = |me: &Self, found: &HashMap<String, Type>, copied: bool| {
-            let ty = match me.filled_in(result, found) {
+            let ty = match me.filled_in_call(result, params, found) {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
@@ -2452,7 +2508,7 @@ impl<'a> FnChecker<'a> {
         let args_fit = args.iter().all(|(written, arg)| {
             fits_several_types(arg) || {
                 let (actual, _) = self.type_of(arg);
-                let wanted = self.filled_in(written, &other);
+                let wanted = self.filled_in_call(written, params, &other);
                 wanted.is_none_or(|wanted| {
                     if is_assignable(self.registry, &wanted, &actual) || quoted_fits(arg, &wanted) {
                         return true;
@@ -2514,6 +2570,16 @@ impl<'a> FnChecker<'a> {
         })
     }
 
+    /// The same in a call, for a type that can mention the type parameters `params` of the function that is called. Without
+    /// a type for one of them, there is none. While a generic function is checked by itself, their names have a meaning.
+    fn filled_in_call(&self, written: &TypeExpr, params: &[String], found: &HashMap<String, Type>) -> Option<Type> {
+        let is_open = |name: &str| !found.contains_key(name) && params.iter().any(|param| param == name);
+        if mentions(written, &is_open) {
+            return None;
+        }
+        self.filled_in(written, found)
+    }
+
     /// The types that were found for `params`, in order. If one is missing, it reports the first one,
     /// checks the arguments and returns None.
     fn all_found(
@@ -2523,6 +2589,7 @@ impl<'a> FnChecker<'a> {
         found: &HashMap<String, Type>,
         args: &'a [CallArg],
         site: Span,
+        why: Option<Diagnostic>,
     ) -> Option<Vec<Type>> {
         let Some(missing) = params.iter().find(|p| !found.contains_key(*p)) else {
             return Some(params.iter().map(|p| found[p].clone()).collect());
@@ -2544,7 +2611,7 @@ impl<'a> FnChecker<'a> {
             let found = Diagnostic::error(format!("cannot infer type parameter `{missing}` for `{what}`"), site)
                 .with_code("unknown-type-argument")
                 .with_help(help);
-            self.report(found);
+            self.report(why.unwrap_or(found));
         }
         None
     }
@@ -2565,9 +2632,13 @@ impl<'a> FnChecker<'a> {
         let reported = self.diagnostics.len();
         // Without the types of its parameters, there is nothing to say about a closure.
         if matches!(value.kind, ExprKind::Closure(_)) {
-            let Some(expected) = self.closure_types.get(&value.span).cloned() else {
+            let Some(mut expected) = self.closure_types.get(&value.span).cloned() else {
                 return false;
             };
+            // What it gives by itself is no mistake.
+            if let (Some(expected), Some((given, _))) = (&mut expected, self.probed.get(&value.span)) {
+                fill_in_results(expected, given);
+            }
             return self.check_expr(value, expected.as_ref()).ty.is_error() || self.diagnostics.len() > reported;
         }
         let outer = std::mem::replace(&mut self.in_open_call, true);
@@ -2811,7 +2882,7 @@ impl<'a> FnChecker<'a> {
         let mut found = HashMap::new();
         let before = member.map_or(Before::Nothing, |m| self.what_follows(m.span, can_fail));
         self.solve_for_result(&all, &mut found, &written, result, expected, before);
-        let types = self.all_found(template, &params, &found, args, site)?;
+        let types = self.all_found(template, &params, &found, args, site, None)?;
         // If the type is written somewhere, such as after `let s:`, it was checked there.
         let is_written =
             matches!(expected, Some(Type::Struct(full) | Type::Enum(full)) if *full == version_name(template, &types));
@@ -2856,7 +2927,7 @@ impl<'a> FnChecker<'a> {
                 return None;
             }
             let are_results = starts_task(template) || template == WAIT_EACH;
-            let Some(types) = self.written_types_of(written, are_results) else {
+            let Some(types) = self.written_types_for(t, written, are_results) else {
                 self.check_args(args);
                 return None;
             };
@@ -2882,12 +2953,17 @@ impl<'a> FnChecker<'a> {
                 .map(|(p, a)| (&p.ty, &a.value))
                 .collect();
             let before = self.what_follows(name.span, t.decl.error_type.is_some());
+            let open_results = self.results_that_can_be_nothing(t.decl);
+            let around = std::mem::replace(&mut self.open_results, open_results);
             self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before);
+            self.open_results = around;
+            self.fill_with_nothing(t, &mut found, &pairs, name.span);
             if !self.add_defaults(t, &mut found) {
                 self.check_args(args);
                 return None;
             }
-            self.all_found(&name.name, &own, &found, args, name.span)?
+            let why = self.no_type_from_nothing(t, &found, &pairs, name.span);
+            self.all_found(&name.name, &own, &found, args, name.span, why)?
         };
         if !self.fits_limits_of_call(template, owner, &types, name.span) {
             self.check_args(args);
@@ -2945,13 +3021,14 @@ impl<'a> FnChecker<'a> {
                 self.report(Diagnostic::error(problem, name.span).with_code("type-argument-count"));
                 return None;
             }
-            self.written_types_of(written, starts_task(template))?
+            self.written_types_for(t, written, starts_task(template))?
         } else {
             let mut found = self.solve_from_type(t.decl, &own, expected);
+            self.fill_from_type(t.decl, &mut found, expected);
             if !self.add_defaults(t, &mut found) {
                 return None;
             }
-            self.all_found(&name.name, &own, &found, &[], name.span)?
+            self.all_found(&name.name, &own, &found, &[], name.span, None)?
         };
         if !self.fits_limits_of_call(template, owner, &types, name.span) {
             return None;
@@ -3365,7 +3442,7 @@ impl<'a> FnChecker<'a> {
         let params = self.registry.generic_types[template].clone();
         let all: Vec<String> = params.iter().cloned().chain(t.decl.type_params.iter().map(|p| p.name.clone())).collect();
         let found = self.solve_from_type(t.decl, &all, expected);
-        let types = self.all_found(template, &params, &found, &[], site);
+        let types = self.all_found(template, &params, &found, &[], site, None);
         let full = types.and_then(|types| self.type_version(template, types, site));
         if let Some(full) = &full {
             self.findings.names.insert(site, full.clone());

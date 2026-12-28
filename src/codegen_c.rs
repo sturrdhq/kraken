@@ -17327,6 +17327,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn errors_out_of_closures_run() {
+        run_programs(include_str!("../tests/programs/closure_errors_run.txt"), 10);
+    }
+
+    #[test]
     fn closures_run() {
         run_programs(include_str!("../tests/programs/closures_run.txt"), 15);
     }

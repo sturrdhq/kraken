@@ -400,7 +400,7 @@ fn main() { print(give(|x| x + y)) }
 fn give[T](f: &fn() -> T) -> T { return f() }
 
 fn main() { print(give(|| { let _ = 1 })) }
-//> this closure has to give a value
+//> `give` does not return a value
 
 === a_pointer_to_a_part_that_is_a_pointer_already
 fn conv[T, R](x: T, f: &fn(&T) -> R) -> R from f { return f(&x) }

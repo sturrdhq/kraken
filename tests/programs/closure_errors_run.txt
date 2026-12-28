@@ -1,0 +1,622 @@
+// Functions with `R` and `E` for what their closure gives and fails with, each with what it prints after `//>`. If the
+// closure can't fail, the call can't fail either, and if it gives nothing, the call gives nothing.
+=== can_fail_or_not
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn half(n: int) -> int fails str {
+    if n % 2 == 1 { fail f"{n} is odd" }
+    return n / 2
+}
+
+fn five() -> int { return 5 }
+
+fn hello() { print("hello") }
+
+fn main() {
+    // It can fail, so the call can fail.
+    print(run(|| try half(3)) else -1)
+    print(run(|| half(3) else err { fail f"half: {err}" }) else -2)
+    // It can't fail, so the call can't fail either.
+    print(run(|| 5))
+    print(run(five) + run(|| half(4) else 0))
+    // It gives nothing.
+    run(|| print("nothing"))
+    run(hello)
+    run(|| {})
+    // It gives nothing, but can fail.
+    run(|| {
+        let n = try half(5)
+        print("never", n)
+    }) else err {
+        print("failed:", err)
+        return
+    }
+}
+//> -1
+//> -2
+//> 5
+//> 7
+//> nothing
+//> hello
+//> failed: 5 is odd
+
+=== fails_in_one_branch_only
+struct TooLarge { n: int }
+
+fn run[R, E](f: &fn(int) -> R fails E, n: int) -> R from f fails E from f { return try f(n) }
+
+fn main() {
+    for n in [1, 50, 500] {
+        // Only one branch fails.
+        let text = run(
+            |n| {
+                if n > 100 { fail TooLarge(n: n) }
+                return n > 10 ? "large" : "small"
+            },
+            n,
+        ) else err {
+            print("too large by", err.n - 100)
+            continue
+        }
+        print(text)
+    }
+    // Only one branch gives something back early, and none fails.
+    run(
+        |n| {
+            if n == 1 { return }
+            print("not one", n)
+        },
+        2,
+    )
+}
+//> small
+//> large
+//> too large by 400
+//> not one 2
+
+=== two_kinds_of_errors_inside_of_each_other
+struct Box[T] {
+    value: T
+
+    fn with[R, E](
+        &mut self,
+        f: &mut fn(&mut T) -> R fails E,
+    ) -> R from f, self fails E from f, self {
+        return try f(&mut self.value)
+    }
+}
+
+enum Problem {
+    Empty
+    Text(str)
+}
+
+impl From[str] for Problem {
+    fn from(error: str) -> Self { return Problem.Text(error) }
+}
+
+fn take(all: &mut [int]) -> int fails Problem { return all.pop() else { fail Problem.Empty } }
+
+fn check(n: int) -> int fails str {
+    if n < 0 { fail f"{n} is negative" }
+    return n
+}
+
+// Two locks inside of each other, with two kinds of errors.
+fn both(a: &mut Box[[int]], b: &mut Box[int]) -> int fails Problem {
+    return try a.with(|list| {
+        let n = try take(list)
+        // The inner one fails with a text. The outer `try` makes a `Problem` out of it.
+        let sum = try b.with(|total| {
+            *total += try check(n)
+            return *total
+        })
+        // This one can't fail, and gives nothing.
+        b.with(|total| { *total += 100 })
+        return sum
+    })
+}
+
+fn main() {
+    let mut a = Box(value: [-7, 5, 4])
+    let mut b = Box(value: 0)
+    for _ in 0..4 {
+        let n = both(&mut a, &mut b) else err {
+            print(err)
+            continue
+        }
+        print(n, b.value)
+    }
+}
+//> 4 104
+//> 109 209
+//> Text("-7 is negative")
+//> Empty
+
+=== something_before_and_after
+// The usual helper: do something before and after, whatever the closure gives.
+fn traced[R, E](name: &str, f: &fn() -> R fails E) -> R from f fails E from f {
+    print("begin", name)
+    let result = f() else err {
+        print("failed", name)
+        fail err
+    }
+    print("end", name)
+    return result
+}
+
+fn twice[R, E](f: &fn() -> R fails E) -> R from f fails E from f {
+    let _ = try f()
+    let mut second: R = try f()
+    return second
+}
+
+// Passes it on once more.
+fn deep[R, E](f: &fn() -> R fails E) -> R from f fails E from f {
+    return try traced("deep", || try twice(f))
+}
+
+fn load(ok: bool) -> str fails str {
+    if !ok { fail "gone" }
+    return "text"
+}
+
+fn main() {
+    print(traced("a", || 1 + 1))
+    traced("b", || print("work"))
+    print(
+        traced("c", || try load(true)) else err {
+            print(err)
+            return
+        },
+    )
+    print(traced("d", || try load(false)) else "nothing")
+    traced("e", || {
+        let text = try load(true)
+        print(text)
+    }) else _ { return }
+    deep(|| print("deep"))
+    print(deep(|| 3), deep(|| try load(false)) else "x")
+}
+//> begin a
+//> end a
+//> 2
+//> begin b
+//> work
+//> end b
+//> begin c
+//> end c
+//> text
+//> begin d
+//> failed d
+//> nothing
+//> begin e
+//> text
+//> end e
+//> begin deep
+//> deep
+//> deep
+//> end deep
+//> begin deep
+//> end deep
+//> begin deep
+//> failed deep
+//> 3 x
+
+=== functions_as_values
+// Function values, functions that give functions, optional functions, and lists of them.
+fn run[R, E](f: fn() -> R fails E) -> R fails E { return try f() }
+
+fn later[R, E](f: fn() -> R fails E) -> fn() -> R fails E { return || try f() }
+
+fn first[R, E](all: &[fn() -> R fails E]) -> R fails E { return try all[0]() }
+
+fn maybe[E](f: (&fn(int) fails E)?) fails E {
+    let f = f else { return }
+    try f(7)
+}
+
+fn same[T](x: T) -> T { return x }
+
+fn apply[T, R, E](x: T, f: fn(T) -> R fails E) -> R fails E { return try f(x) }
+
+fn odd() -> bool fails str { fail "odd" }
+
+fn main() {
+    let base = 10
+    let f = || base + 1
+    print(run(f), run(|| base + 2))
+    let g = later(|| base + 3)
+    print(g())
+    let h = later(odd)
+    print(h() else true)
+    let say = later(|| print("later"))
+    say()
+    print(first(&[|| base, || 2]))
+    maybe(|n| print("got", n))
+    maybe(|n| {
+        if n == 7 { fail "seven" }
+    }) else err {
+        print(err)
+        return
+    }
+    print(apply(3, same), apply("x", |x| x.len()))
+}
+//> 11 12
+//> 13
+//> true
+//> later
+//> 10
+//> got 7
+//> seven
+
+=== with_limits
+trait Load {
+    fn load(&self, name: &str) -> str fails str
+    fn count(&self) -> int
+}
+
+struct Disk { files: int }
+
+impl Load for Disk {
+    fn load(&self, name: &str) -> str fails str {
+        if name == "gone" { fail f"no {name} on disk" }
+        return f"disk:{name}"
+    }
+
+    fn count(&self) -> int { return self.files }
+}
+
+fn with[L: Load, R, E](from: &L, f: &fn(&L) -> R fails E) -> R from f, from fails E from f, from {
+    return try f(from)
+}
+
+// An error with a limit. If there is none, nobody needs the trait.
+fn shown[R, E: Debug](f: &fn() -> R fails E) -> R? from f {
+    let r = f() else err {
+        print("shown:", err.string())
+        return none
+    }
+    return r
+}
+
+fn main() {
+    let disk = Disk(files: 3)
+    print(with(&disk, |d| try d.load("a")) else "?")
+    print(with(&disk, |d| d.count()))
+    print(
+        shown(|| 5) else 0,
+        shown(|| try disk.load("b")) else "?",
+        shown(|| try disk.load("gone")) else "?",
+    )
+    print(
+        with(&disk, |d| try d.load("gone")) else err {
+            print(err)
+            return
+        },
+    )
+}
+//> disk:a
+//> 3
+//> shown: no gone on disk
+//> 5 disk:b ?
+//> no gone on disk
+
+=== functions_of_traits
+// A function with `R` and `E` in a trait, one with a body there, and one in a generic `impl`.
+trait Store {
+    fn with[R, E](
+        &mut self,
+        f: &mut fn(&mut int) -> R fails E,
+    ) -> R from f, self fails E from f, self
+
+    fn twice[R, E](
+        &mut self,
+        f: &mut fn(&mut int) -> R fails E,
+    ) -> R from f, self fails E from f, self {
+        let _ = try self.with(f)
+        return try self.with(f)
+    }
+}
+
+struct Memory { n: int }
+
+impl Store for Memory {
+    fn with[R, E](
+        &mut self,
+        f: &mut fn(&mut int) -> R fails E,
+    ) -> R from f, self fails E from f, self {
+        return try f(&mut self.n)
+    }
+}
+
+struct Logged[S: Store] { inner: S, calls: int }
+
+impl Store for Logged[S: Store] {
+    fn with[R, E](
+        &mut self,
+        f: &mut fn(&mut int) -> R fails E,
+    ) -> R from f, self fails E from f, self {
+        self.calls += 1
+        let result = self.inner.with(f) else err {
+            print("logged an error")
+            fail err
+        }
+        return result
+    }
+}
+
+fn use_it[S: Store](store: &mut S) {
+    store.with(|n| { *n += 1 })
+    store.twice(|n| { *n += 10 })
+    print(store.with(|n| *n))
+    store.with(|n| {
+        if *n > 5 { fail f"{*n} is too much" }
+    }) else err {
+        print(err)
+        return
+    }
+    print("fine")
+}
+
+fn main() {
+    let mut memory = Memory(n: -20)
+    use_it(&mut memory)
+    let mut logged = Logged(inner: Memory(n: 1), calls: 0)
+    use_it(&mut logged)
+    print(logged.calls)
+}
+//> 1
+//> fine
+//> 22
+//> logged an error
+//> 22 is too much
+//> 5
+
+=== an_optional_is_no_error
+// A closure that gives an optional: the `else` of the helper is about its error, never about its `none`.
+fn quiet[R, E](f: &fn() -> R fails E) -> R? from f {
+    let r = f() else { return none }
+    return r
+}
+
+fn first[R, E](f: &fn() -> R fails E, g: &fn() -> R) -> R from f, g {
+    return f() else g()
+}
+
+// Here the optional is written out, so the `else` is about both.
+fn found[T, E](f: &fn() -> T? fails E, other: T) -> T {
+    return f() else other
+}
+
+fn give(n: int) -> int? { return n == 0 ? none : n }
+
+fn main() {
+    let c: int? = first(|| give(0), || 8)
+    let d: int? = first(|| give(5), || 8)
+    print(c, d)
+    print(found(|| give(0), 4), found(|| give(6), 5))
+    let f = quiet(|| give(0))
+    print(f == none)
+}
+//> none 5
+//> 4 6
+//> false
+
+=== every_way_to_use_nothing
+// A value that depends on a condition, `void` in brackets, and a method of a generic type.
+fn either[R, E](
+    first: bool,
+    a: &fn() -> R fails E,
+    b: &fn() -> R fails E,
+) -> R from a, b fails E from a, b {
+    let result = if first { try a() } else { try b() }
+    let same = result
+    return same
+}
+
+fn chosen[R, E](
+    n: int,
+    a: &fn() -> R fails E,
+    b: &fn() -> R fails E,
+) -> R from a, b fails E from a, b {
+    let result = when n {
+        0 { try a() }
+        _ { try b() }
+    }
+    return result
+}
+
+fn each[E](all: &[int], f: (&fn(int) fails E)?) fails E {
+    let f = f else { return }
+    for n in all { try f(n) }
+}
+
+struct Pool[T] {
+    items: [T]
+
+    fn with[R, E](
+        &mut self from make,
+        make: &fn() -> T fails E,
+        f: &fn(&mut T) -> R fails E,
+    ) -> R from f, make fails E from f, make {
+        let mut item = self.items.pop() else try make()
+        let result = f(&mut item) else err {
+            self.items.push(item)
+            fail err
+        }
+        self.items.push(item)
+        return result
+    }
+}
+
+fn odd(n: int) -> int fails str {
+    if n % 2 == 1 { fail f"{n} is odd" }
+    return n
+}
+
+fn retry[R, E](times: int, f: &mut fn(int) -> R fails E) -> R from f fails E from f {
+    for i in 1..times {
+        return f(i) else { continue }
+    }
+    return try f(times)
+}
+
+fn last[R, E](times: int, f: &mut fn(int) -> R fails E) -> R from f fails E from f {
+    let mut result = try f(0)
+    for i in 1..times { result = try f(i) }
+    let other = if times > 2 { result } else { try f(9) }
+    return other
+}
+
+fn main() {
+    print(retry(3, |n| n * 2), retry(3, |n| try odd(n)) else 0)
+    retry(3, |n| print("try", n))
+    retry_fails()
+    print(last(4, |n| n))
+    last(3, |n| print("last", n))
+    either(true, || print("a"), || print("b"))
+    print(either(false, || 1, || 2))
+    chosen(1, || print("c"), || print("d"))
+    print(chosen(0, || try odd(1), || 2) else 9)
+    each[void](&[1, 2], none)
+    each(&[1, 2], |n| print("each", n))
+    each_fails()
+    let mut pool: Pool[[int]] = Pool(items: [])
+    pool.with(|| [], |list| { list.push(7) })
+    print(pool.with(|| [], |list| list.len()), pool.items.len())
+    print(pool.with(|| [], |list| try odd(list[0])) else -1)
+    print(pool.with(|| fail_to_make(), |list| list.len()))
+    let run: fn(bool, &fn() -> int, &fn() -> int) -> int = either
+    print(run(true, || 3, || 4))
+    let say: fn(bool, &fn(), &fn()) = either
+    say(true, || print("three"), || print("four"))
+    let named = either[int, void]
+    print(named(false, || 3, || 4))
+}
+
+fn retry_fails() {
+    retry(3, |n| {
+        let m = try odd(n)
+        print("right", m)
+    }) else err {
+        print("retry:", err)
+        return
+    }
+    print("right in the end")
+}
+
+fn each_fails() {
+    each(&[2, 3, 4], |n| {
+        let _ = try odd(n)
+        print("even", n)
+    }) else err {
+        print("each:", err)
+        return
+    }
+    print("never")
+}
+
+fn fail_to_make() -> [int] { return [0] }
+//> 2 2
+//> try 1
+//> right 2
+//> right in the end
+//> 3
+//> last 0
+//> last 1
+//> last 2
+//> a
+//> 2
+//> d
+//> 9
+//> each 1
+//> each 2
+//> even 2
+//> each: 3 is odd
+//> 1 1
+//> -1
+//> 1
+//> 3
+//> three
+//> 4
+
+=== a_default_still_counts
+// A default still counts, as before: this call can fail.
+fn run[R, E = str](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() {
+    print(run(|| 5) else 6)
+    print(
+        run(|| {
+            if true { fail 7 }
+            return 5
+        }) else err {
+            print(err + 1)
+            return
+        },
+    )
+}
+//> 5
+//> 8
+
+=== nothing_borrows_nothing
+// What the closure gives can point into something: the call borrows it, and with nothing there is no borrow.
+struct Box[T] {
+    value: T
+
+    fn with[R, E](
+        &mut self,
+        f: &mut fn(&mut T) -> R fails E,
+    ) -> R from f, self fails E from f, self {
+        return try f(&mut self.value)
+    }
+}
+
+fn at[R, E](text: &str, f: &fn(&str) -> R fails E) -> R from text, f fails E from text, f {
+    return try f(text)
+}
+
+struct Closes {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn keep[R, E](f: fn() -> R fails E) -> R fails E {
+    let own = Closes(name: "own")
+    let result = try f()
+    print("after", own.name)
+    return result
+}
+
+fn wrong() -> int fails str { fail "no" }
+
+fn main() {
+    let mut b = Box(value: [1, 2])
+    // Nothing comes back, so `b` is free again after each call.
+    b.with(|list| list.push(3))
+    b.with(|list| { list.push(4) })
+    let n = b.with(|list| list.len())
+    b.value.push(5)
+    print(n, b.value)
+    let text = str("one two")
+    let word = at(&text, |t| t[0..3])
+    print(word, at(&text, |t| t.len()))
+    let one = Closes(name: "one")
+    keep(|| print("uses", one.name))
+    print(keep(|| try wrong()) else -1)
+    print(keep(|| Closes(name: "made")).name)
+}
+//> 4 [1, 2, 3, 4, 5]
+//> one 7
+//> uses one
+//> after own
+//> close own
+//> close one
+//> close own
+//> -1
+//> after own
+//> close own
+//> made
+//> close made

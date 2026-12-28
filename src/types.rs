@@ -1428,6 +1428,8 @@ pub struct TypeRegistry {
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
     /// a type parameter, so they work as they do in ordinary code.
     pub settled_sites: HashSet<Span>,
+    /// Every `try` and `else` in a generic function whose error is a type parameter. In a version, that can be nothing.
+    pub open_errors: HashSet<Span>,
     /// The other ones, where the item always comes as a pointer.
     pub pointer_sites: HashSet<Span>,
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is

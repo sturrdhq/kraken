@@ -1184,8 +1184,26 @@ impl Ty {
         if types.is_empty() {
             return self.clone();
         }
-        self.map(&|ty| match ty {
+        let filled = self.map(&|ty| match ty {
             Ty::Named(name) => types.get(name).cloned(),
+            _ => None,
+        });
+        match types.values().any(|ty| *ty == Ty::Void) {
+            true => filled.without_empty_errors(),
+            false => filled,
+        }
+    }
+
+    /// With an `E` that is nothing, `fn() -> int fails E` is `fn() -> int`.
+    fn without_empty_errors(&self) -> Ty {
+        let is_empty = |result: &(&str, Ty, String)| result.0 == "fails" && result.1 == Ty::Void;
+        self.map(&|ty| match ty {
+            Ty::Fails(ok, err) if **err == Ty::Void => Some(ok.without_empty_errors()),
+            Ty::Fn(f) if f.results.iter().any(is_empty) => {
+                let mut f = f.clone();
+                f.results.retain(|result| !is_empty(result));
+                Some(Ty::Fn(f).without_empty_errors())
+            }
             _ => None,
         })
     }
@@ -2365,9 +2383,32 @@ struct Arg {
     guess: bool,
     /// For the name of a generic function: its type parameters, and its type with those in it.
     function: Option<(Vec<String>, Ty)>,
+    /// True for a function or a closure that can't fail.
+    never_fails: bool,
 }
 
 impl Arg {
+    /// True if this is a function that says that the type parameter `param` is nothing: it never fails, or gives nothing.
+    /// This follows `nothing` in the checker.
+    fn says_nothing(&self, param: &str) -> bool {
+        let mut written = &self.written;
+        while let Ty::Ref { inner, .. } | Ty::Opt(inner) = written {
+            written = inner;
+        }
+        let Ty::Fn(f) = written else { return false };
+        let gives_nothing = match self.actual.target() {
+            Ty::Fn(f) => match f.result() {
+                Ty::Fails(ok, _) => *ok == Ty::Void,
+                gives => gives == Ty::Void,
+            },
+            _ => false,
+        };
+        let is_param = |ty: &Ty| matches!(ty, Ty::Named(name) if name == param);
+        f.results.iter().any(|(word, ty, _)| {
+            is_param(ty) && if *word == "fails" { self.never_fails } else { gives_nothing }
+        })
+    }
+
     /// Goes on with an argument that is a generic function itself: `map(&xs, first)`. What is known
     /// of the type it needs tells which version it is, and that version tells the rest. This follows
     /// `solve_with_function` in the checker. `all` also has the type parameters that aren't found.
@@ -2550,7 +2591,10 @@ impl GenericCall {
     fn all(&self, types: &Types) -> Types {
         let mut all = types.clone();
         for param in &self.params {
-            all.entry(param.clone()).or_insert(Ty::Unknown);
+            let of_param = Types::from([(param.clone(), Ty::Unknown)]);
+            let mut telling = self.args.iter().filter(|arg| arg.written.fill(&of_param) != arg.written).peekable();
+            let is_nothing = telling.peek().is_some() && telling.all(|arg| arg.says_nothing(param));
+            all.entry(param.clone()).or_insert(if is_nothing { Ty::Void } else { Ty::Unknown });
         }
         all
     }
@@ -7371,13 +7415,30 @@ fn arguments(
     let all = written.into_iter().zip(values).zip(actual);
     all.map(|((written, value), (actual, guess))| Arg {
         written,
-        actual,
         literal: fits_several_types(&value.value),
         quoted: has_only_quoted(&value.value),
         guess,
         function: None,
+        never_fails: match &value.value.kind {
+            ExprKind::Closure(closure) => never_fails(&closure.body),
+            _ => matches!(actual.target(), Ty::Fn(f) if !matches!(f.result(), Ty::Fails(..))),
+        },
+        actual,
     })
     .collect()
+}
+
+/// True if a closure with this body can't fail: it has no `try` and no `fail` of its own.
+fn never_fails(body: &Block) -> bool {
+    let (mut leaves, mut inside) = (Vec::new(), Vec::new());
+    in_block(body, &mut |node| match node {
+        Node::Stmt(Stmt { kind: StmtKind::Fail(_), span }) | Node::Expr(Expr { kind: ExprKind::Try(_), span }) => {
+            leaves.push(*span);
+        }
+        Node::Expr(Expr { kind: ExprKind::Closure(_), span }) => inside.push(*span),
+        _ => {}
+    });
+    leaves.iter().all(|at| inside.iter().any(|closure| closure.start <= at.start && at.end <= closure.end))
 }
 
 /// `Stack[int]`, or just `User` for a type that isn't generic.
@@ -8772,6 +8833,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -9521,6 +9583,7 @@ fn main() {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -9941,6 +10004,7 @@ fn main() {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];

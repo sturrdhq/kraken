@@ -111,7 +111,12 @@ impl<'a> FnChecker<'a> {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
                     self.note_name(id, expr.span);
-                    self.variable(id)
+                    if self.vars[id].ty == Type::Void {
+                        self.findings.nothing.names.insert(expr.span);
+                        ExprInfo { ty: Type::Void, ..ExprInfo::error() }
+                    } else {
+                        self.variable(id)
+                    }
                 } else if let Some(cdef) = self.registry.consts.get(name) {
                     ExprInfo {
                         ty: cdef.ty.clone(),
@@ -2482,6 +2487,9 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         self.keep_temp(&mut info);
+        if self.is_error_nothing(&info.ty, span) {
+            return info;
+        }
         let Type::Fallible { ok, err } = info.ty else {
             let message = format!("`try` can only be used on a `fails` expression, found `{}`", info.ty);
             let help = self.wait_first(&info.ty, Some(inner), "").or_else(|| self.parks_always(inner, "try"));
@@ -2578,6 +2586,10 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let empty = self.empty_variable(inner).filter(|(id, _)| reads(fallback, &self.vars[*id].name));
         let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: false }, expected, span);
+        if !unwrap_ok && !unwrapped.ty.is_error() {
+            // It can't fail in this version, so there is no `else`.
+            return unwrapped;
+        }
         if !unwrap_ok {
             let _ = self.check_expr(fallback, expected);
             return ExprInfo::error();
@@ -2625,6 +2637,10 @@ impl<'a> FnChecker<'a> {
         let empty = self.empty_variable(inner);
         let (unwrapped, err_meta, ok) =
             self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: has_binding }, expected, span);
+        if !ok && !unwrapped.ty.is_error() {
+            // It can't fail in this version, so there is no `else`.
+            return unwrapped;
+        }
         if !ok {
             self.push_scope();
             if let Some(b) = binding {
@@ -2790,6 +2806,12 @@ impl<'a> FnChecker<'a> {
         }
 
         self.keep_temp(&mut info);
+        // In `f() else 0`, the `else` could also be about the optional that `f` gives.
+        let is_about_both = !has_err_binding
+            && matches!(&info.ty, Type::Fallible { ok, .. } if matches!(**ok, Type::Optional(_)));
+        if !is_about_both && self.is_error_nothing(&info.ty, span) {
+            return (info, None, false);
+        }
         // `o else 0` is `*o else 0` if `o` is a pointer.
         if info.ty.points_at_optional() {
             info = self.behind_pointers(&info, inner.span);

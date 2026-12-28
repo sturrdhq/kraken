@@ -1192,7 +1192,7 @@ pub(super) fn resolve_type_with_registry(
                     Type::Void
                 } else {
                     diagnostics.push(Diagnostic::error(
-                        "`void` cannot be used as a value type",
+                        nothing::VOID_AS_VALUE,
                         te.span,
                     ));
                     Type::Error

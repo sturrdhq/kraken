@@ -101,6 +101,17 @@ fn closures_are_checked() {
 }
 
 #[test]
+fn a_closure_that_cannot_fail_makes_a_call_that_cannot_fail() {
+    let all = programs(include_str!("../../tests/programs/closure_errors_refused.txt"));
+    assert!(all.len() > 25);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+#[test]
 fn list_functions_are_checked() {
     let all = programs(include_str!("../../tests/programs/list_functions_refused.txt"));
     assert!(all.len() > 25);
@@ -502,6 +513,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/pointer_fields_refused.txt"),
         include_str!("../../tests/programs/slices_refused.txt"),
         include_str!("../../tests/programs/stored_closures_refused.txt"),
+        include_str!("../../tests/programs/closure_errors_refused.txt"),
         include_str!("../../tests/programs/taken_refused.txt"),
         include_str!("../../tests/programs/moved_refused.txt"),
     ];
