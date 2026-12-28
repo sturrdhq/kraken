@@ -10,6 +10,7 @@
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
 
+use crate::clang::stopped;
 use crate::diagnostics::{Failure, suggest_similar};
 use crate::parallel_build;
 
@@ -36,6 +37,9 @@ impl Cpu {
         let args = ["-v", "-fsyntax-only", "-x", "c", "/dev/null", &flag];
         let run = Command::new("clang").env("LC_ALL", "C").args(args).output();
         let output = run.map_err(|err| parallel_build::explain(err.to_string()))?;
+        if let Some(why) = stopped("clang", &output) {
+            return Err(parallel_build::explain(why));
+        }
         let text = String::from_utf8_lossy(&output.stderr);
         // `help` only shows a list.
         if !output.status.success() || name == "help" {

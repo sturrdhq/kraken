@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const HEADER: &str = include_str!("c_structs/constants.h");
 /// Constants of every type, in every place where a constant can be.
@@ -76,6 +76,17 @@ impl Folder {
         let path = self.0.join(path);
         fs::create_dir_all(path.parent().expect("a folder")).expect("a new folder");
         fs::write(path, text).expect("a new file");
+    }
+
+    /// Without this, a header is only too new for the cache if clang starts within 2 seconds, and on a busy computer it
+    /// doesn't always.
+    fn changed_in_an_hour(&self, path: &str) {
+        self.changed_at(path, SystemTime::now() + Duration::from_secs(3600));
+    }
+
+    fn changed_at(&self, path: &str, time: SystemTime) {
+        let file = fs::File::options().write(true).open(self.0.join(path)).expect("the file is there");
+        file.set_modified(time).expect("a new time");
     }
 
     fn kraken(&self, args: &[&str]) -> Output {
@@ -500,9 +511,7 @@ fn main() {
 fn a_wrong_declaration_is_seen_after_a_right_one() {
     let header = "#define MOST 70000\ntypedef struct { int a; float b; } pair;\nstatic inline int first(const pair *p) { return p->a; }\n";
     let folder = Folder::new(&[("old.h", header)]);
-    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    let file = fs::File::options().write(true).open(folder.0.join("old.h")).expect("the header is there");
-    file.set_modified(long_ago).expect("a new time");
+    folder.changed_at("old.h", SystemTime::now() - Duration::from_secs(3600));
     let write = |constant: &str, fields: &str, values: &str| {
         let block = format!("    const MOST: {constant}\n    struct pair {{ {fields} }}\n    fn first(p: *pair) -> i32\n");
         let main = format!("fn main() {{ print(MOST, first(&pair({values}))) }}\n");
@@ -611,6 +620,7 @@ fn the_cache_keeps_the_answers_until_something_changes() {
     folder.delete_kept("o");
     assert_eq!(run(), expect(1, "functions source"));
     folder.write("n.h", &number_header(2));
+    folder.changed_in_an_hour("n.h");
     assert_eq!(run(), expect(2, "answers functions source"));
     // The header is too new for the cache.
     assert_eq!(run(), expect(2, "answers functions source"));
@@ -646,7 +656,9 @@ fn main() {
     assert_eq!(run(), expect("answers answers functions functions source"));
     assert_eq!(run(), expect(""), "nothing changed");
     folder.write("pair.h", &header("long long b; int a;"));
+    folder.changed_in_an_hour("pair.h");
     assert_eq!(run(), expect("answers answers functions functions"));
+    folder.changed_at("pair.h", SystemTime::now());
     thread::sleep(Duration::from_millis(2100));
     assert_eq!(run(), expect("answers answers functions functions"), "now the header is old enough");
     assert_eq!(run(), expect(""), "nothing changed");
