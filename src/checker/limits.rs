@@ -692,7 +692,13 @@ pub(super) fn lacks_trait(
                 let declared = registry.declared_name(owner);
                 let params = registry.generic_types.get(declared).map(|all| all.iter().map(|p| short(p)).collect());
                 let brackets = params.map_or(String::new(), |all: Vec<&str>| format!("[{}]", all.join(", ")));
-                format!("write `impl {name} for {}{brackets} {{ ... }}`", short(declared))
+                let owner = format!("{}{brackets}", short(declared));
+                match needs.as_str() {
+                    EQUATABLE => format!(
+                        "say when two of them are equal: `impl {name} for {owner} {{ fn equals(&self, other: &{owner}) -> bool {{ ... }} }}`"
+                    ),
+                    _ => format!("write `impl {name} for {owner} {{ ... }}`"),
+                }
             }
             // Nobody can write an `impl` for a list.
             None => return Some(found),

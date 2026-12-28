@@ -369,7 +369,7 @@ error: cannot format `int?` in formatted text
 
 ### map-key-type
 
-Only integers, `bool`, `char` and text can be keys of a map.
+Integers, `bool`, `char` and text can be [keys of a map](ref-maps.md#which-types-can-be-keys), and structs, enums, optionals and arrays made of these.
 
 ```kraken body error
 let prices = [1.5: "low"]
@@ -381,7 +381,7 @@ error: `float` cannot be used as a map key
   = help: use a whole number, such as hundredths, instead, with `(x * 100.0).round() as int` as the key
 ```
 
-**Fix:** Do what the message says for this type. Here, count in cents: `[150: "low"]`. For a struct, use a field that is different for each one, such as its `id`.
+**Fix:** Do what the message says for this type. Here, count in cents: `[150: "low"]`. For a struct, the message names the field that is wrong, and what to use instead, such as its `id`.
 
 ### array-length
 

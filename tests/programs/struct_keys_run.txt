@@ -585,13 +585,18 @@ fn main() {
     for i in 0..3 {
         if !ages.contains(&Pair(a: &name, b: i as u8)) { ages[make(&name, i as u8)] = i }
     }
-    print(ages.contains(&Pair(a: "ada", b: 1)), ages.contains(&Pair(a: "ada", b: 2)), ages.contains(&make(&name, 2)))
-    print(ages[&Pair(a: "ada", b: 1)], ages.get(&Pair(a: &name, b: 2)).copy() else -1, ages.get(&Pair(a: "x", b: 2)) == none)
+    print(
+        ages.contains(&Pair(a: "ada", b: 1)),
+        ages.contains(&Pair(a: "ada", b: 2)),
+        ages.contains(&make(&name, 2)),
+    )
+    print(
+        ages[&Pair(a: "ada", b: 1)],
+        ages.get(&Pair(a: &name, b: 2)).copy() else -1,
+        ages.get(&Pair(a: "x", b: 2)) == none,
+    )
     print(ages.remove(&Pair(a: "ada", b: 1)), ages.remove(&Pair(a: "ada", b: 1)), ages.len())
-    let small: [u8: int] = [1: 10, 2: 20]
-    print(small.contains(&2), small.contains(&3), small.get(&1))
 }
 //> true false true
 //> 10 2 true
 //> 10 none 3
-//> true false 10

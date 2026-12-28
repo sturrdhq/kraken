@@ -6,7 +6,7 @@ use super::limits::{EarlyDefault, EarlyType};
 use super::own_names::{KnownVersion, LedTo, OwnName};
 use super::traits::Traits;
 use super::*;
-use crate::types::{SigPlaces, TASK, version_name};
+use crate::types::{EQUALS, SigPlaces, TASK, version_name};
 use std::collections::VecDeque;
 
 /// How to treat a source in a `from` that can't lend its borrow to the type that would keep it.
@@ -419,7 +419,11 @@ impl<'p> ProgramChecker<'p> {
         }
         if let Some(first) = seen_fns.get(&key) {
             let found = duplicate(format!("duplicate function `{key}`"), f.name.span, *first);
-            self.report(found);
+            let is_rule = f.owner.is_some() && crate::names::without_impl(&f.name.name) == EQUALS;
+            self.report(match is_rule {
+                true => found.with_help("`==` can only follow one of them, so leave the other one out"),
+                false => found,
+            });
             return;
         }
         seen_fns.insert(key.clone(), f.name.span);
