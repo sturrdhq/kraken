@@ -970,7 +970,7 @@ Three ways to handle a call that can fail:
   block comes right after the first one: `for x in load() else err { print(err); [] } { .. }`.
 - `kraken lint` suggests `else 0` for `else _ { 0 }`.
 
-It costs nothing at run time: the C code is the one of a `match` in Rust.
+It costs no more than an `if` with a value: the C code is the one of a `match` in Rust. Only a large struct as the value, such as one of 4 KB, takes longer than there, as in an `if`, because a function first fills its large variables with zeros.
 
 #### `try` with another type of error
 
