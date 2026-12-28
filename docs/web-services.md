@@ -52,7 +52,7 @@ fn ask(text: &str, key: &str) -> Reply fails CallError {
 - **`bearer`** is how most services want their key. For another header, use `.header("x-api-key", key)`.
 - **`form`** sends fields like a form on a page, and **`body`** sends any bytes.
 
-A key doesn't belong into the code. [`os.env`](std-os.md#env) reads it from an environment variable.
+A key doesn't belong in the code. [`os.env`](std-os.md#env) reads it from an environment variable.
 
 ## Put values into an address
 
@@ -108,6 +108,14 @@ To send a call again, look at the [error](std-http.md#callerror) first:
 | Redirects, for `get` and `head` | 10 | `.redirects(0)` |
 
 The certificate of an `https://` address is always checked. For a server of your own with a certificate of its own, use [`.trust(..)`](std-http.md#calltrust).
+
+## Connections
+
+After a call, its connection stays open, and the next call to the same server uses it. That is faster, above all with `https://`, and there is nothing to set up. All of the program shares these connections, also its libraries.
+
+A kept connection is closed by the server, or with the next call after it has waited for 50 seconds. If a server says that it waits less, that counts.
+
+Now and then, a server closes a connection at the very moment when the next call is on its way. Then `get`, `head`, `put` and `delete` are sent again over a new one, and you don't see anything of it. `post` and `patch` aren't, because the server may have done it already. They fail with `CallError.Broken`.
 
 ## Several at once
 
