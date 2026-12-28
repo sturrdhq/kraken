@@ -225,6 +225,7 @@ search password, encrypt, encryption, sign -> std-crypto.html
 search zip, gzip, unzip -> std-compress.html
 search yaml, config, configuration -> std-toml.html
 search write a file, file, files, directory, folder -> std-fs.html
+search log file, append to a file, keep a file open, fsync, bufwriter, buffered writer -> std-fs.html#keep-a-file-open
 search comment, semicolon, indentation -> ref-syntax.html
 search reserved words -> ref-keywords.html
 search precedence, modulo, remainder, xor, bitwise, shift -> ref-operators.html
