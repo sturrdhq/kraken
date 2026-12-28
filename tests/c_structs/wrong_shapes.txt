@@ -25,3 +25,13 @@ error: `of` is different in "wrong_shapes.h"
   = note: in C: `list of(int32_t)`
   = help: write `fn of(n: i32) -> list`, and add `struct list { .. }` to the block
 
+error: `total` is different in "wrong_shapes.h"
+ --> wrong_shapes.kr:8:17
+  |
+8 |     fn total(t: shapes.big, s: shapes.plain) -> i64
+  |                 ^^^^^^^^^^     ------------ C has `int32_t`
+  |                 |
+  |                 C has `double`
+  = note: in C: `int64_t total(double, int32_t)`
+  = help: write `fn total(t: f64, s: i32) -> i64`
+

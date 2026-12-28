@@ -835,8 +835,11 @@ impl Function<'_> {
             _ if ty.is_c_pointer() || ty.in_sum().as_fn().is_some() => "void *".to_string(),
             _ => guesses.c_type(ty, 0),
         };
+        // The headers here don't know this struct of another file, so the call is wrong. But clang only looks at the call if
+        // the function around it is right.
+        let is_unknown = |ty: &Type| file.struct_of(ty).is_some_and(|(s, _)| guesses.only_names.contains(&s));
         let param = |(k, (_, ty, _)): (usize, &(_, Type, _))| match file.struct_of(ty).map(|(_, s)| s.ways[0]) {
-            Some(CWay::Pointer) => format!("const {} *a{k}", plain(ty)),
+            Some(way) if way == CWay::Pointer || is_unknown(ty) => format!("const {} *a{k}", plain(ty)),
             Some(CWay::Words(count)) => format!("kr_words_{count} a{k}"),
             _ => format!("{} a{k}", plain(ty)),
         };
@@ -850,11 +853,12 @@ impl Function<'_> {
         let has_result = self.sig.return_type != Type::Void;
         let result = if has_result { plain(&self.sig.return_type) } else { "void".to_string() };
         let struct_given = file.struct_of(&self.sig.return_type);
+        let gives_unknown = is_unknown(&self.sig.return_type);
         let given = match struct_given {
+            _ if gives_unknown => "void".to_string(),
             Some((_, OneStruct { ways: [_, CWay::Words(count)], .. })) => format!("kr_words_{count}"),
             _ => result.clone(),
         };
-        // If the headers here don't know a struct of another file, clang says so in the line that has it.
         lines.add(Some(Place::Result(i)), &format!("{linkage} {given} {}(", c_fn_name(&self.sig.name)));
         for (k, param) in each.iter().enumerate() {
             let comma = if k + 1 < each.len() { "," } else { "" };
@@ -877,7 +881,7 @@ impl Function<'_> {
                 None if self.decl.params[k].ty.is_c_part() => format!("({})a{k}", callbacks::UNKNOWN),
                 // C has no `(type)value` for a struct.
                 None => match file.struct_of(ty) {
-                    Some((_, OneStruct { ways: [CWay::Pointer, _], .. })) => format!("(*a{k})"),
+                    Some((_, s)) if s.ways[0] == CWay::Pointer || is_unknown(ty) => format!("(*a{k})"),
                     Some((s, OneStruct { ways: [CWay::Words(_), _], .. })) => format!("kr_of_words_{s}(a{k})"),
                     Some(_) => format!("a{k}"),
                     None => format!("({})a{k}", guesses.c_type(ty, choice(Place::Param(i, k)))),
@@ -907,6 +911,7 @@ impl Function<'_> {
             lines.add(None, "#undef return");
         }
         let end = match struct_given {
+            _ if gives_unknown => "}".to_string(),
             Some((s, OneStruct { ways: [_, CWay::Words(_)], .. })) => format!("return kr_words_of_{s}(r); }}"),
             Some(_) => "return r; }".to_string(),
             None if has_result => format!("return ({result})r; }}"),
@@ -1072,9 +1077,12 @@ impl Function<'_> {
             };
             parts.push((name.span, format!("C has {count}")));
         }
+        let new = self.in_kraken(i, errors, [&written, &plain], file, guesses);
         for (k, param) in self.decl.params.iter().enumerate() {
             let is_part = param.ty.is_c_part();
-            let is_wrong = errors.iter().any(|error| match error.place {
+            // clang stops at the first argument that can't be right.
+            let is_other_struct = new.as_ref().is_ok_and(|new| new.other_structs.contains(&k));
+            let is_wrong = is_other_struct || errors.iter().any(|error| match error.place {
                 Some(Place::Param(_, at)) => at == k && !error.message.starts_with("too "),
                 // Nobody has written what a `clicked.free` gets.
                 Some(Place::Given(_, at, _) | Place::Gives(_, at)) => at == k && is_part,
@@ -1106,7 +1114,7 @@ impl Function<'_> {
         // Only some systems write these into their headers.
         let line = [" _Nonnull", " _Nullable"].iter().fold(line, |line, word| line.replace(word, ""));
         found = found.with_note(format!("in C: `{line}`"));
-        match self.in_kraken(i, errors, [&written, &plain], file, guesses) {
+        match new {
             Ok(new) => {
                 let or_none = self.or_none(&plain, file);
                 let or_none = or_none.map_or(String::new(), |own| format!(". If it can be null, write `{own}`"));
@@ -1164,6 +1172,7 @@ impl Function<'_> {
             line: format!("fn {}(", self.decl.name.name),
             structs: Vec::new(),
             values: Vec::new(),
+            other_structs: Vec::new(),
         };
         // Where each parameter was written. A `clicked.data` can only stand where C has a `void *`.
         let mut order: Vec<usize> = (0..plain.params.len()).collect();
@@ -1221,6 +1230,9 @@ impl Function<'_> {
             } else {
                 new.type_at(Place::Param(i, k), written, plain, own.map(|param| &param.ty))?
             };
+            if own.is_some_and(|param| matches!(self.sig.params[order[k]].1, Type::Struct(_)) && fmt_type(&param.ty) != ty) {
+                new.other_structs.push(order[k]);
+            }
             let name = match own.filter(|param| !param.ty.is_c_part()) {
                 Some(param) => param.name.name.clone(),
                 None => format!("p{}", k + 1),
@@ -1251,6 +1263,8 @@ struct Rewritten<'a> {
     structs: Vec<String>,
     /// Those that aren't, each with `struct` or `union`.
     values: Vec<(String, &'static str)>,
+    /// The parameters that are a struct in the program and something else in C.
+    other_structs: Vec<usize>,
 }
 
 impl Rewritten<'_> {

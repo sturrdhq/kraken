@@ -5,6 +5,7 @@ extern "C" from "wrong_shapes.h" {
     fn tadd(a: shapes.two, b: shapes.two) -> shapes.two
     fn first(l: shapes.big) -> i32
     fn of(n: i32) -> shapes.big
+    fn total(t: shapes.big, s: shapes.plain) -> i64
 }
 
 fn main() {
