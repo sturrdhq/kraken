@@ -583,7 +583,7 @@ fn main() {
     }
     print(one)
 }
-//> cannot return `&[i64]` from a mutex lock
+//> cannot return `&[int]` from a mutex lock
 
 === out_through_the_error
 import "std/sync"

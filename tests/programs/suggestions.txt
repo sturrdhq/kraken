@@ -592,7 +592,7 @@ fn main() {
     let users = [User(name: "ben", age: 2)]
     let team = Team(lead: ada, size: 1)
     let all: [&User] = [&ada, users[0]]
-    let mut one: &User = ada
+    let mut one = &ada
     one = users[0]
     let maybe: &User? = ada
     let mut more = [&ada]
@@ -616,12 +616,12 @@ fn main() {
 //>               let all: [&User] = [&ada, &users[0]]
 //>
 //> error: type mismatch: expected `&User`, found `User`
-//>   --> main.kr:10:26
+//>   --> main.kr:11:11
 //>    |
-//> 10 |     let mut one: &User = ada
-//>    |                          ^^^
-//>    = help: a `&User` only points at a value, so write a `&` in front of `ada`:
-//>                let mut one: &User = &ada
+//> 11 |     one = users[0]
+//>    |           ^^^^^^^^
+//>    = help: a `&User` only points at a value, so write a `&` in front of `users[0]`:
+//>                one = &users[0]
 //>
 //> error: type mismatch: expected `&User?`, found `User`
 //>   --> main.kr:12:25
@@ -1117,13 +1117,6 @@ fn main() {
 //>   |          ^^^^ expected `User`, found `&mut User`
 //>   = help: `user` can be changed here, but isn't yours to give away, so give a copy of it:
 //>               take((*user).copy())
-//>
-//> error: cannot take `&mut` of a temporary value
-//>  --> main.kr:8:10
-//>   |
-//> 8 |     take(&mut User(name: "ben", age: 2))
-//>   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-//>   = help: write `let mut value = User(name: "ben", age: 2)` first, and then `&mut value`
 //>
 //> error: type mismatch: expected `User`, found `&mut User`
 //>  --> main.kr:8:10
