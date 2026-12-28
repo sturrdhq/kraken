@@ -3281,10 +3281,8 @@ impl<'a> FnLowerer<'a> {
                 _ => None,
             };
 
-            let (start_id, end_id) = if matches!(
-                start.kind,
-                ExprKind::Literal(Literal::Int { suffix: None, .. })
-            ) {
+            // Also for `-3..n`.
+            let (start_id, end_id) = if is_untyped_num(start) {
                 let Some(e_id) = self.lower_expr(end, None) else {
                     self.pop_scope();
                     return;
@@ -9095,9 +9093,19 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::Const { dst: after, value: IrConst::Int(value + 1, false, IntType::Usize) });
             return Some(after);
         }
-        let end = self.lower_index_value(end)?;
+        let mut end = self.lower_index_value(end)?;
         if !with_last {
             return Some(end);
+        }
+        // A number with 128 bits that doesn't fit becomes the largest `usize`. The cast alone would only leave out its upper half.
+        if let Type::Int(IntType::I128 | IntType::U128) = self.locals[end].ty {
+            let ty = IntType::U128;
+            let wide = self.new_local("_wide", Type::Int(ty));
+            self.emit(IrInst::Cast { dst: wide, val: end, to: Type::Int(ty) });
+            let largest = self.new_local("_largest", Type::Int(ty));
+            self.emit(IrInst::Const { dst: largest, value: IrConst::Int(u128::from(u64::MAX), false, ty) });
+            end = self.new_local("_end", Type::Int(ty));
+            self.emit(IrInst::IntMath { dst: end, left: wide, right: largest, op: IntMathOp::Min, ty });
         }
         // Nothing is left of a negative one: it is as large as the numbers that don't fit.
         let last = self.new_local("_last", usize_ty.clone());
