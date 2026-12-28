@@ -3034,6 +3034,9 @@ pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
 
+/// The inner loops of ChaCha20 and argon2 in `std/crypto`. Only programs that use one of the two get it.
+pub static KRAKEN_CRYPTO_H: &str = include_str!("runtime/crypto.h");
+
 /// What the next parts share: errors, reading and writing. Needs `KRAKEN_TEXT_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_SYS_H: &str = include_str!("runtime/sys.h");
@@ -3134,6 +3137,7 @@ mod tests {
                 ("map.h", KRAKEN_MAP_H),
                 ("random.h", KRAKEN_RANDOM_H),
                 ("bytes.h", KRAKEN_BYTES_H),
+                ("crypto.h", KRAKEN_CRYPTO_H),
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
                 ("os.h", KRAKEN_OS_H),
