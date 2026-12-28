@@ -3418,42 +3418,17 @@ impl<'a> CGenerator<'a> {
     ///
     /// Usually each value has a guard of its own, and then most values stay in registers. But clang writes out the
     /// closing for each call that can crash, and with 100 texts and 300 calls that took 7 seconds. So if there are many,
-    /// they get one guard together. Lists and maps that change in place still have their own, or a loop that fills one
-    /// would get slower. But a `close` can still look at a list that was declared before it. So a list is only alone if it
-    /// comes before all values that run code when they close, and then it closes after them, or if it comes behind all of
-    /// them, and then it closes first. Without a crash that is the same.
+    /// they are in one struct, see `guards_of_many`.
     /// The locals in `given` have their value already.
     fn guards_of(&mut self, f: &IrFunction, guards: &[Guard], given: &[LocalId]) -> Guards {
         let mut out = Guards::default();
         let body = std::mem::take(&mut self.out);
-        let mut alone: Vec<&Guard> = Vec::new();
         if many_to_close(guards) {
-            let changed = crate::crashes::changed_in_place(f);
-            let runs_code = |guard: &Guard| !self.registry.only_frees(&f.locals[guard.local].ty);
-            let first = guards.iter().position(runs_code).unwrap_or(guards.len());
-            let behind = guards.iter().rposition(runs_code).map_or(0, |last| last + 1);
-            let mut together: Vec<&Guard> = Vec::new();
-            let mut left = MANY_TO_CLOSE;
-            for (i, guard) in guards.iter().enumerate() {
-                let is_beside = i < first || i >= behind;
-                if !is_beside || left == 0 || guard.parts.is_some() || !changed.contains(&guard.local) {
-                    together.push(guard);
-                    continue;
-                }
-                left -= 1;
-                // What is declared first in C closes last.
-                if i < behind {
-                    self.guard_alone(f, guard, &mut out.inside);
-                } else {
-                    alone.push(guard);
-                }
-            }
-            self.guard_together(f, &together, given, &mut out);
+            self.guards_of_many(f, guards, given, &mut out);
         } else {
-            alone.extend(guards);
-        }
-        for guard in alone {
-            self.guard_alone(f, guard, &mut out.inside);
+            for guard in guards {
+                self.guard_alone(f, guard, &mut out.inside);
+            }
         }
         out.before = std::mem::replace(&mut self.out, body);
         out
@@ -3486,17 +3461,72 @@ impl<'a> CGenerator<'a> {
         writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) KrGuard_{name} g{local} = {{ &v{local}, &v{flag}{addresses} }};").unwrap();
     }
 
-    /// One guard for all of these. The values and their flags are in one struct, which stays in memory, and one function
-    /// closes them. So the function has one place for crashes, and clang writes nothing out for each call. Each `return`
-    /// says before that everything is closed.
-    fn guard_together(&mut self, f: &IrFunction, guards: &[&Guard], given: &[LocalId], out: &mut Guards) {
-        let name = format!("{}_{}", c_fn_name(&f.name), guards[0].local);
+    /// The values and their flags are in one struct, which stays in memory, and functions close them. So clang writes
+    /// nothing out for each call. Each `return` says before that everything is closed.
+    ///
+    /// Lists and maps that change in place still have a guard of their own, or a loop that fills one would get slower. But a
+    /// `close` can look at a list that was declared before it. So the values with a `close` before such a list are in
+    /// another function than the ones behind it, and everything closes in the same order as without a crash.
+    fn guards_of_many(&mut self, f: &IrFunction, guards: &[Guard], given: &[LocalId], out: &mut Guards) {
+        let changed = crate::crashes::changed_in_place(f);
+        let registry = self.registry;
+        let only_frees = |guard: &Guard| registry.only_frees(&f.locals[guard.local].ty);
+        let can_be_alone = |guard: &&Guard| guard.parts.is_none() && changed.contains(&guard.local) && only_frees(guard);
+        let alone: HashSet<LocalId> =
+            guards.iter().filter(can_be_alone).take(MANY_TO_CLOSE).map(|guard| guard.flag).collect();
+        let together: Vec<&Guard> = guards.iter().filter(|guard| !alone.contains(&guard.flag)).collect();
+        self.struct_of_many(f, &together, given, out);
+        // What is declared last in C closes first.
+        let (mut open, mut lists): (Vec<&Guard>, Vec<&Guard>) = (Vec::new(), Vec::new());
+        for guard in guards {
+            if alone.contains(&guard.flag) {
+                lists.push(guard);
+                continue;
+            }
+            if !lists.is_empty() && !only_frees(guard) {
+                if !open.iter().all(|guard| only_frees(guard)) {
+                    self.guard_together(f, &std::mem::take(&mut open), &mut out.inside);
+                }
+                for list in lists.drain(..) {
+                    self.guard_alone(f, list, &mut out.inside);
+                }
+            }
+            open.push(guard);
+        }
+        self.guard_together(f, &open, &mut out.inside);
+        for list in lists {
+            self.guard_alone(f, list, &mut out.inside);
+        }
+        for id in &out.in_struct {
+            writeln!(out.inside, "#define v{id} kr_own.v{id}").unwrap();
+        }
+    }
+
+    /// The struct with these values and their flags.
+    fn struct_of_many(&mut self, f: &IrFunction, guards: &[&Guard], given: &[LocalId], out: &mut Guards) {
+        let name = c_fn_name(&f.name);
         let flags: BTreeSet<LocalId> = guards.iter().flat_map(|guard| guard.flags()).collect();
         let values: BTreeSet<LocalId> = guards.iter().map(|guard| guard.local).collect();
         let names: String = flags.iter().map(|id| format!(", v{id}")).collect();
         let fields: String = values.iter().map(|id| format!(" {} v{id};", self.local_c_type(f, *id))).collect();
         writeln!(self.out, "typedef struct {{ bool done{names};{fields} }} KrOwn_{name};").unwrap();
-        writeln!(self.out, "KR_UNUSED static __attribute__((noinline, cold, minsize, nothrow)) void kr_lost_{name}(const KrOwn_{name}* own) {{").unwrap();
+        writeln!(out.inside, "    KrOwn_{name} kr_own;").unwrap();
+        writeln!(out.inside, "    __builtin_memset(&kr_own, 0, {});", flags.len() + 1).unwrap();
+        out.in_struct = values.into_iter().chain(flags).collect();
+        for id in &out.in_struct {
+            if given.contains(id) {
+                writeln!(out.inside, "    kr_own.v{id} = v{id};").unwrap();
+            } else if f.locals[*id].ty != Type::Bool && !self.written_first.contains(id) {
+                writeln!(out.inside, "    kr_own.v{id} = ({}){{0}};", self.local_c_type(f, *id)).unwrap();
+            }
+        }
+    }
+
+    /// One guard for all of these, which are in the struct.
+    fn guard_together(&mut self, f: &IrFunction, guards: &[&Guard], inside: &mut String) {
+        let own = format!("KrOwn_{}", c_fn_name(&f.name));
+        let name = format!("{}_{}", c_fn_name(&f.name), guards[0].local);
+        writeln!(self.out, "KR_UNUSED static __attribute__((noinline, cold, minsize, nothrow)) void kr_lost_{name}(const {own}* own) {{").unwrap();
         for guard in guards.iter().rev() {
             let Guard { local, flag, parts } = guard;
             let ct = self.local_c_type(f, *local);
@@ -3512,24 +3542,12 @@ impl<'a> CGenerator<'a> {
         writeln!(
             self.out,
             "}}\n\
-             KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(const KrOwn_{name}* own) {{\n\
-             \x20   if (KR_UNLIKELY(!own->done)) kr_lost_{name}(own);\n\
+             KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}({own}* const* own) {{\n\
+             \x20   if (KR_UNLIKELY(!(*own)->done)) kr_lost_{name}(*own);\n\
              }}"
         )
         .unwrap();
-        writeln!(out.inside, "    __attribute__((cleanup(kr_guard_{name}))) KrOwn_{name} kr_own;").unwrap();
-        writeln!(out.inside, "    __builtin_memset(&kr_own, 0, {});", flags.len() + 1).unwrap();
-        out.in_struct = values.into_iter().chain(flags).collect();
-        for id in &out.in_struct {
-            if given.contains(id) {
-                writeln!(out.inside, "    kr_own.v{id} = v{id};").unwrap();
-            } else if f.locals[*id].ty != Type::Bool && !self.written_first.contains(id) {
-                writeln!(out.inside, "    kr_own.v{id} = ({}){{0}};", self.local_c_type(f, *id)).unwrap();
-            }
-        }
-        for id in &out.in_struct {
-            writeln!(out.inside, "#define v{id} kr_own.v{id}").unwrap();
-        }
+        writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) {own}* const kr_own_{} = &kr_own;", guards[0].local).unwrap();
     }
 
     fn emit_drop_call(&self, ty: &Type, ptr_expr: &str) -> Option<String> {

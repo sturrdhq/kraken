@@ -1334,16 +1334,22 @@ fn main() {
     assert_eq!(out, "closing 1\n2\nclosing 9\n");
 }
 
-/// A loop that writes to a list is faster if the list isn't in the guard for many values. Beside a value with a `close`, it
-/// has to close behind that value or before it, as it does without a crash.
+/// A loop that writes to a list is faster if the list isn't in the struct for many values. Beside values with a `close`, it
+/// has to close behind the ones that came after it and before the others, as it does without a crash.
 #[test]
 fn a_list_beside_a_close_has_a_guard_of_its_own() {
     let dir = TempDir::new("beside");
     let values: String = (0..24).map(|i| format!("    let a{i} = [{i}, n]\n")).collect();
     let used: String = (0..24).map(|i| format!("    print(a{i}.len())\n")).collect();
     let (own, list) = ("    let own = note(\"own\")\n", "    let mut all: [int] = []\n    for i in 0..n { all.push(i) }\n");
+    let last = "    let last = note(\"last\")\n    print(last.name)\n";
     // In C, what is declared first closes last.
-    for (body, is_declared_first) in [(format!("{list}{own}"), true), (format!("{own}{list}"), false)] {
+    let list_and_struct = [
+        (format!("{list}{own}"), "LS"),
+        (format!("{own}{list}"), "SL"),
+        (format!("{own}{list}{last}"), "SLS"),
+    ];
+    for (body, order) in list_and_struct {
         let main = "fn main() { print(sync.catch_panic(|| work(1))) }\n";
         let src = format!("{START}fn work(n: int) {{\n{values}{body}{used}    print(own.name, all.len())\n}}\n{main}");
         fs::write(dir.0.join("main.kr"), src).expect("a new file");
@@ -1354,8 +1360,9 @@ fn a_list_beside_a_close_has_a_guard_of_its_own() {
             .expect("kraken runs");
         let c = String::from_utf8(out.stdout).expect("UTF-8");
         let work = c.split("\n}\n").find(|function| function.contains(" kr_own;")).expect("the guard for many values");
-        let at = |text: &str| work.find(text).unwrap_or_else(|| panic!("no `{text}`"));
-        assert_eq!(at("KrGuard_L_i64 g") < at(" kr_own;"), is_declared_first);
+        let guards = work.lines().filter(|line| line.contains("__attribute__((cleanup("));
+        let found: String = guards.map(|line| if line.contains("KrGuard_L_i64 g") { 'L' } else { 'S' }).collect();
+        assert_eq!(found, order, "{body}");
     }
 }
 
