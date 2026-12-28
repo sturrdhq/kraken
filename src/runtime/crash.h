@@ -67,6 +67,7 @@ KR_CRASH_LINK KR_NOINLINE KR_COLD _Noreturn void kr_crash(void) {
     KrCrashes* here = kr_crashes_here();
     if (here->catch == NULL || here->off > 0) {
         kr_c_says_why(here);
+        kr_writers_crash(false);
         abort();
     }
     if (!here->catch->is_expected) atomic_store(&kr_crashed, true);

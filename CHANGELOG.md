@@ -8,22 +8,25 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+## 0.4.2
+
+Repairs, two of them for security, and printing is faster and loses nothing.
+
+### Also new
+
+- **`os.output()`** gives a writer that collects the output and writes it in large pieces, for programs that print a lot: `let mut out = os.output()`, and then `out.write_str(f"{n}\n")` or `out.write_all(&bytes)`. Nothing gets lost when the program ends, also not through `os.exit` or a panic, and a `print` in between comes in the right place. Lines of several tasks don't mix. `out.flush()` writes at once and says if something went wrong, such as a full disk. If nobody calls it, there is a message at the end, and the exit code isn't 0. `os.errors()` is the same for the error output.
+
 ### Smaller and faster
 
 - **One `print` is one call to the system**, up to 64 KB, also with line breaks in it. Before, macOS wrote a text line by line. A text with 400,000 lines now takes 6 instead of 220 ms into a pipe, and 6 instead of 950 ms into a file. So lines of two programs that write into the same file don't mix either. A longer text or a longer list can take several calls, but the lines of tasks stay whole at any length. `os.eprint` no longer makes a copy of the text.
 
 ### Repaired
 
-- `print` no longer loses output without a word. If the disk is full, the program stops with `can't write the output: No space left on device`, and in a task only the task, as with every other panic. If a pipe is full and never waits, or if a signal interrupts the call, `print` goes on until all is written. If nobody reads the output any more, as with `| head -1` or after the window of the terminal was closed, everything stays as it was.
-
-## 0.4.2
-
-Only two security repairs. Nothing else is different from 0.4.1.
-
-### Repaired
-
 - **Security, for servers with `TlsServer`:** if a visitor said goodbye before TLS had started, the server used a whole processor core for them until the time limit of `accept`. So a few visitors could slow down a server. It was the same for a client whose server did that. Now the connection ends at once, with `The connection was cut off before its end`.
 - **Security, for `std/crypto`:** `chacha20_poly1305_open` on x86-64, and `ed25519_sign` and `ed25519_public_key` everywhere, did slightly different steps for different secrets. Somebody who can measure the time very exactly could have learned something about a tag or a key. Now the steps are the same for every secret, and a test keeps it so. Signing takes up to 10 % longer on Linux and about 3 % on a Mac.
+- `print` no longer loses output without a word. If the disk is full, the program stops with `can't write the output: No space left on device`, and in a task only the task, as with every other panic. If a pipe is full and never waits, or if a signal interrupts the call, `print` goes on until all is written. If nobody reads the output any more, as with `| head -1` or after the window of the terminal was closed, everything stays as it was.
+- If a program closes a `TcpStream` while something from the other side is still unread, the other side now gets everything that was written before. Until now, a part of it could be lost. The web server of `std/http` already did this right.
+- If a TLS connection fails, or the program closes it while something is still unread, the other side is told that it has ended. Before, a Mac at the other end could miss that and go on waiting until its own time limit.
 
 ## 0.4.1
 

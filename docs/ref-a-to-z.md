@@ -220,6 +220,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`EnvVar`](std-os.md#envvar) | `std/os` · A single environment variable name and value. |
 | [`eprint`](std-os.md#eprint) | `std/os` · Writes `text` followed by a newline to standard error. |
 | [`equals`](ref-methods.md#equals) | == compares every field. |
+| [`errors`](std-os.md#errors) | `std/os` · Returns a writer for standard error that collects what it gets, see `output`. |
 | [`escape`](std-regex.md#escape) | `std/regex` · Returns a pattern that finds exactly this text, so characters such as `.` have no meaning in it. |
 | [`escape_html`](std-markdown.md#escape_html) | `std/markdown` · Writes text so that HTML shows it as it is. |
 | [`exists`](std-fs.md#exists) | `std/fs` · Returns `true` if `path` exists (following symbolic links). |
@@ -447,6 +448,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`ObjectOf`](std-json.md#objectof) | `std/json` · The same for a type that is an object in JSON. |
 | [`open`](std-fs.md#open) | `std/fs` · Opens the file at `path` to read it in pieces. |
 | [`Output`](std-exec.md#output) | `std/exec` · The captured result of running a child process. |
+| [`output`](std-os.md#output) | `std/os` · Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`. |
 
 ## P
 
@@ -906,6 +908,11 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.wrapping_add`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
 | [`write_bytes`](std-fs.md#write_bytes) | `std/fs` · Creates or replaces the file at `path` with raw `data` bytes. |
 | [`write_file`](std-fs.md#write_file) | `std/fs` · Creates or replaces the file at `path` with `text`. |
+| [`Writer`](std-os.md#writer) | `std/os` · Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when the program ends, also through `exit` or a panic. |
+| [`Writer.close`](std-os.md#writerclose) | `std/os` · Writes what is collected (also runs automatically at end of scope). |
+| [`Writer.flush`](std-os.md#writerflush) | `std/os` · Writes what is collected now. |
+| [`Writer.write_all`](std-os.md#writerwrite_all) | `std/os` · Adds all bytes of `data`, which don't have to be text. |
+| [`Writer.write_str`](std-os.md#writerwrite_str) | `std/os` · Adds `text`. |
 
 ## X
 

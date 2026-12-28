@@ -214,6 +214,7 @@ KR_UNUSED static int kr_os_read_line(size_t max, bool* got, KrStr* out) {
     int c;
     *out = line;
     *got = false;
+    kr_writers_here();
     fflush(stdout); /* so a question without a line break is on the screen */
     flockfile(stdin);
     for (;;) {
@@ -251,6 +252,7 @@ KR_UNUSED static int kr_os_read_stdin(size_t max, KrStr* out) {
     KrStr got = {NULL, 0, 0};
     int err = 0;
     *out = got;
+    kr_writers_here();
     fflush(stdout);
     flockfile(stdin);
     while (err == 0) {

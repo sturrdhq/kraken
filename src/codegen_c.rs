@@ -34,7 +34,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H,
 };
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
@@ -164,6 +164,9 @@ pub(crate) const CLEANS_UP: &str = "#define KR_CLEANS_UP 1
 #endif
 ";
 
+/// At the start of a program that collects output, see `runtime/writer_hooks.h`.
+pub(crate) const USES_WRITERS: &str = "#define KR_WRITERS 1\n";
+
 /// Sharded C11 translation units produced for parallel compilation.
 pub(crate) struct ShardedC {
     pub shared_header: String,
@@ -176,6 +179,7 @@ pub(crate) struct ShardedC {
     pub uses_tasks: bool,
     /// A crash ends only its task, and closes what the task owned.
     pub cleans_up: bool,
+    pub uses_writers: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub uses_net: bool,
     pub uses_sqlite: bool,
@@ -941,6 +945,11 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/os::")
     }
 
+    /// Whether the program collects output, see `runtime/writer.h`.
+    fn uses_writers(&self) -> bool {
+        self.uses_std_module("std/os::Writer.")
+    }
+
     fn uses_std_clock(&self) -> bool {
         self.uses_std_module("std/clock::") || self.uses_std_module("std/uuid::next_time")
     }
@@ -1145,6 +1154,9 @@ impl<'a> CGenerator<'a> {
 
         // 1. Shared header (`kr_shared.h`)
         self.out.push_str("#ifndef KR_SHARED_H\n#define KR_SHARED_H\n");
+        if self.uses_writers() {
+            self.out.push_str(USES_WRITERS);
+        }
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
             self.emit_called_by_c();
@@ -1200,6 +1212,9 @@ impl<'a> CGenerator<'a> {
             if uses_sync {
                 self.out.push_str(KRAKEN_SYNC_H);
                 self.emit_sync_box_defs();
+            }
+            if self.uses_writers() {
+                self.out.push_str(KRAKEN_WRITER_H);
             }
             if uses_net {
                 self.out.push_str(KRAKEN_NET_H);
@@ -1320,6 +1335,7 @@ impl<'a> CGenerator<'a> {
             callers: only_used(std::mem::take(&mut self.callers), std::mem::take(&mut self.used)),
             uses_tasks: uses_sync,
             cleans_up: self.crashes.is_some(),
+            uses_writers: self.uses_writers(),
             uses_net,
             uses_sqlite,
             uses_tls,
@@ -1347,6 +1363,9 @@ impl<'a> CGenerator<'a> {
 
         if uses_sync {
             self.out.push_str("#define KR_TASKS 1\n");
+        }
+        if self.uses_writers() {
+            self.out.push_str(USES_WRITERS);
         }
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
@@ -1391,6 +1410,9 @@ impl<'a> CGenerator<'a> {
         }
         if uses_sync {
             self.out.push_str(KRAKEN_SYNC_H);
+        }
+        if self.uses_writers() {
+            self.out.push_str(KRAKEN_WRITER_H);
         }
         if uses_net {
             self.out.push_str(KRAKEN_NET_H);
@@ -11034,14 +11056,33 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 "    kr_print_error(v{});",
                 p(0)
             ),
-            "std/os::flush" => "    fflush(stdout);".to_string(),
+            "std/os::flush" => "    kr_writers_here();\n    fflush(stdout);".to_string(),
             "std/os::random_bytes" => format!(
                 "\
     KrStr _out = kr_sys_random_bytes(v{});
     return (KrList_u8){{ _out.ptr, _out.len, _out.cap }};",
                 p(0)
             ),
+            "std/os::exit" if self.uses_writers() => {
+                format!("    int _code = v{0} < 0 || v{0} > 255 ? 255 : (int)v{0};\n    kr_os_exit(kr_writers_end(_code));", p(0))
+            }
             "std/os::exit" => format!("    kr_os_exit(v{});", p(0)),
+            "std/os::output" | "std/os::errors" => {
+                let fd = if template.ends_with("output") { "STDOUT_FILENO" } else { "STDERR_FILENO" };
+                format!("    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)kr_writer_open({fd}) }};")
+            }
+            "std/os::Writer.write_str" => {
+                format!("    kr_writer_add((KrWriter*)(uintptr_t)v{}->f_raw, v{});", p(0), p(1))
+            }
+            "std/os::Writer.write_all" => format!(
+                "    kr_writer_add((KrWriter*)(uintptr_t)v{0}->f_raw, (KrStrView){{ v{1}.data, v{1}.len }});",
+                p(0),
+                p(1)
+            ),
+            "std/os::Writer.flush" => {
+                fallible_unit(&ret_ct, &format!("kr_writer_flush((KrWriter*)(uintptr_t)v{}->f_raw)", p(0)))
+            }
+            "std/os::Writer.close" => format!("    kr_writer_close((KrWriter*)(uintptr_t)v{}.f_raw);", p(0)),
 
             // ---- std/c ----
             "std/c::read_text" => format!(
@@ -12505,7 +12546,12 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
 
     /// What a program returns if it gets to its end.
     fn exit_code(&self) -> &'static str {
-        if self.crashes.is_some() { "kr_exit_code(0)" } else { "0" }
+        match (self.crashes.is_some(), self.uses_writers()) {
+            (true, true) => "kr_writers_end(kr_exit_code(0))",
+            (false, true) => "kr_writers_end(0)",
+            (true, false) => "kr_exit_code(0)",
+            (false, false) => "0",
+        }
     }
 
     fn emit_c_main_if_present(&mut self) {
@@ -12540,10 +12586,11 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                     let result = self.c_type(&Self::fn_ret_type(main));
                     format!(
                         "    {result} end = kr_fn_main();\n    if (end.is_ok) return {};\n    \
-                         fflush(stdout);\n    KrStrView text = {view};\n    \
+                         kr_writers_here();\n    fflush(stdout);\n    KrStrView text = {view};\n    \
                          fprintf(stderr, \"error: \");\n    fwrite(text.ptr, 1, text.len, stderr);\n    fputc('\\n', stderr);\n    \
-                         {free}return 1;\n",
-                        self.exit_code()
+                         {free}return {};\n",
+                        self.exit_code(),
+                        if self.uses_writers() { "kr_writers_end(1)" } else { "1" }
                     )
                 }
                 None => format!("    kr_fn_main();\n    return {};\n", self.exit_code()),
@@ -13380,6 +13427,7 @@ KR_CRASH_LINK KR_CALM void kr_c_let_go(KrHeld held);
 /// stay locked, or a list half sorted. So the program ends as soon as it comes to `left`, which is still false then.
 const C_EDGE: &str = "KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_c_stop(void) {
     fputs(\"C called this function, so the whole program ends\\n\", stderr);
+    kr_writers_crash(false);
     abort();
 }
 KR_UNUSED static inline void kr_c_edge(const bool* left) {

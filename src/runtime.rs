@@ -137,7 +137,17 @@ typedef unsigned __int128 kr_u128;
 #define KR_CRASH_LINK static
 #endif
 KR_CRASH_LINK _Noreturn void kr_crash(void);
-#else
+#endif
+
+"#,
+    include_str!("runtime/writer_hooks.h"),
+    r#"
+#if !defined(KR_CLEANS_UP) && defined(KR_WRITERS)
+KR_UNUSED KR_COLD static _Noreturn void kr_crash(void) {
+    kr_writers_crash(false);
+    abort();
+}
+#elif !defined(KR_CLEANS_UP)
 #define kr_crash abort
 #endif
 
@@ -152,6 +162,7 @@ extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_
 
 /* The lock keeps the messages of two threads apart. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg) {
+    kr_writers_here();
     fflush(stdout);
     flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
@@ -167,6 +178,7 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const ch
 /* Like `kr_panic`, but always ends the whole program. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char* msg) {
     kr_panic_show(msg);
+    kr_writers_crash(false);
     abort();
 }
 
@@ -179,6 +191,7 @@ typedef struct KrAt {
 
 /* Crashes with a message about a failed check. `at` can be NULL. */
 #define KR_PANIC_SHOW(at, format, ...) do { \
+    kr_writers_here(); \
     fflush(stdout); \
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
@@ -343,6 +356,7 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         static atomic_flag reported = ATOMIC_FLAG_INIT;
         static const char msg[] = "kraken panic: stack overflow\n";
         while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
+        kr_writers_crash(true);
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
 #if defined(KR_SHOWS_CALLS)
@@ -2524,7 +2538,10 @@ static _Thread_local KrLine kr_line;
 /* Prints these parts of a line. Returns 0 or why it can't. Then the thread doesn't hold the output anymore. */
 KR_UNUSED KR_NOINLINE static int kr_line_out(struct iovec* parts, int count, bool ends) {
     KrLine* line = &kr_line;
-    if (!line->holds) flockfile(stdout);
+    if (!line->holds) {
+        kr_writers_here();
+        flockfile(stdout);
+    }
     if (KR_C_PRINTED) fflush(stdout);
     int fd = KR_STDOUT_FD, err = 0;
     if (fd >= 0) {
@@ -2604,6 +2621,7 @@ KR_UNUSED KR_NOINLINE static void kr_print_error(KrStrView text) {
         parts[0] = (struct iovec){line, text.len + 1u};
     }
     line[is_short ? text.len : 0] = '\n';
+    kr_writers_here();
     flockfile(stderr);
     (void)kr_out_all(STDERR_FILENO, parts, is_short ? 1 : 2);
     funlockfile(stderr);
@@ -2697,6 +2715,9 @@ pub static KRAKEN_FS_H: &str = include_str!("runtime/fs.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_OS_H: &str = include_str!("runtime/os.h");
 
+/// `os.output()` and `os.errors()`. Goes after `KRAKEN_SYNC_H`, if the program has that.
+pub static KRAKEN_WRITER_H: &str = include_str!("runtime/writer.h");
+
 /// `std/time`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
@@ -2781,6 +2802,7 @@ mod tests {
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
                 ("os.h", KRAKEN_OS_H),
+                ("writer.h", KRAKEN_WRITER_H),
                 ("clock.h", KRAKEN_CLOCK_H),
                 ("exec.h", KRAKEN_EXEC_H),
                 ("sync.h", KRAKEN_SYNC_H),
