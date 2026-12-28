@@ -903,6 +903,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Trust.clone_handle`](std-tls.md#trustclone_handle) | `std/tls` · Returns another handle to the same trust store so multiple tasks can share it. |
 | [`Trust.close`](std-tls.md#trustclose) | `std/tls` · Releases this handle (also runs automatically at end of scope). |
 | [`Trust.from_pem`](std-tls.md#trustfrom_pem) | `std/tls` · Trusts only the PEM-encoded certificates in `pem` and certificates signed by them (including self-signed or leaf certificates directly). |
+| [`Trust.is_same`](std-tls.md#trustis_same) | `std/tls` · Whether both are handles of the same list. |
 | [`Trust.system`](std-tls.md#trustsystem) | `std/tls` · Returns the operating system's trusted certificate authorities (the default used by `TlsStream.connect`). |
 | [`try`](ref-errors.md#try) | try gives the result, or passes the error on to the caller. |
 

@@ -91,6 +91,14 @@ fn clone_handle(&self) -> Trust
 
 Returns another handle to the same trust store so multiple tasks can share it.
 
+### Trust.is_same
+
+```api
+fn is_same(&self, other: &Trust) -> bool
+```
+
+Whether both are handles of the same list. Two lists with the same certificates in them are not the same.
+
 ### Trust.close
 
 ```api
