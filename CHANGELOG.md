@@ -24,15 +24,29 @@ What comes with the next version. Each branch adds its line here, and the headin
 - A connection stays open for the next call to the same server, so most calls don't have to open one. There is nothing to set up for that.
 - An answer can be read in pieces, while it arrives: `call.open()` gives an `http.Incoming` with `read`, `next_line`, and `next_event` for services that send events. `http.save(&call, path)` loads an answer into a file. Both need the same small amount of memory for any size.
 - `Trust.is_same(&other)` in `std/tls` says whether two handles belong to the same list of certificates.
-- **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
+- **`TcpStream.share()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
 - A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
 - On Linux, a server or a program with many TLS connections at once needs about half as much memory.
 - A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
 - On a Mac, a task that waits for a connection no longer sleeps on although something has arrived. This could happen if several tasks used the same connection at the same moment, for example a `TcpStream` in a `Shared`.
+- Reading much at once needs less processor time: about a quarter less for an upload of 64 KB, and a third to a half less for one of 1 MB. `read` of `TcpStream` and `UnixStream` gives everything that has arrived, up to `max`, and no longer at most 16 KB. Only a `UnixStream` on a Mac still gives about 17 KB at most.
 - On Linux with x86-64, a change in one place of a program can no longer make a loop in another function up to 10% slower or faster. That happened because the loop was then at another place in memory. Programs don't get faster by this on average, and their code gets about 2% larger. This was measured on processors from AMD, not on Intel.
 - **`Response.take_over(protocol, run)`** in `std/http`: a page can leave HTTP, such as for a WebSocket. The server answers with `101 Switching Protocols`, and `run` gets the `Connection`. A request that didn't ask for this protocol gets a 426, and above `ServerConfig.max_taken_connections`, normally 10,000, it is a 503. For `kraken reach`, this function is the network.
+- **`Connection.writer()`** in `std/http` gives a handle that can only write, a `ConnectionWriter`, for tasks that send something while another one reads, such as in a chat. Nobody can take bytes from the reader by mistake, and a parked connection wakes up faster than with a second handle from `share()`, which can read too.
 - **`Response.stream(type, run)`** in `std/http`: a page can send its answer bit by bit, such as news for a browser with `text/event-stream`. `run` gets the `Connection` and writes until it returns. It counts as the network for `kraken reach` too.
 - Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
+- Changed: a server of `std/http` that has to stop waits only for its visitors and for the tasks that its pages have started, such as one that sends a mail. Before, a task of `main` that never ends, such as one that cleans up once a minute, kept it for the whole `shutdown_timeout_ms`, and the program ended with an error. A task of `main` that has to finish its work, such as a queue, now ends together with `main`, unless you wait for it:
+
+  ```kraken
+  // Before:
+  sync.spawn(|| work_on(jobs))
+  try server.listen("127.0.0.1", 8080u16)
+
+  // Now:
+  let queue = sync.spawn(|| work_on(jobs))
+  try server.listen("127.0.0.1", 8080u16)
+  queue.wait()
+  ```
 - Changed: `park`, `park_with` and `park_writing_with` of `TcpStream`, `UnixStream` and `TlsStream` can't fail any more. The function always runs exactly once, and if the connection was closed before or the system has no room to wait, it gets `WakeReason.Closed`. Before, what it should get was lost then. `stream.park_with(5000, state, go_on) else _ { return }` and `try stream.park(5000, go_on)` become `stream.park_with(5000, state, go_on)` and `stream.park(5000, go_on)`. `kraken lint --fix` does it. It leaves an `else` alone that does more than leaving, because the function has to do that now, when it gets `Closed`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - Reading a lot of data over TLS, such as a large download, takes less processor time.
@@ -43,8 +57,11 @@ What comes with the next version. Each branch adds its line here, and the headin
 - A task that has got something new, such as a request, goes before all tasks that call `sync.yield_now`, and it no longer waits for up to 64 turns if all threads are busy. On one processor of a server with Linux, next to a task that yields every 4 ms, a visitor waits 2 instead of 58 ms.
 - A server with one or two processors answers more requests on Linux, because no thread hears everything any more only to give it to the others. With 50 visitors who ask again at once, these are 244,000 instead of 179,000 a second on one processor, and 459,000 instead of 386,000 on two.
 - If a thread has to sleep while tasks wait for it, they keep their place before those that were ready later.
+- On Linux with ARM, `min` and `max` of `0.0` and `-0.0` gave the wrong one of the two if both numbers were known when the program was built, as in `(-0.0).max(0.0)`. Only the sign of the zero was wrong.
+- **Large programs run as fast as small ones.** From about 60 functions on, a program is compiled in several parts at the same time, and some loops took up to twice as long there as the same code in a small program. Now each part gets what it needs for its loops. A build after a small change is a bit faster too, and `--debug` is the same as before.
 - **`share()` is the new name of `clone_handle()`**, on every type of the library that has it: `sender.share()`, `count.share()` for a `Mutex`, and `trust.share()`. The old name stays valid and is the same function. `kraken lint` gives a tip, and `kraken lint --fix` changes it. If you have a trait of your own with a function called `share` for one of these types, `count.share()` now means the one of the library
 - If a task has collected the start of a line with `os.output()`, and a value crashes while `print` shows the rest of it, the line of another task no longer gets between the two.
+- **After a caught panic, a `close` could read memory that was already freed.** That happened in functions with more than 16 values to close, if a list, a map or a text changed in place and a value declared after it still looked at it in its own `close`. A list of closures could also close too early there. Now everything closes in the same order as without a panic.
 
 ## 0.4.2
 

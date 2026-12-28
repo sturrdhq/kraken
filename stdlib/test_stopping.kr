@@ -1,0 +1,195 @@
+import { Connection, Request, Response, ServerConfig, ServerWith, Status } from "http"
+import "std/clock"
+import "std/exec"
+import "std/net"
+import { WakeReason } from "std/net"
+import "std/os"
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+
+/// A page that hands over its work, and answers before that is done.
+fn mail(to: &Sender[str], _request: &Request) -> Response {
+    let to = to.share()
+    sync.spawn(|| in_a_task_of_its_own(&to, "a mail"))
+    return Response.text(Status.Ok, "soon")
+}
+
+fn mail_from_a_thread(to: &Sender[str], _request: &Request) -> Response {
+    let to = to.share()
+    sync.spawn_os(|| in_a_task_of_its_own(&to, "a mail from a thread"))
+    return Response.text(Status.Ok, "soon")
+}
+
+/// What a task of a page starts belongs to the visitors too.
+fn in_a_task_of_its_own(to: &Sender[str], what: str) -> bool {
+    let sent = sync.spawn(|| slowly(&what, 500))
+    return to.send(sent.wait())
+}
+
+fn slowly(what: &str, ms: int) -> str {
+    sync.sleep_ms(ms)
+    return str(what)
+}
+
+fn talk(conn: Connection, to: Sender[str]) {
+    let mut conn = conn
+    let reason = conn.wait(-1)
+    // The task still has something to do after the end of its connection.
+    conn.close_now(100)
+    let _ = to.send(slowly(&f"a conversation, {reason}", 500))
+}
+
+fn taken(to: &Sender[str], _request: &Request) -> Response {
+    let to = to.share()
+    return Response.stream("text/plain", |conn| talk(conn, to.share()))
+}
+
+fn woken(conn: Connection, to: Sender[str], reason: WakeReason) {
+    let mut conn = conn
+    conn.close_now(100)
+    sync.spawn(|| to.send(slowly(&f"a parked conversation, {reason}", 500)))
+}
+
+fn park(conn: Connection, to: Sender[str]) { conn.park_with(-1, to, woken) }
+
+fn parked(to: &Sender[str], _request: &Request) -> Response {
+    let to = to.share()
+    return Response.stream("text/plain", |conn| park(conn, to.share()))
+}
+
+fn endless(_to: &Sender[str], _request: &Request) -> Response {
+    sync.spawn(clean_up)
+    return Response.text(Status.Ok, "never")
+}
+
+/// A queue of the program. It ends when the server is gone, because nobody can send any more.
+fn work_on(jobs: &Receiver[str]) -> [str] {
+    let mut done: [str] = []
+    while true {
+        let job = jobs.recv() else { break }
+        done.push(slowly(&job, 300))
+    }
+    return done
+}
+
+fn add_job(to: &Sender[str], _request: &Request) -> Response {
+    let _ = to.send("a job")
+    return Response.text(Status.Ok, "soon")
+}
+
+fn with_a_queue() fails str {
+    sync.spawn(clean_up)
+    let jobs = sync.channel[str](10)
+    let from = jobs.receiver
+    let queue = sync.spawn(|| work_on(&from))
+    let mut server = ServerWith.new(jobs.sender)
+    try server.get("/job", add_job)
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    sync.spawn2(ask_and_stop, listener.port(), [str("/job"), str("/job")])
+    print(ended(server, listener))
+    print(queue.wait())
+}
+
+fn clean_up() -> int { while true { sync.sleep_ms(60000) } }
+
+/// Asks for the start of one page. The connection stays open.
+fn ask(port: u16, path: &str) -> net.TcpStream fails str {
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    try stream.write_str(&f"GET {path} HTTP/1.1\r\nhost: a\r\n\r\n", 5000)
+    let mut got: [u8] = []
+    let _ = try stream.read(&mut got, 100000, 5000)
+    return stream
+}
+
+fn ask_and_stop(port: u16, paths: [str]) {
+    let mut open: [net.TcpStream] = []
+    for path in &paths {
+        let stream = ask(port, path) else err {
+            print(path, err)
+            continue
+        }
+        open.push(stream)
+    }
+    net.stop() else err {
+        print(err)
+        return
+    }
+    // If they closed at once, `wait` could return `Ready`.
+    sync.sleep_ms(300)
+    open.clear()
+}
+
+fn ended(server: ServerWith[Sender[str]], listener: net.TcpListener) -> str {
+    server.listen_on(listener) else err { return err }
+    return str("it has ended well")
+}
+
+/// Runs a server, visits these pages and stops it. The program has a task that never ends.
+fn run(paths: [str]) fails str {
+    sync.spawn(clean_up)
+    let done = sync.channel[str](10)
+    let mut config = ServerConfig.standard()
+    config.shutdown_timeout_ms = paths[0] == "/endless" ? 300 : 20000
+    let mut server = ServerWith.with_config(done.sender, config)
+    try server.get("/mail", mail)
+    try server.get("/thread", mail_from_a_thread)
+    try server.get("/taken", taken)
+    try server.get("/parked", parked)
+    try server.get("/endless", endless)
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let start = clock.monotonic_ns()
+    sync.spawn2(ask_and_stop, listener.port(), paths)
+    print(ended(server, listener))
+    // Without the right counter, it waits for the task that never ends.
+    print("in time:", clock.monotonic_ns() - start < 15000000000)
+    let mut all: [str] = []
+    while true { all.push(done.receiver.try_recv() else { break }) }
+    // They come in any order.
+    for what in [
+        "a mail",
+        "a mail from a thread",
+        "a conversation, Stopped",
+        "a parked conversation, Stopped",
+    ] {
+        if all.contains(what) { print(what) }
+    }
+}
+
+fn main() fails str {
+    let args = os.args()
+    if args.len() > 1 && args[1] == "queue" {
+        try with_a_queue()
+        return
+    }
+    if args.len() > 1 {
+        try run(args[1..args.len()].copy())
+        return
+    }
+    let cases: [[str]] = [
+        ["/nothing"],
+        ["/mail", "/thread", "/taken", "/parked"],
+        ["/endless"],
+        ["queue"],
+    ]
+    for case in &cases {
+        let out = try exec.run(&args[0], case, 60000)
+        print(f"{out.stdout}exit {out.code}{out.stderr}")
+    }
+}
+
+//> it has ended well
+//> in time: true
+//> exit 0
+//> it has ended well
+//> in time: true
+//> a mail
+//> a mail from a thread
+//> a conversation, Stopped
+//> a parked conversation, Stopped
+//> exit 0
+//> the server has stopped, but 300 ms weren't enough for all visitors, or for a task that a page has started
+//> in time: true
+//> exit 0
+//> it has ended well
+//> ["a job", "a job"]
+//> exit 0

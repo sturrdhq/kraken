@@ -1271,6 +1271,7 @@ fn many_tasks_share_a_few_threads() {
         "running",
         "turns",
         "quiet",
+        "visitors",
         "reuse",
         "order",
         "news",
@@ -1543,6 +1544,7 @@ fn connections_work() {
         "stop_time",
         "echo",
         "interrupts",
+        "large",
         "many",
         "idle",
         "park",
@@ -1563,6 +1565,7 @@ fn connections_work() {
         // The same, but in a task, which waits in another way.
         "task_errors",
         "task_limits",
+        "task_large",
         "task_parts",
         "task_closing",
         "task_udp",
