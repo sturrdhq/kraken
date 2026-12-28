@@ -208,6 +208,7 @@ struct Tree {
   | `xs.truncate(n)` | Keeps the first `n` items. |
   | `xs.remove_range(a, b)` | Removes the items from `a` to just before `b`, and moves the ones after them in one go. A range outside of the list stops the program, as in `xs[a..b]`. |
   | `xs.clear()` | Removes all items. |
+  | `xs.reserve(n)` | Gets memory for `n` more items at once, so that adding them doesn't move the list again. This is only for speed: the list and its length stay the same. `n` can have any integer type, and 0 or less does nothing. Texts have it too, for `n` more bytes, and maps for `n` more entries. |
   | `xs.reverse()`, `xs.swap(i, j)` | Turns the order around, or swaps two items. |
   | `xs.contains(item)`, `xs.index_of(item) -> usize?` | Whether an item is there, and the position of the first one. They also work on a `[T; N]` and a `&[T]`. |
 
@@ -316,11 +317,12 @@ let page = """
 - `f"""` works the same way, with values between braces.
 
 ### Text Methods
-Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `push_str` change the text, so they need a `str` that can change.
+Every method works on a `str`, a `&str`, and pointers to them. Only `push`, `push_str` and `reserve` need a `str` that can change.
 
 | Method | What it gives |
 | :--- | :--- |
 | `out.push(c: char)`, `out.push_str(text: &str)` | Nothing. They add to the end of `out`. |
+| `out.reserve(n)` | Nothing. It gets memory for `n` more bytes at once, which is only for speed. |
 | `s.len() -> usize`, `s.is_empty() -> bool` | The length in bytes, and whether that is 0. |
 | `s.byte(i) -> u8?` | One byte, or `none` after the end. `i` can have any integer type. |
 | `s.slice(a, b) -> &str?` | A part of the text, without copying. |

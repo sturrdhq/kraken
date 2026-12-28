@@ -92,6 +92,7 @@ Programs can call web services, a page can send news to its visitors bit by bit,
 - A task that is ready no longer waits behind another one although a processor is free. This could happen, very rarely, if a thread took over tasks from another one in the moment when a third one went to sleep.
 - If a task has collected the start of a line with `os.output()`, and the program panics while `print` shows the rest of it, for example in the `string` function of a value, the line of another task no longer gets between the two.
 - On Linux with ARM, `min` and `max` of `0.0` and `-0.0` gave the wrong one of the two if both numbers were known when the program was built, as in `(-0.0).max(0.0)`. Only the sign of the zero was wrong. With clang 14 to 18, one rare case is left: a loop in which all numbers are known.
+- **`std/toml` and `std/csv` are faster**: on Linux, a TOML file with 3.4 MB of settings is read in 17 ms instead of 67 (Rust: 87) and written in 4.7 instead of 20 (Rust: 167), and its table needs up to half the memory. A usual CSV file is read in about 70 % of the time, one with 17 columns in a third, and both are written in about 65 %. The results and messages are the same. `print` of a `DateTime` now shows `1979-05-27T07:32:00Z`, as `to_text()` does.
 
 ## 0.4.3
 
