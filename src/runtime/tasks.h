@@ -303,6 +303,8 @@ typedef struct KrWorker {
     unsigned poll_turns; /* so many turns since then */
     unsigned poll_skips; /* so many turns go by without that */
     bool has_yielded;
+    uint64_t poll_from;  /* the same moment as `polled_at`, in kr_quick_ticks */
+    uint64_t poll_after; /* after so many of them it reads the clock again */
     unsigned holder_yields; /* so often a task with a lock has yielded here */
     uintptr_t low;   /* its own stack */
     uintptr_t high;
@@ -885,6 +887,7 @@ static void* kr_watcher_run(void* unused);
 
 /* These are in events.h. */
 static bool kr_poll_is_open(void);
+static bool kr_poll_is_late(void);
 static int kr_poll_look(void);
 static void kr_poll_look_all(void);
 static void kr_poll_stop_waiting(void);
@@ -1350,6 +1353,16 @@ KR_UNUSED static int64_t kr_ticks(void) {
 #endif
 }
 
+/* Something that grows with the time, for a guess of how long something took. On x86-64 it can be different on each
+ * processor, and it grows by 1 to 5 in a nanosecond. */
+KR_UNUSED static uint64_t kr_quick_ticks(void) {
+#if defined(__x86_64__)
+    return __builtin_ia32_rdtsc();
+#else
+    return (uint64_t)kr_ticks();
+#endif
+}
+
 KR_UNUSED static int64_t kr_ticks_in_us(int64_t us) {
 #if defined(__aarch64__)
     int64_t in_second;
@@ -1370,6 +1383,21 @@ KR_UNUSED static bool kr_worker_ends_at_once(KrWorker* w) {
     return w->new_follows;
 }
 
+#ifndef KR_LOOK
+#define KR_LOOK 3
+#endif
+/* A worker that always has something to do looks at the connections itself, KR_TASKS_POLL_NS after the last look of
+ * anybody. It does so before the task that has just stopped goes back into the queue, so whoever has got news goes
+ * first. */
+KR_INLINE void kr_worker_poll_soon(KrWorker* w) {
+    uint64_t now = kr_quick_ticks();
+    if (now - w->poll_from < w->poll_after) return;
+    w->poll_from = now;
+    if (!kr_poll_is_late()) return;
+    atomic_fetch_add(&kr_tasks.polls, 1u);
+    kr_poll_look();
+}
+
 KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
     kr_order_take(t);
     if (t->low == NULL) {
@@ -1380,6 +1408,7 @@ KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
     KrTaskStop why = kr_worker_switch(w, t);
     atomic_fetch_add(&w->runs, 1u);
     if (atomic_load(&w->stuck)) kr_worker_not_stuck(w);
+    if (KR_LOOK == 3 && kr_poll_is_open()) kr_worker_poll_soon(w);
     if (why == KR_STOP_ENDED) {
         w->new_may = true;
         w->sooner = 0;
@@ -1616,9 +1645,6 @@ KR_UNUSED static bool kr_worker_begins_new(KrWorker* w) {
     return true;
 }
 
-#ifndef KR_LOOK
-#define KR_LOOK 2
-#endif
 /* A worker that always has something to do looks at the connections itself, KR_TASKS_POLL_NS after the last look of
  * anybody. Reading the clock takes about as long as a short turn. So if turns are short, only some of them do. */
 KR_UNUSED KR_NOINLINE static void kr_worker_poll_in_time(KrWorker* w) {
@@ -1718,6 +1744,11 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
     kr_stack_guard_own(&w->low, &w->high);
     w->random = (uint32_t)(w - kr_workers) + 1u;
     w->new_large = kr_ticks_in_us(KR_NEW_LARGE_US);
+#if defined(__x86_64__)
+    w->poll_after = 100000; /* 0.02 to 0.1 ms */
+#else
+    w->poll_after = (uint64_t)kr_ticks_in_us(KR_TASKS_POLL_NS / 4000);
+#endif
     w->new_long = kr_ticks_in_us(KR_NEW_FOLLOW_US);
 #if defined(KR_TASKS_TSAN)
     w->fiber = __tsan_get_current_fiber();
