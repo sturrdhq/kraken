@@ -757,7 +757,7 @@ fn main() {
 ";
     let (code, printed, wrong) = run(main);
     assert!(code != Some(0) && printed.is_empty(), "{printed}");
-    assert!(wrong.starts_with("kraken panic: too many tasks: all of them wait to start another one\n"), "{wrong}");
+    assert!(wrong.starts_with("kraken panic: too many tasks: 2 are open, and each of them waits for another one to end"), "{wrong}");
 
     // As soon as one of them ends, the others get its place.
     let main = "

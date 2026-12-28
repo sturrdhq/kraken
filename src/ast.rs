@@ -1773,25 +1773,25 @@ pub enum Node<'a> {
 }
 
 pub fn in_block<'a>(block: &'a Block, look: &mut dyn FnMut(Node<'a>)) {
-    for stmt in &block.stmts {
-        look(Node::Stmt(stmt));
-        match &stmt.kind {
-            StmtKind::Let { value, .. } | StmtKind::Fail(value) => in_expr(value, look),
-            StmtKind::Expr { expr, .. } => in_expr(expr, look),
-            StmtKind::Return(value) => value.iter().for_each(|value| in_expr(value, look)),
-            StmtKind::Assign { target, value, .. } => {
-                in_expr(target, look);
-                in_expr(value, look);
-            }
-            StmtKind::While { cond: first, body }
-            | StmtKind::For {
-                iter: first, body, ..
-            } => {
-                in_expr(first, look);
-                in_block(body, look);
-            }
-            StmtKind::Break | StmtKind::Continue => {}
+    block.stmts.iter().for_each(|stmt| in_stmt(stmt, look));
+}
+
+/// Looks at a statement and then at everything in it.
+pub fn in_stmt<'a>(stmt: &'a Stmt, look: &mut dyn FnMut(Node<'a>)) {
+    look(Node::Stmt(stmt));
+    match &stmt.kind {
+        StmtKind::Let { value, .. } | StmtKind::Fail(value) => in_expr(value, look),
+        StmtKind::Expr { expr, .. } => in_expr(expr, look),
+        StmtKind::Return(value) => value.iter().for_each(|value| in_expr(value, look)),
+        StmtKind::Assign { target, value, .. } => {
+            in_expr(target, look);
+            in_expr(value, look);
         }
+        StmtKind::While { cond: first, body } | StmtKind::For { iter: first, body, .. } => {
+            in_expr(first, look);
+            in_block(body, look);
+        }
+        StmtKind::Break | StmtKind::Continue => {}
     }
 }
 

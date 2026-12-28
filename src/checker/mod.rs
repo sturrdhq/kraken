@@ -24,6 +24,7 @@ mod consts;
 mod decls;
 mod exprs;
 mod generics;
+mod hashable;
 mod json;
 mod json_fields;
 mod json_own;
@@ -49,6 +50,7 @@ pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
+pub(crate) use json::type_in_impl;
 use lending::{Origin, TakenFrom};
 use map_keys::{check_map_keys, value_to_show, wrong_map_key};
 use exprs::After;
@@ -63,6 +65,7 @@ use quoted::{Values, becomes_str, known_so_far, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::has_only_quoted;
 pub(crate) use traits::is_name_of;
+pub(crate) use wording::only_reads;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{

@@ -44,14 +44,15 @@ fn main() {
 //> 4 |     let mut names: [HttpUser: str] = [:]
 //>   |                     ^^^^^^^^
 //>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
-//>   = help: use the `id` of each `HttpUser` instead: `[str: str]`, with `http_user.id` as the key
+//>   = help: say what counts: `impl Hashable for HttpUser { fn key(&self) -> &str { return &self.id } }`
 //=
 struct HttpUser { id: str, rating: float }
 
+impl Hashable for HttpUser { fn key(&self) -> &str { return &self.id } }
+
 fn main() {
-    let http_user = HttpUser(id: "a", rating: 4.5)
-    let mut names: [str: str] = [:]
-    names[http_user.id.copy()] = "old"
+    let mut names: [HttpUser: str] = [:]
+    names[HttpUser(id: "a", rating: 4.5)] = "old"
     print(names.len())
 }
 
@@ -59,7 +60,7 @@ fn main() {
 struct Key {
     text: str
 
-    fn equals(&self, other: &Key) -> bool { return self.text.len() == other.text.len() }
+    fn equals(&self, other: &Key) -> bool { return self.text == other.text }
 }
 
 fn main() {
@@ -72,18 +73,19 @@ fn main() {
 //> 8 |     let mut names: [Key: str] = [:]
 //>   |                     ^^^
 //>   = note: `Key` has its own `equals`, and a map can't know which fields that looks at
-//>   = help: use the `text` of each `Key` instead: `[str: str]`, with `key.text` as the key
+//>   = help: say what counts, for example only `text`: `impl Hashable for Key { fn key(&self) -> &str { return &self.text } }`
 //=
 struct Key {
     text: str
 
-    fn equals(&self, other: &Key) -> bool { return self.text.len() == other.text.len() }
+    fn equals(&self, other: &Key) -> bool { return self.text == other.text }
 }
 
+impl Hashable for Key { fn key(&self) -> &str { return &self.text } }
+
 fn main() {
-    let key = Key(text: "a")
-    let mut names: [str: str] = [:]
-    names[key.text] = "old"
+    let mut names: [Key: str] = [:]
+    names[Key(text: "a")] = "old"
     print(names.len())
 }
 
@@ -131,14 +133,15 @@ fn main() {
 //> 4 |     let mut names: [Mark: str] = [:]
 //>   |                     ^^^^
 //>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
-//>   = help: use a number for each `Mark` instead: `[int: str]`
+//>   = help: say what counts, for example only `of`: `impl Hashable for Mark { fn key(&self) -> int { return self.of } }`
 //=
 struct Mark { points: float?, of: int }
 
+impl Hashable for Mark { fn key(&self) -> int { return self.of } }
+
 fn main() {
-    let marks = [Mark(points: none, of: 10)]
-    let mut names: [int: str] = [:]
-    names[marks.len() as int - 1] = "new"
+    let mut names: [Mark: str] = [:]
+    names[Mark(points: none, of: 10)] = "new"
     print(names.len())
 }
 
@@ -160,16 +163,17 @@ fn main() {
 //> 6 |     let mut names: [Page: str] = [:]
 //>   |                     ^^^^
 //>   = note: a list can't be a key or a part of one, but an array such as `[int; 3]` can
-//>   = help: use the text of each `Page` instead: `[str: str]`, with `f"{page}"` as the key
+//>   = help: say what counts, for example only `path`: `impl Hashable for Page { fn key(&self) -> &str { return &self.path } }`
 //=
 struct Tags { all: [str] }
 
 struct Page { path: str, tags: Tags }
 
+impl Hashable for Page { fn key(&self) -> &str { return &self.path } }
+
 fn main() {
-    let page = Page(path: "/", tags: Tags(all: ["new"]))
-    let mut names: [str: str] = [:]
-    names[f"{page}"] = "home"
+    let mut names: [Page: str] = [:]
+    names[Page(path: "/", tags: Tags(all: ["new"]))] = "home"
     print(names.len())
 }
 
@@ -216,12 +220,14 @@ fn main() {
 //> 4 |     let mut names: [Job: str] = [:]
 //>   |                     ^^^
 //>   = note: there is no way to tell whether two functions do the same
-//>   = help: use a number for each `Job` instead: `[int: str]`
+//>   = help: say what counts, for example only `name`: `impl Hashable for Job { fn key(&self) -> &str { return &self.name } }`
 //=
 struct Job { run: fn(), name: str }
 
+impl Hashable for Job { fn key(&self) -> &str { return &self.name } }
+
 fn main() {
-    let mut names: [int: str] = [:]
+    let mut names: [Job: str] = [:]
     print(names.len())
 }
 
@@ -383,22 +389,23 @@ fn main() {
 //>  6 |     let mut seen: collections.Set[User] = collections.Set.new()
 //>    |                   ^^^^^^^^^^^^^^^^^^^^^ used here
 //>    |
-//>   ::: <std>/collections/set.kr:13:14
+//>   ::: <std>/collections/set.kr:16:14
 //>    |
-//> 13 |     values: [T: Nothing]
+//> 16 |     values: [T: Nothing]
 //>    |              - needed here in the library
 //>    = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>    = note: in `Set[User]` (`T` is `User`)
-//>    = help: use the `id` of each `User` instead: `Set[str]`, with `user.id` as the value
+//>    = help: say what counts: `impl Hashable for User { fn key(&self) -> &str { return &self.id } }`
 //=
 import { Set } from "std/collections"
 
 struct User { id: str, rating: float }
 
+impl Hashable for User { fn key(&self) -> &str { return &self.id } }
+
 fn main() {
-    let user = User(id: "a", rating: 4.5)
-    let mut seen: Set[str] = Set.new()
-    seen.insert(user.id)
+    let mut seen: Set[User] = Set.new()
+    seen.insert(User(id: "a", rating: 4.5))
     print(seen.len())
 }
 
@@ -1537,21 +1544,22 @@ fn main() {
 //> 7 |     let b: [HTTPUser: str] = [:]
 //>   |             ^^^^^^^^
 //>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
-//>   = help: use the `id` of each `HTTPUser` instead: `[int: str]`, with `http_user.id` as the key
+//>   = help: say what counts: `impl Hashable for HTTPUser { fn key(&self) -> int { return self.id } }`
 //=
 struct Pair[T] { id: T, rating: float }
 
 struct HTTPUser { id: int, rating: float }
 
+impl Hashable for HTTPUser { fn key(&self) -> int { return self.id } }
+
 fn show(all: &[Pair[int]]) { print(all.len()) }
 
 fn main() {
     let mut a: [int: str] = [:]
-    let mut b: [int: str] = [:]
+    let mut b: [HTTPUser: str] = [:]
     let pair = Pair(id: 1, rating: 4.5)
-    let http_user = HTTPUser(id: 1, rating: 4.5)
     a[pair.id] = "a"
-    b[http_user.id] = "a"
+    b[HTTPUser(id: 1, rating: 4.5)] = "a"
     show(&[pair])
     print(a.len(), b.len())
 }

@@ -67,6 +67,12 @@ typedef unsigned __int128 kr_u128;
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
+/* What is always true, for `clang`. If it's wrong, the program can do anything. */
+#if defined(__clang__)
+#define KR_ASSUME(x) __builtin_assume(x)
+#else
+#define KR_ASSUME(x) ((void)0)
+#endif
 /* For code where the size counts and the time doesn't. */
 #if defined(__has_attribute)
 #if __has_attribute(minsize)
@@ -223,6 +229,14 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg)
     kr_calls_show(false);
     funlockfile(stderr);
     kr_show_cut();
+}
+
+/* A crash without a message, because it comes from another one that had one. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_quiet(void) {
+    kr_writers_before_crash(kr_show_is_open());
+    if (KR_C_PRINTED) fflush(stdout);
+    kr_show_cut();
+    kr_crash();
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const char* msg) {
@@ -3179,6 +3193,7 @@ mod tests {
                 ("compress.h", KRAKEN_COMPRESS_H),
                 ("calls.c", KRAKEN_CALLS_C),
                 ("most_memory.h", include_str!("../scripts/runtime/most_memory.h")),
+                ("looked.h", include_str!("../scripts/runtime/looked.h")),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }

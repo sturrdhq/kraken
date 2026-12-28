@@ -2860,10 +2860,11 @@ impl Doc {
     /// The files to read for the calls of a function, or for the ones inside it.
     fn reach_of_calls(&self, id: SymbolId, incoming: bool) -> Reach {
         let symbol = &self.analysis.symbols[id];
-        // Loops and `==` can call a private function of another module.
+        // Loops, maps and `==` can call a private function of another module.
         let is_open = symbol.is_pub
             || symbol.is_next()
             || symbol.is_equals()
+            || symbol.is_for_maps
             || !symbol.stands_for.is_empty();
         if incoming && is_open {
             Reach::Program
@@ -3209,6 +3210,8 @@ impl Doc {
             format!("`auto fn {}` runs by itself", symbol.name)
         } else if symbol.is_equals() {
             "`==` uses it".to_string()
+        } else if symbol.is_for_maps {
+            "maps use it to find a key".to_string()
         } else if symbol.is_for_json {
             "JSON calls it".to_string()
         } else if symbol.is_c {
@@ -8765,6 +8768,10 @@ fn main() {
         assert_eq!(rename(MAIN, "main.kr", ("{ ", "next"), "after"), Ok(3));
         let taken = Err("`equals` already means something in Kraken".to_string());
         assert_eq!(rename(MAIN, "lib.kr", ("fn ", "more"), "equals"), taken);
+        // A map calls the `key` of an `impl Hashable`. Any other `key` is a name like others.
+        let keys = "struct User { id: int }\n\nimpl Hashable for User {\n    fn key(&self) -> int { return self.id }\n}\n\nstruct Door { n: int\n    fn key(&self) -> int { return self.n }\n}\n\nfn main() {\n    print([User(id: 1): 2].len(), User(id: 1).key(), Door(n: 1).key())\n}\n";
+        assert_eq!(rename(keys, "main.kr", ("Hashable for User {\n    fn ", "key"), "id_of"), kept("key", "maps use it to find a key"));
+        assert_eq!(rename(keys, "main.kr", ("n: int\n    fn ", "key"), "number"), Ok(2));
         // Without the loop, `next` is like any other function.
         let calls = MAIN.replace(
             "    for x in lib.down() { print(x) }\n",
@@ -13982,6 +13989,10 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         )));
         all.extend(programs_in(include_str!("../tests/programs/debug_run.txt")));
         all.extend(programs_in(include_str!("../tests/programs/try_run.txt")));
+        for file in [include_str!("../tests/programs/hashable_run.txt"), include_str!("../tests/programs/equatable_run.txt")] {
+            let one_file = |(name, src, want): (&str, String, String)| (name.to_string(), vec![("main.kr".to_string(), src)], want);
+            all.extend(crate::checker::tests::programs(file).into_iter().map(one_file));
+        }
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
@@ -14047,6 +14058,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                     "`close` has to keep",
                                     "`next` has to keep",
                                     "`equals` has to keep",
+                                    "`key` has to keep",
                                 ];
                                 let is_right = is_right.iter().any(|start| e.starts_with(start));
                                 assert!(is_right, "{place}: {e}");
@@ -14080,7 +14092,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         assert_eq!(unknown, want);
         let (renamed, refused) = (renamed.into_inner(), refused.into_inner());
         assert!(
-            renamed > 400 && refused > 0 && refused < 40,
+            renamed > 400 && refused > 0 && refused < 60,
             "{renamed} {refused}"
         );
     }
