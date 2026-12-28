@@ -6,7 +6,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 
 - [Getting Started](getting-started.md) — install Kraken and run a first program.
 - [Tour](tour.md) — the whole language in a few minutes.
-- [Cheat Sheet](cheat-sheet.md) — the language on one page.
+- [Cheat Sheet](cheat-sheet.md) — the language on one page, and what is different from Rust and Go.
 - [For Rust, Go and C++ Developers](for-rust-go-cpp-devs.md) — what is the same and what is different.
 
 ## Learn the language

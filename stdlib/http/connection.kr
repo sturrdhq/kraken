@@ -97,7 +97,7 @@ pub struct Connection {
             // Who gets less than `max` can think that nothing more is there. So if the first read was full, this goes on.
             if is_part && size > 0 && size < max {
                 let more = read_now(&mut self.stream, buf, max - size) else err {
-                    early.update(|bytes| bytes.failed = err)
+                    early.update_with(err, |bytes, err| bytes.failed = err)
                     return size
                 }
                 self.common.early = none
