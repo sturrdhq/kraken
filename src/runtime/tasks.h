@@ -904,8 +904,12 @@ KR_UNUSED KR_NOINLINE static KrTask* kr_shared_pop_some(KrWorker* w, KrKind kind
     size_t taken = 0;
     while (list->first != NULL && taken < part) {
         KrTask* next = list->first->next;
-        list->first->goes_first = true;
-        if (taken > 0 && !kr_queue_push(&w->ready[kind], list->first)) break;
+        /* The first one runs now, so nobody asks for its mark. Writing it here would keep the lock from all others until
+         * this processor has the memory of the task. New ones come one by one, so that would be for each of them. */
+        if (taken > 0) {
+            list->first->goes_first = true;
+            if (!kr_queue_push(&w->ready[kind], list->first)) break;
+        }
         list->first = next;
         taken++;
     }
