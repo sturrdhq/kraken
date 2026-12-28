@@ -1370,15 +1370,6 @@ KR_UNUSED static uint64_t kr_quick_ticks(void) {
 #endif
 }
 
-/* About a quarter of KR_TASKS_POLL_NS. */
-KR_UNUSED static uint64_t kr_quick_ticks_to_wait(void) {
-#if defined(__x86_64__)
-    return KR_TASKS_POLL_NS / 2; /* 0.02 to 0.1 ms */
-#else
-    return (uint64_t)kr_ticks_in_us(KR_TASKS_POLL_NS / 4000);
-#endif
-}
-
 KR_UNUSED static int64_t kr_ticks_in_us(int64_t us) {
 #if defined(__aarch64__)
     int64_t in_second;
@@ -1386,6 +1377,15 @@ KR_UNUSED static int64_t kr_ticks_in_us(int64_t us) {
     return in_second * us / 1000000;
 #else
     return us * 1000;
+#endif
+}
+
+/* About a quarter of KR_TASKS_POLL_NS. */
+KR_UNUSED static uint64_t kr_quick_ticks_to_wait(void) {
+#if defined(__x86_64__)
+    return KR_TASKS_POLL_NS / 2; /* 0.02 to 0.1 ms */
+#else
+    return (uint64_t)kr_ticks_in_us(KR_TASKS_POLL_NS / 4000);
 #endif
 }
 
@@ -1399,10 +1399,10 @@ KR_UNUSED static bool kr_worker_ends_at_once(KrWorker* w) {
     return w->new_follows;
 }
 
-/* A worker calls this after each turn. Others can have got news in the meantime, and if this worker always has something
- * to do itself, they would wait for long. So now and then it looks at the connections, KR_TASKS_POLL_NS after the last
- * look of anybody, and takes one of the shared tasks next. It does so before the task that has just stopped goes back
- * into its queue, so whoever has got news goes first. */
+/* A worker calls this after each turn. Others can have got news in the meantime, and if this worker always has
+ * something to do itself, they would wait for long. So now and then it looks at the connections, KR_TASKS_POLL_NS
+ * after the last look of anybody, and takes one of the shared tasks next. It does so before the task that has just
+ * stopped goes back into its queue, so whoever has got news goes first. */
 KR_INLINE void kr_worker_sees_others(KrWorker* w) {
     uint64_t now = kr_quick_ticks();
     if (now - w->others_seen < w->others_wait) return;
@@ -1572,9 +1572,9 @@ KR_UNUSED static KrTask* kr_worker_next_shared(KrWorker* w) {
     return t;
 }
 
-/* The next one in turn. Those that let others go first come after all who have something new to do, also if that has
- * only just arrived. If there is always somebody, they get as many turns as if all were in the same queue, but at most
- * every second one. */
+/* The next one in turn. Those that let others go first come after all who have something new to do, also if that
+ * has only just arrived. If there is always somebody, they get as many turns as if all were in the same queue, but
+ * at most every second one. */
 KR_UNUSED static KrTask* kr_worker_next_in_turn(KrWorker* w) {
     unsigned yielded = kr_queue_len(&w->ready[KR_YIELDED]);
     bool only_others = yielded == 0 && atomic_load(&kr_tasks.shared[KR_YIELDED].len) == 0;
