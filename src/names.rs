@@ -256,6 +256,11 @@ pub fn show_types_as_written<'a>(diagnostic: &mut Diagnostic, file_at: impl Fn(u
                 text.replace_range(at..at + name.len(), short);
             }
         }
+        for (_, text) in &mut diagnostic.change {
+            while let Some(at) = with_word(text, name, |_| true) {
+                text.replace_range(at..at + name.len(), short);
+            }
+        }
     }
 }
 

@@ -682,7 +682,7 @@ impl<'a> FnChecker<'a> {
             } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
                 if !inf.is_valid_map_key() {
-                    self.report(wrong_map_key(self.registry, &inf, v_ty.as_ref(), k.span));
+                    self.report(wrong_map_key(self.registry, &inf, v_ty.as_ref().and_then(|ty| value_to_show(ty, None)), k.span));
                 }
                 k_ty = Some(inf);
             }
@@ -832,7 +832,7 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     other => {
-                        self.report(self.needs_pointer(&other, inner, span));
+                        self.report(self.needs_pointer(expected, &other, inner, span));
                         ExprInfo::error()
                     }
                 }

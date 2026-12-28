@@ -709,17 +709,28 @@ impl<'a> FnChecker<'a> {
         id == self.caller_var || self.next_read(id).is_some()
     }
 
+    /// True if nothing uses the variable `id` after `span`, where it is read now, and nothing points into it.
+    pub(super) fn is_last_used_at(&self, id: VarId, span: Span) -> bool {
+        let skip: Vec<Span> = self.skip_spans.iter().copied().chain([span]).collect();
+        self.next_read_after(id, &skip).is_none() && self.find_active_lock(id, &[], true, false).is_none()
+    }
+
     fn uses(&self) -> &Uses<'a> {
         self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default())
     }
 
     /// Where the value that the variable `id` has now is read next.
     fn next_read(&self, id: VarId) -> Option<NextRead> {
+        self.next_read_after(id, &self.skip_spans)
+    }
+
+    /// The same, where the parts in `skip` are over already or on another branch.
+    fn next_read_after(&self, id: VarId, skip: &[Span]) -> Option<NextRead> {
         let var = &self.vars[id];
         let name = var.name.as_str();
         let decl_depth = var.declared_depth;
         let uses = self.uses();
-        let search = Search::new(uses, name, &self.skip_spans);
+        let search = Search::new(uses, name, skip);
 
         // Where the value goes if it can't get to the end of a block. The rest of the loop is left out then.
         let mut jump = None;

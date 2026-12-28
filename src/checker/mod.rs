@@ -27,6 +27,7 @@ mod generics;
 mod json;
 mod json_fields;
 mod json_own;
+mod lending;
 mod library;
 mod limits;
 mod lists;
@@ -39,6 +40,7 @@ mod temporary;
 mod traits;
 mod uses;
 mod wording;
+mod written;
 #[cfg(test)]
 mod stored_views;
 #[cfg(test)]
@@ -46,7 +48,7 @@ pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
-use map_keys::wrong_map_key;
+use map_keys::{value_to_show, wrong_map_key};
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;

@@ -415,7 +415,8 @@ fn with_errors(
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
         let repairs = repair.for_error(&diag);
-        let change = change_of(&diag);
+        // A repair knows more about the program around it, and has better words.
+        let change = change_of(&diag).filter(|_| repairs.is_empty());
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
