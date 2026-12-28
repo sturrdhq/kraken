@@ -17214,6 +17214,7 @@ fn closure_key(f: &FnType) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::ast::Program;
+    use crate::limit::InTime;
     use crate::{checker, ir, lexer, parser};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17294,7 +17295,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let out = cmd.output().expect("failed to execute native Kraken binary");
+        let out = cmd.output_in_time().expect("failed to execute native Kraken binary");
         let _ = fs::remove_file(&bin);
         out
     }
@@ -17747,22 +17748,28 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         });
     }
 
-    /// Only a program that asks how long ago the stop was has the code that writes it down.
+    /// Only a program that asks how long ago the stop was has the code that writes it down. This is so in one C file, in
+    /// several, and for `kraken test`.
     #[test]
     fn the_time_of_the_stop_is_only_there_if_needed() {
-        let c_of = |body: &str, in_parts: bool| {
-            let src = format!("--- main.kr\nimport \"std/net\"\nfn main() {{\n {body}\n}}\n");
+        let c_of = |body: &str, in_test: bool| {
+            let start = if in_test { "test \"one\"" } else { "fn main()" };
+            let src = format!("--- main.kr\nimport \"std/net\"\n{start} {{\n {body}\n}}\n");
             let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
             assert!(errors.is_empty(), "{errors:?}");
-            let module = ir::lower(&program, &registry);
-            if !in_parts {
-                return emit_c(&module, &registry);
-            }
-            emit_c_sharded(&module, &registry, false, false, "", "").std_main_shard.expect("has std/net")
+            let mut module = if in_test { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
+            // As in a real build. Before this, the module has all functions of `std/net`.
+            crate::unused::remove_unused_std(&mut module, &registry);
+            let parts = emit_c_sharded(&module, &registry, false, in_test, "", "");
+            [emit_c(&module, &registry), parts.std_main_shard.expect("has std/net")]
         };
-        for in_parts in [false, true] {
-            assert!(!c_of("print(net.stopping())", in_parts).contains("#define KR_STOP_TIME 1"));
-            assert!(c_of("print(net.stopping_ms())", in_parts).contains("#define KR_STOP_TIME 1"));
+        for in_test in [false, true] {
+            for c in c_of("print(net.stopping())", in_test) {
+                assert!(!c.contains("#define KR_STOP_TIME 1"));
+            }
+            for c in c_of("print(net.stopping_ms())", in_test) {
+                assert!(c.contains("#define KR_STOP_TIME 1"));
+            }
         }
     }
 
