@@ -1966,7 +1966,7 @@ static STD_COMPRESS_KR: &str = r#"/// Whole-buffer compression and decompression
 /// the compressed size can leak the secret even over TLS.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
-/// Default compression level (6), balancing speed and compressed size (about 7 ms per MB).
+/// Default compression level (6), balancing speed and compressed size.
 pub const DEFAULT_LEVEL: int = 6
 
 /// Fastest compression level (1).
