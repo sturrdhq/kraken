@@ -12,8 +12,9 @@ pub struct ServerConfig {
     // How long a request can take to arrive. A connection without a request is closed after the same time.
     pub read_timeout_ms: int
     // How long it can take to send a response. For a large one, the time starts again and again while the visitor
-    // reads. But the system can wait until the other side has read 1 to 2 MB before it says so. So this has to be
-    // long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response.
+    // reads. But the system of the visitor can report in steps of up to about 400 KB what has been read. So this has to
+    // be long enough for about 500 KB. A visitor who is slower than that can be cut off in the middle of a large
+    // response.
     pub write_timeout_ms: int
     // How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose
     // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress. 2 seconds
@@ -476,7 +477,7 @@ struct Reading[A] {
     place: Storage
     // When they must have read something, in nanoseconds.
     ends_at: int
-    // How much had gone out when that was noticed the last time.
+    // How much had arrived when that was noticed the last time.
     from: usize
     // The same for the limit for all answers together. This one also counts in the first moment.
     shown: usize
@@ -517,7 +518,7 @@ const ENDING_MS: int = 100
 // How much is read at once. See also `read_more`.
 const READ_BYTES: usize = 16384
 // After how many bytes the time for sending starts again. This isn't how much a visitor has to read in this time,
-// because the system reports it in much larger steps. See `write_timeout_ms`.
+// because their system can report in larger steps. See `write_timeout_ms`.
 const PART_BYTES: usize = 65536
 /// Linux takes about 94 KB more of an answer after a moment, although nobody reads. With more than this, somebody does.
 const TAKEN_BYTES: usize = 262144
@@ -773,17 +774,21 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         let load = Load(reader: reader, unsent: unsent)
         let is_moving = reading.is_moving && now < reading.moves_until
         let is_first = now < reading.looks_at
+        // What has arrived counts, and not what has gone out. If the memory for connections is short, Linux makes the
+        // room of each one smaller than what waits in it. Then nothing goes out until somebody has read up to 2 MB.
+        let on_the_way = stream.sending().unconfirmed() else 0
+        let arrived = on_the_way < sent ? sent - on_the_way : 0
         let moment = is_first ? Moment.First : is_moving ? Moment.Early : Moment.Later
         let place = keep(waiting, load, stream.sending(), moment, ticket, moved, none, now)
         reading.place = place else { return }
         if reading.is_moving {
-            reading.from = sent
+            reading.from = arrived
             reading.is_moving = is_moving
             // On a computer that is too busy, this look can come late. What has gone out until now counts for nothing, so
             // the visitor still gets all the time after it.
             if !is_moving { reading.ends_at += now - reading.moves_until }
-        } else if sent - reading.from >= PART_BYTES {
-            reading.from = sent
+        } else if arrived >= reading.from + PART_BYTES {
+            reading.from = arrived
             reading.ends_at = now + limit_ms * 1000000
         }
         if now >= reading.ends_at { return }
