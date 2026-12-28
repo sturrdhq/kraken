@@ -8291,7 +8291,8 @@ impl<'a> CGenerator<'a> {
         let kept = self.declare_kept(&cname);
         self.func.has_struct = !guards.in_struct.is_empty();
         self.func.handed_on = f.blocks.iter().filter_map(|bb| self.handed_on_at(bb)).collect();
-        let all_calls = if self.func.handed_on.is_empty() { "" } else { "KR_NO_JUMPS " };
+        let stays_in_list = !self.func.handed_on.is_empty() || self.gives_a_part_on(f);
+        let all_calls = if stays_in_list { "KR_NO_JUMPS " } else { "" };
         let outside = f.captured();
 
         let use_noalias_worker = !fn_hoists.is_empty();
@@ -8763,6 +8764,20 @@ impl<'a> CGenerator<'a> {
         let frees = |i: usize| self.func.kept.freed.get(&(bb.id, i)).is_some_and(|slots| !slots.is_empty());
         let is_last = (at + 1..bb.insts.len()).all(is_nothing) && !(at + 1..=bb.insts.len()).any(frees);
         (is_plain && is_last).then_some((bb.id, at))
+    }
+
+    /// Whether the function takes a value out of a large argument of its own and gives it on to another function, as in
+    /// `let found = user else { .. }` and then `return show(found)`. The other one gets the address of a part of what this
+    /// one has got, so clang could jump there, and this function would be missing in the message of a crash.
+    ///
+    /// Not if it also gives a whole argument on. Such a call can become a jump, as with a small argument, and a function
+    /// that calls itself 50 million times needs that. Without it there is no way back here that takes no stack: whoever
+    /// calls this function with something larger than it got itself has to make that first.
+    fn gives_a_part_on(&self, f: &IrFunction) -> bool {
+        let is_own = |id: LocalId| f.params.iter().any(|(param, _, _)| *param == id);
+        let whole = |id| std::iter::successors(Some(id), |part| self.func.inside.get(part).copied()).last().unwrap_or(id);
+        let given: Vec<LocalId> = self.func.given_for_good.iter().map(|&(_, _, arg)| arg).collect();
+        given.iter().any(|&arg| !is_own(arg) && is_own(whole(arg))) && !given.iter().any(|&arg| is_own(arg))
     }
 
     /// If a block ends by failing: where the result is made, and the result in one piece. With a local for it, clang would
@@ -17942,6 +17957,32 @@ fn main() {
             assert!(c.contains(".u.ok"), "{f}:\n{c}");
         }
         assert!(!c_of("fn f(n: int) -> User { return make(n) }").contains("KR_NO_JUMPS"));
+    }
+
+    /// Only a function that gives a part of its large argument on has to stay in the list of calls. The others can become a
+    /// loop, as those with a small argument.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn a_function_that_gives_a_part_of_its_argument_on_makes_no_jump() {
+        let start = "struct User { id: int, name: str, tags: [str] }\nenum Kind {\n    One(User)\n    Nobody\n}\n\
+                     fn make(n: int) -> User { return User(id: n, name: f\"{n}\", tags: []) }\n\
+                     fn age(user: User, n: int) -> int { return user.id + n }\n";
+        let makes_none = |f: &str| {
+            let src = format!("{start}{f}\nfn main() {{}}\n");
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let registry = checker::check(&program).unwrap_or_else(|e| panic!("{f}: {e:?}"));
+            let c = emit_c(&ir::lower(&program, &registry), &registry);
+            let at = c.rfind(" kr_fn_f(").expect("the function");
+            c[..at].rsplit('\n').next().is_some_and(|line| line.starts_with("KR_NO_JUMPS "))
+        };
+        assert!(makes_none("fn f(o: User?) -> int { let user = o else { return 0 }; return age(user, 1) }"));
+        assert!(makes_none("fn f(o: Kind) -> int { return when o { One(user) { age(user, 1) } Nobody { 0 } } }"));
+        assert!(!makes_none("fn f(user: User) -> int { return age(user, 1) }"));
+        assert!(!makes_none("fn f(user: User, n: int) -> int { return n == 0 ? age(user, 1) : f(user, n - 1) }"));
+        assert!(!makes_none("fn f(n: int) -> int { let user = make(n); return age(user, 1) }"));
+        // It gives all of it on as well.
+        let both = "fn f(o: User?, n: int) -> int { if n > 0 { return f(o, n - 1) }; let user = o else { return 0 }; return age(user, 1) }";
+        assert!(!makes_none(both));
     }
 
     #[test]

@@ -965,3 +965,45 @@ fn main() {
 ";
     check(program, wanted);
 }
+
+/// The same without an error, for a function that takes a value out of its large argument. Nobody knows here which functions
+/// run, so clang can't put them into each other.
+#[test]
+fn a_function_that_gives_a_part_of_its_argument_on_is_in_the_list() {
+    let program = r#"struct Big { a: int, b: int, c: int, d: int }
+
+fn first(big: Big, n: int) -> int {
+    let xs = [1, 2, 3]
+    return xs[@index@big.a + n]
+}
+
+fn second(big: Big, n: int) -> int { return big.b + n }
+
+fn out_of(big: Big?, n: int, f: fn(Big, int) -> int) -> int {
+    let found = big else { return 0 }
+    return @out_of@f(found, n)
+}
+
+fn other(big: Big?, n: int, f: fn(Big, int) -> int) -> int { return big.is_some() ? n : 0 }
+
+fn main() {
+    let big = Big(a: 7, b: 1, c: 2, d: 3)
+    let ways: [fn(Big, int) -> int] = [first, second]
+    let around: [fn(Big?, int, fn(Big, int) -> int) -> int] = [out_of, other]
+    let mut at = 0
+    while at < 2 {
+        let f = around[at]
+        let way = ways[at]
+        print(@main@f(big.copy(), at, way))
+        at += 1
+    }
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 7, len 3
+  --> @index@
+     in first
+     called by out_of at @out_of@
+     called by main at @main@
+";
+    check(program, wanted);
+}
