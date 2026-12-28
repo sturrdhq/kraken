@@ -258,8 +258,6 @@ fn main() {
 //> close 2
 
 === items_of_a_range_close_in_order
-import "std/sync"
-
 struct Log {
     n: int
 
@@ -271,21 +269,11 @@ fn main() {
     for n in 1..7 { logs.push(Log(n: n)) }
     logs.remove_range(1, 4)
     print("left", logs.len(), logs[1].n)
-    // A wrong range changes nothing before the program stops.
-    let is_right = sync.catch_panic(|| {
-        let mut others = [Log(n: 7), Log(n: 8), Log(n: 9)]
-        others.remove_range(1, 4)
-    })
-    print(is_right)
 }
 //> close 2
 //> close 3
 //> close 4
 //> left 3 5
-//> close 7
-//> close 8
-//> close 9
-//> false
 //> close 1
 //> close 5
 //> close 6

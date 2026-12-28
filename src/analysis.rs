@@ -8268,7 +8268,7 @@ pub(crate) mod tests {
             assert!(m.changes, "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 7);
+        assert_eq!(found, 8);
         let written = |name: &str, sig: FnSig| {
             let params = sig.params.iter().filter(|p| p.0 != "self");
             let params: Vec<String> = params.map(|p| format!("{}: {}", p.0, p.1)).collect();
