@@ -881,6 +881,7 @@ fn text_and_bytes_give_the_right_answers() {
                     s.spawn(move || println!("{}", run(bin, &["locale"])));
                     s.spawn(move || run(bin, &["room"]));
                     s.spawn(move || run(bin, &["utf8"]));
+                    s.spawn(move || run(bin, &["add"]));
                     s.spawn(move || run(bin, &["threads"]));
                 });
             });
