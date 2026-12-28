@@ -881,6 +881,29 @@ static void large(void) {
         pair(&a, &b);
         room_to_read = 0;
     }
+
+    /* It closes without any time left, while another large message hasn't been read. The other side still gets the
+     * answer and hears of the end. Its own list has room from the first time on. */
+    KrStr answer = {NULL, 0, 0};
+    fill(&answer, LEN, 0);
+    for (int i = 0; i < 3; i++) {
+        got.len = 0;
+        large_arrives(b, a, LEN, 0);
+        CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN, "a large message");
+        large_arrives(b, a, i == 0 ? LEN : i == 1 ? 2 * LEN : 20, 0);
+        CHECK(kr_net_write(a, view(&answer), 10000) == 0, "an answer");
+        kr_net_finish(&a, 0);
+        got.len = 0;
+        int err;
+        while ((err = kr_net_read(b, &got, SIZE_MAX, 10000, &n)) == 0 && n > 0) {}
+        CHECK(err == 0, "the end and no error");
+        large_is(&got, LEN);
+        kr_net_close(&b);
+        room_to_read = 200000;
+        pair(&a, &b);
+        room_to_read = 0;
+    }
+    kr_str_drop(&answer);
     kr_net_close(&a);
     kr_net_close(&b);
     kr_str_drop(&got);
