@@ -7022,7 +7022,11 @@ impl<'a> CGenerator<'a> {
             }
             Type::Optional(inner) => {
                 if is_nullable_pointer(ty) || self.is_opt_boxed(ty) {
-                    let eq = self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})"));
+                    // A pointer that can be `none` is the pointer itself, and a box is a pointer to the value.
+                    let eq = match is_nullable_pointer(ty) {
+                        true => self.emit_eq_expr(inner, a, b),
+                        false => self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})")),
+                    };
                     writeln!(
                         self.out,
                         "    if ({a} == NULL && {b} == NULL) return true;\n\
