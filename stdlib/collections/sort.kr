@@ -38,72 +38,7 @@ pub fn sort[T](values: &mut [T]) {
 /// then by age gives people of the same age in the order of their names.
 ///
 /// This is merge sort. It needs about n log n steps.
-pub fn sort_by[T](values: &mut [T], before: fn(&T, &T) -> bool) {
-    // Values can't be moved out of a list. So this sorts their positions, and then moves each value
-    // once with a swap.
-    let len = values.len()
-    let mut order: [usize] = []
-    order.reserve(len)
-    for i in 0..len { order.push(i) }
-    let mut joined = order.copy()
-    let mut size: usize = 1
-    while size < len {
-        // Every `size` positions are in order. Join them two by two.
-        let mut start: usize = 0
-        while start < len {
-            join_parts(values, before, &order, start, size, &mut joined)
-            start += size * 2
-        }
-        let old = order
-        order = joined
-        joined = old
-        size *= 2
-    }
-    move_to_order(values, &mut order)
-}
-
-/// Joins two parts of `order` that come after each other, and puts the result in the same places of
-/// `out`. Each part is `size` long, or shorter at the end of the list.
-fn join_parts[T](
-    values: &[T],
-    before: fn(&T, &T) -> bool,
-    order: &[usize],
-    start: usize,
-    size: usize,
-    out: &mut [usize],
-) {
-    let middle = smaller(start + size, order.len())
-    let end = smaller(middle + size, order.len())
-    let mut i = start
-    let mut j = middle
-    for place in start..end {
-        // A value from the second part only goes first if it has to, so equal ones keep their order.
-        if i == middle || j < end && before(&values[order[j]], &values[order[i]]) {
-            out[place] = order[j]
-            j += 1
-        } else {
-            out[place] = order[i]
-            i += 1
-        }
-    }
-}
-
-/// Moves the values so that each place gets the one that was at `order[place]`.
-fn move_to_order[T](values: &mut [T], order: &mut [usize]) {
-    for start in 0..order.len() {
-        // The value that has to go away moves to the next place each time, until it is where it belongs.
-        let mut place = start
-        while order[place] != start {
-            let next = order[place]
-            values.swap(place, next)
-            order[place] = place
-            place = next
-        }
-        order[place] = place
-    }
-}
-
-fn smaller(a: usize, b: usize) -> usize { return a < b ? a : b }
+pub fn sort_by[T](values: &mut [T], before: fn(&T, &T) -> bool) { values.sort_by(before) }
 
 /// True if no value is smaller than the one before it.
 pub fn is_sorted[T](values: &[T]) -> bool {
