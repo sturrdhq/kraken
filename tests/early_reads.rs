@@ -88,19 +88,25 @@ fn a_freed_value_is_not_read_early() {
     assert_eq!(folder.run_fenced(&code), (Some(1), want.to_string()));
 }
 
-/// Without this, the test above could be right only because the fence sees nothing.
+/// Without this, the test above could be right only because the fence sees nothing. The read is in a loop, because clang
+/// moves it in front of the loop for every processor. Without the loop, it keeps the branch for x86-64.
 #[test]
 fn the_fence_finds_an_early_read() {
     let program = |promise: &str| {
         format!(
             "#include <stdio.h>
 struct pair {{ long a, b; }};
-static long frees(struct pair const v[{promise}], int reads) {{ free((void*)v); return reads ? v->b : 7; }}
+static long frees(struct pair const v[{promise}], int const* all, int count) {{
+    long sum = 7;
+    free((void*)v);
+    for (int i = 0; i < count; i++) {{ if (all[i] > 5) sum += v->b; }}
+    return sum;
+}}
 int main(int argc, char** argv) {{
     (void)argv;
     struct pair* one = malloc(sizeof *one);
     one->a = 1, one->b = 2;
-    printf(\"%ld\\n\", frees(one, argc > 5));
+    printf(\"%ld\\n\", frees(one, &argc, argc));
 }}
 "
         )
