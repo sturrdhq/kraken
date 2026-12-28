@@ -8,6 +8,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Markdown pages are made two to nine times as fast**, and `escape_html` is two to fifty times as fast. Pages inside a template and a manual with `std/docs` gain from it too. The results are the same.
+- **`std/csv` is faster with long values and many quotes**: it looks at 16 bytes at once for the next special one.
+
 ## 0.5.1
 
 The compiler no longer crashes on some programs with a mistake, and large programs build faster. No change breaks programs.

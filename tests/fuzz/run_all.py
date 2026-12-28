@@ -978,7 +978,8 @@ def main():
                     print(" ", p)
             sys.exit(1)
 
-        print(f"\nAll {len(suite) + len(two_stage)} fuzzers passed.")
+        without = "" if args.proof else ", without the comparison with the Lean proof (--proof)"
+        print(f"\nAll {len(suite) + len(two_stage)} fuzzers passed{without}.")
     finally:
         if not args.keep_temp and not failed:
             shutil.rmtree(tmp, ignore_errors=True)
