@@ -1805,7 +1805,7 @@ fn main() {
 //>    |
 //> 12 |     let m = [s: 1]
 //>    |              ^
-//>    = note: only whole numbers, `bool`, `char` and text can be keys
+//>    = note: only whole numbers, `bool`, `char`, text, and what is made of these can be keys
 
 === C pointers stay in their task
 import "std/sync"

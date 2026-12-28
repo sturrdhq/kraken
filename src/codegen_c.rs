@@ -46,6 +46,8 @@ use crate::types::{
     RESULT_BY_ADDRESS, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
+mod made_keys;
+
 /// How a value of a type lies in memory.
 #[derive(Clone)]
 struct Layout {
@@ -802,6 +804,10 @@ struct CGenerator<'a> {
     maps: Vec<(Type, Type)>,
     /// The ones that the program calls `get_or_insert` of.
     maps_with_get_or_insert: Vec<(Type, Type)>,
+    /// The keys and parts of keys that already have their functions, see `made_keys.rs`.
+    same_keys: HashSet<Type>,
+    hashed_keys: HashSet<Type>,
+    has_word_keys: bool,
     number_ops: Vec<NumberOp>,
     map_set: HashSet<(Type, Type)>,
     optionals: Vec<Type>,
@@ -952,6 +958,9 @@ impl<'a> CGenerator<'a> {
             array_set: HashSet::new(),
             maps: Vec::new(),
             maps_with_get_or_insert: Vec::new(),
+            same_keys: HashSet::new(),
+            hashed_keys: HashSet::new(),
+            has_word_keys: false,
             number_ops: Vec::new(),
             map_set: HashSet::new(),
             optionals: Vec::new(),
@@ -3642,11 +3651,12 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// The hash of a key in a map with `cap` slots.
+    /// The hash of a key in C. `val` is a pointer to a key that is made of others.
     fn emit_hash_expr(&self, ty: &Type, val: &str, salt: &str) -> String {
         match ty {
             Type::Str | Type::StrView => format!("kr_hash_key_bytes(({val}).ptr, ({val}).len, {salt})"),
             Type::Int(IntType::I128 | IntType::U128) => format!("kr_hash_u128((kr_u128)({val}), {salt})"),
+            _ if ty.is_made_of_keys() => format!("kr_key_hash_{}({val}, {salt})", self.mangle(ty)),
             _ => format!("kr_hash_u64((uint64_t)({val}), {salt})"),
         }
     }
@@ -4164,8 +4174,7 @@ impl<'a> CGenerator<'a> {
             prefix: format!("kr_map_{kind}"),
             key: self.c_type(k),
             val: self.c_type(v),
-            // Looking for a `str` takes a `&str`, so nothing has to be copied.
-            lookup: if *k == Type::Str { "KrStrView".to_string() } else { self.c_type(k) },
+            lookup: self.lookup_type(k),
         }
     }
 
@@ -4194,7 +4203,7 @@ impl<'a> CGenerator<'a> {
     /// two programs with 300 of them: 64,320 and not 41,516 bytes, with 10 functions that read and add entries, and 77,328
     /// and not 30,912, with all of them in `main`.
     fn hash_is_a_call(k: &Type) -> bool {
-        matches!(k, Type::Str | Type::StrView | Type::Int(IntType::I128 | IntType::U128))
+        k.is_made_of_keys() || matches!(k, Type::Str | Type::StrView | Type::Int(IntType::I128 | IntType::U128))
     }
 
     fn emit_all_map_key_methods(&mut self) {
@@ -4206,7 +4215,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_map_key_decls(&mut self, k: &Type) {
-        let (keys, key) = (self.map_keys(k), self.c_type(k));
+        let (keys, key) = (self.map_keys(k), self.lookup_type(k));
         let hash = if Self::hash_is_a_call(k) { "" } else { ", uint64_t hash" };
         writeln!(
             self.out,
@@ -4226,9 +4235,17 @@ impl<'a> CGenerator<'a> {
     /// The functions that only need the key and the size of an entry. In C they get a map as a `KrMapAny`.
     fn emit_map_key_methods(&mut self, k: &Type, reserve: bool) {
         let link = self.linkage();
-        let (keys, key) = (self.map_keys(k), self.c_type(k));
+        self.emit_made_key(k);
+        let (keys, key) = (self.map_keys(k), self.lookup_type(k));
         let hash = self.emit_hash_expr(k, "key", "salt");
-        let same = self.emit_eq_expr(k, "found", "key");
+        let is_pointer = k.is_made_of_keys();
+        let same = if is_pointer { format!("kr_same_{}(found, key)", self.mangle(k)) } else { self.emit_eq_expr(k, "found", "key") };
+        // The key of an entry comes first.
+        let read = |name: &str, from: &str| match is_pointer {
+            true => format!("{name} = ({key})(void const*)({from});"),
+            false => format!("memcpy(&{name}, {from}, sizeof({name}));"),
+        };
+        let (read_found, read_key) = (read("found", "entries + i * entry"), read("key", "from"));
         let (hash_param, find_hash) = if Self::hash_is_a_call(k) {
             ("", format!("    uint64_t salt = kr_map_salt((const uint8_t*)entries + cap * entry, cap);\n    uint64_t hash = {hash};\n"))
         } else {
@@ -4245,7 +4262,7 @@ impl<'a> CGenerator<'a> {
              \x20       for (uint64_t hits = kr_map_hits(group, hash); hits != 0; hits &= hits - 1u) {{\n\
              \x20           size_t i = at + kr_map_first(hits);\n\
              \x20           {key} found;\n\
-             \x20           memcpy(&found, entries + i * entry, sizeof(found));\n\
+             \x20           {read_found}\n\
              \x20           if (KR_LIKELY({same})) return i;\n\
              \x20       }}\n\
              \x20       if (KR_LIKELY(kr_map_empty(group) != 0)) return KR_MAP_NOWHERE;\n\
@@ -4276,7 +4293,7 @@ impl<'a> CGenerator<'a> {
              \x20       {key} key = new_key;\n\
              \x20       if (more) {{\n\
              \x20           from = (const uint8_t*)m.entries + kr_map_at(loop) * entry;\n\
-             \x20           memcpy(&key, from, sizeof(key));\n\
+             \x20           {read_key}\n\
              \x20       }}\n\
              \x20       if (more || add) {{\n\
              \x20           uint64_t hash = {hash};\n\
@@ -4343,13 +4360,13 @@ impl<'a> CGenerator<'a> {
             .unwrap();
         }
         if reserve {
+            let none = if is_pointer { "none = NULL;" } else { "none;\n    memset(&none, 0, sizeof(none));" };
             writeln!(
                 self.out,
                 "KR_NOINLINE {link}void {keys}_reserve(void* map, size_t entry, size_t more, const KrAt* at) {{\n\
                  \x20   KrMapAny m = kr_map_read(map);\n\
                  \x20   if (more <= m.left) return;\n\
-                 \x20   {key} none;\n\
-                 \x20   memset(&none, 0, sizeof(none));\n\
+                 \x20   {key} {none}\n\
                  \x20   {keys}_grow(map, entry, kr_map_cap_for(&m, entry, more, at), false, none);\n\
                  }}"
             )
@@ -4402,11 +4419,18 @@ impl<'a> CGenerator<'a> {
             )
         };
         let (own, store_key, drop_key) = match k {
-            Type::Str => {
-                (", KrStr* own", "own != NULL ? *own : kr_str_from_view(key)", "        if (own != NULL) kr_str_drop(own);\n")
+            Type::Str => (
+                ", KrStr* own",
+                "own != NULL ? *own : kr_str_from_view(key)",
+                "        if (own != NULL) kr_str_drop(own);\n".to_string(),
+            ),
+            k if k.is_made_of_keys() => {
+                let drop = self.emit_drop_call(k, "own").map(|drop| format!("        {drop};\n"));
+                (", KEY* own", "*key", drop.unwrap_or_else(|| "        (void)own;\n".to_string()))
             }
-            _ => ("", "key", ""),
+            _ => ("", "key", String::new()),
         };
+        let own = own.replace("KEY", &self.c_type(k));
         let drop_val = self.emit_drop_call(v, "&val").map(|drop| format!("        {drop};\n")).unwrap_or_default();
         let drop = match format!("{drop_key}{drop_val}") {
             none if none.is_empty() => none,
@@ -4517,7 +4541,11 @@ impl<'a> CGenerator<'a> {
         let link = self.linkage();
         let MapNames { map, entry, prefix, key, val, lookup } = self.map_names(k, v);
         let keys = self.map_keys(k);
-        let key_view = if *k == Type::Str { "kr_str_as_view(&key)" } else { "key" };
+        let key_view = match k {
+            Type::Str => "kr_str_as_view(&key)",
+            k if k.is_made_of_keys() => "&key",
+            _ => "key",
+        };
         let drop_key = self.emit_drop_call(k, "&m->entries[i].key").map(|c| format!("{c}; ")).unwrap_or_default();
         let entry_val = self.entry_val(k, v, "m->entries[i]");
         let set_val = if self.has_nothing(v) { "(void)val;".to_string() } else { "m->entries[i].val = val;".to_string() };
@@ -6971,10 +6999,10 @@ impl<'a> CGenerator<'a> {
                     Type::List(_) => (is_there, self.emit_eq_expr(v, &value, &self.behind(&got_ref, "got.val"))),
                     _ => ("got != NULL".to_string(), self.emit_eq_expr(v, &value, "*got")),
                 };
-                let lookup_key = if **k == Type::Str {
-                    format!("kr_str_as_view(&{a}.entries[i].key)")
-                } else {
-                    format!("{a}.entries[i].key")
+                let lookup_key = match &**k {
+                    Type::Str => format!("kr_str_as_view(&{a}.entries[i].key)"),
+                    k if k.is_made_of_keys() => format!("&{a}.entries[i].key"),
+                    _ => format!("{a}.entries[i].key"),
                 };
                 writeln!(
                     self.out,
@@ -9042,7 +9070,7 @@ impl<'a> CGenerator<'a> {
                         }
                     }
                     Type::Map(k, v) => {
-                        let idx_expr = self.val_expr(*index);
+                        let idx_expr = self.lookup_key(*index, k);
                         let b = self.emit_place(base, mutable);
                         let container_expr = if *auto_deref_count == 0 {
                             b
@@ -9306,7 +9334,7 @@ impl<'a> CGenerator<'a> {
                     if it.bits() == 128 {
                         writeln!(self.out, "    v{dst} = kr_f64_to_{name}((double){v});").unwrap();
                     } else {
-                        // Every `f32` is also an `f64`, and from that, clang before version 20 needs half of the time or less.
+                        // Every `f32` is also an `f64`, and from that, clang 15 to 19 needs half of the time or less.
                         let v = if *from == FloatType::F32 && it.bits() == 64 { format!("(double){v}") } else { v };
                         writeln!(self.out, "    v{dst} = KR_FLOAT_TO({name}, {ct}, {v});").unwrap();
                     }
@@ -9874,6 +9902,7 @@ impl<'a> CGenerator<'a> {
                 let prefix = self.map_names(key_ty, val_ty).prefix;
                 let map = self.emit_place_container_ptr(map, *auto_deref);
                 let key = match (&f.locals[*key].ty, key_ty) {
+                    (_, made) if made.is_made_of_keys() => format!("&v{key}, &v{key}"),
                     (Type::Str, _) => format!("kr_str_as_view(&v{key}), &v{key}"),
                     (_, Type::Str) => format!("{}, NULL", self.val_expr(*key)),
                     _ => self.val_expr(*key),
@@ -9896,7 +9925,7 @@ impl<'a> CGenerator<'a> {
                 } else {
                     format!("&v{map}")
                 };
-                let ke = self.val_expr(*key);
+                let ke = self.lookup_key(*key, key_ty);
                 writeln!(self.out, "    v{dst} = kr_map_{km}__{vm}_get({mp}, {ke});").unwrap();
             }
             IrInst::MapContains {
@@ -9914,7 +9943,7 @@ impl<'a> CGenerator<'a> {
                 } else {
                     format!("&v{map}")
                 };
-                let ke = self.val_expr(*key);
+                let ke = self.lookup_key(*key, key_ty);
                 writeln!(
                     self.out,
                     "    v{dst} = kr_map_{km}__{vm}_contains({mp}, {ke});"
@@ -9932,7 +9961,7 @@ impl<'a> CGenerator<'a> {
                 let km = self.mangle(key_ty);
                 let vm = self.mangle(val_ty);
                 let mp = self.emit_place_container_ptr(map, *auto_deref);
-                let ke = self.val_expr(*key);
+                let ke = self.lookup_key(*key, key_ty);
                 writeln!(
                     self.out,
                     "    v{dst} = kr_map_{km}__{vm}_remove({mp}, {ke});"
@@ -18604,6 +18633,73 @@ fn main() {
                 });
             }
         });
+    }
+
+    /// A branch would keep clang from working on many items of a list at once.
+    #[test]
+    fn a_short_comparison_of_variables_needs_no_branch() {
+        // The functions of the program from tests/programs whose right side can crash, or do something that can be seen.
+        let waits = "optional field deep pointer item letter divides rest sum less times minus shifted smaller moved";
+        let all = checker::tests::programs(include_str!("../tests/programs/values_run.txt"));
+        let name = "the_right_side_of_and_and_or_waits_if_something_can_happen";
+        let (_, src, _) = all.iter().find(|(this, ..)| *this == name).unwrap();
+        let src = format!(
+            "{src}
+fn life(now: u8, near: u8) -> bool {{ return near == 3 || (near == 2 && now == 1) }}
+fn within(x: f64) -> bool {{ return !(x < 1.0) && x < 2.0 }}
+fn is_letter(c: u8) -> bool {{ return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 }}
+fn seldom(x: i32, y: i32, z: i32) -> bool {{ return x == 77 && (y == 5 || z == 7) }}
+fn wide(x: int, y: int) -> bool {{ return x >= 500 && y < 500 }}
+const NAME = \"one\"
+const OTHER = \"two\"
+const MOST = 50u8
+fn texts(x: u8) -> bool {{ return x == 77 && NAME == OTHER }}
+fn below(x: u8, y: u8) -> bool {{ return x == 77 && y < MOST }}
+fn counts(x: u8, y: u8) -> int {{ let mut n = 1; if x >= 1 && y < 50 {{ n += 1 }}; return n }}
+fn counts_u16(x: u16, y: u16) -> int {{ let mut n = 1; if x >= 1 && y < 50 {{ n += 1 }}; return n }}
+fn counts_few(x: u8, y: u8) -> i32 {{ let mut n = 1i32; if x >= 1 && y < 50 {{ n += 1 }}; return n }}
+fn calculates(x: u8, y: u8) -> int {{ let mut n = 1; if x >= 1 && y < 50 {{ n = n * 31 + 7 }}; return n }}
+fn chooses(x: u8, y: u8) -> int {{ let mut n = 1; n += (x >= 1 && y < 50) ? 1 : 0; return n }}
+fn converts(x: u8, y: u8) -> int {{ let mut n = 1; n += (x >= 1 && y < 50) as int; return n }}
+fn named(x: u8, y: u8) -> int {{ let mut n = 1; let hit = x >= 1 && y < 50; if hit {{ n += 1 }}; return n }}
+fn named_twice(x: u8, y: u8) -> int {{ let mut n = 1; let hit = x >= 1 && y < 50; if hit && n > 0 {{ n += 1 }}; return n }}
+"
+        );
+        let prog = parser::parse(&lexer::lex(&src).unwrap()).unwrap();
+        let reg = checker::check(&prog).unwrap();
+        let code = emit_c(&ir::lower(&prog, &reg), &reg);
+        // A function that reads a list can have its code in a second one.
+        let branches = |name: &str| {
+            let [this, second] = [format!("kr_fn_{name}("), format!("kr_fn_{name}__noalias(")];
+            let (mut found, mut is_inside, mut count) = (false, false, 0);
+            for line in code.lines() {
+                if line.ends_with('{') && !line.starts_with(' ') {
+                    is_inside = line.contains(&this) || line.contains(&second);
+                    found |= is_inside;
+                }
+                count += usize::from(is_inside && line.contains("if ("));
+            }
+            assert!(found, "no function {name}");
+            count
+        };
+        for name in ["life", "within", "is_letter"] {
+            assert_eq!(branches(name), 0, "{name}");
+        }
+        for name in waits.split(' ') {
+            assert!(branches(name) > 0, "{name}");
+        }
+        // This would read two more variables each time. Then its inner part gets a branch as well.
+        assert_eq!(branches("seldom"), 2);
+        // Two numbers of 64 bits.
+        assert_eq!(branches("wide"), usize::from(cfg!(target_arch = "x86_64")));
+        assert_eq!([branches("texts"), branches("below")], [1, 0]);
+        // The `if` or `?` itself is a branch. Counting bytes in a number of 64 bits keeps the one of the condition too.
+        let kept = usize::from(cfg!(target_arch = "x86_64"));
+        assert_eq!(["counts", "chooses", "named"].map(branches), [1 + kept; 3]);
+        assert_eq!(branches("converts"), kept);
+        assert_eq!(["counts_u16", "counts_few", "calculates"].map(branches), [1; 3]);
+        // `n > 0` compares 64 bits.
+        assert_eq!(branches("named_twice"), 1 + kept);
     }
 
     #[test]

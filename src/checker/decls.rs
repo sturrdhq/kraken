@@ -764,6 +764,7 @@ impl<'p> ProgramChecker<'p> {
                         let before = self.diagnostics.len();
                         for ((_, fty, _), field) in def.fields.iter().zip(&s.fields) {
                             check_array_size_limits(&self.registry, fty, field.span, &mut self.diagnostics);
+                            check_map_keys(&self.registry, fty, &field.ty, &mut self.diagnostics);
                         }
                         if self.diagnostics.len() == before {
                             let size = self.registry.find_size(&Type::Struct(s.name.name.clone()));
@@ -778,9 +779,10 @@ impl<'p> ProgramChecker<'p> {
                         && def.span == e.span
                     {
                         let before = self.diagnostics.len();
-                        for v in &def.variants {
-                            for (_, fty, fspan) in &v.fields {
+                        for (v, written) in def.variants.iter().zip(&e.variants) {
+                            for ((_, fty, fspan), field) in v.fields.iter().zip(&written.fields) {
                                 check_array_size_limits(&self.registry, fty, *fspan, &mut self.diagnostics);
+                                check_map_keys(&self.registry, fty, &field.ty, &mut self.diagnostics);
                             }
                         }
                         if self.diagnostics.len() == before {
@@ -806,6 +808,9 @@ impl<'p> ProgramChecker<'p> {
             for (_, pty, pspan) in &sig.params {
                 check_array_size_limits(&self.registry, pty, *pspan, &mut self.diagnostics);
             }
+            for ((_, ty, _), param) in sig.params.iter().zip(&f.params) {
+                check_map_keys(&self.registry, ty, &param.ty, &mut self.diagnostics);
+            }
             if let Some(rt) = &f.return_type {
                 check_array_size_limits(
                     &self.registry,
@@ -813,9 +818,11 @@ impl<'p> ProgramChecker<'p> {
                     rt.span,
                     &mut self.diagnostics,
                 );
+                check_map_keys(&self.registry, &sig.return_type, rt, &mut self.diagnostics);
             }
             if let (Some(et_ast), Some(et)) = (&f.error_type, &sig.error_type) {
                 check_array_size_limits(&self.registry, et, et_ast.span, &mut self.diagnostics);
+                check_map_keys(&self.registry, et, et_ast, &mut self.diagnostics);
             }
         }
     }
@@ -1276,7 +1283,8 @@ pub(super) fn resolve_type_with_registry(
             let kt = resolve_type_with_registry(registry, k, false, diagnostics);
             let at = diagnostics.len();
             let vt = resolve_type_with_registry(registry, v, false, diagnostics);
-            if !kt.is_valid_map_key() {
+            // The fields of a struct may not be known yet. `check_map_keys` looks at those.
+            if !kt.is_made_of_keys() && registry.no_key(&kt).is_some() {
                 diagnostics.insert(at, wrong_map_key(registry, &kt, value_to_show(&vt, Some(v.span)), k.span));
             }
             Type::Map(Box::new(kt), Box::new(vt))

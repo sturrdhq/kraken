@@ -689,7 +689,7 @@ impl<'a> FnChecker<'a> {
                 self.check_value_type(kt, &mut ki, k);
             } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
-                if !inf.is_valid_map_key() {
+                if self.registry.no_key(&inf).is_some() {
                     self.report(wrong_map_key(self.registry, &inf, v_ty.as_ref().and_then(|ty| value_to_show(ty, None)), k.span));
                 }
                 k_ty = Some(inf);
@@ -2031,7 +2031,11 @@ impl<'a> FnChecker<'a> {
             let mut ki = self.check_expr(key_expr, Some(k_ty));
             self.needs_value(&mut ki, key_expr);
             let given = ki.clone();
-            self.check_assignable_type(k_ty, &mut ki, span);
+            // The map only reads this key, so a `&Point` is enough to look for a `Point`. A `K` can also be an `int`.
+            let is_param = matches!(k_ty, Type::Struct(name) if self.registry.stand_ins.contains(name));
+            if is_param || !k_ty.is_made_of_keys() || !matches!(&ki.ty, Type::Ref { inner, .. } if **inner == *k_ty) {
+                self.check_assignable_type(k_ty, &mut ki, span);
+            }
             self.check_key_by_limit(k_ty, span);
             self.lookup_key_borrows(&given, Some(&ki), span)
         }
@@ -2057,7 +2061,8 @@ impl<'a> FnChecker<'a> {
             for kb in &p.key_borrows {
                 push_borrow_unique(&mut out, kb.clone());
             }
-            if ki.ty == Type::Str {
+            // The map gets a pointer to these.
+            if ki.ty == Type::Str || ki.ty.is_made_of_keys() {
                 for b in self.derive_place_borrows(p, false, true, false, span) {
                     push_borrow_unique(&mut out, b);
                 }

@@ -716,6 +716,21 @@ fn name_in(ty: &Type) -> Option<&str> {
     }
 }
 
+/// The keys of the maps in `ty`. `name_in` only finds what is in the values.
+fn keys_in(mut ty: &Type) -> Vec<&Type> {
+    let mut keys = Vec::new();
+    loop {
+        match ty {
+            Type::Map(key, value) => {
+                keys.push(&**key);
+                ty = value;
+            }
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Ref { inner, .. } => ty = inner,
+            _ => return keys,
+        }
+    }
+}
+
 /// Calls `f` for each struct and enum in `ty` that is read or written, also inside of another one.
 fn each_type(registry: &TypeRegistry, ty: &Type, way: Way, f: &mut impl FnMut(&str)) {
     let mut seen = HashSet::new();
@@ -843,9 +858,10 @@ fn has_omitted(registry: &TypeRegistry, ty: &Type) -> bool {
 /// True if a value of the type `ty` can be refused by a `decode`.
 fn has_decode(registry: &TypeRegistry, ty: &Type) -> bool {
     let refuses = |name: &str| matches!(own(registry, name, Way::Read), Some(Own::By(half, _)) if half.can_fail);
-    let mut found = false;
+    let has_key = |ty: &Type| keys_in(ty).into_iter().filter_map(name_in).any(refuses);
+    let mut found = has_key(ty);
     each_type(registry, ty, Way::Read, &mut |name| {
-        found |= refuses(name);
+        found |= refuses(name) || inside(registry, name, Way::Read).iter().any(has_key);
         if let Some(Own::By(_, Shape::Members { key: Type::Struct(key) | Type::Enum(key), .. })) = own(registry, name, Way::Read) {
             found |= refuses(&key);
         }
@@ -1688,6 +1704,8 @@ impl<'r> Code<'r> {
                 match &**key {
                     Type::Str => self.line("write_text(out, key)"),
                     Type::StrView => self.line("write_text(out, *key)"),
+                    // These write the quotes themselves.
+                    key @ (Type::Struct(_) | Type::Enum(_)) => self.write_key(key, "(*key)"),
                     key => {
                         self.add("\"");
                         self.write(key, "(*key)", 0);
