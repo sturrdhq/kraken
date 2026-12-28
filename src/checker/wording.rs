@@ -270,6 +270,10 @@ impl<'a> FnChecker<'a> {
                 let copy = simple_place(object).and_then(|place| self.copy_of(ty, &place));
                 found.with_some_help(copy.map(|copy| format!("write `{copy}`")))
             }
+            // A file collects nothing that `flush` could write.
+            "flush" if owner.is_some_and(|owner| self.registry.declared_name(owner) == "std/fs::File") => {
+                found.with_help("a `File` writes at once; `sync()` waits until everything is on the disk")
+            }
             _ => found,
         };
         // The docs have no answer for a type of the program.
