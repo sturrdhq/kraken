@@ -291,19 +291,10 @@ impl<'a> FnChecker<'a> {
                 }
                 return self.check_caught_closure(closure, arg.value.span, callee.span);
             }
-            if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first()) {
-                match self.results_of(&function.value) {
-                    (_, true) => {
-                        let found = Diagnostic::error("`catch_panic` can't take a function that can fail", function.span)
-                            .with_code("fails-in-catch")
-                            .with_help("call it in another function that handles the failure, and catch the panics of that one");
-                        self.report(found);
-                        self.check_args(args);
-                        return ExprInfo::error();
-                    }
-                    (false, false) => fname = generics::CATCH_PANIC_ONLY,
-                    (true, false) => {}
-                }
+            if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first())
+                && !self.has_result(&function.value)
+            {
+                fname = generics::CATCH_PANIC_ONLY;
             }
             if let ("std/sync::spawn" | "std/sync::spawn_os", [arg]) = (fname, args)
                 && let ExprKind::Closure(closure) = &arg.value.kind
@@ -421,17 +412,17 @@ impl<'a> FnChecker<'a> {
         self.registry.functions[key].clone()
     }
 
-    /// Whether a function that is given as a value has a result, and whether it can fail.
-    fn results_of(&mut self, function: &'a Expr) -> (bool, bool) {
+    /// Whether a function that is given as a value has a result.
+    fn has_result(&mut self, function: &'a Expr) -> bool {
         if let ExprKind::Ident(name) = &function.kind
             && self.lookup_var(name).is_none()
             && let Some(t) = self.templates.functions.get(name)
         {
-            return (t.decl.return_type.is_some(), t.decl.error_type.is_some());
+            return t.decl.return_type.is_some();
         }
         match self.type_of(function).0 {
-            Type::Fn(f) => (f.return_type != Type::Void, f.error_type.is_some()),
-            _ => (true, false),
+            Type::Fn(f) => f.return_type != Type::Void,
+            _ => true,
         }
     }
 

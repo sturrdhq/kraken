@@ -578,7 +578,8 @@ fn unmet_limit(
     at: Span,
 ) -> Option<Diagnostic> {
     for limit in registry.limits.get(template)?.iter().filter(|limit| limit.param >= skip) {
-        if let (Some(ty), Some(of_trait)) = (args.get(limit.param), &limit.of_trait)
+        // An error that is nothing needs no functions.
+        if let (Some(ty), Some(of_trait)) = (args.get(limit.param).filter(|ty| **ty != Type::Void), &limit.of_trait)
             && let Some(found) = lacks_trait(registry, ty, of_trait, here, at)
         {
             let name = crate::names::without_impl(short(template)).to_string();

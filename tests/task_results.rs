@@ -18,7 +18,7 @@ fn a_closure_takes_what_it_uses_into_its_task() {
 
 #[test]
 fn catch_panic_takes_a_closure() {
-    must_run(include_str!("programs/caught_closures_run.txt"), 3);
+    must_run(include_str!("programs/caught_closures_run.txt"), 6);
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn closures_of_tasks_work_in_a_large_program() {
 
 #[test]
 fn wrong_closures_of_catch_panic_are_refused() {
-    must_be_refused(include_str!("programs/caught_closures_refused.txt"), 20);
+    must_be_refused(include_str!("programs/caught_closures_refused.txt"), 31);
 }
 
 /// Tasks whose result somebody takes, or nobody, with long texts, lists and errors. How much memory they need at once depends

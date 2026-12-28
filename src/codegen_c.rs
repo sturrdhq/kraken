@@ -11248,8 +11248,9 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     }
 
     /// Writes a function that does `call` and gives its result, or `none` if there was a panic in it. Without a result, it
-    /// gives `false` for that. `fields` are the parameters that the call finds in `_c`. `own` closes what this function owns
-    /// itself. `calls` has the call without a result, and the one that puts it into `_c->result`.
+    /// gives `false` for that. If the call fails, so does this function, with the same error. `fields` are the parameters
+    /// that the call finds in `_c`. `own` closes what this function owns itself. `calls` has the call without a result, and
+    /// the one that puts it into `_c->result`.
     fn emit_catch(&mut self, f: &IrFunction, fields: &[(String, LocalId)], own: &str, (call, put): (String, String)) {
         let (cname, sig, ret_ty) = (c_fn_name(&f.name), self.fn_sig_string(f), Self::fn_ret_type(f));
         let ret_ct = self.c_type(&ret_ty);
@@ -11260,6 +11261,51 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
             true => "    kr_crash_is_expected();\n",
             false => "",
         };
+        if let Type::Fallible { ok, err } = &ret_ty {
+            // What the call gives has no `?` yet, and is nothing for a function without a result.
+            let result = match &**ok {
+                Type::Optional(result) => (**result).clone(),
+                _ => Type::Void,
+            };
+            let called = self.c_type(&Type::Fallible { ok: Box::new(result.clone()), err: err.clone() });
+            let (none, some) = match (&**ok, is_nullable_pointer(ok)) {
+                (Type::Optional(_), true) => {
+                    ("_res.u.ok = NULL;".to_string(), "_res.u.ok = _c.result.u.ok;".to_string())
+                }
+                (Type::Optional(_), false) if self.is_opt_boxed(ok) => {
+                    let ct = self.c_type(&result);
+                    let some = format!("_res.u.ok = ({ct}*)kr_xmalloc(sizeof({ct})); *_res.u.ok = _c.result.u.ok;");
+                    ("_res.u.ok = NULL;".to_string(), some)
+                }
+                (Type::Optional(_), false) => {
+                    (self.put_none(ok, "_res.u.ok"), self.put_some(ok, "_res.u.ok", "_c.result.u.ok"))
+                }
+                _ => ("_res.u.ok = false;".to_string(), "_res.u.ok = true;".to_string()),
+            };
+            let error = if result == Type::Void { "_c.result.err" } else { "_c.result.u.err" };
+            let values: String = fields.iter().map(|(name, id)| format!("    _c.{name} = v{id};\n")).collect();
+            writeln!(
+                self.out,
+                "typedef struct {{ {types} {called} result; }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+{expected}    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    {put}
+}}
+{sig} {{
+{own}    _KrCatch_{cname} _c;
+{values}    {ret_ct} _res;
+    memset(&_res, 0, sizeof(_res));
+    _res.is_ok = true;
+    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {{ {none} return _res; }}
+    if (_c.result.is_ok) {{ {some} return _res; }}
+    _res.is_ok = false;
+    _res.u.err = {error};
+    return _res;
+}}\n",
+            )
+            .unwrap();
+            return;
+        }
         let Type::Optional(result) = &ret_ty else {
             let values: Vec<String> = fields.iter().map(|(_, id)| format!("v{id}")).collect();
             writeln!(
@@ -17624,6 +17670,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn list_functions_run() {
         run_programs(include_str!("../tests/programs/list_functions_run.txt"), 10);
+    }
+
+    #[test]
+    fn errors_out_of_closures_run() {
+        run_programs(include_str!("../tests/programs/closure_errors_run.txt"), 9);
     }
 
     #[test]

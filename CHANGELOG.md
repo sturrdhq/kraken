@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Errors out of a closure**: a function can pass on the error of the closure that it gets, whatever its type is: `fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }`. If the closure can't fail, the call can't fail either, so `run(|| 5)` needs no `else`. If it gives nothing, the call gives nothing. Each kind of closure gets its own version of the function, so this costs nothing at run time.
+- **Errors out of a lock and out of `catch_panic`**: `with_lock`, `with_lock_with`, `update`, `update_with` and `sync.catch_panic` pass on the error of their closure too: `let left = m.with_lock(|n| try take(n)) else err { .. }`. An error isn't a panic. So `catch_panic` gives the error, or the value, or `none` after a panic: `(try sync.catch_panic(|| try answer_to(&request))) else { .. }`.
+- **`request.json()`** in `std/http` reads the body of a request into a type of your own: `let question: Question = request.json() else err { .. }`. The error says what is wrong and where, also if the body isn't text.
+- **A `&` before a closure**, as in `call(&|x| x + 1)`, gets a message that shows the call without it, and `kraken lint --fix` takes it away. Before, there was an error in the C code. A closure that is called at once, such as `(|| 5)()`, and one that gives a closure without a type, such as `|| |x| x + 1`, no longer crash the compiler.
 - **Markdown pages are made two to nine times as fast**, and `escape_html` is two to fifty times as fast. Pages inside a template and a manual with `std/docs` gain from it too. The results are the same.
 - **`std/csv` is faster with long values and many quotes**: it looks at 16 bytes at once for the next special one.
 ### Repaired
@@ -23,6 +27,9 @@ What comes with the next version. Each branch adds its line here, and the headin
 - If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
 - `x as int` and the other conversions from a decimal number to a whole one are faster, with the same results. On ARM each one up to 64 bits is only a few instructions now, for an `int` a single one, as in Rust. In a loop over a list they take between half and a twentieth of the time. On x86-64, only the ones to `i128` and `u128` are faster, and the others stay as they were.
 ### Changes that break programs
+
+- Changed: for a parameter of the type `&(fn(int) -> int)`, a pointer to a variable that holds a function, a closure needs a name first: `let f = |x: int| x + 1`, and then `call(&f)`. Before, `call(&|x| x + 1)` worked there. The common type `&fn(int) -> int` takes a closure as before, without a `&`.
+
 **A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
 Before:
 ```kraken
@@ -56,6 +63,7 @@ fn two(parser: &mut Parser) -> bool {
     return first == second
 }
 ```
+- If a computer is short of memory for connections, a server of `std/http` could cut off a large answer although the visitor was reading, and `write_parts` of `std/net` could give up too early. Now it counts what has arrived at the other side. So nobody has to read 2 MB within `write_timeout_ms` any more. 500 KB are enough.
 
 ## 0.5.1
 
