@@ -32,6 +32,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 - If an import in `examples/` or `tests/` of a library isn't found because a folder there has the name of the library, the error says so.
 - The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
 - The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
+- A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it. It is smaller, and its first build is much faster.
+- The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
+- On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
+- On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
 
 ## 0.4.0
 

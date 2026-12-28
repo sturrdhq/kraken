@@ -1947,6 +1947,12 @@ fn main() {
 4. **Compact value layouts & bounds-check elimination**: Stack values by default, 24-byte `str`/`[T]` headers, null-pointer-optimized `&T?` and boxed recursive `T?`, stack tagged unions for `enum` and `fails`, and elided bounds checks on provably safe ranges (`0..list.len()`).
 5. **Planned Struct-of-Arrays (`soa [T]`)**: Cache-packed field arrays for SIMD loops.
 
+### When a program gets the library for TLS
+
+AWS-LC has 2 MB, and closing a `TlsStream` needs it. So a type that could hold one would be enough to get it. But `TlsStream`, `TlsServer` and `Trust` have private fields, and only four functions make the first of them: `TlsStream.connect`, `Trust.system`, `Trust.from_pem` and `TlsServer.new`. They are the ones of `std/tls` that take none of the three types. If a program has no such function, `has_tls` in `src/crashes.rs` leaves the library out, and the other functions of `std/tls` only end the program with a message. **A function outside of `std/tls` that makes one of these values in C would break this rule.**
+
+On macOS, the system itself decides about certificates, and that needs two frameworks. Loading them takes longer than the rest of a small program. So only a program that can call `TlsStream.connect` or `Trust.system` is linked with them (`asks_system` in the same file). A new function of `std/tls` that asks the system has to be added there. If it is missing, `clang` refuses the program, because `tls.h` then leaves out the code for it.
+
 ### A program for one processor (`--cpu`)
 
 `kraken build` makes a program that runs on every processor of its kind, so it can't use what only newer ones have. `kraken build --cpu=native` makes one for the processor in this computer, and `--cpu=<name>` for another, such as `x86-64-v3` or `znver4`. The names are those of clang, and `clang --print-supported-cpus` lists them. It is the same as `-C target-cpu` in Rust.
