@@ -1187,3 +1187,96 @@ fn main() {
     print(s2.views[0])
 }
 //> cannot store a borrow of `s` into `s` itself
+
+=== a parser with a second one, whose text is a list behind a `&mut`, and it changes
+struct Parser {
+    src: &[&mut [int]]
+    out: &mut [&[int]]
+    at: int
+
+    fn sub(&mut self) -> Parser { return Parser(src: self.src, out: &mut *self.out, at: self.at) }
+
+    fn word(&mut self) {
+        self.out.push(&*self.src[0])
+        self.at += 1
+    }
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut p = Parser(src: &items, out: &mut kept, at: 0)
+        for i in 0..2 {
+            let mut q = p.sub()
+            q.word()
+            let mut r = q.sub()
+            r.word()
+            q.word()
+            p.word()
+        }
+    }
+    *items[0] = [7, 8, 9]
+    print(items.len(), kept.len(), kept[7])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a part that looks into the struct it came from, and it changes
+struct Both {
+    own: [&mut [int]]
+    out: &mut [&[int]]
+
+    fn part(&mut self) -> Part { return Part(src: &self.own, out: &mut *self.out) }
+}
+
+struct Part {
+    src: &[&mut [int]]
+    out: &mut [&[int]]
+
+    fn word(&mut self) { self.out.push(&*self.src[0]) }
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut both = Both(own: [&mut far], out: &mut kept)
+    if true {
+        let mut part = both.part()
+        part.word()
+    }
+    *both.own[0] = [7, 8, 9]
+    print(both.own.len(), both.out[0])
+}
+//> cannot mutate `both.own` while it is borrowed
+
+=== the same, and the list changes later, and it changes
+struct Both {
+    items: &mut [&mut [int]]
+    out: &mut [&[int]]
+
+    fn part(&mut self) -> Part { return Part(src: &*self.items, out: &mut *self.out) }
+}
+
+struct Part {
+    src: &[&mut [int]]
+    out: &mut [&[int]]
+
+    fn word(&mut self) { self.out.push(&*self.src[0]) }
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut both = Both(items: &mut items, out: &mut kept)
+        if true {
+            let mut part = both.part()
+            part.word()
+        }
+    }
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed

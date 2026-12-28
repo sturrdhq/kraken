@@ -17658,7 +17658,7 @@ fn main() {
 
     #[test]
     fn pointers_in_other_fields_do_not_count() {
-        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 27);
+        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 31);
     }
 
     #[test]

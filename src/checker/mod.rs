@@ -1181,8 +1181,10 @@ struct Reached {
     kept_by: Option<VarId>,
     /// True if a `&mut` to it is kept there, and not only a `&`.
     is_mut: bool,
-    /// True if a `&` to it can be kept somewhere on the way.
+    /// True if a `&` to it can be kept somewhere on the way. Also for a lock on the way to other data, whatever is kept.
     is_view: bool,
+    /// True only if there can be a `&` that points at this data itself, or at something it is kept in.
+    has_view: bool,
     /// How long the data lives that the pointer to it is kept in.
     depth: usize,
     /// True if this function put the pointer there, and the value leads to it. The others were already
