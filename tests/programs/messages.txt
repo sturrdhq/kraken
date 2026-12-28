@@ -2348,17 +2348,17 @@ fn main() {
 import { is_sorted } from "std/collections"
 fn main() { print(is_sorted(&[true, false])) }
 //> error: cannot compare `bool` and `bool` with `<`
-//>    --> main.kr:2:19
-//>     |
-//>   2 | fn main() { print(is_sorted(&[true, false])) }
-//>     |                   ^^^^^^^^^ called here
-//>     |
-//>    ::: <std>/collections/sort.kr:135:50
-//>     |
-//> 135 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
-//>     |                                                  ------- needed here
-//>     = note: in `std/collections.goes_before[bool]` (`T` is `bool`)
-//>     = help: only numbers, `char` and text have an order
+//>   --> main.kr:2:19
+//>    |
+//>  2 | fn main() { print(is_sorted(&[true, false])) }
+//>    |                   ^^^^^^^^^ called here
+//>    |
+//>   ::: <std>/collections/sort.kr:70:50
+//>    |
+//> 70 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//>    |                                                  ------- needed here
+//>    = note: in `std/collections.goes_before[bool]` (`T` is `bool`)
+//>    = help: only numbers, `char` and text have an order
 
 === a new value in a list that has to be changed
 struct Names {
