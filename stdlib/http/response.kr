@@ -1,4 +1,3 @@
-import "std/os"
 import { Shared } from "std/sync"
 
 /// The content of a response.
@@ -19,14 +18,6 @@ pub enum Body {
     pub fn is_empty(&self) -> bool { return self.bytes().is_empty() }
 }
 
-/// What happens with the connection after the start of a response, instead of the next request.
-enum Then {
-    /// See `Response.take_over`.
-    Upgrade(run: fn(Connection))
-    /// See `Response.stream`.
-    Stream(run: fn(Connection))
-}
-
 /// What a server sends back. `to_bytes` adds the headers that say how long it is and whether the
 /// connection stays open, and ignores such headers in `headers`.
 ///
@@ -37,8 +28,8 @@ pub struct Response {
     pub body: Body
     // Closes the connection after this response, also if the other side could use it again.
     pub close: bool
-    // Who gets the connection after the start of this response.
-    then: Then?
+    // What happens with the connection after this response, instead of the next request.
+    then: Leaving?
 
     pub fn new(status: Status) -> Response {
         return Response(
@@ -152,7 +143,7 @@ pub struct Response {
         )
         let mut response = Response.new(Status.SwitchingProtocols)
         response.headers.items.push(Header(name: str("upgrade"), value: str(protocol)))
-        response.then = Then.Upgrade(run)
+        response.then = Leaving.after_upgrade(run)
         return response
     }
 
@@ -180,7 +171,7 @@ pub struct Response {
             "`Response.stream` needs a type, such as `text/event-stream`",
         )
         let mut response = Response.with_type(Status.Ok, kind, [])
-        response.then = Then.Stream(run)
+        response.then = Leaving.for_stream(run)
         return response
     }
 
@@ -211,7 +202,7 @@ pub struct Response {
     /// Whether the connection can be used again after this response to `request`.
     pub fn keeps_open(&self, request: &Request) -> bool {
         // The end of the connection is the only end that a stream has.
-        return request.keep_alive && !self.close && !self.is_stream()
+        return request.keep_alive && !self.close && self.then.is_none()
     }
 
     /// Returns the bytes to send as the answer to `request`.
@@ -240,47 +231,11 @@ pub struct Response {
         return out
     }
 
-    fn is_stream(&self) -> bool {
-        let then = &self.then else { return false }
-        when then {
-            Upgrade(_) { return false }
-            Stream(_) { return true }
-        }
-    }
-
     /// These never have a body, and a length would confuse some programs.
     fn has_body(&self) -> bool {
         return self.status != Status.NoContent &&
             self.status != Status.NotModified &&
             self.status != Status.SwitchingProtocols
-    }
-
-    /// Returns what the visitor gets if this request can't have this response, or this response if it can. `is_old` says
-    /// if the request came with HTTP/1.0.
-    fn checked(self, request: &Request, is_old: bool) -> Response {
-        if self.is_stream() && self.has_body() { return self }
-        if self.is_stream() {
-            os.eprint(
-                f"a response with the status {self.status.code()} has no content, so it can't be a stream",
-            )
-            return Response.error(Status.InternalServerError)
-        }
-        if self.status != Status.SwitchingProtocols || self.then.is_none() {
-            os.eprint("the status `SwitchingProtocols` and `Response.take_over` only work together")
-            return Response.error(Status.InternalServerError)
-        }
-        let protocol = self.headers.get("upgrade") else ""
-        // HTTP/1.0 doesn't know this, and a proxy may have sent on such a header by mistake.
-        if !is_old &&
-            request.method != Method.Head &&
-            request.headers.has_word("connection", "upgrade") &&
-            request.headers.has_word("upgrade", &protocol.to_lower())
-        {
-            return self
-        }
-        let mut response = Response.error(Status.UpgradeRequired)
-        response.headers.items.push(Header(name: str("upgrade"), value: str(protocol)))
-        return response
     }
 
     /// Whether it has so many bytes of its own that the server first looks if there is room for them.
@@ -289,6 +244,17 @@ pub struct Response {
             Bytes(content) { return content.len() > PART_BYTES && self.has_body() }
             Shared(_) { return false }
         }
+    }
+
+    /// The header `upgrade` is only for the next one who gets this, and that has to be said in `connection` too.
+    fn last_header(&self, has_upgrade: bool, keep_open: bool) -> &str {
+        if self.status == Status.SwitchingProtocols { return "connection: Upgrade\r\n\r\n" }
+        if has_upgrade {
+            return keep_open ?
+                "connection: Upgrade, keep-alive\r\n\r\n" :
+                "connection: Upgrade, close\r\n\r\n"
+        }
+        return keep_open ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n"
     }
 
     /// Returns everything before the body. If `date` isn't empty, it is added as a header.
@@ -306,19 +272,12 @@ pub struct Response {
             add_header(&mut out, &header.name, &header.value)
         }
         if !date.is_empty() { add_header(&mut out, "date", date) }
-        if self.has_body() && !self.is_stream() {
+        if self.has_body() && self.then.is_none() {
             add_text(&mut out, "content-length: ")
             add_number(&mut out, self.body.len())
             add_text(&mut out, "\r\n")
         }
-        if self.status == Status.SwitchingProtocols {
-            add_text(&mut out, "connection: Upgrade\r\n")
-        } else {
-            // The header `upgrade` is only for the next one who gets this, and that has to be said here too.
-            add_text(&mut out, has_upgrade ? "connection: Upgrade, " : "connection: ")
-            add_text(&mut out, keep_open ? "keep-alive\r\n" : "close\r\n")
-        }
-        add_text(&mut out, "\r\n")
+        add_text(&mut out, self.last_header(has_upgrade, keep_open))
         return out
     }
 }

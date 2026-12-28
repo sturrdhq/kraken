@@ -1,6 +1,8 @@
 import { Connection, Method, Request, Response, ServerConfig, ServerWith, Status } from "http"
+import "std/exec"
 import "std/net"
 import { WakeReason } from "std/net"
+import "std/os"
 import "std/sync"
 import { Mutex, Receiver, Sender } from "std/sync"
 
@@ -115,6 +117,7 @@ fn a_head_gets_only_the_start(port: u16, app: &App) fails str {
     print(value_of(&app.runs) == before)
 }
 
+/// The mistake is a crash of the page, and the program ends with 1. So this is in another process.
 fn a_wrong_page_gets_500(port: u16) fails str {
     print(try all_of(port, "GET /wrong HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n"))
 }
@@ -162,17 +165,21 @@ fn news_until_the_server_stops(port: u16, ended: &mut Receiver[str]) fails str {
     print("it ended with", ended.recv_timeout(5000) else { fail str("it goes on") })
 }
 
-fn visit_all(port: u16, app: &App, ended: Receiver[str]) fails str {
+fn visit_all(port: u16, app: &App, ended: Receiver[str], crashes: bool) fails str {
+    if crashes {
+        try a_wrong_page_gets_500(port)
+        try net.stop()
+        return
+    }
     let mut ended = ended
     try it_ends_with_the_connection(port)
     try a_head_gets_only_the_start(port, app)
-    try a_wrong_page_gets_500(port)
     try news_until_one_leaves(port, &mut ended)
     try news_until_the_server_stops(port, &mut ended)
 }
 
-fn visit(port: u16, app: App, ended: Receiver[str]) {
-    visit_all(port, &app, ended) else err {
+fn visit(port: u16, app: App, ended: Receiver[str], crashes: bool) {
+    visit_all(port, &app, ended, crashes) else err {
         print("failed:", err)
         net.stop() else _ { return }
         return
@@ -180,6 +187,13 @@ fn visit(port: u16, app: App, ended: Receiver[str]) {
 }
 
 fn main() fails str {
+    let args = os.args()
+    let crashes = args.len() > 1
+    if !crashes {
+        let out = try exec.run(&args[0], &["crash"], 60000)
+        let is_named = out.stderr.contains("`Response.stream` needs a status that can have content")
+        print(f"{out.stdout}exit {out.code}, {is_named}")
+    }
     let ends = sync.channel[str](10)
     let runs = sync.mutex(0)
     let mine = App(runs: runs.clone_handle(), ends: ends.sender.clone_handle())
@@ -200,11 +214,16 @@ fn main() fails str {
 
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     let port = listener.port()
-    sync.spawn3(visit, port, mine, ends.receiver)
+    sync.spawn(|| visit(port, mine, ends.receiver, crashes))
     try server.listen_on(listener)
     print("the server has ended")
 }
 
+//> HTTP/1.1 200 OK|content-type: text/plain|x-content-type-options: nosniff|connection: close||
+//> HTTP/1.1 500 Internal Server Error|content-type: text/plain; charset=utf-8|x-content-type-options: nosniff|content-length: 26|connection: close||500 Internal Server Error
+//>
+//> the server has ended
+//> exit 1, true
 //> HTTP/1.1 200 OK|content-type: text/plain|x-content-type-options: nosniff|connection: close||
 //> HTTP/1.1 200 OK|content-type: text/plain|x-content-type-options: nosniff|connection: close||one two three
 //> HTTP/1.1 200 OK|content-type: text/plain|x-content-type-options: nosniff|connection: close||one two three
@@ -215,8 +234,6 @@ fn main() fails str {
 //> HTTP/1.1 404 Not Found|content-type: text/plain|x-content-type-options: nosniff|connection: close||one two three
 //> HTTP/1.1 200 OK|content-type: text/plain|x-content-type-options: nosniff|connection: close||
 //> true
-//> HTTP/1.1 500 Internal Server Error|content-type: text/plain; charset=utf-8|x-content-type-options: nosniff|content-length: 26|connection: close||500 Internal Server Error
-//>
 //> HTTP/1.1 503 Service Unavailable|content-type: text/plain; charset=utf-8|x-content-type-options: nosniff|content-length: 24|connection: close||503 Service Unavailable
 //>
 //> it ended with Ready

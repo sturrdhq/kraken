@@ -315,8 +315,6 @@ struct Site[A] {
     answer: fn(&A, &mut Request) -> Response
     config: ServerConfig
     waiting: Mutex[Waiting]
-    // How many connections are taken over.
-    taken: Mutex[int]
 }
 
 fn run[A](
@@ -332,7 +330,6 @@ fn run[A](
         answer: answer,
         config: config,
         waiting: waiting,
-        taken: sync.mutex(0),
     )
     if listener.port() == 0u16 { fail str("the listener is closed") }
     if site.config.handle_signals { try net.stop_on_signals() }
@@ -481,8 +478,8 @@ enum Next {
     // A large answer has its ticket already.
     // `silent_since` is there if the visitor hasn't read anything since then.
     RestOfAnswer(unsent: Unsent, ticket: Ticket?, silent_since: int?)
-    // The visitor has got the start of the response, and `run` does the rest.
-    TakenOver(run: fn(Connection), place: Shared[TakenPlace])
+    // `leave` does the rest, beginning with `start`.
+    Leave(leave: fn(Leaver), start: [u8])
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -664,10 +661,9 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             )
             stream.park_writing_with(moving_ms, reading, go_on_with_answer[A]) else _ { return }
         }
-        TakenOver(run, place) {
-            let conn = Connection.with_place(stream, rest_of_input(half), place)
+        Leave(leave, start) {
             // A panic in it ends only this task, and that closes the connection.
-            run(conn)
+            leave(leaver(stream, half, start))
         }
         End {
             stream.shutdown_write() else _ { return }
@@ -677,9 +673,17 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
     }
 }
 
-/// Returns what has arrived after the last request. Everything else is freed here, because the function that gets the
-/// connection can run for days.
-fn rest_of_input[A](half: Half[A]) -> [u8] { return half.reader.rest() }
+/// Everything else of the visitor is freed here, because the function that gets the connection can run for days.
+fn leaver[A](stream: net.TcpStream, half: Half[A], start: [u8]) -> Leaver {
+    let site = half.visitor.site.get()
+    return Leaver(
+        stream: stream,
+        start: start,
+        reader: half.reader,
+        waiting: site.waiting.clone_handle(),
+        config: site.config.copy(),
+    )
+}
 
 /// Tells a visitor that there is no room for the rest of their request.
 fn refuse(stream: net.TcpStream, config: &ServerConfig) {
@@ -839,20 +843,7 @@ fn answer_all[A](
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
         let mut start = response.start(keep_open, date.text_for(&response, config))
-        // Only a stream gets here after a HEAD, and then the start is all.
-        if is_head { response.then = none }
-        if let then = response.then.take() {
-            let run = when then {
-                Upgrade(run) { run }
-                Stream(run) { run }
-            }
-            if let place = take_place(&site.taken, config.max_taken_connections) {
-                stream.write_all(&start, config.write_timeout_ms) else _ { return Next.Nothing }
-                return Next.TakenOver(run, place)
-            }
-            response = Response.error(Status.ServiceUnavailable)
-            start = response.start(keep_open, date.text_for(&response, config))
-        }
+        if let leaving = response.then.take() { return Next.Leave(leaving.leave, start) }
         let mut ticket: Ticket? = none
         if !is_head && response.is_large() {
             // All that `keep` counts later. With less, an answer could end in the middle.
@@ -906,8 +897,14 @@ struct Reply {
 fn answer_one[A](turn: Turn[A]) -> Reply {
     let mut turn = turn
     let mut response = (turn.site.answer)(&turn.site.app, &mut turn.request)
-    if response.then.is_some() || response.status == Status.SwitchingProtocols {
-        response = response.checked(&turn.request, turn.is_old)
+    if let leaving = response.then.take() {
+        let check = leaving.check
+        response = check(response, leaving, &turn.request, turn.is_old)
+    } else {
+        assert(
+            response.status != Status.SwitchingProtocols,
+            "the status `SwitchingProtocols` only works with `Response.take_over`",
+        )
     }
     let keep_open = response.keeps_open(&turn.request)
     return Reply(response: response, keep_open: keep_open)
