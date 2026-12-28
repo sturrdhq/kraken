@@ -1,0 +1,20 @@
+import "std/c"
+
+extern "C" from "read.h" {
+    struct event { kind: i32, .. }
+    struct hidden
+    fn next() -> *mut event
+    fn none_known() -> *mut hidden
+    fn names() -> *(*u8)
+}
+
+fn main() {
+    print(*next(), next().kind)
+    print(none_known().kind)
+    let e = event(kind: 1, ..)
+    print(c.read(&e).kind)
+    let p: *event? = next()
+    print(c.read(p).kind)
+    print(c.read_text(c.read(names())))
+    c.read(none_known())
+}

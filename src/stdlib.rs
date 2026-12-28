@@ -6,7 +6,7 @@ mod pure {
     include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
 }
 
-static STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, stderr, random bytes, and process exit.
+static STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, collected output, stderr, random bytes, and process exit.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns the command-line arguments passed to this program, starting with the program name.
@@ -107,9 +107,53 @@ pub fn random_bytes(len: usize) -> [u8] {
 
 /// Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255).
 pub fn exit(code: int) {}
+
+/// Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`.
+/// ```
+/// let mut out = os.output()
+/// for n in 0..400000 { out.write_str(f"{n}\n") }
+/// ```
+pub fn output() -> Writer {
+    return Writer(raw: 0)
+}
+
+/// Returns a writer for standard error that collects what it gets, see `output`.
+pub fn errors() -> Writer {
+    return Writer(raw: 0)
+}
+
+/// Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when
+/// the program ends, also through `exit` or a panic. If somebody stops the program from outside, such as with
+/// ctrl-C or `kill`, what is still collected is lost.
+///
+/// When it is full, it only writes whole lines, so lines of several tasks don't mix, unless one is longer than 64 KB.
+/// `print`, `eprint` and `read_line` first write what the same task has collected, so everything comes in the right order.
+/// C code that writes by itself doesn't do that, so call `flush` before it.
+pub struct Writer {
+    raw: usize
+
+    /// Adds `text`. It can't tell an error, such as a full disk, but the next `flush` does.
+    pub fn write_str(&mut self, text: &str) {}
+
+    /// Adds all bytes of `data`, which don't have to be text. It can't tell an error, but the next `flush` does.
+    pub fn write_all(&mut self, data: &[u8]) {}
+
+    /// Writes what is collected now. Fails with the first error since the writer was made. After an error, nothing more
+    /// is written, and every `flush` fails.
+    pub fn flush(&mut self) fails str {}
+
+    /// Writes what is collected (also runs automatically at end of scope). If that fails, or an earlier write has, and no
+    /// `flush` has told it, there is a message on standard error, and the program doesn't end with exit code 0. As for
+    /// `print`, it is no reason for a message if nobody reads the output any more, as with `| head`.
+    pub auto fn close(self) {}
+}
+
+impl Debug for Writer {
+    fn string(&self) -> str { return f"Writer(..)" }
+}
 "#;
 
-static STD_C_KR: &str = r#"/// Texts and bytes for functions that are written in C, which `extern "C"` declares.
+static STD_C_KR: &str = r#"/// Texts, bytes and other values for functions that are written in C, which `extern "C"` declares.
 
 /// Returns `s` with the zero byte after it that ends every text in C. Pass it to a `*u8` with `&`.
 /// Returns `none` if `s` has a zero byte in it, because the text would end there for C.
@@ -129,6 +173,11 @@ pub fn read_text(p: *u8) -> str? {
 /// Copies `len` bytes that start at `p`.
 pub fn read_bytes(p: *u8, len: usize) -> [u8] {
     return []
+}
+
+/// Copies the value that `p` points to, such as a struct of C or a number.
+pub fn read[T](p: *T) -> T {
+    while true {}
 }
 "#;
 
@@ -1989,8 +2038,12 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() { return false }
     let mut difference = 0u8
     for i in 0..a.len() { difference |= a[i] ^ b[i] }
-    return difference == 0
+    return hidden(difference as u64) == 0
 }
+
+/// The same number, but clang doesn't know that. Without this, it could stop at the first byte that is different. The
+/// compiler writes the body, see `HIDDEN` in `codegen_c.rs`.
+fn hidden(n: u64) -> u64 { return n }
 "#;
 
 static RUNTIME_FILES: &[(&str, &str, &str)] = &[

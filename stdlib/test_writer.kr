@@ -45,18 +45,21 @@ fn hears_of_the_end(writer: &mut ConnectionWriter) -> bool {
     return false
 }
 
+fn write_two(writer: ConnectionWriter, done: Sender[bool]) {
+    let mut writer = writer
+    writer.write_all("one".bytes(), 5000) else _ { return }
+    writer.write_parts("tw".bytes(), "o".bytes(), 100, 5000) else _ { return }
+    let _ = done.send(true)
+}
+
 fn others_write_while_one_reads() fails str {
     let mut ends = try connect()
     let writer = ends.conn.writer()
     let second = writer.clone_handle()
     print(writer.peer_ip(), writer.peer_port() == ends.conn.peer_port())
-    let writing = sync.spawn(|| {
-        let mut writer = second
-        writer.write_all("one".bytes(), 5000) else _ { return false }
-        writer.write_parts("tw".bytes(), "o".bytes(), 100, 5000) else _ { return false }
-        return true
-    })
-    print(writing.wait())
+    let done = sync.channel[bool](1)
+    sync.spawn2(write_two, second, done.sender)
+    print(done.receiver.recv() else false)
     let mut writer = writer
     print(try writer.write_some("th".bytes(), "ree".bytes()))
     try ends.other.write_str("an answer", 5000)

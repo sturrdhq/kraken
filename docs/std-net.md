@@ -84,7 +84,7 @@ fn main() fails str {
 
 ## Many silent connections
 
-A task that waits for a connection needs about 16 KB on a Mac. With [`park_with`](#tcpstreampark_with), the connection waits without a task, and that needs about 0.5 KB. When something arrives, a function goes on in a new task:
+A task that waits for a connection needs about 12 KB on Linux, and 16 KB on a Mac. With [`park_with`](#tcpstreampark_with), the connection waits without a task, and that needs about 0.5 KB. When something arrives, a function goes on in a new task:
 
 ```kraken
 import "std/net"

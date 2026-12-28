@@ -305,6 +305,15 @@ impl Type {
         ty
     }
 
+    /// The type of the items in arrays, also in arrays of arrays: `T` for `[[T; 2]; 3]`, and `T` for `T`.
+    pub fn in_arrays(&self) -> &Type {
+        let mut ty = self;
+        while let Type::Array(inner, _) = ty {
+            ty = inner;
+        }
+        ty
+    }
+
     /// The values that something with this result gives: `int` and `str` for `int fails str`, and nothing for `void`.
     pub fn results(&self) -> impl Iterator<Item = &Type> {
         let (ok, err) = match self {
@@ -1464,11 +1473,30 @@ pub struct TypeRegistry {
     pub c_layouts: HashMap<String, CLayout>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
+    /// Those of them that take or give a struct, and that clang says a program can call by their name in C.
+    pub c_by_name: HashSet<String>,
     /// What each parameter of a C function is, if one of them is a `clicked.data`.
     pub c_params: HashMap<String, Vec<CParam>>,
     /// The types of function values that can be a closure with variables of its own. Such a value has a counter, see
     /// `is_counted`. Each type is here without its `from`.
     pub counted: HashSet<FnType>,
+}
+
+/// The largest struct that a function can get in registers. With only decimal numbers, it can be twice as large on ARM.
+const IN_REGISTERS: usize = 16;
+
+/// Whether a function in C gets the address for a larger result like a first argument. On ARM it has a register of its own.
+pub const RESULT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
+
+/// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
+/// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CWay {
+    /// Both know everything about it.
+    Itself,
+    /// As this many numbers of 8 bytes, because the program doesn't know all of its fields.
+    Words(usize),
+    Pointer,
 }
 
 /// Where a struct of C has its fields, as clang says it.
@@ -3507,7 +3535,6 @@ impl TypeRegistry {
         self.is_auto_copy(ty) && !self.pointer_sites.contains(&site)
     }
 
-    /// Whether a value of this type has a pointer of C in it, also behind a `&`.
     /// The structs of C that a union has as a field, or in one.
     pub fn structs_in_unions(&self) -> HashSet<String> {
         let mut found = HashSet::new();
@@ -3522,6 +3549,87 @@ impl TypeRegistry {
             Type::Struct(name) if !found.insert(name.clone()) => {}
             part => self.add_c_structs(part, found),
         });
+    }
+
+    /// How an argument that is the struct `name` goes to the small function in C.
+    pub fn way_to_c(&self, name: &str) -> CWay {
+        let size = self.c_layouts[name].size;
+        match self.is_all_known(name) {
+            true if size <= IN_REGISTERS || size <= 2 * IN_REGISTERS && self.is_all_float(name) => CWay::Itself,
+            false if size <= IN_REGISTERS => CWay::Words(size.div_ceil(8)),
+            // This way it's only copied once.
+            _ => CWay::Pointer,
+        }
+    }
+
+    /// The same for a result. One that is larger than four vectors is always in memory, and the one who calls says where.
+    pub fn way_from_c(&self, name: &str) -> CWay {
+        let size = self.c_layouts[name].size;
+        if size > 4 * IN_REGISTERS || self.is_all_known(name) { CWay::Itself } else { CWay::Words(size.div_ceil(8)) }
+    }
+
+    /// Whether the program calls this C function itself, and not through a small one that knows the header. Then a struct
+    /// isn't copied for the small one. For that, clang has to pass the struct in Kraken just like the one in C.
+    pub fn calls_itself(&self, function: &str) -> bool {
+        let sig = self.functions.get(function).filter(|_| self.c_by_name.contains(function));
+        sig.is_some_and(|sig| {
+            let mut types = sig.params.iter().map(|(_, ty, _)| ty).chain([&sig.return_type]);
+            types.all(
+                |ty| !matches!(ty, Type::Struct(name) if self.c_layouts[name].size == 0 || !self.is_all_known(name)),
+            )
+        })
+    }
+
+    /// Whether the program calls this C function itself, and gets a struct that is too large for registers.
+    pub fn gives_in_memory(&self, function: &str) -> bool {
+        self.calls_itself(function) && self.is_large_in_c(&self.functions[function].return_type)
+    }
+
+    /// Whether this is a struct of C that is too large for registers, apart from one with only decimal numbers on ARM.
+    pub fn is_large_in_c(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Struct(name) if self.c_layouts[name].size > IN_REGISTERS)
+    }
+
+    /// Whether a C function on ARM gets the address of a copy if a program gives it this struct. Four `f64` go in registers.
+    pub fn goes_by_address(&self, name: &str) -> bool {
+        let size = self.c_layouts[name].size;
+        size > 2 * IN_REGISTERS || size > IN_REGISTERS && !(self.is_all_float(name) && self.smallest_part(name) == 8)
+    }
+
+    /// The size of the smallest number in a struct of C.
+    pub fn smallest_part(&self, name: &str) -> usize {
+        let fields = self.structs[name].fields.iter().zip(&self.c_layouts[name].fields);
+        let sizes = fields.map(|((_, ty, _), place)| match ty.in_arrays() {
+            Type::Struct(inner) => self.smallest_part(inner),
+            _ => place.align,
+        });
+        sizes.min().unwrap_or(1)
+    }
+
+    /// Whether everything in a struct is an `f32` or an `f64`.
+    fn is_all_float(&self, name: &str) -> bool {
+        self.structs[name].fields.iter().all(|(_, ty, _)| match ty.in_arrays() {
+            Type::Struct(inner) => self.is_all_float(inner),
+            ty => matches!(ty, Type::Float(_)),
+        })
+    }
+
+    /// Whether a struct of C has only what its fields in Kraken say, so that both have the same type for clang.
+    fn is_all_known(&self, name: &str) -> bool {
+        let layout = &self.c_layouts[name];
+        let mut order: Vec<_> = self.structs[name].fields.iter().zip(&layout.fields).collect();
+        order.sort_by_key(|(_, place)| place.at);
+        let (mut end, mut align) = (0usize, 1);
+        let has_no_gap = order.into_iter().all(|((_, ty, _), place)| {
+            let is_next = place.at == end.next_multiple_of(place.align);
+            (end, align) = (place.at + place.size, align.max(place.align));
+            is_next && !matches!(ty.in_arrays(), Type::Struct(inner) if !self.is_all_known(inner))
+        });
+        !layout.is_union
+            && !layout.has_more
+            && has_no_gap
+            && layout.align == align
+            && layout.size == end.next_multiple_of(align)
     }
 
     pub fn is_c_union(&self, name: &str) -> bool {
@@ -3541,6 +3649,7 @@ impl TypeRegistry {
         self.c_layouts.get(name).is_some_and(|c| c.is_union || c.has_more)
     }
 
+    /// Whether a value of this type has a pointer of C in it, also behind a `&`.
     pub fn holds_c_pointer(&self, ty: &Type) -> bool {
         let mut unknown = None;
         self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown) || unknown.is_some()
