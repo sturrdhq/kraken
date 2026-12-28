@@ -15,7 +15,31 @@ print(ages.len(), ages["Grace"], empty)
 
 An empty map is `[:]`. A variable with one needs a type.
 
-**Keys** can be integers, `bool`, `char`, `str` and `&str`. Nothing else can be a key.
+## Which types can be keys
+
+Integers, `bool`, `char`, `str` and `&str`, and everything made of these: structs, enums, optionals such as `int?`, and arrays such as `[u8; 4]`.
+
+```kraken
+struct Point { x: int, y: int }
+
+fn main() {
+    let mut names: [Point: str] = [:]
+    names[Point(x: 1, y: 2)] = "home"
+
+    let here = Point(x: 1, y: 2)
+    print(names[here], names.contains(Point(x: 2, y: 1)))
+}
+//> home false
+```
+
+There is nothing to write for that. Two keys are the same if all of their fields are the same.
+
+These can't be a key or a part of one, and the [error](ref-compiler-errors.md#map-key-type) names the field:
+
+- a `float`, a list, a map or a function
+- a pointer, except for `&str`
+- a type that can have another one of itself inside
+- a type with its own [`equals`](ref-methods.md#equals), because a map can't know which fields that looks at
 
 ## Read and write an entry
 
@@ -35,6 +59,8 @@ for word in ["a", "b", "a"] {
 print(count["a"], count["b"])
 //> 2 1
 ```
+
+**Looking for a key only reads it.** `names[here]` and `names.get(here)` don't move `here`. `names[here] = "home"` takes the key, so write `names[here.copy()] = "home"` to go on using it.
 
 A map with `str` keys can be searched with a `&str`, which needs no copy. Only adding a new key takes a `str`.
 
