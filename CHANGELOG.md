@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **`std/toml` and `std/csv` are faster**: on Linux, a TOML file with 3.4 MB of settings is read in 21 ms instead of 79 (Rust: 96) and written in 6.8 instead of 25 (Rust: 173), and the program needs 30 MB for that instead of 63. A usual CSV file is read in about 80 % of the time and written in about 70 %, and one with 17 columns is read in about a third. The results and messages are the same. `print` of a `DateTime` now shows `1979-05-27T07:32:00Z`, as `to_text()` does.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.
