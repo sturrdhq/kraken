@@ -14,6 +14,7 @@ One program, `kraken`, does everything: it builds, runs, tests, formats and chec
 ## The usual day
 
 ```sh
+kraken docs split     # look something up
 kraken new hello      # start a project
 cd hello
 kraken run            # build and run it

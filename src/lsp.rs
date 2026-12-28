@@ -456,7 +456,7 @@ fn about_module<'a>(
 
 /// The comment at the start of a file, if there is an empty line after it. If its first lines start
 /// with `///`, the rest isn't for the users of the module.
-fn comment_at_the_start(text: &str) -> String {
+pub fn comment_at_the_start(text: &str) -> String {
     let text = text.trim_start_matches('\u{FEFF}');
     let is_comment = |line: &&str| line.starts_with("//");
     let lines: Vec<&str> = text.lines().take_while(is_comment).collect();

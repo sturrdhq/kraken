@@ -1153,7 +1153,7 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
     let found = Diagnostic::error(format!("cannot find type `{name}`"), span).with_code("unknown-type");
     let built_in = BUILTIN_TYPES.iter().map(|name| (*name, Span::default()));
     let declared = registry.type_places.iter().map(|(name, span)| (name.as_str(), *span));
-    or_similar(found, name, built_in.chain(in_module_of(name, declared)), "defined here")
+    or_in_docs(or_similar(found, name, built_in.chain(in_module_of(name, declared)), "defined here"), name)
 }
 
 pub(super) fn wrong_map_key(ty: &Type, span: Span) -> Diagnostic {
