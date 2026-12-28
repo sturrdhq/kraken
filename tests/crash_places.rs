@@ -364,6 +364,32 @@ const CRASHES: &[Crash] = &[
         printed: "",
     },
     Crash {
+        name: "insert_below_zero",
+        helper: "fn insert_below_zero(xs: &mut [int], i: int) { xs.insert(@i, 9) }",
+        call: r#"let mut xs = [1, 2]
+    insert_below_zero(&mut xs, -1)"#,
+        message: "list index out of bounds: index -1, len 2",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
+        name: "removed_part_ends_below_zero",
+        helper: "fn removed_part_ends_below_zero(xs: &mut [int], i: int) { xs.@remove_range(1, i) }",
+        call: r#"let mut xs = [1, 2]
+    removed_part_ends_below_zero(&mut xs, -1)"#,
+        message: "list part out of bounds: 1..-1, len 2",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
+        name: "part_of_a_text_below_zero",
+        helper: r#"fn part_of_a_text_below_zero(text: &str, i: int) -> &str { return text.split(",")[@i] }"#,
+        call: r#"print(part_of_a_text_below_zero("a,b", -1))"#,
+        message: "list index out of bounds: index -1, len 2",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
         name: "part_the_wrong_way_round",
         helper: r#"fn part_the_wrong_way_round(xs: &[int], i: int) -> usize { return xs[@i..1].len() }"#,
         call: r#"print(part_the_wrong_way_round(&[1, 2], 2))"#,
@@ -373,9 +399,9 @@ const CRASHES: &[Crash] = &[
     },
     Crash {
         name: "large_usize",
-        helper: r#"fn large_usize(xs: &[int]) -> int { return xs[@xs.len() - 3] }"#,
+        helper: r#"fn large_usize(xs: &[int]) -> int { return xs[@usize.max - xs.len()] }"#,
         call: r#"print(large_usize(&[1, 2]))"#,
-        message: "list index out of bounds: index 18446744073709551615, len 2",
+        message: "list index out of bounds: index 18446744073709551613, len 2",
         only_debug: false,
         printed: "",
     },

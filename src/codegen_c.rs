@@ -7761,8 +7761,7 @@ impl<'a> CGenerator<'a> {
                     rest = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
                 }
                 let (line, col) = file.line_col(at.start - start + text.len() - rest.len());
-                let below = if check.below == 0 { String::new() } else { format!(", {}", check.below) };
-                writeln!(self.out, "    {{\"{}\", {line}, {col}{below}}},", escape_c_str(&file.name)).unwrap();
+                writeln!(self.out, "    {{\"{}\", {line}, {col}, {}}},", escape_c_str(&file.name), check.below).unwrap();
             }
             self.out.push_str("};\n");
         }
@@ -18229,7 +18228,8 @@ fn main() {
             ("\"a,b\".split(\",\")[i]", "index 5, len 2"),
             ("\"a\\nb\\nc\".lines()[i]", "index 5, len 3"),
             ("\"\".lines()[0]", "index 0, len 0"),
-            ("\"a\".split(\",\")[i - 6]", "index -1, len 1"),
+            // Without the file of the program there are no places, and only these say that a number was negative.
+            ("\"a\".split(\",\")[i - 6]", "index 18446744073709551615, len 1"),
         ] {
             let out = build_and_run(&format!("fn main() {{\n    let i = 5\n    print(i)\n    print({part})\n}}"), None);
             let error = String::from_utf8_lossy(&out.stderr);
@@ -18324,15 +18324,16 @@ fn main() {
         };
         let lines = [
             ("xs.insert(3, 5)", "index 3, len 2"),
-            ("xs.insert(before, 5)", "index -1, len 2"),
+            // Without the file of the program there are no places, and only these say that a number was negative.
+            ("xs.insert(before, 5)", "index 18446744073709551615, len 2"),
             ("xs.remove(0)", "index 1, len 0"),
             ("xs.clear()", "index 0, len 0"),
             ("xs.truncate(1)", "index 1, len 1"),
             ("xs.remove_range(0, 1)", "index 1, len 0"),
             ("xs.remove_range(0, 3)", "list part out of bounds: 0..3, len 2"),
             ("xs.remove_range(2, 1)", "list part starts at 2, but ends at 1"),
-            ("xs.remove_range(before, 1)", "list part out of bounds: -1..1, len 2"),
-            ("xs.remove_range(1, before)", "list part out of bounds: 1..-1, len 2"),
+            ("xs.remove_range(before, 1)", "list part out of bounds: 18446744073709551615..1, len 2"),
+            ("xs.remove_range(1, before)", "list part out of bounds: 1..18446744073709551615, len 2"),
             ("xs.remove_range(3, 3)", "list part out of bounds: 3..3, len 2"),
             ("replace(&mut xs, [])", "index 0, len 0"),
         ];
