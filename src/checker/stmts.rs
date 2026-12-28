@@ -180,7 +180,8 @@ impl<'a> FnChecker<'a> {
                 ty,
                 value,
             } => {
-                let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
+                let ty = ty.as_ref().filter(|ty| !(self.has_nothing && nothing::is_void(ty)));
+                let annotated = ty.map(|t| self.resolve_value_type(t));
                 let of_let = value.let_else_block().map(|block| (block.span, self.temp_count));
                 let around = std::mem::replace(&mut self.let_else, of_let);
                 let of_closure = matches!(value.kind, ExprKind::Closure(_)).then(|| name.name.clone());
@@ -188,6 +189,12 @@ impl<'a> FnChecker<'a> {
                 let mut val_info = self.check_expr(value, annotated.as_ref());
                 self.named_closure = around_closure;
                 self.let_else = around;
+                if self.has_nothing && val_info.ty == Type::Void && annotated.is_none() {
+                    self.findings.nothing.lets.insert(value.span);
+                    // It stays in this round, so that the places with its name are found.
+                    self.define_var(name, Type::Void, *mutable, 0, self.block_depth, Vec::new());
+                    return false;
+                }
                 if val_info.ty == Type::Void
                     && name.name == "_"
                     && let Some(help) = self.parks_always(value, "let _ =")
@@ -265,6 +272,13 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(expr, Some(&err_ty));
                 self.needs_value(&mut info, expr);
                 self.closure_fails(&info.ty);
+                if err_ty == Type::Unknown && !info.ty.is_error() && !generics::is_known(&info.ty) {
+                    let found = Diagnostic::error("nothing says what type this error has", expr.span)
+                        .with_code("closure-gives")
+                        .with_help("give the value a name with a type first, such as `let y: int? = none`");
+                    self.report(found);
+                    return true;
+                }
                 self.check_assignable_type(&err_ty, &mut info, expr.span);
                 self.consume_value(&info, expr.span);
                 if info.value_depth > self.result_depth() {
@@ -385,6 +399,10 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&info.ty, expr);
             info.ty = (**ok).clone();
         }
+        if self.has_nothing && info.ty == Type::Void && expected == Type::Void {
+            self.findings.nothing.returns.insert(span);
+            return;
+        }
         // In the last line, a `return` without a value says that the closure gives nothing.
         let is_statement = self.closures.last().is_some_and(|c| c.result == Some(span) && c.gives == Some(Type::Void));
         if self.gives_nothing_yet() && (info.ty == Type::Void || is_statement) {
@@ -401,7 +419,9 @@ impl<'a> FnChecker<'a> {
         }
         self.needs_value(&mut info, expr);
         // For a closure that owns what it uses, `with_results` says that.
-        if expected == Type::Unknown && !self.gives_nothing_yet() && !info.ty.is_error() && !generics::is_known(&info.ty) {
+        let owns = self.closures.last().is_some_and(|c| c.owns.is_some());
+        if expected == Type::Unknown && !owns && !info.ty.is_error() && !generics::is_known(&info.ty) {
+            self.closure_gives(&info.ty);
             let found = Diagnostic::error("nothing says what type this closure gives", expr.span)
                 .with_code("closure-gives")
                 .with_help("give the value a name with a type first, such as `let y: int? = none`");
@@ -435,6 +455,15 @@ impl<'a> FnChecker<'a> {
         value: &'a Expr,
         span: Span,
     ) -> bool {
+        if self.has_nothing
+            && op == AssignOp::Assign
+            && matches!(&target.kind, ExprKind::Ident(name) if self.lookup_var(name).is_some_and(|id| self.vars[id].ty == Type::Void))
+        {
+            let info = self.check_expr(value, None);
+            self.reject_unhandled_fallible(&info.ty, value);
+            self.findings.nothing.lets.insert(value.span);
+            return info.diverges;
+        }
         // Special handling for map index assignment `m[k] = v` so key move, depth, and borrow are checked!
         if op == AssignOp::Assign
             && let ExprKind::Index { object, index } = &target.kind

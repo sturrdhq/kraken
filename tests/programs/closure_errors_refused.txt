@@ -1,0 +1,297 @@
+// Wrong ways to use a function with `R` and `E` for what its closure gives and fails with, each with its only error after
+// `//>`.
+
+=== no_function_at_all
+fn maybe[E](f: (&fn(int) fails E)?) fails E {
+    let f = f else { return }
+    try f(7)
+}
+
+fn main() { maybe(none) }
+//> cannot infer type parameter `E` for `maybe`
+
+=== nothing_in_the_call
+fn made[E]() -> int fails E { return 5 }
+
+fn main() { print(made()) }
+//> cannot infer type parameter `E` for `made`
+
+=== an_error_without_a_type
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() {
+    print(
+        run(|| {
+            if true { fail none }
+            return 5
+        }) else 0,
+    )
+}
+//> nothing says what type this error has
+
+=== a_result_without_a_type
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() { run(|| []) }
+//> nothing says what type this closure gives
+
+=== try_without_an_error
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() fails str { print(try run(|| 5)) }
+//> `try` can only be used on a `fails` expression, found `i64`
+
+=== else_without_an_error
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() { print(run(|| 5) else err { return }) }
+//> `else` requires an optional (`T?`) or `fails` expression, found `i64`
+
+=== nobody_handles_it
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn half(n: int) -> int fails str { return n / 2 }
+
+fn main() { print(run(|| try half(3))) }
+//> unhandled error from `run`
+
+=== the_value_of_nothing
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() { let a = run(|| print("x")) }
+//> `run` does not return a value
+
+=== a_number_out_of_nothing
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() { let a: int = run(|| print("x")) }
+//> `print` does not return a value
+
+=== the_error_is_a_value_in_the_signature
+enum Outcome[R, E] {
+    Good(R)
+    Bad(E)
+}
+
+fn outcome[R, E](f: &fn() -> R fails E) -> Outcome[R, E] from f {
+    let r = f() else err { return Outcome.Bad(err) }
+    return Outcome.Good(r)
+}
+
+fn main() { let a = outcome(|| 5) }
+//> cannot infer type parameter `E` for `outcome`
+
+=== the_result_is_a_value_in_the_signature
+enum Outcome[R, E] {
+    Good(R)
+    Bad(E)
+}
+
+fn outcome[R, E](f: &fn() -> R fails E) -> Outcome[R, E] from f {
+    let r = f() else err { return Outcome.Bad(err) }
+    return Outcome.Good(r)
+}
+
+fn main() {
+    let a = outcome(|| {
+        if true { fail "x" }
+    })
+}
+//> this closure has to give a value
+
+=== void_for_a_value
+enum Outcome[R, E] {
+    Good(R)
+    Bad(E)
+}
+
+fn outcome[R, E](f: &fn() -> R fails E) -> Outcome[R, E] from f {
+    let r = f() else err { return Outcome.Bad(err) }
+    return Outcome.Good(r)
+}
+
+fn main() { let a = outcome[int, void](|| 5) }
+//> `void` cannot be used as a value type
+
+=== the_body_needs_an_error
+fn keeps[R, E](f: &fn() -> R fails E) -> R from f fails E from f {
+    let mut last: E? = none
+    let r = f() else err {
+        last = err
+        return try f()
+    }
+    return r
+}
+
+fn main() { print(keeps(|| 5)) }
+//> `keeps` only works with a function that can fail
+
+=== the_body_needs_a_value
+fn listed[R](f: &fn() -> R) -> R from f {
+    let mut all = [f()]
+    return all.pop() else { return f() }
+}
+
+fn main() { listed(|| print("x")) }
+//> `listed` only works with a function that gives a value
+
+=== the_body_needs_both
+fn both[R, E](f: &fn() -> R fails E) -> R from f fails E from f {
+    let mut all: [R] = []
+    let mut last: E? = none
+    return try f()
+}
+
+fn main() { both(|| print("x")) }
+//> `both` only works with a function that gives a value and can fail
+
+=== a_function_that_does_not_exist
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() { run(|| unknown(1)) }
+//> cannot find function `unknown`
+
+=== try_with_a_function_that_does_not_exist
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() { run(|| try unknown(1)) else { return } }
+//> cannot find function `unknown`
+
+=== a_wrong_value
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() { run(|| 1 + "x") }
+//> cannot apply `+` to `i64` and `&str`
+
+=== two_kinds_of_errors_in_one_closure
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn load(n: int) -> int fails str { fail f"{n}" }
+
+fn read(n: int) -> int fails bool { fail true }
+
+fn main() { print(run(|| try load(1) + try read(2)) else 0) }
+//> `try` error type `bool` does not match this closure's `fails str`
+
+=== two_kinds_of_errors_in_two_closures
+fn two[R, E](a: &fn() -> R fails E, b: &fn() -> R fails E) -> R from a, b fails E from a, b {
+    let _ = try a()
+    return try b()
+}
+
+fn load(n: int) -> int fails str { fail f"{n}" }
+
+fn read(n: int) -> int fails bool { fail true }
+
+fn main() { print(two(|| try load(1), || try read(2)) else 0) }
+//> `try` error type `bool` does not match this closure's `fails str`
+
+=== only_one_of_two_gives_something
+fn two[R, E](a: &fn() -> R fails E, b: &fn() -> R fails E) -> R from a, b fails E from a, b {
+    let _ = try a()
+    return try b()
+}
+
+fn main() { two(|| 1, || print("x")) }
+//> `print` does not return a value
+
+=== a_mistake_in_a_block_that_goes_away
+fn quiet[R, E](f: &fn() -> R fails E) -> R? from f {
+    let r = f() else err {
+        print(unknown)
+        return none
+    }
+    return r
+}
+
+fn main() { print(quiet(|| 5) else 0) }
+//> cannot find variable `unknown`
+
+=== try_with_a_value_of_the_caller
+fn wrong[T, E](x: T, f: &fn() fails E) fails E {
+    let y = try x
+    try f()
+}
+
+fn main() { wrong(5, || print("x")) }
+//> `try` can only be used on a `fails` expression, found `i64`
+
+=== else_with_a_value_of_the_caller
+fn wrong[T, E](x: T, f: &fn() fails E) fails E {
+    let y = x else err { return }
+    try f()
+}
+
+fn main() { wrong(5, || print("x")) }
+//> `else` requires an optional (`T?`) or `fails` expression, found `i64`
+
+=== nothing_and_something
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() {
+    let n = 1
+    run(|| {
+        if n == 1 { return }
+        return 5
+    })
+}
+//> missing return value: expected `i64`
+
+=== return_with_nothing
+fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }
+
+fn main() { run(|| { return print("x") }) }
+//> this closure returns nothing, so `return` cannot take a value
+
+=== a_type_for_nothing
+fn sum[R](f: &fn() -> R) -> R from f {
+    let x: int = f()
+    return f()
+}
+
+fn main() { sum(|| print("x")) }
+//> `sum` only works with a function that gives a value
+
+=== it_gives_a_pointer_that_is_used_too_late
+struct Box[T] {
+    value: T
+
+    fn with[R, E](
+        &mut self,
+        f: &mut fn(&mut T) -> R fails E,
+    ) -> R from f, self fails E from f, self {
+        return try f(&mut self.value)
+    }
+}
+
+fn main() {
+    let mut b = Box(value: [str("a")])
+    let first = b.with(|list| &list[0])
+    b.with(|list| list.clear())
+    print(first)
+}
+//> cannot mutably borrow `b` while it is mutably borrowed
+
+=== it_fails_with_a_pointer_that_is_used_too_late
+struct Box[T] {
+    value: T
+
+    fn with[R, E](
+        &mut self,
+        f: &mut fn(&mut T) -> R fails E,
+    ) -> R from f, self fails E from f, self {
+        return try f(&mut self.value)
+    }
+}
+
+fn main() {
+    let mut b = Box(value: [str("a")])
+    b.with(|list| {
+        if list.len() > 0 { fail &list[0] }
+    }) else err {
+        b.with(|list| list.clear())
+        print(err)
+        return
+    }
+}
+//> cannot mutably borrow `b` while it is mutably borrowed

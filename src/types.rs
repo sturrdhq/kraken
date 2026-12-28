@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -1376,8 +1377,9 @@ pub fn item_expected(value: &Expr, item: &Type) -> Type {
 }
 
 /// The type that `made` should have in `&made`, where the pointer should have the type `expected`:
-/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type.
-pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
+/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type. Behind the `&` of a `&fn(..)`,
+/// there is a function that is a value like any other.
+pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<Cow<'t, Type>> {
     let is_place = match &made.kind {
         ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
         ExprKind::Unary { op, .. } => *op == UnaryOp::Deref,
@@ -1388,7 +1390,12 @@ pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&
         ty = inner;
     }
     match ty {
-        Type::Ref { inner, .. } => Some(inner),
+        Type::Ref { inner, .. } => Some(match &**inner {
+            Type::Fn(f) if f.is_closure => {
+                Cow::Owned(Type::Fn(Box::new(FnType { is_closure: false, ..(**f).clone() })))
+            }
+            inner => Cow::Borrowed(inner),
+        }),
         _ => None,
     }
 }
@@ -1552,6 +1559,8 @@ pub struct TypeRegistry {
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
     /// a type parameter, so they work as they do in ordinary code.
     pub settled_sites: HashSet<Span>,
+    /// Every `try` and `else` in a generic function whose error is a type parameter. In a version, that can be nothing.
+    pub open_errors: HashSet<Span>,
     /// The other ones, where the item always comes as a pointer.
     pub pointer_sites: HashSet<Span>,
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is

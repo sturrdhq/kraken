@@ -30,6 +30,7 @@ mod json_own;
 mod library;
 mod limits;
 mod lists;
+mod nothing;
 mod own_names;
 mod quoted;
 mod stmts;
@@ -46,6 +47,7 @@ pub(crate) mod tests;
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
 use decls::wrong_map_key;
+use exprs::After;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
@@ -905,9 +907,8 @@ struct FnChecker<'a> {
     path_goes_on: bool,
     /// The next expression is only read, so its text isn't copied: see `check_read`.
     only_reads: bool,
-    /// The name in the call that is being checked, if it stands right before `try` or `else`. True for an `else` without
-    /// a name for the error.
-    call_before_else: Option<(Span, bool)>,
+    /// The name in the call that is being checked, if it is the value of a `try` or stands right before an `else`.
+    call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
     statement: Option<Span>,
     /// What is closing right now, for error messages.
@@ -962,6 +963,17 @@ struct FnChecker<'a> {
     closing: HashSet<Type>,
     /// The type of each argument that was looked at to work out a type parameter.
     probed: HashMap<Span, (Type, bool)>,
+    /// The type parameters of the function that is called right now that a closure can make nothing, see `nothing`.
+    open_results: Vec<String>,
+    /// The bodies of the closures that can give nothing, although nobody has said yet what they give.
+    can_give_nothing: HashSet<Span>,
+    /// The function that a call gets and that gives nothing, so that the call gives nothing either. The key is the place
+    /// of the name in front of the brackets.
+    gives_nothing_because: HashMap<Span, Span>,
+    /// The same for one that can't fail.
+    cannot_fail_because: HashMap<Span, Span>,
+    /// Whether this is a version of a generic function where one of the types is nothing.
+    has_nothing: bool,
     /// Where the signature of the function in each call is, for calls that can fail or that give nothing.
     callees: HashMap<Span, crate::types::SigPlaces>,
     /// True inside the arguments of a call that can't be checked itself.
@@ -1038,6 +1050,11 @@ impl<'a> FnChecker<'a> {
             two_names: false,
             closing: HashSet::new(),
             probed: HashMap::new(),
+            open_results: Vec::new(),
+            can_give_nothing: HashSet::new(),
+            gives_nothing_because: HashMap::new(),
+            cannot_fail_because: HashMap::new(),
+            has_nothing: env.values().any(|ty| *ty == Type::Void),
             callees: HashMap::new(),
             in_open_call: false,
             guessed: false,
