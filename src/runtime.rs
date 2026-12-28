@@ -1776,12 +1776,12 @@ typedef char KrChars16 __attribute__((vector_size(16)));
 
 /* Nearly every x86-64 processor since 2006 has the instruction for the tables. */
 static inline bool kr_utf8_can(void) {
-    static atomic_int can; /* 0 until somebody has looked, then 1 for no and 2 for yes */
-    int known = atomic_load_explicit(&can, memory_order_relaxed);
+    static int can; /* 0 until somebody has looked, then 1 for no and 2 for yes */
+    int known = __atomic_load_n(&can, __ATOMIC_RELAXED);
     if (KR_UNLIKELY(known == 0)) {
         unsigned a, b, c, d;
         known = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) != 0 ? 2 : 1;
-        atomic_store_explicit(&can, known, memory_order_relaxed);
+        __atomic_store_n(&can, known, __ATOMIC_RELAXED);
     }
     return known == 2;
 }
