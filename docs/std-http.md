@@ -414,7 +414,7 @@ let reply: Reply = try Call.post("https://api.example.com/ask")
 fn new(method: Method, address: &str) -> Call
 ```
 
-
+A call with any method. The functions below are shorter for the usual ones.
 
 ### Call.get
 
@@ -422,7 +422,7 @@ fn new(method: Method, address: &str) -> Call
 fn get(address: &str) -> Call
 ```
 
-
+Asks for what is at this address.
 
 ### Call.head
 
@@ -430,7 +430,7 @@ fn get(address: &str) -> Call
 fn head(address: &str) -> Call
 ```
 
-
+Asks only for the status and the headers, without the body.
 
 ### Call.post
 
@@ -438,7 +438,7 @@ fn head(address: &str) -> Call
 fn post(address: &str) -> Call
 ```
 
-
+Sends something to this address, such as a form or a question. Set it with `json`, `form` or `body`.
 
 ### Call.put
 
@@ -446,7 +446,7 @@ fn post(address: &str) -> Call
 fn put(address: &str) -> Call
 ```
 
-
+Puts something at this address, and replaces what is there.
 
 ### Call.patch
 
@@ -454,7 +454,7 @@ fn put(address: &str) -> Call
 fn patch(address: &str) -> Call
 ```
 
-
+Changes a part of what is at this address.
 
 ### Call.delete
 
@@ -462,7 +462,7 @@ fn patch(address: &str) -> Call
 fn delete(address: &str) -> Call
 ```
 
-
+Deletes what is at this address.
 
 ### Call.part
 
@@ -597,8 +597,8 @@ What a server has sent back, all of it.
 | Field | Meaning |
 | :--- | :--- |
 | `status: int` | The number, such as 200. Some services have numbers of their own, such as 529. |
-| `headers: Headers` |  |
-| `body: [u8]` |  |
+| `headers: Headers` | The headers that the server has sent. |
+| `body: [u8]` | The body as bytes. See `text` and `json`. |
 | `address: str` | Where it came from, after all redirects. |
 
 ### Answer.text
@@ -629,8 +629,8 @@ received it. So then it is safe to send it again, also if it pays something. Wit
 | Variant | Meaning |
 | :--- | :--- |
 | `WrongCall(reason: str)` | Something is wrong with the call itself, such as a line end in a header. |
-| `NoSuchHost(host: str)` |  |
-| `NotConnected(host: str, reason: str)` |  |
+| `NoSuchHost(host: str)` | There is no server with this name, or the name can't be looked up. |
+| `NotConnected(host: str, reason: str)` | The server can't be reached, for example because nothing listens there. |
 | `NotTrusted(host: str, reason: str)` | The certificate of the server isn't good. |
 | `TooSlow(host: str, limit_ms: int)` | It took longer than `timeout_ms`. |
 | `TooLarge(host: str, limit: usize)` | The answer has more than `max_bytes`. |
