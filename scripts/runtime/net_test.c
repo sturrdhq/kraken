@@ -810,12 +810,13 @@ static void large(void) {
     CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
 
     /* After a large one, a small one still gets a small list. The next large one goes straight to its place. */
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 9; i++) {
         kr_str_drop(&got);
         got = (KrStr){NULL, 0, 0};
-        size_t len = i % 2 == 0 ? 20 : LEN;
+        size_t len = i % 3 == 0 ? 20 : LEN - (size_t)i;
         large_arrives(b, a, len, 0);
         CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == len && got.cap <= len + 20, "one after the other");
+        if (kr_poll_known(a) != NULL) CHECK(atomic_load(&kr_poll_known(a)->large) == (len > 20), "it remembers the last one");
         large_is(&got, len);
         CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
     }
@@ -4160,7 +4161,7 @@ static void unix_only_files(void) {
     int b;
     size_t n;
     KrStr got = {NULL, 0, 0};
-    uint8_t* part = kr_xmalloc(KR_NET_PART + KR_NET_FILES);
+    uint8_t* part = kr_xmalloc(KR_NET_MOST + KR_NET_FILES);
     int listener = unix_on("only_files");
     CHECK(kr_net_unix_connect(lit("only_files"), 10000, &a) == 0, "connect");
     CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "accept");
@@ -4178,7 +4179,7 @@ static void unix_only_files(void) {
     kr_net_close(&b);
     pthread_join(t, NULL);
     kr_net_close(&listener);
-    kr_free(part, KR_NET_PART + KR_NET_FILES);
+    kr_free(part, KR_NET_MOST + KR_NET_FILES);
 }
 #endif
 
@@ -4191,6 +4192,8 @@ static void unix_files(void) {
     int listener = unix_on("files");
     for (int i = 0; i < 100; i++) {
         KrStr got = {NULL, 0, 0};
+        /* With so much room, nothing would have to go through other memory, if there were no files. */
+        if (i % 3 == 0) kr_text_reserve(&got, 2u * KR_NET_MOST);
         CHECK(kr_net_unix_connect(lit("files"), 10000, &a) == 0, "connect");
         CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "accept");
         CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
