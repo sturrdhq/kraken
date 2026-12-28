@@ -209,6 +209,8 @@ search shell, subprocess, run a program, command -> std-exec.html
 search web server, rest, api, router, routes -> std-http.html
 search socket, tcp, udp -> std-net.html
 search websocket, upgrade, 101 -> std-http.html#websockets-and-other-protocols
+search chat, broadcast, live updates, push news, room -> std-http.html#send-to-all-visitors
+search job queue, background job, background worker -> building-web-apps.html#stop-the-server
 search server-sent events, sse, eventsource, streaming, chunked -> std-http.html#send-an-answer-bit-by-bit
 search fetch, requests, axios, curl, reqwest, http client, api client, download, call an api, rest client -> web-services.html
 search retry, status code, 404 -> web-services.html#if-it-doesnt-work
