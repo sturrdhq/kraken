@@ -18,7 +18,45 @@ fn words(text: &str) -> Set[&str] {
     return out
 }
 
+/// How many sets are wrong that are made of lists with `n` values, and of two sets. In one kind of list every value is another
+/// one, in others they come again from the start on, at the end, or after a few.
+fn wrong_sets(n: int) -> int {
+    let mut wrong = 0
+    for kind in 0..5 {
+        let mut values: [int] = []
+        for i in 0..n {
+            values.push(
+                when kind {
+                    0 { i }
+                    1 { i / 2 }
+                    2 { i % (n / 8 + 1) }
+                    3 { i % 3 }
+                    _ { i.min(n / 2) }
+                },
+            )
+        }
+        let mut one_by_one = Set[int].new()
+        for value in &values { one_by_one.insert(value) }
+        let all = Set.of(&values)
+        if all != one_by_one || all.len() != one_by_one.len() { wrong += 1 }
+
+        let from_the_middle = Set.of(values[values.len() / 3..])
+        let few = Set.of(&[-1, 0, n - 1])
+        for other in [&from_the_middle, &few] {
+            let mut both = all.copy()
+            for value in other.iter() { both.insert(value) }
+            if all.union(other) != both || other.union(&all) != both { wrong += 1 }
+        }
+    }
+    return wrong
+}
+
 fn main() {
+    let mut wrong = 0
+    for n in 0..40 { wrong += wrong_sets(n) }
+    for n in [64, 100, 1000, 5000] { wrong += wrong_sets(n) }
+    print("wrong sets:", wrong)
+
     let mut a = Set[int].new()
     print(a.len(), a.is_empty(), a.contains(&1), a.remove(&1))
     print(a.insert(3), a.insert(1), a.insert(3), a.insert(2), a.len())
@@ -117,6 +155,7 @@ fn main() {
     show("both", &both)
 }
 
+//> wrong sets: 0
 //> 0 true false false
 //> true true false true 3
 //> three: 1 2 3

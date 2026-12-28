@@ -17,6 +17,9 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
+- **`BTreeMap` is faster to read**: on Linux, the lookup of a number takes 6.5 ns instead of 13.6 in a map with 10 keys (Rust: 14.3), and 81 instead of 104 with 300,000 (Rust: 113). There, a range of 10 keys takes 145 ns instead of 259 (Rust: 159), and a loop 2.0 instead of 3.1 for each key (Rust: 2.9).
+- **`Set` is faster in two places**: `Set.of` takes 7 ns for each value instead of 15, for a list of 300,000 numbers on a Mac. And `a.union(&b)` copies the larger one of both and adds the smaller one, whichever comes first: a set with 3,000 numbers and one with 300,000 take 0.14 ms instead of 5.4.
+- **`std/path` is faster**: on Linux, `path.clean` takes 25 ns instead of 48 for a path that is clean already (Rust: 62), and it is faster for all others too. On a Mac, `path.extension` takes 4 ns instead of 29, `path.stem` 8 instead of 30, and `path.basename` 6 instead of 17.
 
 ### Repaired
 
