@@ -29,6 +29,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <unwind.h>
 
 /* Counts how often a thread wakes up the watcher. */
 static atomic_int signals;
@@ -991,10 +992,21 @@ typedef struct Below {
     unsigned times;
     uintptr_t at;
     double half;
+    uintptr_t caller; /* a function on the stack of the task, or 0 */
+    bool found;
 } Below;
+
+static _Unwind_Reason_Code looks_for_caller(struct _Unwind_Context* at, void* args) {
+    Below* b = (Below*)args;
+    if ((uintptr_t)_Unwind_GetRegionStart(at) == b->caller) b->found = true;
+    return _URC_NO_REASON;
+}
 
 static void needs_much(void* args) {
     Below* b = (Below*)args;
+    /* That is how a crash finds the functions that led to it. */
+    _Unwind_Backtrace(looks_for_caller, b);
+    CHECK(b->found || b->caller == 0, "the way back leads to the stack of the task");
     b->at = (uintptr_t)__builtin_frame_address(0);
     CHECK(b->at % 16 == 0, "a stack as the system wants it");
     CHECK(deep(900) == 901, "about 4 MB of the stack");
@@ -1008,15 +1020,13 @@ static void calls_below(void* args) {
     for (unsigned i = 0; i < 1000; i++) mine[i] = i * *(unsigned*)args;
     double before = (double)*(unsigned*)args / 3.0;
     for (unsigned round = 0; round < 3; round++) {
-        Below b = {*(unsigned*)args + round, 0, 0.0};
+        Below b = {.times = *(unsigned*)args + round, .caller = (uintptr_t)calls_below};
         kr_task_call_below(needs_much, &b);
         CHECK(b.times == *(unsigned*)args + round + 1u, "it ran once");
         CHECK(b.half == (double)(*(unsigned*)args + round) / 2.0 && before == (double)*(unsigned*)args / 3.0, "numbers");
         for (unsigned i = 0; i < 1000; i++) CHECK(mine[i] == i * *(unsigned*)args, "what it uses is still there");
-#if !defined(KR_TASKS_TSAN)
         uintptr_t low = (uintptr_t)kr_task_here()->low;
         CHECK(b.at < low || b.at >= low + KR_TASK_STACK, "not on the stack of the task");
-#endif
         if (round == 1) gate_wait();
         else kr_task_yield();
     }
@@ -1024,7 +1034,7 @@ static void calls_below(void* args) {
 }
 
 static void below(void) {
-    Below b = {7, 0, 0.0};
+    Below b = {.times = 7};
     kr_task_call_below(needs_much, &b); /* outside of a task, it is a normal call */
     CHECK(b.times == 8, "it ran once");
     const int n = 100;

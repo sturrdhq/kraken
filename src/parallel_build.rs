@@ -1831,7 +1831,11 @@ KR_THREAD_DATA(int, kr_errno_here, &errno)
 #define errno (*kr_errno_here())
 extern void kr_rt_stack_guard_use(uintptr_t low, uintptr_t high);
 extern void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high);
+extern void kr_rt_stack_guard_below(uintptr_t low, uintptr_t high);
+extern void kr_rt_stack_guard_back(void);
 #define kr_stack_guard_use kr_rt_stack_guard_use
+#define kr_stack_guard_below kr_rt_stack_guard_below
+#define kr_stack_guard_back kr_rt_stack_guard_back
 #define kr_stack_guard_own kr_rt_stack_guard_own
 "#;
 
@@ -1914,6 +1918,8 @@ void kr_rt_stack_guard_end(void) { kr_stack_guard_end(); }
 static KR_RUNTIME_TASKS_EXPORTS_C: &str = r#"
 void kr_rt_stack_guard_use(uintptr_t low, uintptr_t high) { kr_stack_guard_use(low, high); }
 void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high) { kr_stack_guard_own(low, high); }
+void kr_rt_stack_guard_below(uintptr_t low, uintptr_t high) { kr_stack_guard_below(low, high); }
+void kr_rt_stack_guard_back(void) { kr_stack_guard_back(); }
 "#;
 
 #[cfg(test)]

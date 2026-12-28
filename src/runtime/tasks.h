@@ -774,12 +774,23 @@ KR_UNUSED static void* kr_switch_prepare(uint8_t* top, void (*main)(void)) {
     return memcpy(top - sizeof(saved), saved, sizeof(saved));
 }
 
-/* Calls `run(args)` on another stack. `sp` is a multiple of 16. */
+/* Notes in the program that say where a function keeps what its caller needs. Not every build has them. */
+#if defined(__GCC_HAVE_DWARF2_CFI_ASM)
+#define KR_CFI(note) note "\n"
+#else
+#define KR_CFI(note) ""
+#endif
+
+/* Calls `run(args)` on another stack. `sp` is a multiple of 16. If the program crashes in there, the list of calls goes on
+ * with the caller of this, on its own stack: on Linux because of the notes, and on macOS because x29 or rbp leads there. */
 KR_NO_SANITIZER __attribute__((naked, noinline, unused)) static void
 kr_call_on(void* args KR_UNUSED, void (*run)(void* args) KR_UNUSED, void* sp KR_UNUSED) {
 #if defined(__aarch64__)
     __asm__("stp x29, x30, [sp, #-16]!\n"
             "mov x29, sp\n"
+            KR_CFI(".cfi_def_cfa x29, 16")
+            KR_CFI(".cfi_offset x30, -8")
+            KR_CFI(".cfi_offset x29, -16")
             "mov sp, x2\n"
             "blr x1\n"
             "mov sp, x29\n"
@@ -788,6 +799,8 @@ kr_call_on(void* args KR_UNUSED, void (*run)(void* args) KR_UNUSED, void* sp KR_
 #else
     __asm__("pushq %rbp\n"
             "movq %rsp, %rbp\n"
+            KR_CFI(".cfi_def_cfa %rbp, 16")
+            KR_CFI(".cfi_offset %rbp, -16")
             "movq %rdx, %rsp\n"
             "callq *%rsi\n"
             "movq %rbp, %rsp\n"
@@ -1304,26 +1317,29 @@ KR_HANDOVER static void kr_task_run_below(void* below) {
  * `run` can't wait and can't call Kraken code, because then another task could get this thread. */
 KR_HANDOVER static void kr_task_call_below(void (*run)(void* args), void* args) {
     KrTask* t = kr_task_here();
-#if defined(KR_TASKS_TSAN)
-    /* For ThreadSanitizer, a task and its worker are two threads, and may not use the same memory. */
-    t = NULL;
-#endif
     if (t == NULL) {
         run(args);
         return;
     }
     KrWorker* w = *kr_worker_place();
     KrBelow b = {run, args, w, t};
-    kr_stack_guard_use(w->low, w->high);
+    kr_stack_guard_below(w->low, w->high);
 #if defined(KR_TASKS_ASAN)
     void* fake = NULL;
     __sanitizer_start_switch_fiber(&fake, w->asan_low, w->asan_size);
+#endif
+#if defined(KR_TASKS_TSAN)
+    /* With the 0, what one of them did before has happened for the other. */
+    __tsan_switch_to_fiber(w->fiber, 0);
 #endif
     kr_call_on(&b, kr_task_run_below, (void*)((uintptr_t)w->sp & ~(uintptr_t)15));
 #if defined(KR_TASKS_ASAN)
     __sanitizer_finish_switch_fiber(fake, NULL, NULL);
 #endif
-    kr_stack_guard_use((uintptr_t)t->low, (uintptr_t)t->low + KR_TASK_STACK);
+#if defined(KR_TASKS_TSAN)
+    __tsan_switch_to_fiber(t->fiber, 0);
+#endif
+    kr_stack_guard_back();
 }
 
 /* A crash only gets as far as this. */
