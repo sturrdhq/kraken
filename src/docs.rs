@@ -3,10 +3,13 @@
 //!
 //! Everything comes from the headings of the pages: a method such as `### Regex.split` is a part of its type
 //! `## Regex`, and that one is a part of `# std/regex`. `scripts/docs-terms.txt` has the words that stand for a place.
+//! In a project, the names of its libraries are there too.
 
 use std::collections::HashSet;
 
 use crate::diagnostics::{Failure, suggest_similar};
+
+mod libraries;
 
 /// `PAGES` has the name of each page, such as `ref-text`, and its text.
 mod files {
@@ -32,8 +35,8 @@ const MOST: usize = 4500;
 const IN_FULL: usize = 3;
 
 /// A heading and everything that belongs to it, also the headings below it.
-struct Entry {
-    page: &'static str,
+struct Entry<'t> {
+    page: &'t str,
     /// The place in a link: `ref-loops#count-the-items`.
     slug: String,
     title: String,
@@ -41,12 +44,12 @@ struct Entry {
     name: Option<String>,
     level: usize,
     /// Everything after the line with the heading.
-    text: &'static str,
+    text: &'t str,
     /// The same up to the first heading in it.
-    own: &'static str,
+    own: &'t str,
 }
 
-impl Entry {
+impl Entry<'_> {
     fn is_page(&self) -> bool {
         self.level == 1
     }
@@ -64,7 +67,7 @@ impl Entry {
         let is_it = |name: &str| name.eq_ignore_ascii_case(wanted);
         let is_end = |name: &String| {
             let start = name.len().checked_sub(wanted.len() + 1);
-            start.is_some_and(|at| name.is_char_boundary(at) && name[at..].starts_with('.') && is_it(&name[at + 1..]))
+            start.is_some_and(|at| name.is_char_boundary(at) && name[at..].starts_with(['.', '/']) && is_it(&name[at + 1..]))
         };
         // `http` is the page `std-http`.
         let short = ["std-", "ref-", "tool-"].iter().find_map(|part| self.page.strip_prefix(part));
@@ -77,16 +80,26 @@ impl Entry {
 pub fn run(args: &[String]) -> Result<String, Failure> {
     let whole_page = args.iter().any(|arg| arg == "--page");
     let words: Vec<&str> = args.iter().map(String::as_str).filter(|arg| *arg != "--page").collect();
-    let entries = entries();
-    match (whole_page, &words[..]) {
-        (true, []) => Ok(list_of_pages()),
+    let own = libraries::pages();
+    let of_libraries = own.as_deref().unwrap_or_default();
+    let entries = entries(of_libraries);
+    let found = match (whole_page, &words[..]) {
+        (true, []) => Ok(list_of_pages(&entries, of_libraries)),
         (true, words) => page(&entries, &words.join(" ")),
         (false, []) => Ok(format!(
             "{}\n\n`kraken docs split` shows one entry, and `kraken docs --page` lists all pages.\n",
             whole(entries.iter().find(|e| e.page == "cheat-sheet" && e.is_page()).expect("there is a cheat sheet"))
         )),
         (false, words) => answer(&entries, &words.join(" ")),
-    }
+    };
+    found.map_err(|failure| match own {
+        Ok(_) => failure,
+        Err(libraries::CannotRead) => {
+            let help = failure.help.as_deref().unwrap_or_default();
+            let help = format!("{help}. The libraries of this project can't be read, `kraken check` says why");
+            failure.with_help(help)
+        }
+    })
 }
 
 /// The help for a name from another language that isn't there in Kraken, if the docs have what to use for it. A variable
@@ -99,7 +112,7 @@ pub fn instead_of(name: &str, is_variable: bool) -> Option<String> {
     words().any(|line| has_it(&line)).then(|| format!("`kraken docs {name}` shows what to use in Kraken"))
 }
 
-fn answer(entries: &[Entry], asked: &str) -> Result<String, Failure> {
+fn answer(entries: &[Entry<'_>], asked: &str) -> Result<String, Failure> {
     let name = asked.trim().trim_matches('`').trim_end_matches("()");
     let name = name.strip_prefix("std/").unwrap_or(name);
     let name = name.strip_prefix('.').filter(|rest| rest.starts_with(char::is_alphabetic)).unwrap_or(name);
@@ -114,7 +127,7 @@ fn answer(entries: &[Entry], asked: &str) -> Result<String, Failure> {
         return Err(nothing(entries, asked, name));
     }
     if found.len() > IN_FULL {
-        let lines = found.iter().map(|e| format!("- `{}`: {}\n", e.address(), e.about()));
+        let lines = found.iter().map(|entry| entry.line());
         let example = found[0].address();
         return Ok(format!(
             "{} entries. To see one, write its whole name, such as `kraken docs {example}`.\n\n{}",
@@ -136,7 +149,7 @@ fn answer(entries: &[Entry], asked: &str) -> Result<String, Failure> {
 
 /// The words of `docs-terms.txt` come first, because they were chosen for this. `match` stands for `when`, although
 /// `std/regex` has a `match` too.
-fn find<'e>(entries: &'e [Entry], name: &str) -> Vec<&'e Entry> {
+fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
     if let Some((page, slug)) = name.split_once('#').filter(|(page, slug)| !page.is_empty() && !slug.is_empty()) {
         return entries.iter().filter(|e| e.page == page && e.slug == slug).collect();
     }
@@ -232,7 +245,7 @@ fn whole(page: &Entry) -> String {
 }
 
 /// The pages in the order of the website, with what each one is about.
-fn list_of_pages() -> String {
+fn list_of_pages(entries: &[Entry], of_libraries: &[(String, String)]) -> String {
     let mut out = String::from("To see a page: `kraken docs --page ref-lists`\n");
     let contents = files::PAGES.iter().find(|(name, _)| *name == "SUMMARY").map_or("", |(_, text)| text);
     for line in contents.lines() {
@@ -244,6 +257,11 @@ fn list_of_pages() -> String {
         if files::PAGES.iter().any(|(page, _)| *page == name) {
             out.push_str(&format!("- `{name}`: {}{about}\n", title.replace('`', "")));
         }
+    }
+    let of_libraries = entries.iter().filter(|e| e.is_page() && of_libraries.iter().any(|(name, _)| name == e.page));
+    let of_libraries: String = of_libraries.map(Entry::line).collect();
+    if !of_libraries.is_empty() {
+        out.push_str(&format!("\n## Libraries of this project\n\n{of_libraries}"));
     }
     out
 }
@@ -268,11 +286,15 @@ fn words() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
 
 // ---- The pages as Markdown ----
 
-fn entries() -> Vec<Entry> {
-    files::PAGES.iter().filter(|(page, _)| *page != "SUMMARY").flat_map(|(page, text)| headings(page, text)).collect()
+/// Everything in the docs, after what is in these pages of libraries.
+fn entries(of_libraries: &[(String, String)]) -> Vec<Entry<'_>> {
+    let of_libraries = of_libraries.iter().flat_map(|(page, text)| headings(page, text, Some(page)));
+    let pages = files::PAGES.iter().filter(|(page, _)| *page != "SUMMARY");
+    of_libraries.chain(pages.flat_map(|(page, text)| headings(page, text, page.strip_prefix("std-")))).collect()
 }
 
-fn headings(page: &'static str, text: &'static str) -> Vec<Entry> {
+/// The headings of a page. If it is about a `module`, its reference has the names in that one.
+fn headings<'t>(page: &'t str, text: &'t str, module: Option<&str>) -> Vec<Entry<'t>> {
     // The level, the title, and where its line starts and ends.
     let mut found: Vec<(usize, &str, usize, usize)> = Vec::new();
     let (mut at, mut is_code) = (0, false);
@@ -288,7 +310,6 @@ fn headings(page: &'static str, text: &'static str) -> Vec<Entry> {
     let mut taken: HashSet<String> = HashSet::new();
     let mut is_reference = false;
     let own_type = OWN_TYPES.iter().find(|(own, _)| *own == page).map(|(_, name)| *name);
-    let module = page.strip_prefix("std-");
     let entry = |(n, &(level, title, _, end)): (usize, &(usize, &str, usize, usize))| {
         let after = &found[n + 1..];
         let own_end = after.first().map_or(text.len(), |next| next.2);
@@ -320,13 +341,19 @@ fn slug_of(title: &str) -> String {
     if slug.is_empty() { "section".to_string() } else { slug.to_lowercase() }
 }
 
-impl Entry {
+impl Entry<'_> {
     /// Whether a line in `docs-terms.txt` means this one: `ref-when.html` or `ref-loops.html#for`.
     fn is_at(&self, place: &str) -> bool {
         match place.split_once('#') {
             Some((page, slug)) => page.strip_suffix(".html") == Some(self.page) && self.slug == slug,
             None => place.strip_suffix(".html") == Some(self.page) && self.is_page(),
         }
+    }
+
+    /// The entry in a list.
+    fn line(&self) -> String {
+        let (address, about) = (self.address(), self.about());
+        if about.is_empty() { format!("- `{address}`\n") } else { format!("- `{address}`: {about}\n") }
     }
 
     /// The first sentence.
@@ -402,7 +429,7 @@ fn plain(text: &str) -> String {
             _ => without_links(line),
         }
     });
-    lines.collect::<Vec<_>>().join("\n").trim().to_string()
+    lines.collect::<Vec<_>>().join("\n").trim_end().to_string()
 }
 
 /// ``[`push`](#push)`` becomes `` `push` ``. What stands between backticks stays as it is, such as `[T](x)`.
@@ -558,7 +585,7 @@ fn parse_int(&self) -> int?
     fn the_same_places_as_on_the_website() {
         let index = concat!(env!("CARGO_MANIFEST_DIR"), "/site/js/docs-index.json");
         let index = Json::parse(&std::fs::read_to_string(index).expect("reads the index")).expect("is JSON");
-        let entries = entries();
+        let entries = entries(&[]);
         let left_out = ["changelog.html", "ref-a-to-z.html", "ref-all-methods.html"];
         let mut asked: Vec<String> = Vec::new();
         for entry in index.get("entries").as_arr() {

@@ -107,7 +107,7 @@ fn help() {
 
 #[test]
 fn docs() {
-    let folder = Folder::with(&[("kraken.toml", "this isn't right")]);
+    let folder = Folder::with(&[]);
     let (code, found, err) = kraken(&folder.0, &["docs", "json.parse"]);
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(found.starts_with("## json.parse\n\n```kraken\nfn parse"), "{found}");

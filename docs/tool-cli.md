@@ -50,6 +50,8 @@ Shows what these docs say about one name, as plain Markdown. Capital letters don
 | `--page` | Lists all pages |
 | `--page <page>` | Shows a whole page, such as `ref-lists` or `std-http` |
 
+In a project, the public names of its [libraries](libraries.md) are there too, with the `///` comments above them: `kraken docs colors.mix`.
+
 The docs are in the compiler, so they always fit its version and need no network. If a program uses a name that Kraken doesn't have, such as `text.chars()`, the error names the entry with what to use.
 
 ## kraken add
