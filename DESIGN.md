@@ -1950,6 +1950,10 @@ fn main() {
 
 AWS-LC has 2 MB, and closing a `TlsStream` needs it. So a type that could hold one would be enough to get it. But `TlsStream`, `TlsServer` and `Trust` have private fields, and only four functions make the first of them: `TlsStream.connect`, `Trust.system`, `Trust.from_pem` and `TlsServer.new`. They are the ones of `std/tls` that take none of the three types. If a program has no such function, `has_tls` in `src/crashes.rs` leaves the library out, and the other functions of `std/tls` only end the program with a message. **A function outside of `std/tls` that makes one of these values in C would break this rule.**
 
+### The one value that belongs to the whole program
+
+Kraken has no variables outside of functions. But calls with `std/http` use a connection again that an earlier call has opened, also if another part of the program made that call. So the compiler writes one function of the library itself, `the_pool` in `stdlib/http/pool.kr`: it makes the list of connections with the first call, and gives a handle of the same one each time. No program can reach it, and nothing else in the library works like that.
+
 ### A program for one processor (`--cpu`)
 
 `kraken build` makes a program that runs on every processor of its kind, so it can't use what only newer ones have. `kraken build --cpu=native` makes one for the processor in this computer, and `--cpu=<name>` for another, such as `x86-64-v3` or `znver4`. The names are those of clang, and `clang --print-supported-cpus` lists them. It is the same as `-C target-cpu` in Rust.

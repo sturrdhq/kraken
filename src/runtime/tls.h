@@ -2001,7 +2001,10 @@ KR_UNUSED static bool kr_tls_has(KrTls* t) {
 KR_UNUSED static int kr_tls_wait_to_read(KrTls* t, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
     int err = 0;
-    while (err == 0 && !kr_tls_has(t)) err = kr_net_wait_by(t->fd, limit);
+    while (err == 0 && !kr_tls_has(t)) {
+        /* Reading has just said that nothing is there. Asking the system once more would only cost time. */
+        err = timeout_ms == 0 ? ETIMEDOUT : kr_net_wait_by(t->fd, limit);
+    }
     return err;
 }
 
