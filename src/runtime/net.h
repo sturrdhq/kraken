@@ -24,6 +24,9 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#endif
 
 /* ---- Asking the program to stop ----
  *
@@ -314,6 +317,7 @@ KR_UNUSED static int kr_net_again(int fd, short events, int64_t limit, bool stop
 
 typedef struct KrNetShared {
     atomic_int handles;
+    atomic_int readers; /* those of them that can read, or a few more for a moment, but never less */
     KrLock turn; /* for writing. One text has to end before the next one starts */
     int failed;  /* why writing does not work any more, or 0. For the one who has the turn */
 } KrNetShared;
@@ -323,10 +327,23 @@ KR_UNUSED static KrNetShared* kr_net_shared(int fd) {
     return f == NULL ? NULL : (KrNetShared*)atomic_load_explicit(&f->shared, memory_order_acquire);
 }
 
-/* How many handles there are. If there is only one, nobody but its owner can make another. */
-KR_UNUSED static int kr_net_handles(int fd) {
+/* How many handles can read. If this is the only one, nobody but its owner can make another. */
+KR_UNUSED static int kr_net_readers(int fd) {
     KrNetShared* s = kr_net_shared(fd);
-    return s == NULL ? 1 : atomic_load(&s->handles);
+    return s == NULL ? 1 : atomic_load(&s->readers);
+}
+
+/* A handle that has been made with `kr_net_share` only writes from now on. Before it is given back, it has to count as
+ * a reader again, because `kr_net_let_go` takes one away. */
+KR_UNUSED static int kr_net_reads_no_more(int fd) {
+    KrNetShared* s = kr_net_shared(fd);
+    if (s != NULL) atomic_fetch_sub(&s->readers, 1);
+    return fd;
+}
+
+KR_UNUSED static void kr_net_reads_again(int fd) {
+    KrNetShared* s = kr_net_shared(fd);
+    if (s != NULL) atomic_fetch_add(&s->readers, 1);
 }
 
 /* Returns the number for another handle, which ends with `kr_net_close` or `kr_net_finish` too. That is -1, as for a
@@ -342,12 +359,15 @@ KR_UNUSED static int kr_net_share(int fd) {
             s = (KrNetShared*)kr_xmalloc(sizeof(KrNetShared));
             memset(s, 0, sizeof(*s));
             atomic_init(&s->handles, 1);
+            atomic_init(&s->readers, 1);
             kr_mutex_start(&s->turn.lock);
             atomic_store_explicit(&f->shared, s, memory_order_release);
         }
         kr_sys_unlock(&f->lock);
     }
-    atomic_fetch_add_explicit(&s->handles, 1, memory_order_relaxed); /* the caller has one, so it can't go away */
+    /* The caller has a handle, so it can't go away. */
+    atomic_fetch_add(&s->readers, 1);
+    atomic_fetch_add_explicit(&s->handles, 1, memory_order_relaxed);
     return fd;
 }
 
@@ -355,6 +375,7 @@ KR_UNUSED static int kr_net_share(int fd) {
 KR_UNUSED static bool kr_net_let_go(int* fd) {
     KrNetShared* s = kr_net_shared(*fd);
     if (s == NULL) return false;
+    atomic_fetch_sub(&s->readers, 1);
     if (atomic_fetch_sub(&s->handles, 1) > 1) {
         *fd = -1;
         return true;
@@ -894,6 +915,19 @@ KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
     struct iovec both[2] = {{(void*)(uintptr_t)first.ptr, first.len}, {(void*)(uintptr_t)rest.ptr, rest.len}};
     struct msghdr message = {.msg_iov = both, .msg_iovlen = 2};
     return sendmsg(fd, &message, flags);
+}
+
+/* How many bytes the other side has not confirmed yet, or -1. For somebody who does not read, this stays the same as
+ * soon as the system there is full. `fd` can be a connection that a parked visitor owns. */
+KR_UNUSED static int64_t kr_net_unconfirmed(int fd) {
+    int left = 0;
+#if defined(__linux__)
+    bool known = ioctl(fd, TIOCOUTQ, &left) == 0;
+#else
+    socklen_t size = sizeof(left);
+    bool known = getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &size) == 0;
+#endif
+    return known ? left : -1;
 }
 
 /* Sends as much of both texts as there is room for, without waiting. `sent` is how many bytes that
