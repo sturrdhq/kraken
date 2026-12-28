@@ -101,7 +101,7 @@ pub(super) fn how_to_compare(a_ty: &Type, a: &Expr, b_ty: &Type, b: &Expr) -> Op
 fn text_as_bytes(needed: &Type, actual: &Type, value: &Expr) -> Option<String> {
     let is_list = matches!(needed, Type::List(_)) && is_bytes(needed);
     let is_needed = (is_list || *needed == bytes_view()) && actual.behind_pointers().is_text();
-    let text = value.text_before_dot().filter(|_| is_needed)?;
+    let text = value.behind_ref().unwrap_or(value).text_before_dot().filter(|_| is_needed)?;
     Some(match is_list {
         true => format!("a list with a copy of its bytes is `{text}.bytes().copy()`"),
         false => format!("the bytes of a text are `{text}.bytes()`"),
