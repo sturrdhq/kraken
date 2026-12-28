@@ -722,7 +722,7 @@ KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) { kr_text_change(b
 KR_UNUSED static void kr_text_add_doubled(KrStr* b, KrStrView s) {
     static const uint8_t quote[16] = {[0] = 255, [2] = '"'}; /* without the zero byte */
     static const KrInstead two[16] = {[2] = {"\"\"", 2}};
-    kr_text_add_replaced(b, s, quote, two);
+    kr_text_change(b, s, quote, two);
 }
 
 /* ---- Values at the end of a text ----
