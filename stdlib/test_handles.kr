@@ -106,7 +106,7 @@ fn write_much(conn: &Connection, timeout_ms: int) -> bool {
 }
 
 fn write_with_a_clone(conn: Shared[Connection]) {
-    let mut own = conn.get().clone_handle()
+    let mut own = conn.get().share()
     let _ = can_write(&mut own, "x")
 }
 
@@ -140,7 +140,7 @@ fn closing_one_wakes_nobody() fails str {
 fn the_last_one_closes_it() fails str {
     let mut ends = try connect()
     let mut second = ends.conn.share()
-    let mut third = second.clone_handle()
+    let mut third = second.share()
     ends.conn.close_now(100)
     ends.conn.close_now(100)
     let of_a_closed_one = ends.conn.share()
@@ -322,7 +322,7 @@ fn nobody_sleeps_through_it() fails str {
     for _ in 0..20 {
         let mut ends = try connect()
         let reader = ends.conn
-        let waits = reader.clone_handle()
+        let waits = reader.share()
         let is_read = sync.mutex(false)
         let reading = sync.spawn(|| read_to_the_end(&reader))
         let seen = is_read.clone_handle()
