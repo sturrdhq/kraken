@@ -198,9 +198,9 @@ fn sort[T](values: &mut [T])
 Sorts a list in place, from small to large. Works for every type that has `<`: numbers, `char`,
 `str` and `&str`. `nan` goes to the end.
 
-It never needs more than about n log n steps, whatever the order of the values. It is quicksort,
-with sorting networks and insertion sort for short parts and heapsort for a part that quicksort
-keeps splitting badly.
+It never needs more than about n log n steps, whatever the order of the values. Numbers and `char`
+are sorted by their digits (radix sort) where that is faster, which needs at most 512 KB more
+memory. Everything else is quicksort, and needs no more.
 
 ### sort_by
 
@@ -683,7 +683,8 @@ struct Set[T]
 
 A set: a group of values with no value in it twice.
 
-Values can be of any type that works as a map key: integers, `bool`, `char`, `str` and `&str`.
+Values can be of any type that works as a map key: integers, `bool`, `char`, `str` and `&str`, and structs, enums,
+optionals and arrays made of these.
 Adding, removing and looking up a value take the same time however large the set is.
 
 A loop gives the values in a random order that changes from run to run. `a == b` is true if both

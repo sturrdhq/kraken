@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -409,12 +410,9 @@ impl Type {
         }
     }
 
-    /// Valid hashable/equatable map key types in Kraken v0.1.
-    pub fn is_valid_map_key(&self) -> bool {
-        matches!(
-            self,
-            Self::Int(_) | Self::Bool | Self::Char | Self::Str | Self::StrView | Self::Unknown | Self::Error
-        )
+    /// True for a key that is made of others: a map gets a pointer to it, to look for it. See `TypeRegistry::no_key`.
+    pub fn is_made_of_keys(&self) -> bool {
+        matches!(self, Self::Struct(_) | Self::Enum(_) | Self::Optional(_) | Self::Array(..))
     }
 
     /// The type of a function value, also if it is behind a pointer.
@@ -1376,8 +1374,9 @@ pub fn item_expected(value: &Expr, item: &Type) -> Type {
 }
 
 /// The type that `made` should have in `&made`, where the pointer should have the type `expected`:
-/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type.
-pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
+/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type. Behind the `&` of a `&fn(..)`,
+/// there is a function that is a value like any other.
+pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<Cow<'t, Type>> {
     let is_place = match &made.kind {
         ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
         ExprKind::Unary { op, .. } => *op == UnaryOp::Deref,
@@ -1388,7 +1387,12 @@ pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&
         ty = inner;
     }
     match ty {
-        Type::Ref { inner, .. } => Some(inner),
+        Type::Ref { inner, .. } => Some(match &**inner {
+            Type::Fn(f) if f.is_closure => {
+                Cow::Owned(Type::Fn(Box::new(FnType { is_closure: false, ..(**f).clone() })))
+            }
+            inner => Cow::Borrowed(inner),
+        }),
         _ => None,
     }
 }
@@ -1496,6 +1500,45 @@ pub fn is_const_type(ty: &Type) -> bool {
     }
 }
 
+/// Why a type can't be the key of a map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoKey {
+    /// The type that can't, which is the key itself or the type of a field somewhere in it.
+    pub ty: Type,
+    pub why: WhyNoKey,
+    /// The way from the key to that field.
+    pub fields: Vec<FieldOnTheWay>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldOnTheWay {
+    /// The name of the field, or of the variant that it is in.
+    pub name: String,
+    pub is_in_variant: bool,
+    pub ty: Type,
+    pub at: Span,
+}
+
+impl NoKey {
+    fn in_field(mut self, name: &str, is_in_variant: bool, ty: &Type, at: Span) -> Self {
+        self.fields.insert(0, FieldOnTheWay { name: name.to_string(), is_in_variant, ty: ty.clone(), at });
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhyNoKey {
+    /// No value of this kind of type can be a key, such as a `float` or a list.
+    Kind,
+    ContainsItself,
+    /// A map can't know which fields its `equals` looks at.
+    OwnEquals,
+    /// A union of C, or a struct of C that has more fields than it says.
+    UnknownParts,
+    /// A type parameter, and its limit doesn't say that it can be a key.
+    Limit,
+}
+
 /// Holds all resolved top-level declarations for type, ownership, and lifetime queries.
 #[derive(Debug, Default, Clone)]
 pub struct TypeRegistry {
@@ -1552,6 +1595,8 @@ pub struct TypeRegistry {
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
     /// a type parameter, so they work as they do in ordinary code.
     pub settled_sites: HashSet<Span>,
+    /// Every `try` and `else` in a generic function whose error is a type parameter. In a version, that can be nothing.
+    pub open_errors: HashSet<Span>,
     /// The other ones, where the item always comes as a pointer.
     pub pointer_sites: HashSet<Span>,
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
@@ -1611,6 +1656,9 @@ const IN_REGISTERS: usize = 16;
 
 /// Whether a function in C gets the address for a larger result like a first argument. On ARM it has a register of its own.
 pub const RESULT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
+/// Whether a function of the program gets the address of a value that is too large for registers. On x86-64, C copies the
+/// value onto the stack for each call. On ARM it gives an address by itself, and four `f64` go in registers.
+pub const ARGUMENT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
 
 /// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
 /// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.
@@ -3337,6 +3385,58 @@ impl TypeRegistry {
         }
     }
 
+    /// What keeps `ty` from being the key of a map, or `None` if it can be one. A struct or enum can if all of its fields
+    /// can. This looks at the fields, so all types have to be known.
+    pub fn no_key(&self, ty: &Type) -> Option<NoKey> {
+        self.find_no_key(ty, &mut Vec::new(), &mut HashSet::new())
+    }
+
+    fn find_no_key(&self, ty: &Type, around: &mut Vec<String>, fine: &mut HashSet<String>) -> Option<NoKey> {
+        let here = |why| Some(NoKey { ty: ty.clone(), why, fields: Vec::new() });
+        match ty {
+            Type::Int(_) | Type::Bool | Type::Char | Type::Str | Type::StrView | Type::Unknown | Type::Error => None,
+            Type::Optional(inner) | Type::Array(inner, _) => self.find_no_key(inner, around, fine),
+            Type::Struct(name) | Type::Enum(name) => {
+                if self.limited.contains(name) {
+                    return here(WhyNoKey::Limit);
+                }
+                if self.stand_ins.contains(name) || fine.contains(name) {
+                    return None;
+                }
+                if around.contains(name) {
+                    return here(WhyNoKey::ContainsItself);
+                }
+                if self.has_equals(name) {
+                    return here(WhyNoKey::OwnEquals);
+                }
+                if self.has_unknown_parts(name) {
+                    return here(WhyNoKey::UnknownParts);
+                }
+                around.push(name.clone());
+                let mut found = None;
+                if let Some(def) = self.structs.get(name) {
+                    found = def.fields.iter().find_map(|(field, ty, span)| {
+                        let inside = self.find_no_key(ty, around, fine)?;
+                        Some(inside.in_field(field, false, ty, *span))
+                    });
+                } else if let Some(def) = self.enums.get(name) {
+                    found = def.variants.iter().find_map(|variant| {
+                        variant.fields.iter().find_map(|(_, ty, span)| {
+                            let inside = self.find_no_key(ty, around, fine)?;
+                            Some(inside.in_field(&variant.name, true, ty, *span))
+                        })
+                    });
+                }
+                around.pop();
+                if found.is_none() {
+                    fine.insert(name.clone());
+                }
+                found
+            }
+            _ => here(WhyNoKey::Kind),
+        }
+    }
+
     /// True if the type `name` has its own `equals`, which is what `==` uses for it.
     pub fn has_equals(&self, name: &str) -> bool {
         self.own_equals.contains(self.declared_name(name))
@@ -3479,6 +3579,11 @@ impl TypeRegistry {
     pub fn has_method_named(&self, name: &str) -> bool {
         let named = |key: &String| key.split_once('.').is_some_and(|(_, n)| n == name);
         self.functions.keys().any(named)
+    }
+
+    pub fn are_in_one_file(&self, a: Span, b: Span) -> bool {
+        let file = |at: Span| self.file_starts.partition_point(|start| *start <= at.start);
+        file(a) == file(b)
     }
 
     /// True if only the module of `owner` can use this field or method of it, and `user` is a function
@@ -3828,6 +3933,11 @@ impl TypeRegistry {
     /// Whether the program calls this C function itself, and gets a struct that is too large for registers.
     pub fn gives_in_memory(&self, function: &str) -> bool {
         self.calls_itself(function) && self.is_large_in_c(&self.functions[function].return_type)
+    }
+
+    /// Whether a value of this type is too large for registers. Then a copy of it goes through memory.
+    pub fn is_large(&self, ty: &Type) -> bool {
+        self.estimated_type_size(ty).is_some_and(|size| size > IN_REGISTERS)
     }
 
     /// Whether this is a struct of C that is too large for registers, apart from one with only decimal numbers on ARM.

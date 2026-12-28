@@ -161,7 +161,7 @@ fn f(x: i64) -> int {
 }
 
 fn main() {}
-//> `when` on `i64` is not exhaustive
+//> `when` on `int` is not exhaustive
 === none is missing
 fn f(x: u8?) -> int {
     return when x {
@@ -180,7 +180,7 @@ fn f(x: char) -> int {
 }
 
 fn main() {}
-//> pattern type `i64` does not match `when` scrutinee `char`
+//> pattern type `int` does not match `when` scrutinee `char`
 === letters for numbers
 fn f(x: int) -> int {
     return when x {
@@ -190,7 +190,7 @@ fn f(x: int) -> int {
 }
 
 fn main() {}
-//> pattern type `char` does not match `when` scrutinee `i64`
+//> pattern type `char` does not match `when` scrutinee `int`
 === too large
 fn f(x: u8) -> int {
     return when x {
@@ -298,7 +298,7 @@ fn main() {}
 fn main() {
     for x in 0.0..=1.0 { print(x) }
 }
-//> range start must be an integer, found `f64`
+//> range start must be an integer, found `float`
 === letters as an index
 fn main() {
     let xs = [1, 2, 3]
@@ -333,4 +333,4 @@ fn f(a: u8, b: int) {
 }
 
 fn main() {}
-//> range endpoints must have the same type, found `u8` and `i64`
+//> range endpoints must have the same type, found `u8` and `int`

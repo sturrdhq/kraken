@@ -295,6 +295,20 @@ KR_SHA256_CODE void kr_sha256_store(uint32_t to[8], const KrFour s[2]) {
 }
 #endif
 
+/* Works one block, as sixteen words, into the state. */
+KR_SHA256_CODE __attribute__((always_inline)) void kr_sha256_block(KrFour s[2], KrFour w[4], const uint32_t* all) {
+    const KrFour before[2] = {s[0], s[1]};
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 16; i++) {
+        KrFour numbers;
+        memcpy(&numbers, all + i * 4u, sizeof(numbers));
+        kr_sha256_rounds(s, w[i % 4u] + numbers);
+        if (i < 12) w[i % 4u] = kr_sha256_next(w[i % 4u], w[(i + 1u) % 4u], w[(i + 2u) % 4u], w[(i + 3u) % 4u]);
+    }
+    s[0] += before[0];
+    s[1] += before[1];
+}
+
 KR_SHA256_CODE void kr_sha256_blocks_fast(uint32_t state[8], const uint8_t* p, size_t count) {
     KrFour s[2];
     kr_sha256_load(s, state);
@@ -302,7 +316,6 @@ KR_SHA256_CODE void kr_sha256_blocks_fast(uint32_t state[8], const uint8_t* p, s
     const uint32_t* all = kr_sha256_numbers;
     __asm__("" : "+r"(all));
     for (; count > 0; count--, p += 64) {
-        const KrFour before[2] = {s[0], s[1]};
         KrFour w[4];
 #pragma clang loop unroll(full)
         for (size_t i = 0; i < 4; i++) {
@@ -311,30 +324,54 @@ KR_SHA256_CODE void kr_sha256_blocks_fast(uint32_t state[8], const uint8_t* p, s
             memcpy(&b, p + i * 16u, sizeof(b));
             w[i] = (KrFour)__builtin_shufflevector(b, b, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
         }
-#pragma clang loop unroll(full)
-        for (size_t i = 0; i < 16; i++) {
-            KrFour numbers;
-            memcpy(&numbers, all + i * 4u, sizeof(numbers));
-            kr_sha256_rounds(s, w[i % 4u] + numbers);
-            if (i < 12) w[i % 4u] = kr_sha256_next(w[i % 4u], w[(i + 1u) % 4u], w[(i + 2u) % 4u], w[(i + 3u) % 4u]);
-        }
-        s[0] += before[0];
-        s[1] += before[1];
+        kr_sha256_block(s, w, all);
     }
     kr_sha256_store(state, s);
 }
+
+/* The rounds of PBKDF2: `u` is the hash of the round before, and `sum` all of them until now. A text and its hash are always
+ * 96 bytes together, 768 bits. Everything stays in registers from one hash to the next, which takes a fifth less time. */
+KR_SHA256_CODE __attribute__((noinline)) void kr_pbkdf2_fast(const uint32_t inner[8], const uint32_t outer[8], uint32_t u[8], uint32_t sum[8], uint64_t count) {
+    const uint32_t* all = kr_sha256_numbers;
+    __asm__("" : "+r"(all));
+    KrFour from[2][2], words[2], total[2];
+    kr_sha256_load(from[0], inner);
+    kr_sha256_load(from[1], outer);
+    memcpy(words, u, sizeof(words));
+    memcpy(total, sum, sizeof(total));
+    for (; count > 0; count--) {
+#pragma clang loop unroll(full)
+        for (size_t k = 0; k < 2; k++) {
+            KrFour s[2] = {from[k][0], from[k][1]}, w[4] = {words[0], words[1], {0x80000000u, 0, 0, 0}, {0, 0, 0, 768}};
+            kr_sha256_block(s, w, all);
+            uint32_t out[8];
+            kr_sha256_store(out, s);
+            memcpy(words, out, sizeof(words));
+        }
+        total[0] ^= words[0];
+        total[1] ^= words[1];
+    }
+    memcpy(u, words, sizeof(words));
+    memcpy(sum, total, sizeof(total));
+}
 #endif
 
-/* Works `count` blocks of 64 bytes into the state. */
-KR_UNUSED static void kr_sha256_blocks(uint32_t state[8], const uint8_t* p, size_t count) {
 #if defined(KR_SHA256_FAST)
+KR_UNUSED static bool kr_sha256_is_fast(void) {
     static atomic_int fast; /* 0 until somebody has looked, then 1 for no and 2 for yes */
     int known = atomic_load_explicit(&fast, memory_order_relaxed);
     if (known == 0) {
         known = kr_sha256_look() ? 2 : 1;
         atomic_store_explicit(&fast, known, memory_order_relaxed);
     }
-    if (known == 2) {
+    return known == 2;
+}
+#endif
+
+/* Works `count` blocks of 64 bytes into the state. */
+KR_UNUSED static void kr_sha256_blocks(uint32_t state[8], const uint8_t* p, size_t count) {
+#if defined(KR_SHA256_FAST)
+    if (kr_sha256_is_fast()) {
         kr_sha256_blocks_fast(state, p, count);
         return;
     }
@@ -415,6 +452,38 @@ KR_UNUSED static void kr_hmac_sha256(KrStrView key, KrStrView data, uint8_t out[
     }
     for (size_t i = 0; i < 64; i++) text[i] ^= 0x36u ^ 0x5cu;
     kr_sha256((KrStrView){text, 96}, out);
+}
+
+/* The same as `kr_pbkdf2_fast`, for every processor. */
+KR_UNUSED static void kr_pbkdf2_plain(const uint32_t inner[8], const uint32_t outer[8], uint32_t u[8], uint32_t sum[8], uint64_t count) {
+    uint8_t block[64] = {[32] = 0x80, [62] = 3}; /* 768 bits */
+    for (; count > 0; count--) {
+        for (size_t k = 0; k < 2; k++) {
+            for (size_t i = 0; i < 8; i++) u[i] = __builtin_bswap32(u[i]);
+            memcpy(block, u, 32);
+            memcpy(u, k == 0 ? inner : outer, 32);
+            kr_sha256_blocks_plain(u, block, 1);
+        }
+        for (size_t i = 0; i < 8; i++) sum[i] ^= u[i];
+    }
+}
+
+/* `count` more rounds of PBKDF2 (RFC 8018). `inner` and `outer` are the states after the key, `last` is the hash of the round
+ * before, and `sum` all of them until now. */
+KR_UNUSED static void kr_pbkdf2_sha256(const uint32_t inner[8], const uint32_t outer[8], uint8_t last[32], uint8_t sum[32], uint32_t count) {
+    uint32_t u[8], all[8];
+    memcpy(u, last, sizeof(u));
+    memcpy(all, sum, sizeof(all));
+    for (size_t i = 0; i < 8; i++) u[i] = __builtin_bswap32(u[i]), all[i] = __builtin_bswap32(all[i]);
+#if defined(KR_SHA256_FAST)
+    if (kr_sha256_is_fast()) kr_pbkdf2_fast(inner, outer, u, all, count);
+    else kr_pbkdf2_plain(inner, outer, u, all, count);
+#else
+    kr_pbkdf2_plain(inner, outer, u, all, count);
+#endif
+    for (size_t i = 0; i < 8; i++) u[i] = __builtin_bswap32(u[i]), all[i] = __builtin_bswap32(all[i]);
+    memcpy(last, u, sizeof(u));
+    memcpy(sum, all, sizeof(all));
 }
 
 #endif

@@ -186,10 +186,22 @@ fn places(error: &Diagnostic) -> Vec<Diagnostic> {
         own.for_each(|label| label.span = other.span);
         error.span = other.span;
         error.origin = error.origin.map(|_| other.span);
+        // It is about the first place.
+        error.change.clear();
         error
     });
     let others: Vec<Diagnostic> = others.collect();
     std::iter::once(first).chain(others).collect()
+}
+
+/// What the help of an error shows, as a fix.
+fn change_of(error: &Diagnostic) -> Option<Fix> {
+    let edits = error.change.clone();
+    // The line that comes out of it is below the words.
+    let mut lines = error.help.as_ref()?.lines().skip(1).map(str::trim);
+    let (line, more) = (lines.next(), lines.next());
+    let title = line.filter(|_| more.is_none()).map_or("Change this as the help says".to_string(), |line| format!("Write `{line}`"));
+    (!edits.is_empty()).then_some(Fix { title, safe: false, edits })
 }
 
 fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
@@ -403,6 +415,8 @@ fn with_errors(
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
         let repairs = repair.for_error(&diag);
+        // A repair knows more about the program around it, and has better words.
+        let change = change_of(&diag).filter(|_| repairs.is_empty());
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
@@ -413,7 +427,7 @@ fn with_errors(
             repair.fill_arms(lint.span, fix);
         }
         let ref_fix = fix_extra_ref(&tokens, &lint);
-        lint.fix = lint.fix.or(from_fix).or(ref_fix);
+        lint.fix = lint.fix.or(from_fix).or(ref_fix).or(change);
         lint.more = repairs;
         if lint.fix.is_none() && !lint.more.is_empty() {
             lint.fix = Some(lint.more.remove(0));
@@ -2624,7 +2638,7 @@ fn all() -> int fails str {
         let messages = |list: &[&str]| list.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         let nope = "error: \"text\" has nothing called `nope`";
         let mistakes = [
-            "error: type mismatch: expected `i64`, found `&str`",
+            "error: type mismatch: expected `int`, found `&str`",
             "error: `User` has no field `name`",
             " ::: text.kr:1:40",
             "  = note: in `show[User]` (`T` is `User`), in the generic code at text.kr:1:40",
@@ -2687,9 +2701,11 @@ fn all() -> int fails str {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
             include_str!("../tests/programs/stored_closures_refused.txt"),
+            include_str!("../tests/programs/closure_errors_refused.txt"),
             include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
+            include_str!("../tests/programs/struct_keys_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/moved_refused.txt"),
@@ -2877,9 +2893,11 @@ fn all() -> int fails str {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3074,9 +3092,11 @@ fn use_all(l: L) {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3641,9 +3661,11 @@ fn use_all(l: L) {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
             include_str!("../tests/programs/stored_closures_refused.txt"),
+            include_str!("../tests/programs/closure_errors_refused.txt"),
             include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
+            include_str!("../tests/programs/struct_keys_refused.txt"),
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/moved_refused.txt"),

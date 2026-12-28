@@ -70,7 +70,10 @@ impl<'a> FnChecker<'a> {
                 ExprKind::Field { field, .. } => field.span,
                 _ => callee.span,
             };
-            self.call_before_else = Some((name, matches!(way, Some(Unwrap::Else { has_name: false }))));
+            self.call_before_else = Some((name, way.map_or(After::Try, |way| match way {
+                Unwrap::Else { has_name: false } => After::Else,
+                _ => After::NamedElse,
+            })));
         }
         let info = self.check_expr_full(inner, expected, true, way.is_some());
         self.call_before_else = around;
@@ -99,7 +102,12 @@ impl<'a> FnChecker<'a> {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
                     self.note_name(id, expr.span);
-                    self.variable(id)
+                    if self.vars[id].ty == Type::Void {
+                        self.findings.nothing.names.insert(expr.span);
+                        ExprInfo { ty: Type::Void, ..ExprInfo::error() }
+                    } else {
+                        self.variable(id)
+                    }
                 } else if let Some(cdef) = self.registry.consts.get(name) {
                     ExprInfo {
                         ty: cdef.ty.clone(),
@@ -681,8 +689,8 @@ impl<'a> FnChecker<'a> {
                 self.check_value_type(kt, &mut ki, k);
             } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
-                if !inf.is_valid_map_key() {
-                    self.report(wrong_map_key(&inf, k.span));
+                if self.registry.no_key(&inf).is_some() {
+                    self.report(wrong_map_key(self.registry, &inf, v_ty.as_ref().and_then(|ty| value_to_show(ty, None)), k.span));
                 }
                 k_ty = Some(inf);
             }
@@ -832,7 +840,7 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     other => {
-                        self.mistake("operand-type", format!("cannot dereference non-pointer type `{other}`"), span);
+                        self.report(self.needs_pointer(expected, &other, inner, span));
                         ExprInfo::error()
                     }
                 }
@@ -842,11 +850,11 @@ impl<'a> FnChecker<'a> {
                 self.lends_closure = Some((mutable, inner.span));
                 let mut info = match pointee_expected(inner, expected) {
                     Some(ty) => {
-                        let mut info = self.check_read_place(inner, ty);
+                        let mut info = self.check_read_place(inner, &ty);
                         if matches!(&info.ty, Type::Optional(t) if **t == Type::Unknown)
-                            && matches!(ty, Type::Optional(_))
+                            && matches!(*ty, Type::Optional(_))
                         {
-                            info.ty = ty.clone();
+                            info.ty = ty.into_owned();
                         }
                         info
                     }
@@ -863,7 +871,7 @@ impl<'a> FnChecker<'a> {
 
                 // `&mut "abc"` for a `&mut str`. The help makes a `str` of it, so its type is no second mistake.
                 let is_new_view = info.ty == Type::StrView && info.place.is_none();
-                let as_str = mutable && is_new_view && pointee_expected(inner, expected) == Some(&Type::Str);
+                let as_str = mutable && is_new_view && pointee_expected(inner, expected).as_deref() == Some(&Type::Str);
                 if as_str {
                     info.ty = Type::Str;
                 }
@@ -1307,10 +1315,12 @@ impl<'a> FnChecker<'a> {
             false => info.write_depth.min(self.block_depth),
         };
         let depth = info.value_depth;
+        let reads = self.has_read_inside(value, None, info.place.as_ref());
         let mut holds = self.pointers_in(info);
         dedup_borrows(&mut holds);
         self.define_var(name, ty, mutable, depth, write_depth, holds);
         self.first_values.insert(name.span, value);
+        self.taken_from.insert(name.span, TakenFrom { value, reads, body: block, origin: Origin::IfLet });
 
         let (info, diverges) = self.check_block(block, expected, expect_value);
         if !diverges {
@@ -1669,6 +1679,9 @@ impl<'a> FnChecker<'a> {
                                                 bind_write_depth,
                                                 bind_borrows,
                                             );
+                                            let reads = self.has_read_inside(scrutinee, Some(&scr_info.ty), scr_info.place.as_ref());
+                                            let from = TakenFrom { value: scrutinee, reads, body: &arm.body, origin: Origin::When };
+                                            self.taken_from.insert(b.span, from);
                                         }
                                     }
                                 } else {
@@ -2009,17 +2022,37 @@ impl<'a> FnChecker<'a> {
                 || ki.ty == Type::StrView
                 || matches!(&ki.ty, Type::Ref { inner, .. } if **inner == Type::Str)
             {
-                return self.key_borrows(&ki, span);
+                return self.lookup_key_borrows(&ki, None, span);
             }
+            let given = ki.clone();
             self.check_assignable_type(&Type::StrView, &mut ki, span);
-            self.key_borrows(&ki, span)
+            self.lookup_key_borrows(&given, Some(&ki), span)
         } else {
             let mut ki = self.check_expr(key_expr, Some(k_ty));
             self.needs_value(&mut ki, key_expr);
-            self.check_assignable_type(k_ty, &mut ki, span);
+            let given = ki.clone();
+            // The map only reads this key, so a `&Point` is enough to look for a `Point`. A `K` can also be an `int`.
+            let is_param = matches!(k_ty, Type::Struct(name) if self.registry.stand_ins.contains(name));
+            if is_param || !k_ty.is_made_of_keys() || !matches!(&ki.ty, Type::Ref { inner, .. } if **inner == *k_ty) {
+                self.check_assignable_type(k_ty, &mut ki, span);
+            }
             self.check_key_by_limit(k_ty, span);
-            self.key_borrows(&ki, span)
+            self.lookup_key_borrows(&given, Some(&ki), span)
         }
+    }
+
+    /// What nothing can change until the map has read the key in `m[key]`, because that happens after everything else in
+    /// the statement: `m[r].push(change(r))`. `given` is the key as it is written, and `ki` what the map takes instead.
+    /// With a `&mut` pointer as the key, that is also what it points at, as for `m[*r]`.
+    fn lookup_key_borrows(&mut self, given: &ExprInfo, ki: Option<&ExprInfo>, span: Span) -> Vec<BorrowEntry> {
+        let mut out = self.key_borrows(ki.unwrap_or(given), span);
+        if matches!(given.ty, Type::Ref { mutable: true, .. }) && given.place.is_some() {
+            let (behind, ..) = self.deref_once_place(given, true, span);
+            for b in self.derive_place_borrows(&behind, false, true, false, span) {
+                push_borrow_unique(&mut out, b);
+            }
+        }
+        out
     }
 
     pub(super) fn key_borrows(&self, ki: &ExprInfo, span: Span) -> Vec<BorrowEntry> {
@@ -2028,7 +2061,8 @@ impl<'a> FnChecker<'a> {
             for kb in &p.key_borrows {
                 push_borrow_unique(&mut out, kb.clone());
             }
-            if ki.ty == Type::Str {
+            // The map gets a pointer to these.
+            if ki.ty == Type::Str || ki.ty.is_made_of_keys() {
                 for b in self.derive_place_borrows(p, false, true, false, span) {
                     push_borrow_unique(&mut out, b);
                 }
@@ -2598,10 +2632,14 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         self.keep_temp(&mut info);
+        if self.is_error_nothing(&info.ty, span) {
+            return info;
+        }
         let Type::Fallible { ok, err } = info.ty else {
             let message = format!("`try` can only be used on a `fails` expression, found `{}`", info.ty);
             let help = self.wait_first(&info.ty, Some(inner), "").or_else(|| self.parks_always(inner, "try"));
-            self.report(Diagnostic::error(message, span).with_code("wrong-try").with_some_help(help));
+            let found = Diagnostic::error(message, span).with_code("wrong-try").with_some_help(help);
+            self.report(self.why_no_error(inner, found));
             return ExprInfo::error();
         };
         let Some(fn_err) = self.error_type.clone() else {
@@ -2694,6 +2732,10 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let empty = self.empty_variable(inner).filter(|(id, _)| reads(fallback, &self.vars[*id].name));
         let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: false }, expected, span);
+        if !unwrap_ok && !unwrapped.ty.is_error() {
+            // It can't fail in this version, so there is no `else`.
+            return unwrapped;
+        }
         if !unwrap_ok {
             let _ = self.check_expr(fallback, expected);
             return ExprInfo::error();
@@ -2744,6 +2786,10 @@ impl<'a> FnChecker<'a> {
         let empty = self.empty_variable(inner);
         let (unwrapped, err_meta, ok) =
             self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: has_binding }, expected, span);
+        if !ok && !unwrapped.ty.is_error() {
+            // It can't fail in this version, so there is no `else`.
+            return unwrapped;
+        }
         if !ok {
             self.push_scope();
             if let Some(b) = binding {
@@ -2952,6 +2998,12 @@ impl<'a> FnChecker<'a> {
         }
 
         self.keep_temp(&mut info);
+        // In `f() else 0`, the `else` could also be about the optional that `f` gives.
+        let is_about_both =
+            !has_err_binding && matches!(&info.ty, Type::Fallible { ok, .. } if matches!(**ok, Type::Optional(_)));
+        if !is_about_both && self.is_error_nothing(&info.ty, span) {
+            return (info, None, false);
+        }
         // `o else 0` is `*o else 0` if `o` is a pointer.
         if info.ty.points_at_optional() {
             info = self.behind_pointers(&info, inner.span);
@@ -3076,14 +3128,13 @@ impl<'a> FnChecker<'a> {
             }
             other => {
                 let found = match way {
-                    Unwrap::Else { .. } => Diagnostic::error(
-                        format!("`else` requires an optional (`T?`) or `fails` expression, found `{other}`"),
-                        span,
-                    )
-                    .with_code("wrong-else")
-                    .with_some_help(
-                        self.wait_first(&other, Some(inner), " else ...").or_else(|| self.parks_always(inner, "else")),
-                    ),
+                    Unwrap::Else { .. } => {
+                        let message = format!("`else` requires an optional (`T?`) or `fails` expression, found `{other}`");
+                        let help = self.wait_first(&other, Some(inner), " else ...");
+                        let help = help.or_else(|| self.parks_always(inner, "else"));
+                        let found = Diagnostic::error(message, span).with_code("wrong-else").with_some_help(help);
+                        self.why_no_error(inner, found)
+                    }
                     Unwrap::If(_) if other == Type::Void => self.gives_nothing(inner),
                     Unwrap::If(_) if other.is_never() => {
                         Diagnostic::error("this never gives a value", inner.span).with_code("condition-type")
@@ -3099,6 +3150,15 @@ impl<'a> FnChecker<'a> {
             }
         }
     }
+}
+
+/// What handles the error of a call.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum After {
+    Try,
+    /// `else err { .. }`
+    NamedElse,
+    Else,
 }
 
 /// What takes the value out of a `T?`.

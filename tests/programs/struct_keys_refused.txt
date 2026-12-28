@@ -1,0 +1,187 @@
+// Keys that a map can't have, and mistakes with keys, each with its first error after `//>`.
+=== float_in_a_struct
+struct Shoe {
+    name: str
+    size: float
+}
+
+fn main() { let stock: [Shoe: int] = [:] }
+//> `Shoe` cannot be used as a map key
+
+=== deeper_field
+struct Size { width: float }
+
+struct Shoe { size: Size }
+
+struct Shelf { shoes: [Shoe: int] }
+
+fn main() {}
+//> `Shoe` cannot be used as a map key
+
+=== list_in_an_enum
+enum Key { One(int), Many([int]) }
+
+fn count(keys: &[Key: int]) -> int { return keys.len() as int }
+
+fn main() {}
+//> `Key` cannot be used as a map key
+
+=== key_with_a_map
+struct Names { all: [str: int] }
+
+fn main() { let m = [Names(all: [:]): 1] }
+//> `Names` cannot be used as a map key
+
+=== key_with_a_pointer
+struct Near { to: &int }
+
+fn main() { let m: [Near: int] = [:] }
+//> `Near` cannot be used as a map key
+
+=== key_that_contains_itself
+struct Tree {
+    value: int
+    left: Tree?
+}
+
+fn main() { let m: [Tree: int] = [:] }
+//> `Tree` cannot be used as a map key
+
+=== key_with_its_own_equals
+struct Name {
+    text: str
+
+    fn equals(&self, other: &Name) -> bool { return self.text.len() == other.text.len() }
+}
+
+struct User { name: Name }
+
+fn main() { let m: [User: int] = [:] }
+//> `User` cannot be used as a map key
+
+=== optional_and_array_of_floats
+fn main() {
+    let a: [float?: int] = [:]
+    let b: [[float; 2]: int] = [:]
+}
+//> `float?` cannot be used as a map key
+
+=== version_of_a_generic_struct
+struct Pair[A, B] {
+    a: A
+    b: B
+}
+
+struct Table[K] { rows: [K: int] }
+
+fn main() {
+    let good: Table[Pair[int, str]] = Table(rows: [:])
+    let bad: Table[Pair[int, float]] = Table(rows: [:])
+    print(good.rows.len(), bad.rows.len())
+}
+//> `Pair[int, float]` cannot be used as a map key
+
+=== set_of_a_struct_with_a_float
+import Set from "std/collections"
+
+struct P { x: float }
+
+fn main() { let s: Set[P] = Set.new() }
+//> `P` cannot be used in a set
+
+=== key_moves_into_the_map
+struct User { name: str }
+
+fn main() {
+    let mut m: [User: int] = [:]
+    let ada = User(name: "Ada")
+    m[ada] = 1
+    print(ada.name)
+}
+//> `ada` was already moved
+
+=== key_is_read_while_it_is_given_away
+struct User { name: str }
+
+fn eat(user: User) -> int { return user.name.len() as int }
+
+fn main() {
+    let mut m: [User: int] = [User(name: "Ada"): 1]
+    let ada = User(name: "Ada")
+    m[ada] += eat(ada)
+}
+//> cannot move `ada` while it is borrowed
+
+=== key_is_read_while_it_changes
+struct Point { x: int, y: int }
+
+fn change(p: &mut Point) -> int {
+    p.x = 5
+    return 1
+}
+
+fn main() {
+    let mut m: [Point: int] = [Point(x: 1, y: 1): 1]
+    let mut p = Point(x: 1, y: 1)
+    m[p] += change(&mut p)
+}
+//> cannot mutably borrow `p` while it is borrowed
+
+=== key_behind_a_pointer_changes_before_it_is_read
+struct Point { x: int, y: int }
+
+fn change(p: &mut Point) -> int {
+    p.x = 5
+    return 1
+}
+
+fn main() {
+    let mut m: [Point: [int]] = [Point(x: 1, y: 1): [1], Point(x: 5, y: 1): [2]]
+    let mut p = Point(x: 1, y: 1)
+    let r = &mut p
+    m[r].push(change(r))
+}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== key_borrows_a_text_that_goes_away
+struct Word { text: &str }
+
+fn main() {
+    let mut m: [Word: int] = [:]
+    if true {
+        let text = str("a")
+        m[Word(text: &text)] = 1
+    }
+    print(m.len())
+}
+//> cannot assign a shorter-lived borrow into `m`
+
+=== remove_with_a_key_of_the_same_map
+struct User { name: str }
+
+fn main() {
+    let mut m: [User: User] = [User(name: "a"): User(name: "a")]
+    let user = m.get(User(name: "a")) else { return }
+    let _ = m.remove(user)
+}
+//> cannot remove from `m` while it is borrowed
+
+=== wrong_type_of_key
+struct Point { x: int, y: int }
+
+fn main() {
+    let m: [Point: int] = [:]
+    print(m.contains(1))
+}
+//> type mismatch: expected `Point`, found `int`
+
+=== json_has_no_name_for_a_point
+import "std/json"
+
+struct Point { x: int, y: int }
+
+fn main() {
+    let m: [Point: int] = [Point(x: 1, y: 2): 3]
+    print(json.stringify(&m))
+}
+//> names in JSON are text, and `[Point: int]` has a `Point` as the key, so it can't be written as JSON

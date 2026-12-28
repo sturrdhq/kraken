@@ -47,6 +47,7 @@ impl<'a> Repair<'a> {
             }
             Some("read-only-borrow") => self.make_mutable(error.span),
             Some("borrowed-temporary") => self.keep_value(error),
+            Some("closure-ref") => self.without_ref(error.span),
             _ => remove_import(self.program, error),
         };
         fix.into_iter().collect()
@@ -414,6 +415,25 @@ impl<'a> Repair<'a> {
             fixes.push(self.else_block(whole, inner, &last));
         }
         fixes
+    }
+
+    /// `|x| x + 1` for `&|x| x + 1`.
+    fn without_ref(&self, at: Span) -> Option<Fix> {
+        let first = self.tokens.partition_point(|t| t.span.start < at.start);
+        let of_borrow = |t: &&Token| matches!(t.kind, TokenKind::Amp | TokenKind::Mut);
+        let mut edits = Vec::new();
+        for token in self.tokens[first..].iter().take_while(of_borrow) {
+            // A comment in between stays.
+            let has_space =
+                token.kind == TokenKind::Mut && self.src[token.span.end..].starts_with(' ');
+            let end = token.span.end + usize::from(has_space);
+            edits.push((Span::new(token.span.start, end), String::new()));
+        }
+        (!edits.is_empty()).then(|| Fix {
+            title: "Remove the `&`".to_string(),
+            safe: true,
+            edits,
+        })
     }
 
     /// `else { .. }`, `try` or `let _ =` for a call that could fail in an older version of Kraken.
@@ -1253,7 +1273,7 @@ mod tests {
             .collect()
     }
 
-    const ALL: [&str; 18] = [
+    const ALL: [&str; 19] = [
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/values_run.txt"),
@@ -1262,6 +1282,7 @@ mod tests {
         include_str!("../../tests/programs/closing_run.txt"),
         include_str!("../../tests/programs/lengths_run.txt"),
         include_str!("../../tests/programs/loops_run.txt"),
+        include_str!("../../tests/programs/struct_keys_run.txt"),
         include_str!("../../tests/programs/equality_run.txt"),
         include_str!("../../tests/programs/lists_run.txt"),
         include_str!("../../tests/programs/slices_run.txt"),

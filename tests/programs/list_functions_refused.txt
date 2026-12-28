@@ -145,7 +145,7 @@ fn main() {
 
 === no_question
 fn main() { print([1, 2].filter(|x| x)) }
-//> type mismatch: expected `bool`, found `i64`
+//> type mismatch: expected `bool`, found `int`
 
 === nothing_says_the_type
 fn main() { print([1, 2].map(|_x| none)) }
@@ -189,7 +189,7 @@ fn main() { print([1, 2].map(add)) }
 
 === no_function
 fn main() { print([1, 2].map(3)) }
-//> `map` needs a closure or a function, found `i64`
+//> `map` needs a closure or a function, found `int`
 
 === nothing_at_all
 fn main() { print([1, 2].filter()) }
@@ -205,7 +205,7 @@ fn main() {
 
 === a_mistake_in_the_second_closure
 fn main() { print([1, 2].filter(|x| x > 1).map(|x| x.name)) }
-//> `i64` has no field `name`
+//> `int` has no field `name`
 
 === the_body_changes_what_the_closure_reads
 fn main() {
@@ -376,7 +376,7 @@ fn main() {
     let mut xs: [int; 3] = [1, 2, 3]
     xs.retain(|x| x > 1)
 }
-//> `[i64; 3]` has no method `retain`
+//> `[int; 3]` has no method `retain`
 
 === sort_needs_two_parameters
 fn main() {
@@ -390,7 +390,7 @@ fn main() {
     let mut xs = [1, 2]
     xs.sort_by(|a, b| a - b)
 }
-//> type mismatch: expected `bool`, found `i64`
+//> type mismatch: expected `bool`, found `int`
 
 === retain_without_a_closure
 fn main() {
@@ -404,7 +404,7 @@ fn main() {
     let mut xs = [1, 2]
     xs.retain(1)
 }
-//> type mismatch: expected `&mut fn(i64) -> bool`, found `i64`
+//> type mismatch: expected `&mut fn(int) -> bool`, found `int`
 
 === retain_with_a_function_that_can_fail
 fn is_good(x: int) -> bool fails str {
@@ -416,7 +416,7 @@ fn main() {
     let mut xs = [1, 2]
     xs.retain(is_good)
 }
-//> type mismatch: expected `&mut fn(i64) -> bool`, found `fn(i64) -> bool fails str`
+//> type mismatch: expected `&mut fn(int) -> bool`, found `fn(int) -> bool fails str`
 
 === retain_with_another_type
 fn is_long(w: &str) -> bool { return w.len() > 1 }
@@ -425,7 +425,7 @@ fn main() {
     let mut xs = [1, 2]
     xs.retain(is_long)
 }
-//> type mismatch: expected `&mut fn(i64) -> bool`, found `fn(&str) -> bool`
+//> type mismatch: expected `&mut fn(int) -> bool`, found `fn(&str) -> bool`
 
 === retain_gives_nothing
 fn main() {

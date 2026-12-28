@@ -1026,7 +1026,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> type mismatch: expected `&[i64]`, found `&mut &[i64]`
+//> type mismatch: expected `&[int]`, found `&mut &[int]`
 
 === param_store__sep_pop
 struct R { a: &[int], b: [int] }
@@ -1112,7 +1112,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot copy exclusive borrow `&mut [&[i64]]`
+//> cannot copy exclusive borrow `&mut [&[int]]`
 
 === param_store__sep_swapout
 struct R { a: &[int], b: [int] }
@@ -8225,3 +8225,93 @@ fn main() {
     m.push_str("b")
 }
 //> cannot match on `s` while it is mutably borrowed
+
+=== a_store_that_the_signature_allows_of_a_borrow_that_lives_shorter
+struct Thing { n: &u64, k: int }
+
+struct Whole { xs: [&u64], t: &Thing }
+
+fn pick(w: &mut Whole) -> &mut &Thing { return &mut w.t }
+
+fn put(to: &mut &Thing from t, t: &Thing) { *to = t }
+
+fn main() {
+    let a: u64 = 5
+    let first = Thing(n: &a, k: 1)
+    let mut w = Whole(xs: [], t: &first)
+    if a > 1 {
+        let thing = Thing(n: &a, k: 2)
+        put(pick(&mut w), &thing)
+    }
+    let d = &w
+    print(d.t.k)
+}
+//> `put` may store a shorter-lived borrow into `w`
+
+=== a_key_behind_a_pointer_that_changes_before_the_map_reads_it
+fn change(key: &mut str) -> int {
+    *key = f"{key.len()} is how long the old text was, which is gone now"
+    return 0
+}
+
+fn main() {
+    let mut key = str("the first text of this key")
+    let r = &mut key
+    let mut found: [str: [int]] = [str("the first text of this key"): [1]]
+    found[r].push(change(r))
+    print(found)
+}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== the_same_key_when_the_map_is_only_read
+fn change(key: &mut str) -> usize {
+    *key = f"{key.len()} is how long the old text was, which is gone now"
+    return 0
+}
+
+fn first(found: &[str: [int]], key: &mut str) -> int { return found[key][change(key)] }
+
+fn main() {
+    let mut key = str("the first text of this key")
+    print(first(&[str("the first text of this key"): [1]], &mut key))
+}
+//> cannot mutably borrow `key` while it is borrowed
+
+=== a_key_in_a_field_that_changes_before_the_map_reads_it
+struct Reader {
+    key: &mut str
+    found: [str: [int]]
+
+    fn read(&mut self) { self.found[self.key].push(change(self.key)) }
+}
+
+fn change(key: &mut str) -> int {
+    *key = f"{key.len()} is how long the old text was, which is gone now"
+    return 0
+}
+
+fn main() {
+    let mut key = str("a")
+    let mut reader = Reader(key: &mut key, found: [str("a"): [1]])
+    reader.read()
+    print(reader.found)
+}
+//> cannot mutably borrow `self.key` while it is borrowed
+
+=== a_key_that_changes_in_a_map_that_only_borrows_its_keys
+fn main() {
+    let mut key = str("the first text of this key")
+    let r = &mut key
+    let text = str("the first text of this key")
+    let mut found: [&str: [int]] = [&text: [1]]
+    found[r].push(
+        if found.len() == 1 {
+            *r = f"{found.len()} is another text"
+            5
+        } else {
+            6
+        },
+    )
+    print(found)
+}
+//> cannot mutate `r` while it is borrowed

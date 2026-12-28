@@ -309,7 +309,7 @@ fn main() {
     sync.spawn_os1(take, &n)
 }
 "#,
-            "cannot send `&i64` across tasks",
+            "cannot send `&int` across tasks",
         ),
         (
             "spawn2_mut_ref",
@@ -321,7 +321,7 @@ fn main() {
     sync.spawn2(take, 1, &mut n)
 }
 "#,
-            "cannot send `&mut i64` across tasks",
+            "cannot send `&mut int` across tasks",
         ),
         (
             "spawn1_struct_with_borrow",
@@ -367,7 +367,7 @@ fn main() {
     let _s = Shared[[&int]].new([&a])
 }
 "#,
-            "cannot send `[&i64]` across tasks",
+            "cannot send `[&int]` across tasks",
         ),
         (
             "mutex_with_lock_borrow_escape",
@@ -380,7 +380,7 @@ fn main() {
     print(*r)
 }
 "#,
-            "cannot return `&i64` from a mutex lock",
+            "cannot return `&int` from a mutex lock",
         ),
         (
             "catch_panic_mut_borrow",
@@ -409,16 +409,16 @@ fn main() {
     print(sync.catch_panic(change, &mut list))
 }
 "#,
-            "`&mut [i64]` can't be changed inside `catch_panic`",
+            "`&mut [int]` can't be changed inside `catch_panic`",
         ),
         (
-            "catch_panic_can_fail",
+            "catch_panic_passes_on_the_error",
             r#"
 import "std/sync"
 fn risky(n: int) fails str { if n == 0 { fail str("zero") } }
 fn main() { print(sync.catch_panic(risky, 0)) }
 "#,
-            "`catch_panic` can't take a function that can fail",
+            "unhandled error from `std/sync.catch_panic`",
         ),
         (
             "catch_panic_borrow_escape",
@@ -456,7 +456,7 @@ fn main() {
     let _m = sync.mutex(&n)
 }
 "#,
-            "cannot send `&i64` across tasks",
+            "cannot send `&int` across tasks",
         ),
         (
             "top_level_shared_helper_refuses_borrow",
@@ -480,7 +480,7 @@ fn main() {
     let _w = wrap(&n)
 }
 "#,
-            "cannot send `&i64` across tasks",
+            "cannot send `&int` across tasks",
         ),
         (
             "shared_get_prevents_moving_shared_while_borrowed",

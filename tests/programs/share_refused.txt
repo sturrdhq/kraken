@@ -7,14 +7,14 @@ fn main() {
     let jobs = sync.channel[int](1)
     let more = jobs.sender.clone()
 }
-//> `std/sync.Sender[i64]` has no method `clone`
+//> `std/sync.Sender[int]` has no method `clone`
 //> write `jobs.sender.share()` for another handle to the same value
 
 === clone of a lock in a function
 import "std/sync"
 fn two(count: &sync.Mutex[int]) -> sync.Mutex[int] { return count.clone() }
 fn main() { let _ = two(&sync.mutex(1)) }
-//> `&std/sync.Mutex[i64]` has no method `clone`
+//> `&std/sync.Mutex[int]` has no method `clone`
 //> write `count.share()` for another handle to the same value
 
 === clone of a list of certificates
@@ -39,7 +39,7 @@ fn main() {
     let c = sync.channel[int](1)
     let d = c.clone()
 }
-//> `std/sync.Channel[i64]` has no method `clone`
+//> `std/sync.Channel[int]` has no method `clone`
 //> a channel has two ends now: give the task the one that it needs, `c.sender` or `c.receiver`. For more tasks, both have `share()`, but a receiver waits until every sender is gone
 
 === share of an ordinary struct
@@ -112,7 +112,7 @@ fn main() {
     let count = sync.mutex(1)
     let more = count.clone_handle(count.share())
 }
-//> `std/sync.Mutex[i64].clone_handle` takes 0 arguments, found 1
+//> `std/sync.Mutex[int].clone_handle` takes 0 arguments, found 1
 
 === the new name with an argument too many
 import "std/sync"
@@ -120,7 +120,7 @@ fn main() {
     let count = sync.mutex(1)
     let more = count.clone_handle().share(count.clone_handle())
 }
-//> `std/sync.Mutex[i64].share` takes 0 arguments, found 1
+//> `std/sync.Mutex[int].share` takes 0 arguments, found 1
 
 === clone of an ordinary struct
 struct User { name: str }

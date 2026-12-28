@@ -104,6 +104,7 @@ USUAL = {
     "closefuzz": (RESULTS, 1, 0.5),
     "takefuzz2": (SOME, 40, 0.2),
     "movefuzz": (SOME, 1, 0.8),
+    "copyfuzz": (SOME, 1, 0.8),
     "iterfuzz": (SOME, 40, 0.15),
     "eqfuzz": (SOME, 12, 0.8),
     "mixfuzz": (SOME, 80, 0.03),
@@ -139,6 +140,7 @@ USUAL = {
     "limitfuzz": (SOME, 1, 1),
     "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
+    "keyfuzz": (SOME, 1, 1),
     "rustfuzz": (SOME, 25, 0.9),
     "canstore": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
     # In the long run, the compiler is too careful with some of the generated programs.
@@ -675,6 +677,11 @@ def main():
             check_tried,
         ),
         (
+            "copyfuzz",
+            [py, os.path.join(FUZZ_DIR, "copyfuzz.py"), kraken, os.path.join(tmp, "copy"), str(seed), str(cnt(100, 15))],
+            check_tried,
+        ),
+        (
             "iterfuzz",
             [py, os.path.join(FUZZ_DIR, "iterfuzz.py"), kraken, os.path.join(tmp, "iter"), str(seed), str(cnt(12, 3))],
             check_tried,
@@ -829,6 +836,11 @@ def main():
             "armfuzz",
             [py, os.path.join(FUZZ_DIR, "armfuzz.py"), kraken, os.path.join(tmp, "arm"), str(seed), str(cnt(2, 1))],
             check_arms,
+        ),
+        (
+            "keyfuzz",
+            [py, os.path.join(FUZZ_DIR, "keyfuzz.py"), kraken, os.path.join(tmp, "key"), str(seed), str(cnt(60, 12))],
+            lambda out: [],
         ),
         (
             "libfuzz",

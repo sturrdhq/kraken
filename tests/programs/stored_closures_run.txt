@@ -1368,3 +1368,62 @@ fn main() {
 //> ["n2 says hi to a", "n2 says hi to b"] n2 says hi to c
 //> ["n2", "z"] 2
 //> too long for x1
+
+=== a_borrow_of_what_gives_a_closure
+struct Step { run: fn(int) -> int }
+
+fn call(f: &fn(int) -> int) -> int { return f(1) }
+
+fn make(n: int) -> fn(int) -> int { return |x| x + n }
+
+fn main() {
+    let yes = true
+    let one = 1
+    let n = 10
+    let word = str("abc")
+    let nobody: (fn(int) -> int)? = none
+    print(call(&if yes { |x| x + n } else { |x| x - n }))
+    print(call(&(yes ? |x| x + 2 : |x| x - 2)))
+    print(call(
+        &when one {
+            1 { |x| x + word.len() as int }
+            _ { |x| x }
+        },
+    ))
+    print(call(&{ |x| x + 4 }))
+    print(call(&(nobody else |x| x + n * 2)))
+    print(call(&[|x: int| x + 5, |x: int| x + 6][1]))
+    print(call(&Step(run: |x| x + 7).run), call(&make(8)))
+    let kept = |x: int| x + 9
+    print(call(&kept), kept(0))
+}
+//> 11
+//> 3
+//> 4
+//> 5
+//> 21
+//> 7
+//> 8 9
+//> 10 9
+
+=== a_closure_that_is_called_at_once
+fn main() {
+    let list = [1, 2]
+    let n = 5
+    print((|| 5)(), (|x: int| x + n)(2))
+    let add = (|a: int| |b: int| a + b + n)(4)
+    print(add(2), add(3))
+    print((|| list.map(|x| x + n))())
+    let size = (|text: &str| {
+        if text.is_empty() { fail "empty" }
+        return text.len()
+    })("") else err {
+        print(err)
+        return
+    }
+    print(size)
+}
+//> 5 7
+//> 11 12
+//> [6, 7]
+//> empty

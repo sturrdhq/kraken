@@ -70,7 +70,7 @@ struct A {}
 struct B {}
 
 impl FromPair for A {
-    fn from(&self, x: &mut int) -> bool { *x = 2; return true }     //! E0053 `from` doesn't fit the trait `FromPair`: `x` is `&mut i64`, but the trait says `&i64`
+    fn from(&self, x: &mut int) -> bool { *x = 2; return true }     //! E0053 `from` doesn't fit the trait `FromPair`: `x` is `&mut int`, but the trait says `&int`
     fn from(&self, x: &int) -> bool { return *x == 2 }              //+
 }
 
@@ -90,12 +90,12 @@ trait Gives { fn give(&self, xs: &mut [int]) -> &mut int from xs }
 struct A {}
 
 impl Reads for A {
-    fn read(&self, xs: &mut [int]) -> &mut int from xs { return &mut xs[0] }        //! E0053 `read` doesn't fit the trait `Reads`: it gives `&mut i64`, but the trait says `&i64`
+    fn read(&self, xs: &mut [int]) -> &mut int from xs { return &mut xs[0] }        //! E0053 `read` doesn't fit the trait `Reads`: it gives `&mut int`, but the trait says `&int`
     fn read(&self, xs: &mut [int]) -> &int from xs { return &xs[0] }                //+
 }
 
 impl Gives for A {
-    fn give(&self, xs: &mut [int]) -> &int from xs { return &xs[0] }                //! E0053 `give` doesn't fit the trait `Gives`: it gives `&i64`, but the trait says `&mut i64`
+    fn give(&self, xs: &mut [int]) -> &int from xs { return &xs[0] }                //! E0053 `give` doesn't fit the trait `Gives`: it gives `&int`, but the trait says `&mut int`
     fn give(&self, xs: &mut [int]) -> &mut int from xs { return &mut xs[0] }        //+
 }
 
@@ -197,13 +197,13 @@ trait Foo {
 struct Bar {}
 
 impl Foo for Bar {
-    fn foo(&self, f: fn(int) -> int) -> int { return f(1) }     //! E0053 `foo` doesn't fit the trait `Foo`: `f` is `fn(i64) -> i64`, but the trait says `fn(u8) -> i64`
+    fn foo(&self, f: fn(int) -> int) -> int { return f(1) }     //! E0053 `foo` doesn't fit the trait `Foo`: `f` is `fn(int) -> int`, but the trait says `fn(u8) -> int`
     fn foo(&self, f: fn(u8) -> int) -> int { return f(1) }    //+
 
-    fn bar(&self, x: int?) { }                                  //! E0053 `bar` doesn't fit the trait `Foo`: `x` is `i64?`, but the trait says `u8?`
+    fn bar(&self, x: int?) { }                                  //! E0053 `bar` doesn't fit the trait `Foo`: `x` is `int?`, but the trait says `u8?`
     fn bar(&self, x: u8?) { print(x) }                        //+
 
-    fn qux(&self) -> int { return 5 }                           //! E0053 `qux` doesn't fit the trait `Foo`: it gives `i64`, but the trait says `u8`
+    fn qux(&self) -> int { return 5 }                           //! E0053 `qux` doesn't fit the trait `Foo`: it gives `int`, but the trait says `u8`
     fn qux(&self) -> u8 { return 5 }                          //+
 }
 
@@ -279,7 +279,7 @@ trait Foo { fn foo(&self) -> int }
 struct Pair2[T, U] { a: T, b: U }
 
 impl Foo for int { fn foo(&self) -> int { return 1 } }
-impl Foo for int { fn foo(&self) -> int { return 2 } }                          //! E0119 there are two `impl Foo for i64`
+impl Foo for int { fn foo(&self) -> int { return 2 } }                          //! E0119 there are two `impl Foo for int`
 
 impl Foo for Pair2[T, U] { fn foo(&self) -> int { return 3 } }
 impl Foo for Pair2[U, T] { fn foo(&self) -> int { return 4 } }                  //! E0119 there are two `impl Foo for Pair2`

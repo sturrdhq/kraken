@@ -27,9 +27,12 @@ mod generics;
 mod json;
 mod json_fields;
 mod json_own;
+mod lending;
 mod library;
 mod limits;
 mod lists;
+mod map_keys;
+mod nothing;
 mod own_names;
 mod quoted;
 mod stmts;
@@ -38,6 +41,7 @@ mod temporary;
 mod traits;
 mod uses;
 mod wording;
+mod written;
 #[cfg(test)]
 mod stored_views;
 #[cfg(test)]
@@ -45,7 +49,9 @@ pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
-use decls::wrong_map_key;
+use lending::{Origin, TakenFrom};
+use map_keys::{check_map_keys, value_to_show, wrong_map_key};
+use exprs::After;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
@@ -61,8 +67,8 @@ pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_compare, how_to_fit,
-    in_module_of, is_built_in_member, letter_too_large, listed, one_letter, one_letter_text, or_in_docs, or_similar,
-    short, takes_no_self, takes_self,
+    in_module_of, is_built_in_member, letter_too_large, listed, or_in_docs, or_similar, short,
+    takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -869,6 +875,8 @@ struct FnChecker<'a> {
     vars: Vec<VarInfo>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
+    /// What the variables of loops, `if let` and `when` come from, by the place of the name.
+    taken_from: HashMap<Span, TakenFrom<'a>>,
     /// What a result could borrow from if its function had a `from`, by the place of the call.
     choices: HashMap<Span, Choices>,
     /// Stack of lexical scopes mapping variable name -> `VarId`.
@@ -905,9 +913,8 @@ struct FnChecker<'a> {
     path_goes_on: bool,
     /// The next expression is only read, so its text isn't copied: see `check_read`.
     only_reads: bool,
-    /// The name in the call that is being checked, if it stands right before `try` or `else`. True for an `else` without
-    /// a name for the error.
-    call_before_else: Option<(Span, bool)>,
+    /// The name in the call that is being checked, if it is the value of a `try` or stands right before an `else`.
+    call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
     statement: Option<Span>,
     /// What is closing right now, for error messages.
@@ -962,6 +969,17 @@ struct FnChecker<'a> {
     closing: HashSet<Type>,
     /// The type of each argument that was looked at to work out a type parameter.
     probed: HashMap<Span, (Type, bool)>,
+    /// The type parameters of the function that is called right now that a closure can make nothing, see `nothing`.
+    open_results: Vec<String>,
+    /// The bodies of the closures that can give nothing, although nobody has said yet what they give.
+    can_give_nothing: HashSet<Span>,
+    /// The function that a call gets and that gives nothing, so that the call gives nothing either. The key is the place
+    /// of the name in front of the brackets.
+    gives_nothing_because: HashMap<Span, Span>,
+    /// The same for one that can't fail.
+    cannot_fail_because: HashMap<Span, Span>,
+    /// Whether this is a version of a generic function where one of the types is nothing.
+    has_nothing: bool,
     /// Where the signature of the function in each call is, for calls that can fail or that give nothing.
     callees: HashMap<Span, crate::types::SigPlaces>,
     /// True inside the arguments of a call that can't be checked itself.
@@ -1004,6 +1022,7 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
+            taken_from: HashMap::new(),
             choices: HashMap::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],
@@ -1038,6 +1057,11 @@ impl<'a> FnChecker<'a> {
             two_names: false,
             closing: HashSet::new(),
             probed: HashMap::new(),
+            open_results: Vec::new(),
+            can_give_nothing: HashSet::new(),
+            gives_nothing_because: HashMap::new(),
+            cannot_fail_because: HashMap::new(),
+            has_nothing: env.values().any(|ty| *ty == Type::Void),
             callees: HashMap::new(),
             in_open_call: false,
             guessed: false,
@@ -1132,6 +1156,19 @@ impl<'a> FnChecker<'a> {
         is_there(known, message, span).then_some(known)
     }
 
+    /// Takes back the last error at `span` with one of these codes, because another one says more about the same mistake.
+    /// Where a generic function is checked by itself, that other one can be left out, because it has a `T` in it.
+    fn take_back(&mut self, span: Span, codes: &[&str]) {
+        if self.kind == BodyKind::Alone {
+            return;
+        }
+        let is_it = |d: &Diagnostic| d.span == span && d.code.is_some_and(|code| codes.contains(&code));
+        if let Some(i) = self.diagnostics.iter().rposition(is_it) {
+            self.diagnostics.remove(i);
+            self.reported_len = self.reported_len.min(i);
+        }
+    }
+
     /// Takes back the errors that came after the first `before`.
     fn take_errors_after(&mut self, before: usize) -> Vec<Diagnostic> {
         self.reported_len = self.reported_len.min(before);
@@ -1141,6 +1178,7 @@ impl<'a> FnChecker<'a> {
     fn resolve_value_type(&mut self, te: &TypeExpr) -> Type {
         let ty = resolve_type_with_registry(self.registry, te, false, &mut self.diagnostics);
         check_array_size_limits(self.registry, &ty, te.span, &mut self.diagnostics);
+        check_map_keys(self.registry, &ty, te, &mut self.diagnostics);
         // One version of generic code can't have more mistakes here than the code by itself.
         let impossible = match self.kind {
             BodyKind::Ordinary => Impossible::Refuse,

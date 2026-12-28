@@ -143,7 +143,7 @@ impl Shape for Sq {
 }
 
 fn main() {}
-//> main.kr:6:31 type mismatch: expected `Self`, found `i64`
+//> main.kr:6:31 type mismatch: expected `Self`, found `int`
 
 === code_changes_through_a_view
 --- main.kr
@@ -212,7 +212,7 @@ impl Shape for Sq {
 }
 
 fn main() {}
-//> main.kr:16:24 `twice` doesn't fit the trait `Shape`: it gives `str`, but the trait says `i64`
+//> main.kr:16:24 `twice` doesn't fit the trait `Shape`: it gives `str`, but the trait says `int`
 
 === another_self
 --- main.kr

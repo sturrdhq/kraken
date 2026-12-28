@@ -522,7 +522,7 @@ fn main() {
     let mut xs: [int; 2] = [1, 2]
     xs.extend(&[3])
 }
-//> `[i64; 2]` has no method `extend`
+//> `[int; 2]` has no method `extend`
 
 === extend with a list
 fn main() {
@@ -530,21 +530,21 @@ fn main() {
     let ys = [3]
     xs.extend(ys)
 }
-//> type mismatch: expected `&[i64]`, found `[i64]`
+//> type mismatch: expected `&[int]`, found `[int]`
 
 === extend with another type
 fn main() {
     let mut xs = [1, 2]
     xs.extend(&[str("a")])
 }
-//> type mismatch: expected `i64`, found `str`
+//> type mismatch: expected `int`, found `str`
 
 === extend with an item
 fn main() {
     let mut xs = [1, 2]
     xs.extend(3)
 }
-//> type mismatch: expected `&[i64]`, found `i64`
+//> type mismatch: expected `&[int]`, found `int`
 
 === extend with nothing
 fn main() {
@@ -575,7 +575,7 @@ fn main() {
     let ys = [&mut b]
     xs.extend(&ys)
 }
-//> cannot copy exclusive borrow `&mut i64`
+//> cannot copy exclusive borrow `&mut int`
 
 === extend generic with items that close
 struct Door {
@@ -658,7 +658,7 @@ fn main() {
 fn main() {
     print(5.bytes())
 }
-//> `i64` has no method `bytes`
+//> `int` has no method `bytes`
 
 === from_utf8 of a text
 fn main() {
@@ -711,20 +711,20 @@ fn main() {
     let b = [97]
     print(str.from_utf8(b) else "no")
 }
-//> type mismatch: expected `[u8]`, found `[i64]`
+//> type mismatch: expected `[u8]`, found `[int]`
 
 === from_utf8 of numbers
 fn main() {
     print(str.from_utf8(&[97, 98.5]))
 }
-//> type mismatch: expected `u8`, found `f64`
+//> type mismatch: expected `u8`, found `float`
 
 === from_utf8 of ints
 fn main() {
     let xs = [97]
     print(str.from_utf8(&xs))
 }
-//> type mismatch: expected `&[u8]`, found `&[i64]`
+//> type mismatch: expected `&[u8]`, found `&[int]`
 
 === from_utf8 without anything
 fn main() {
@@ -748,7 +748,7 @@ fn main() {
 fn main() {
     print([1, 2].index_of("a"))
 }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === index_of nothing
 fn main() {
@@ -969,7 +969,7 @@ fn main() {
     let data = [1, 2, 3, 4]
     print(data.read_u32_le(0))
 }
-//> `[i64]` has no method `read_u32_le`
+//> `[int]` has no method `read_u32_le`
 
 === a number without its order
 fn main() {

@@ -28,6 +28,7 @@ extern "C" from "structs.h" {
     struct spread { second: u8, first: u8 }
     struct wide { in: u8, fn: i16 }
     struct parts { a: i32, b: u8, c: u8, d: i32 }
+    struct lamp { id: i32, on: bool }
 
     fn fill(m: *mut mixed)
     fn odd(m: *mut mixed, on: i32, off: i32)
@@ -40,6 +41,7 @@ extern "C" from "structs.h" {
     fn spread_sum(s: *spread) -> i32
     fn wide_sum(w: *wide) -> i32
     fn parts_sum(p: *parts) -> i32
+    fn switch_on(l: *mut lamp, id: i32, junk: i32)
 }
 
 struct Player {
@@ -191,8 +193,20 @@ fn bools() {
     print(m.on, m.off, raw(&m))
 }
 
+/// Two keys with the same fields are the same, whatever is in the gaps between them.
+fn keys() {
+    let mut names: [lamp: str] = [:]
+    for junk in 0i32..200i32 {
+        let mut one = lamp(id: 1, on: false)
+        switch_on(&mut one, junk % 2, junk)
+        names[one] = f"{junk}"
+    }
+    print(names.len(), names[lamp(id: 1, on: true)], names.contains(lamp(id: 1, on: false)))
+}
+
 fn main() {
     values()
     places()
     bools()
+    keys()
 }

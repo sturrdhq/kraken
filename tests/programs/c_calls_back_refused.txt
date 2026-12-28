@@ -156,7 +156,7 @@ extern "C" from "stdlib.h" {
 fn bye(n: int) { print(n) }
 
 fn main() { atexit(bye) }
-//> type mismatch: expected `fn()`, found `fn(i64)`
+//> type mismatch: expected `fn()`, found `fn(int)`
 
 === a_function_of_C
 extern "C" from "stdlib.h" {

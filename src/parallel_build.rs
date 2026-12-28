@@ -337,7 +337,8 @@ pub(crate) const APART: &[&str] =
 /// than 1%. In small ones it can be 4% bigger.
 /// `-falign-functions=64`: each function starts at a new part of 64 bytes, which is how much a processor with x86-64 loads
 /// at once. Without that, a change anywhere in a program moves all functions behind it, and the same loop can then take
-/// up to 10% longer. The code gets 1 to 4% bigger.
+/// up to 10% longer. The program gets 1 to 6% bigger, most of all one with many short functions. With 32, a program that
+/// calls itself all the time (`trees`) still depends on it: 7.5% between the best and the worst order, and 2.2% with 64.
 /// `-unroll-threshold` and `-unroll-full-max-count`: a loop with at most 16 rounds is written out as single steps if that
 /// gives up to 600 instructions instead of 300, but none with more rounds. Then each step works with fixed places, and what
 /// two steps have in common is done once: 5 bodies that attract each other take 415 instead of 682 M cycles (Rust: 435),
@@ -1068,6 +1069,15 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_NOMERGE)
 #define KR_NOMERGE
 #endif
+/* A parameter that leads to a value that is the function's own. It keeps no pointer to it. */
+#if defined(__has_attribute)
+#if __has_attribute(noescape)
+#define KR_ITS_OWN * restrict __attribute__((noescape))
+#endif
+#endif
+#if !defined(KR_ITS_OWN)
+#define KR_ITS_OWN * restrict
+#endif
 #if defined(__has_attribute)
 #if __has_attribute(not_tail_called)
 #define KR_KEEPS_CALLER __attribute__((not_tail_called))
@@ -1075,6 +1085,16 @@ typedef unsigned __int128 kr_u128;
 #endif
 #if !defined(KR_KEEPS_CALLER)
 #define KR_KEEPS_CALLER
+#endif
+/* In such a function, no call becomes a jump. It gives back the result of another one as it is, or gives a part of its own
+   argument on, and would be missing in the message of a crash. */
+#if defined(__has_attribute)
+#if __has_attribute(disable_tail_calls)
+#define KR_NO_JUMPS __attribute__((disable_tail_calls))
+#endif
+#endif
+#if !defined(KR_NO_JUMPS)
+#define KR_NO_JUMPS
 #endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
@@ -1453,16 +1473,18 @@ KR_UNUSED KR_INLINE bool kr_strview_eq(KrStrView a, KrStrView b) {
     if (KR_FIXED(a.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, a.len);
     return kr_strview_same(a, b);
 }
-KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
+#define KR_LABEL_OF(prefix, name) #prefix name
+#define KR_LABEL(prefix, name) KR_LABEL_OF(prefix, name)
+extern int kr_memcmp(const void* a, const void* b, size_t n) __asm__(KR_LABEL(__USER_LABEL_PREFIX__, "memcmp")) __attribute__((__pure__, __nothrow__));
+KR_UNUSED static inline int64_t kr_strview_cmp(KrStrView a, KrStrView b) {
     size_t m = a.len < b.len ? a.len : b.len;
-    int r = (m > 0 && a.ptr != b.ptr) ? memcmp(a.ptr, b.ptr, m) : 0;
-    if (r != 0) return r;
-    return (a.len > b.len) - (a.len < b.len);
+    int64_t r = kr_memcmp(a.ptr, b.ptr, m);
+    return r != 0 ? r : (int64_t)a.len - (int64_t)b.len;
 }
 KR_UNUSED static inline bool kr_str_eq(KrStr a, KrStr b) {
     return kr_strview_eq(kr_str_as_view(&a), kr_str_as_view(&b));
 }
-KR_UNUSED static inline int kr_str_cmp(KrStr a, KrStr b) {
+KR_UNUSED static inline int64_t kr_str_cmp(KrStr a, KrStr b) {
     return kr_strview_cmp(kr_str_as_view(&a), kr_str_as_view(&b));
 }
 KR_UNUSED static inline bool kr_is_utf8_boundary(const uint8_t* ptr, size_t len, size_t idx) {
@@ -1498,8 +1520,13 @@ KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
 }
 /* `trim` for bytes, where only the white space of ASCII counts. */
 KR_UNUSED static inline KrStrView kr_bytes_trim(KrStrView s) {
-    while (s.len > 0 && kr_is_ascii_space(s.ptr[0])) s.ptr++, s.len--;
-    while (s.len > 0 && kr_is_ascii_space(s.ptr[s.len - 1])) s.len--;
+    const uint8_t* p = s.ptr;
+    const uint8_t* end = p + s.len;
+    /* Most ends are letters, and one comparison is enough for those. */
+    while (p != end && *p <= ' ' && kr_is_ascii_space(*p)) p++;
+    while (end != p && end[-1] <= ' ' && kr_is_ascii_space(end[-1])) end--;
+    s.ptr = p;
+    s.len = (size_t)(end - p);
     return s;
 }
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
@@ -1956,8 +1983,8 @@ mod tests {
     use crate::limit::InTime;
     use crate::placement::generated_names;
     use crate::runtime::{
-        KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H,
-        KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
+        KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H,
+        KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
         KRAKEN_WRITER_H,
     };
 
@@ -2076,7 +2103,7 @@ mod tests {
         let std = [
             KRAKEN_MAP_H, KRAKEN_BYTES_H, KRAKEN_SYS_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_CLOCK_H, KRAKEN_EXEC_H,
             KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H, KRAKEN_RANDOM_H,
-            KRAKEN_WRITER_H,
+            KRAKEN_WRITER_H, KRAKEN_CRYPTO_H,
         ];
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
