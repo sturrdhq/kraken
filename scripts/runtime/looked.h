@@ -116,10 +116,16 @@ static void gap_closes(int fd) {
     }
 }
 
-/* Two ends of a connection inside of this computer. False if the system has none. */
+/* Two ends of a connection inside of this computer. False if the system has none. On Linux, `kr_net_prepare` expects a
+ * socket that never waits. */
 static bool gap_ends(int* a, int* b) {
     int two[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, two) != 0) return false;
+#if defined(__linux__)
+    int kind = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK;
+#else
+    int kind = SOCK_STREAM;
+#endif
+    if (socketpair(AF_UNIX, kind, 0, two) != 0) return false;
     *a = two[0];
     *b = two[1];
     return true;
@@ -143,10 +149,16 @@ static void gap_starts(int fd, int64_t ms) {
     atomic_store(&look_at, fd);
 }
 
-/* Whether the write with this result was right. On a busy computer the room can really come too late. Then `again` says
- * that this has shown nothing. */
+/* Whether the write with this result was right. On a busy computer the room can really come too late. Over TCP it can
+ * also come before the write begins, because the system moves on without a reader. Then `again` says that this has
+ * shown nothing. */
 static bool gap_ended(int err, bool* again) {
+    static int early;
     *again = gap.reads && err != 0;
-    if (atomic_load(&look_at) != -1) return false; /* it never looked */
+    if (atomic_exchange(&look_at, -1) != -1) { /* it never found that there is no room */
+        *again = true;
+        return gap.reads && err == 0 && ++early < 50;
+    }
+    early = 0;
     return gap.reads ? err == 0 || (err == ETIMEDOUT && gap.came >= gap.limit) : err == ETIMEDOUT;
 }
