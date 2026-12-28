@@ -201,7 +201,7 @@ impl Hashable for G {
 }
 
 fn main() {}
-//> `G` already has the trait `Hashable`
+//> there are two `impl Hashable for G`
 
 === a_limit_that_allows_no_key
 trait Shape { fn area(&self) -> int }
@@ -216,7 +216,7 @@ fn main() {}
 
 === a_type_that_is_no_key_where_a_key_is_needed
 fn count[T: Hashable](item: &T) -> int {
-    let m: [&T: int] = [item: 1]
+    let m: [T: int] = [item.copy(): 1]
     return m.len() as int
 }
 

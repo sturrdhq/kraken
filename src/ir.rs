@@ -5580,11 +5580,11 @@ impl<'a> FnLowerer<'a> {
             key_ty: kt.clone(),
             val_ty: vt.clone(),
         });
+        // Adding an entry can crash in a `key`. Then the map and the entries that aren't in it yet still have to be closed.
+        self.register_temp(dst);
         for (ki, vi) in lowered {
             let kc = self.coerce_if_needed(ki, &kt);
             let vc = self.coerce_if_needed(vi, &vt);
-            self.consume_temp(kc);
-            self.consume_temp(vc);
             self.emit(IrInst::MapSet {
                 map: IrPlace::Local(dst),
                 auto_deref: false,
@@ -5593,8 +5593,9 @@ impl<'a> FnLowerer<'a> {
                 key_ty: kt.clone(),
                 val_ty: vt.clone(),
             });
+            self.consume_temp(kc);
+            self.consume_temp(vc);
         }
-        self.register_temp(dst);
         Some(dst)
     }
 
