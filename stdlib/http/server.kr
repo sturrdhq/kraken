@@ -678,7 +678,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
         Leave(leaving, start) {
             // A panic in what comes then ends only its task, and that closes the connection.
             let leave = leaving.leave
-            leave(leaver(stream, half, start), leaving.run)
+            leave(leaver(stream, half, start))
         }
         End {
             stream.shutdown_write() else _ { return }

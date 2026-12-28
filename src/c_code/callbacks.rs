@@ -112,12 +112,17 @@ fn same_form(ty: &Type, own: &str, c: &str) -> String {
     format!("_Static_assert({}, \"{OTHER_FORM}\");", tests.join(" && "))
 }
 
-/// The function type in a declaration, with what stands in front of it and behind it: `&`, `&mut `, `( )?` or nothing.
+/// The function type in a declaration, with what stands in front of it and behind it: `&`, `&mut `, `( )?`, `(& )?` or
+/// nothing.
 pub fn written_parts(ty: &TypeExpr) -> Option<(&'static str, &FnTypeExpr, &'static str)> {
     match &ty.kind {
         TypeKind::Fn(f) => Some(("", f, "")),
         TypeKind::Optional(inner) => match &inner.kind {
             TypeKind::Fn(f) => Some(("(", f, ")?")),
+            TypeKind::Ref { mutable, inner } => match &inner.kind {
+                TypeKind::Fn(f) => Some((if *mutable { "(&mut " } else { "(&" }, f, ")?")),
+                _ => None,
+            },
             _ => None,
         },
         TypeKind::Ref { mutable, inner } => match &inner.kind {

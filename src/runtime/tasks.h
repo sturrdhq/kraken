@@ -1925,6 +1925,19 @@ KR_UNUSED static int kr_wait(KrWait* w, int64_t limit) {
     return won;
 }
 
+/* Gives back what this task has used of its stack before, and doesn't use any more. Some work needs a lot
+ * of it once, such as the start of a TLS connection, and after that a task can wait for a long time. */
+KR_UNUSED KR_NOINLINE static void kr_task_shrink(void) {
+#if defined(__linux__)
+    KrTask* t = kr_task_here();
+    if (t == NULL) return;
+    uintptr_t low = (uintptr_t)t->low;
+    /* The system needs the start of a page. The call below can use a little of the stack itself. */
+    uintptr_t end = ((uintptr_t)__builtin_frame_address(0) - 512u) & ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1u);
+    if (end > low && end - low < KR_TASK_STACK) (void)madvise(t->low, end - low, MADV_DONTNEED);
+#endif
+}
+
 /* Lets others go first, if there are any. */
 KR_UNUSED static void kr_task_yield(void) {
     KrTask* t = kr_task_here();
