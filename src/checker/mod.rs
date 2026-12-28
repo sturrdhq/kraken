@@ -922,6 +922,8 @@ struct FnChecker<'a> {
     line: unused_lines::Line,
     /// True if an error has said already to write `return` in front of a last line of the function.
     said_return: bool,
+    /// The last line of an `else` block that has to give a value. If it ends with `;`, the block has an error of its own.
+    else_value_end: Option<Span>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -1049,6 +1051,7 @@ impl<'a> FnChecker<'a> {
             statement: None,
             line: unused_lines::Line::First,
             said_return: false,
+            else_value_end: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
             body: None,

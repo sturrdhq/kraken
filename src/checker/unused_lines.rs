@@ -23,8 +23,6 @@ pub(super) enum Line {
     First,
     /// Another line stands before it.
     Later,
-    /// The last line of an `else` block, with other lines before it or not.
-    LastOfElse,
 }
 
 impl Line {
@@ -131,16 +129,16 @@ impl<'a> FnChecker<'a> {
         if let Some(body) = self.body {
             last_lines(body, &mut lines);
         }
-        lines.contains(&expr.span) && stmts::is_assignable(&self.registry, &self.return_type, ty)
+        lines.contains(&expr.span) && stmts::is_assignable(self.registry, &self.return_type, ty)
     }
 
     /// Reports a line that is only a value which nobody uses, and says if it did. `after_line` is true if another line
-    /// of the same block stands before it. The last line of an `else` block has an error of its own already: the block
-    /// has to end with `return`, `fail`, `break` or `continue`.
+    /// of the same block stands before it. The last line of an `else` block that has to give a value has an error of its
+    /// own already if it ends with `;`: the block gives no value.
     pub(super) fn reject_unused_value(&mut self, expr: &Expr, info: &ExprInfo, line: Line) -> bool {
         let Some(what) = useless(expr) else { return false };
         let after_line = line != Line::First;
-        if line == Line::LastOfElse || expr.span.is_hidden() || info.ty.is_error() || info.diverges {
+        if self.else_value_end == Some(expr.span) || expr.span.is_hidden() || info.ty.is_error() || info.diverges {
             return false;
         }
         let help = match (&expr.kind, starts_with_operator(expr)) {
