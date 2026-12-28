@@ -523,3 +523,157 @@ fn main() {
     add()
 }
 //> this closure can't give `a` away
+
+=== an_error_points_in
+import "std/sync"
+
+struct Wrong { at: &str }
+
+fn main() {
+    let m = sync.mutex(["a".copy()])
+    m.update(|all| { if all.len() > 0 { fail Wrong(at: &all[0]) } }) else err {
+        print(err.at)
+        return
+    }
+}
+//> cannot fail with `Wrong` from a mutex lock
+//> fail with owned data without borrows instead
+
+=== an_error_points_in_from_a_function
+import "std/sync"
+
+fn first(all: &mut [str]) -> int fails &str {
+    if all.len() > 0 { fail &all[0] }
+    return 0
+}
+
+fn main() {
+    let m = sync.mutex(["a".copy()])
+    let n = m.with_lock(first) else err {
+        print(err)
+        return
+    }
+    print(n)
+}
+//> cannot fail with `&str` from a mutex lock
+
+=== an_error_points_in_with_a_value
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([[1], [2]])
+    m.update_with(0, |all, i| { if all.len() > 0 { fail &all[i] } }) else err {
+        print(err)
+        return
+    }
+}
+//> cannot fail with `&[i64]` from a mutex lock
+
+=== the_result_and_the_error_point_in
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([[1], [2]])
+    let one = m.with_lock_with(0, |all, i| { if all.len() > 5 { fail &all[1] }; &all[i] }) else err {
+        print(err)
+        return
+    }
+    print(one)
+}
+//> cannot return `&[i64]` from a mutex lock
+
+=== out_through_the_error
+import "std/sync"
+
+struct Held { names: &mut [str] }
+
+fn main() {
+    let m = sync.mutex(["a".copy()])
+    let n = m.with_lock(|all| { if all.len() == 1 { fail Held(names: all) }; 5 }) else err {
+        err.names.push("b")
+        return
+    }
+    print(n)
+}
+//> cannot fail with `Held` from a mutex lock
+
+=== the_error_does_not_fit
+import "std/sync"
+
+fn go(m: &sync.Mutex[int]) -> int fails str {
+    return try m.with_lock(|n| { if *n == 1 { fail 5 }; *n })
+}
+
+fn main() {
+    print(go(&sync.mutex(1)) else 0)
+}
+//> `try` error type `i64` does not match `go`'s `fails str`
+//> make a text of it: `else err { fail f"{err}" }`
+
+=== two_kinds_of_errors
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex(1)
+    let n = m.with_lock(|n| {
+        if *n == 1 { fail 1 }
+        if *n == 2 { fail "two" }
+        *n
+    }) else 0
+    print(n)
+}
+//> type mismatch: expected `i64`, found `&str`
+
+=== nobody_handles_the_error
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex(1)
+    m.update(|n| { if *n == 1 { fail "one" } })
+}
+//> unhandled error from `update`
+//> handle the error with `else err { ... }`
+
+=== no_error_to_handle
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex(1)
+    m.update(|n| { *n += 1 }) else err {
+        print(err)
+        return
+    }
+}
+//> `else` requires an optional (`T?`) or `fails` expression, found `void`
+
+=== no_error_to_try
+import "std/sync"
+
+fn go(m: &sync.Mutex[int]) -> int fails str {
+    return try m.with_lock(|n| *n)
+}
+
+fn main() {
+    print(go(&sync.mutex(1)) else 0)
+}
+//> `try` can only be used on a `fails` expression, found `i64`
+
+=== nothing_is_no_value
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex(1)
+    let n = m.with_lock(|n| { *n += 1 })
+    print(n)
+}
+//> `with_lock` does not return a value
+
+=== update_gives_nothing
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex(1)
+    let n = m.update(|n| { *n += 1 })
+    print(n)
+}
+//> `update` does not return a value
