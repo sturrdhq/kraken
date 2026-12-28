@@ -20,6 +20,7 @@ mod doctor;
 mod format;
 mod git;
 mod ir;
+mod joined;
 mod json;
 mod kept_blocks;
 mod kept_branches;

@@ -60,6 +60,21 @@ fn eat(n: Note) {
     print("ate", n.name)
 }
 
+fn renamed(n: usize) -> Note {
+    let mut x = note("old name")
+    x.name = "new name"
+    print(item(n))
+    return x
+}
+
+fn longer(old: &Note) -> Note {
+    return note(f"{old.name}{old.name}")
+}
+
+fn two(name: &str) -> Pair {
+    return Pair(left: note(f"{name} left"), right: note(f"{name} right"))
+}
+
 "#;
 
 struct Crash {
@@ -214,6 +229,69 @@ const CRASHES: &[Crash] = &[
         body: r#"let a = note("a")
     let make: fn(usize) -> Note = late
     print(make(n).name)"#,
+        closed: &["a"],
+    },
+    Crash {
+        name: "borrowed_and_moved_in_a_round",
+        body: r#"let mut kept = [note("start")]
+    for i in 0..3 {
+        let x = note(f"round {i}")
+        let seen = &x
+        print(seen.name)
+        kept.push(x)
+        if i == 1 {
+            print(item(n))
+        }
+    }"#,
+        closed: &["start", "round 0", "round 1"],
+    },
+    Crash {
+        name: "changed_before_it_is_given_back",
+        body: r#"let a = renamed(n)
+    print(a.name)"#,
+        closed: &["new name"],
+    },
+    Crash {
+        name: "one_of_two_results",
+        body: r#"let a = n > 5 ? note("yes") : note("no")
+    let seen = &a
+    print(item(n), seen.name)"#,
+        closed: &["yes"],
+    },
+    Crash {
+        name: "replaced_by_a_result_that_read_it",
+        body: r#"let mut a = note("a")
+    a = longer(&a)
+    a = longer(&a)
+    print(item(n), a.name)"#,
+        closed: &["a", "aa", "aaaa"],
+    },
+    Crash {
+        name: "a_part_of_a_result_moved_away",
+        body: r#"for i in 0..2 {
+        let p = two(f"{i}")
+        let left = p.left
+        print(p.right.name, item(n * (i as usize)))
+    }"#,
+        closed: &["0 left", "0 right", "1 left", "1 right"],
+    },
+    Crash {
+        name: "moved_from_name_to_name",
+        body: r#"let a = note("a")
+    let b = a
+    let c = b
+    print(item(n), c.name)"#,
+        closed: &["a"],
+    },
+    Crash {
+        name: "moved_on_one_way_only",
+        body: r#"let a = note("a")
+    if n == 1 {
+        let b = a
+        print(b.name)
+    } else {
+        print(item(n), a.name)
+    }"#,
         closed: &["a"],
     },
     Crash {

@@ -3612,6 +3612,11 @@ impl TypeRegistry {
         self.calls_itself(function) && self.is_large_in_c(&self.functions[function].return_type)
     }
 
+    /// Whether a value of this type is too large for registers. Then a copy of it goes through memory.
+    pub fn is_large(&self, ty: &Type) -> bool {
+        self.estimated_type_size(ty).is_some_and(|size| size > IN_REGISTERS)
+    }
+
     /// Whether this is a struct of C that is too large for registers, apart from one with only decimal numbers on ARM.
     pub fn is_large_in_c(&self, ty: &Type) -> bool {
         matches!(ty, Type::Struct(name) if self.c_layouts[name].size > IN_REGISTERS)

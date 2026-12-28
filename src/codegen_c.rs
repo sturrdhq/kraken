@@ -39,7 +39,7 @@ use crate::runtime::{
     KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
 };
 use crate::span::Span;
-use crate::start_values::{declared_later, written_before_read};
+use crate::start_values::{Place, declared_later, written_before_read};
 use crate::types::{
     CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, NumberOp, RESULT_BY_ADDRESS,
     TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer, is_shown_in_steps, is_view,
@@ -7189,6 +7189,16 @@ impl<'a> CGenerator<'a> {
             .collect()
     }
 
+    /// The locals that get a value from a function of the program which writes it into the memory of the caller.
+    fn large_results(&self, f: &IrFunction) -> HashSet<LocalId> {
+        let insts = f.blocks.iter().flat_map(|block| &block.insts);
+        let results = insts.filter_map(|inst| match inst {
+            IrInst::Call { dst, callee: IrCallee::Function(name), .. } if !self.registry.c_by_name.contains(name) => *dst,
+            _ => None,
+        });
+        results.filter(|id| self.registry.is_large(&f.locals[*id].ty)).collect()
+    }
+
     /// The arguments that a C function on ARM can get itself, and not a copy. It may change them, so nothing can read their
     /// values afterwards: either this call is all that ever reads the local, as in `draw(turn(ball))`, or the next
     /// instruction with the local writes all of it, as in `ball = turn(ball)`. Each has the place of the call with it.
@@ -7355,10 +7365,20 @@ impl<'a> CGenerator<'a> {
     /// The type of a local where it is declared. clang copies a large struct with `rep movsq` to the place for the
     /// arguments, and that takes up to 30% longer if the place doesn't start at a multiple of 64. With one such variable,
     /// clang starts that place at a multiple of 64 too. It takes up to 63 bytes of stack for each variable.
+    ///
+    /// Two fields of 8 bytes are often copied at once, which is slower if they don't start at a multiple of 16. clang does
+    /// this by itself for a struct that starts as zero, but not for one that is declared with its value.
     fn declared_type(&self, f: &IrFunction, id: LocalId) -> String {
         let ty = self.local_c_type(f, id);
         let is_long = || self.size_in_c(self.local_type(id)) > MOST_ANYWHERE;
-        if self.by_value.contains(&id) && is_long() { format!("_Alignas(64) {ty}") } else { ty }
+        let is_struct = || matches!(&f.locals[id].ty, Type::Struct(_)) && self.registry.is_large(&f.locals[id].ty);
+        if self.by_value.contains(&id) && is_long() {
+            format!("_Alignas(64) {ty}")
+        } else if self.declared_later.contains(&id) && is_struct() {
+            format!("_Alignas(16) {ty}")
+        } else {
+            ty
+        }
     }
 
     fn size_in_c(&self, ty: &Type) -> usize {
@@ -8005,7 +8025,16 @@ impl<'a> CGenerator<'a> {
         }
 
         let guards = self.crashes.as_ref().map_or(Vec::new(), |crashes| crashes.guards(f));
-        self.declared_later = declared_later(f, &targeted_bbs, &self.structs_from_c(f));
+        // Each loop with braces of its own is written right after the block before it.
+        let mut in_braces: HashMap<BlockId, Place> = HashMap::new();
+        for (at, region) in loop_hoists.iter().map(|lh| &lh.region).enumerate() {
+            let own = [region.preheader].into_iter().chain(region.body_blocks.iter().copied());
+            let place = |(n, id)| (id, Place { braces: Some(at), order: (region.preheader, n) });
+            in_braces.extend(own.enumerate().map(place));
+        }
+        let place = |id| in_braces.get(&id).copied().unwrap_or(Place { braces: None, order: (id, 0) });
+        let (from_c, large) = (self.structs_from_c(f), self.large_results(f));
+        self.declared_later = declared_later(f, &targeted_bbs, &from_c, &large, place);
         self.declared_later.retain(|id| {
             !param_ids.contains(id)
                 && !hoisted_alias_ids.contains(id)
@@ -16760,7 +16789,7 @@ fn update_const_ints_for_inst(
     }
 }
 
-fn visit_place_reads(place: &IrPlace, on_read: &mut impl FnMut(LocalId)) {
+pub fn visit_place_reads(place: &IrPlace, on_read: &mut impl FnMut(LocalId)) {
     match place {
         IrPlace::Local(id) | IrPlace::Deref(id) => on_read(*id),
         IrPlace::Const(_) => {}

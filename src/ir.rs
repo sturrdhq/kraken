@@ -3,6 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::c_results::write_straight;
+use crate::joined::join;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
@@ -1076,6 +1077,9 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     }
     keep_used_shows(registry, &mut functions, &tests);
     let mut functions = with_ways_from_c(functions);
+    let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
+    all.for_each(|f| join(f, registry));
+
     if RESULT_BY_ADDRESS {
         let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
         all.for_each(|f| write_straight(f, |name| registry.gives_in_memory(name)));
