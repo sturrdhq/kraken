@@ -85,6 +85,15 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_NOMERGE)
 #define KR_NOMERGE
 #endif
+/* A parameter that leads to a value that is the function's own. It keeps no pointer to it. */
+#if defined(__has_attribute)
+#if __has_attribute(noescape)
+#define KR_ITS_OWN * restrict __attribute__((noescape))
+#endif
+#endif
+#if !defined(KR_ITS_OWN)
+#define KR_ITS_OWN * restrict
+#endif
 /* A call of such a function never becomes a jump, also not if it is the last thing that a function does. So the function
    that called it is still there for the message of a crash. */
 #if defined(__has_attribute)
@@ -94,6 +103,16 @@ typedef unsigned __int128 kr_u128;
 #endif
 #if !defined(KR_KEEPS_CALLER)
 #define KR_KEEPS_CALLER
+#endif
+/* In such a function, no call becomes a jump. It gives back the result of another one as it is, or gives a part of its own
+   argument on, and would be missing in the message of a crash. */
+#if defined(__has_attribute)
+#if __has_attribute(disable_tail_calls)
+#define KR_NO_JUMPS __attribute__((disable_tail_calls))
+#endif
+#endif
+#if !defined(KR_NO_JUMPS)
+#define KR_NO_JUMPS
 #endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
@@ -1793,8 +1812,13 @@ KR_UNUSED KR_NOINLINE static KrStrView kr_strview_trim_wide(KrStrView s) {
 
 /* `trim` for bytes, where only the white space of ASCII counts. */
 KR_UNUSED static inline KrStrView kr_bytes_trim(KrStrView s) {
-    while (s.len > 0 && kr_is_ascii_space(s.ptr[0])) s.ptr++, s.len--;
-    while (s.len > 0 && kr_is_ascii_space(s.ptr[s.len - 1])) s.len--;
+    const uint8_t* p = s.ptr;
+    const uint8_t* end = p + s.len;
+    /* Most ends are letters, and one comparison is enough for those. */
+    while (p != end && *p <= ' ' && kr_is_ascii_space(*p)) p++;
+    while (end != p && end[-1] <= ' ' && kr_is_ascii_space(end[-1])) end--;
+    s.ptr = p;
+    s.len = (size_t)(end - p);
     return s;
 }
 
@@ -3041,6 +3065,9 @@ pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
 
+/// The inner loops of ChaCha20 and argon2 in `std/crypto`. Only programs that use one of the two get it.
+pub static KRAKEN_CRYPTO_H: &str = include_str!("runtime/crypto.h");
+
 /// What the next parts share: errors, reading and writing. Needs `KRAKEN_TEXT_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_SYS_H: &str = include_str!("runtime/sys.h");
@@ -3141,6 +3168,7 @@ mod tests {
                 ("map.h", KRAKEN_MAP_H),
                 ("random.h", KRAKEN_RANDOM_H),
                 ("bytes.h", KRAKEN_BYTES_H),
+                ("crypto.h", KRAKEN_CRYPTO_H),
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
                 ("os.h", KRAKEN_OS_H),

@@ -684,7 +684,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The name of the function that `expr` calls, and where its signature is.
-    fn call_in<'e>(&self, expr: &'e Expr) -> (Option<&'e str>, SigPlaces) {
+    fn call_in<'e>(&self, expr: &'e Expr) -> (Option<(&'e str, Span)>, SigPlaces) {
         let mut call = expr;
         while let ExprKind::Try(inner)
         | ExprKind::ElseValue { expr: inner, .. }
@@ -698,8 +698,8 @@ impl<'a> FnChecker<'a> {
             called = inner;
         }
         let name = match &called.kind {
-            ExprKind::Ident(name) => Some(name.as_str()),
-            ExprKind::Field { field, .. } => Some(field.name.as_str()),
+            ExprKind::Ident(name) => Some((name.as_str(), called.span)),
+            ExprKind::Field { field, .. } => Some((field.name.as_str(), field.span)),
             _ => None,
         };
         (name, self.callees.get(&call.span).copied().unwrap_or_default())
@@ -709,17 +709,30 @@ impl<'a> FnChecker<'a> {
     pub(super) fn gives_nothing(&self, expr: &Expr) -> Diagnostic {
         let (name, places) = self.call_in(expr);
         let message = match name {
-            Some(name) => format!("`{name}` does not return a value"),
+            Some((name, _)) => format!("`{name}` does not return a value"),
             None => "this expression does not produce a value".to_string(),
         };
-        Diagnostic::error(message, expr.span).with_code("no-value").with_label(places.name, "returns nothing")
+        let found = Diagnostic::error(message, expr.span).with_code("no-value");
+        match name.and_then(|(name, at)| Some((name, self.gives_nothing_because.get(&at)?))) {
+            Some((name, at)) => found.with_label(*at, format!("gives nothing, so `{name}` gives nothing either")),
+            None => found.with_label(places.name, "returns nothing"),
+        }
+    }
+
+    /// Adds to `found` why the call in `expr` can't fail, if that is because of the function that it gets.
+    pub(super) fn why_no_error(&self, expr: &Expr, found: Diagnostic) -> Diagnostic {
+        let (name, _) = self.call_in(expr);
+        match name.and_then(|(name, at)| Some((name, self.cannot_fail_because.get(&at)?))) {
+            Some((name, at)) => found.with_label(*at, format!("can't fail, so `{name}` can't fail either")),
+            None => found,
+        }
     }
 
     /// The error for leaving out what happens if `expr` fails.
     pub(super) fn unhandled_error(&self, ty: &Type, err: &Type, expr: &Expr) -> Diagnostic {
         let (name, places) = self.call_in(expr);
         let message = match (name, &expr.kind) {
-            (Some(name), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
+            (Some((name, _)), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
             _ => format!("unhandled error on `{ty}`"),
         };
         // `save() else _ {}` only works if nobody needs a value.

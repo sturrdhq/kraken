@@ -109,7 +109,7 @@ def call(i, e, which, way):
     return '{ let v = [101, 102]; let mut p = [103, 104]; let mut q = 105; let r = 106; let mut u = long(107); let vs = [long(108)]; ' + (f'print({x})' if e else x) + '; print(p, q, u) }'
 def main(ids, e, only=''):
     if only: return 'fn main() {\n' + ''.join(call(i, e[i], only, '0') + '\n' for i in ids) + '}\n'
-    return 'fn main() {\n' + ''.join(f'for way in 0..3 {{ for joined in [true, false] {{ print("@{i}", way, joined); if joined {{ {call(i, e[i], "j", "way")} }} else {{ {call(i, e[i], "s", "way")} }} }} }}\n' for i in ids) + '}\n'
+    return 'fn main() {\n' + ''.join(f'for way in 0..3 {{ for joined in [true, false] {{ print("@{i}", way, joined); if joined {{ {call(i, e[i], "j", "way")} }} else {{ {call(i, e[i], "s", "way")} }} }} }}\n' for i in ids) + 'print("@end")\n}\n'
 
 frame.HEAD, frame.Gen, frame.main = HEAD, Gen, main
 if __name__ == '__main__': frame.tests()

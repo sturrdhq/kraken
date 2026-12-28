@@ -764,6 +764,21 @@ error: cannot find constant `Red`
 
 **Fix:** Use a value or a [constant](ref-when.md#constants) of the same type, or a variant of the enum. For all other values, write `_`. A name never makes a new variable there.
 
+### letter-range
+
+A range between two letters without its end. `'a'..'z'` would leave out the `z`, and nobody means that.
+
+```kraken body error
+for c in 'a'..'z' { print(c) }
+```
+
+```text
+error: `..` leaves out the end, so `'z'` isn't in `'a'..'z'`
+  = help: write `'a'..='z'`
+```
+
+**Fix:** Write `..=`, which has the end in it.
+
 ### pattern-names
 
 In an arm with `|`, every side has to name the same values.
@@ -845,7 +860,7 @@ error: this is always `none`
 
 ### wrong-else
 
-`else` is used on a value that is always there, or its block doesn't leave.
+`else` is used on a value that is always there, its block hides an error, or its block goes on without a value.
 
 ```kraken body error
 let n = 5 else 0
@@ -856,7 +871,22 @@ print(n)
 error: `else` requires an optional (`T?`) or `fails` expression, found `i64`
 ```
 
-**Fix:** Remove the `else`, or end the block with `return`, `fail`, `break` or `continue`.
+A block that goes on has to say that there was an error:
+
+```kraken error
+fn save() fails str { fail "disk full" }
+
+fn main() {
+    save() else { print("not saved") }
+}
+```
+
+```text
+error: this block goes on, but doesn't say that there was an error
+  = help: write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter
+```
+
+**Fix:** Remove the `else`, or name the error with `else err { ... }` or `else _ { ... }`. If a value is needed, write it in the last line of the block, or leave with `return`, `fail`, `break` or `continue`.
 
 ### ambiguous-else
 
@@ -2691,24 +2721,44 @@ error: `&mut [i64]` can't be changed inside `catch_panic`
 
 **Fix:** Pass the value itself.
 
-### fails-in-catch
+### closure-ref
 
-[`catch_panic`](std-sync.md#catch_panic) takes a function without `fails`.
+A closure is passed as it is, without a `&`.
 
 ```kraken error
-import "std/sync"
+fn call(f: &fn(int) -> int) -> int { return f(1) }
 
-fn load(n: int) -> int fails str { return n }
-
-fn main() { print(sync.catch_panic(load, 1)) }
+fn main() { print(call(&|x| x + 1)) }
 ```
 
 ```text
-error: `catch_panic` can't take a function that can fail
-  = help: call it in another function that handles the failure, and catch the panics of that one
+error: a closure is passed without `&`
+  = help: leave it out: `call(|x| x + 1)`
 ```
 
-**Fix:** Handle the error in a closure: `sync.catch_panic(|| load(1) else 0)`.
+**Fix:** Leave the `&` out. `kraken lint --fix` does it.
+
+### needs-a-result
+
+The function works with [any result](ref-closures.md#errors) of a closure, but it uses the result itself. So the closure has to give one, or has to be able to fail.
+
+```kraken error
+fn show[R](f: &fn() -> R) -> R from f {
+    let result = f()
+    print("got", result)
+    return result
+}
+
+fn main() {
+    show(|| { let _ = 1 })
+}
+```
+
+```text
+error: `show` only works with a function that gives a value
+```
+
+**Fix:** Give a value in the last line of the closure, or use another function.
 
 ## Modules
 

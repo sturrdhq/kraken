@@ -4,7 +4,9 @@ use std::fmt::Write;
 use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
+use crate::joined::join;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
+use crate::handed_on::hand_on;
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
@@ -1104,6 +1106,12 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     }
     keep_used_shows(registry, &mut functions, &tests);
     let mut functions = with_ways_from_c(functions);
+    let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
+    all.for_each(|f| {
+        hand_on(f);
+        join(f, registry);
+    });
+
     if RESULT_BY_ADDRESS {
         let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
         all.for_each(|f| write_straight(f, |name| registry.gives_in_memory(name)));
@@ -3273,10 +3281,8 @@ impl<'a> FnLowerer<'a> {
                 _ => None,
             };
 
-            let (start_id, end_id) = if matches!(
-                start.kind,
-                ExprKind::Literal(Literal::Int { suffix: None, .. })
-            ) {
+            // Also for `-3..n`.
+            let (start_id, end_id) = if is_untyped_num(start) {
                 let Some(e_id) = self.lower_expr(end, None) else {
                     self.pop_scope();
                     return;
@@ -5656,7 +5662,7 @@ impl<'a> FnLowerer<'a> {
                 let mutable = op == UnaryOp::RefMut;
                 let (place, place_ty) = match pointee_expected(inner, expected) {
                     Some(ty) => {
-                        let made = self.lower_expr(inner, Some(ty))?;
+                        let made = self.lower_expr(inner, Some(&ty))?;
                         (IrPlace::Local(made), self.locals[made].ty.clone())
                     }
                     None => {
@@ -6616,8 +6622,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(f) = known.and_then(Type::as_fn) {
             let sig = f.to_sig("");
             let mut value = match &callee.kind {
-                // The checker calls the closures of `filter` and the others right where they stand.
-                ExprKind::Closure(closure) => {
+                // The checker calls the closures of `filter` and the others right where they stand. One that is written like
+                // that, as in `(|| 5)()`, is a value like any other.
+                ExprKind::Closure(closure) if known.is_some_and(|ty| ty.as_closure().is_some()) => {
                     let ty = known.cloned()?;
                     self.lower_closure(closure, &ty)?
                 }
@@ -7401,13 +7408,17 @@ impl<'a> FnLowerer<'a> {
             f.params.push(self.place_type(&taken.place)?);
             f.param_from.push(Vec::new());
         }
-        let result = f.return_type.clone();
+        let result = f.to_sig("").result();
+        let (caught, error) = match caught {
+            Type::Fallible { ok, err } => (*ok, Some(*err)),
+            caught => (caught, None),
+        };
         let ty = Type::make_ref(false, Type::Fn(Box::new(f)));
         let value = self.lower_closure(closure, &ty)?;
 
         self.catch_count += 1;
         let name = format!("catch {} in {}", self.catch_count, self.name);
-        let mut start = Self::empty(self.registry, self.key.clone(), name.clone(), &caught, &None);
+        let mut start = Self::empty(self.registry, self.key.clone(), name.clone(), &caught, &error);
         let (_, f) = ty.as_closure()?;
         for (i, ty) in std::iter::once(&ty).chain(&f.params).enumerate() {
             let id = start.new_local(format!("_{i}"), ty.clone());
@@ -7421,7 +7432,8 @@ impl<'a> FnLowerer<'a> {
         start.starts = Some(IrStart { result, way: IrWay::Caught });
 
         let types = start.params.iter().map(|(_, _, ty)| ty.clone()).collect();
-        let sig = FnType { params: types, return_type: caught, error_type: None, is_closure: false, ..f.clone() }.to_sig("");
+        let sig =
+            FnType { params: types, return_type: caught, error_type: error, is_closure: false, ..f.clone() }.to_sig("");
         self.closures.push(start);
         let given: Vec<CallArg> = closure
             .taken
@@ -7791,6 +7803,13 @@ impl<'a> FnLowerer<'a> {
                 _ => self.lower_expr_move(object, Some(&self_ty)),
             };
         };
+        // `Light.Red` has nothing to free, but the method can put something into it: `*self = Light.Off(why: ..)`.
+        if let IrPlace::Local(id) = place
+            && mutable
+            && self.is_value_of_type(object)
+        {
+            self.register_temp(id);
+        }
         let mut ptr = match &ty {
             Type::Ref { .. } => {
                 let loaded = self.new_local("_self", ty.clone());
@@ -9087,9 +9106,19 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::Const { dst: after, value: IrConst::Int(value + 1, false, IntType::Usize) });
             return Some(after);
         }
-        let end = self.lower_index_value(end)?;
+        let mut end = self.lower_index_value(end)?;
         if !with_last {
             return Some(end);
+        }
+        // A number with 128 bits that doesn't fit becomes the largest `usize`. The cast alone would only leave out its upper half.
+        if let Type::Int(IntType::I128 | IntType::U128) = self.locals[end].ty {
+            let ty = IntType::U128;
+            let wide = self.new_local("_wide", Type::Int(ty));
+            self.emit(IrInst::Cast { dst: wide, val: end, to: Type::Int(ty) });
+            let largest = self.new_local("_largest", Type::Int(ty));
+            self.emit(IrInst::Const { dst: largest, value: IrConst::Int(u128::from(u64::MAX), false, ty) });
+            end = self.new_local("_end", Type::Int(ty));
+            self.emit(IrInst::IntMath { dst: end, left: wide, right: largest, op: IntMathOp::Min, ty });
         }
         // Nothing is left of a negative one: it is as large as the numbers that don't fit.
         let last = self.new_local("_last", usize_ty.clone());
