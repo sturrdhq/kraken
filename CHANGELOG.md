@@ -10,6 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
+- A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
 
 ## 0.4.1
 
