@@ -41,6 +41,12 @@
 static int kr_stop_pipe[2] = {-1, -1};
 static atomic_bool kr_stop_asked;
 
+/* When that was, on the clock of `kr_time_timer_ns`. The compiler sets this to 1 for a program that asks for it. */
+#ifndef KR_STOP_TIME
+#define KR_STOP_TIME 0
+#endif
+static _Atomic int64_t kr_stop_time;
+
 KR_UNUSED static int kr_stop_open(void) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&lock);
@@ -63,6 +69,11 @@ KR_UNUSED static int kr_stop_open(void) {
 
 KR_UNUSED static void kr_stop_on_signal(int sig) {
     int before = errno;
+    if (KR_STOP_TIME) {
+        /* Before the flag, so whoever sees the flag also finds the time. Only the first one counts. */
+        int64_t none = 0;
+        atomic_compare_exchange_strong(&kr_stop_time, &none, kr_time_timer_ns());
+    }
     if (!atomic_exchange(&kr_stop_asked, true)) {
         ssize_t n = write(kr_stop_pipe[1], "", 1);
         (void)n;
@@ -86,6 +97,14 @@ KR_UNUSED static int kr_net_stop(void) {
 }
 
 KR_UNUSED static bool kr_net_stopping(void) { return atomic_load(&kr_stop_asked); }
+
+/* For so many milliseconds, or -1 if nobody has asked the program to stop. */
+KR_UNUSED static int64_t kr_net_stopping_ms(void) {
+    _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "a signal handler can write it");
+    if (!KR_STOP_TIME) kr_fatal("the time of the stop was left out of this program, which is a mistake in Kraken");
+    if (!kr_net_stopping()) return -1;
+    return (kr_time_timer_ns() - atomic_load(&kr_stop_time)) / 1000000;
+}
 
 /* From now on, SIGTERM (from the system, Docker or Pier) and SIGINT (Ctrl-C) ask the
  * program to stop. Without this call they end it at once. The second time they do

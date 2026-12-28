@@ -10,21 +10,20 @@ import { Receiver, Sender } from "std/sync"
 /// A page that hands over its work, and answers before that is done.
 fn mail(to: &Sender[str], _request: &Request) -> Response {
     let to = to.clone_handle()
-    sync.spawn(|| {
-        // What it starts belongs to the visitors too.
-        let sent = sync.spawn(|| slowly("a mail", 500))
-        let _ = to.send(sent.wait())
-    })
+    sync.spawn(|| in_a_task_of_its_own(&to, "a mail"))
     return Response.text(Status.Ok, "soon")
 }
 
 fn mail_from_a_thread(to: &Sender[str], _request: &Request) -> Response {
     let to = to.clone_handle()
-    sync.spawn_os(|| {
-        let sent = sync.spawn(|| slowly("a mail from a thread", 500))
-        let _ = to.send(sent.wait())
-    })
+    sync.spawn_os(|| in_a_task_of_its_own(&to, "a mail from a thread"))
     return Response.text(Status.Ok, "soon")
+}
+
+/// What a task of a page starts belongs to the visitors too.
+fn in_a_task_of_its_own(to: &Sender[str], what: str) -> bool {
+    let sent = sync.spawn(|| slowly(&what, 500))
+    return to.send(sent.wait())
 }
 
 fn slowly(what: &str, ms: int) -> str {
@@ -48,9 +47,7 @@ fn taken(to: &Sender[str], _request: &Request) -> Response {
 fn woken(conn: Connection, to: Sender[str], reason: WakeReason) {
     let mut conn = conn
     conn.close_now(100)
-    sync.spawn(|| {
-        let _ = to.send(slowly(&f"a parked conversation, {reason}", 500))
-    })
+    sync.spawn(|| to.send(slowly(&f"a parked conversation, {reason}", 500)))
 }
 
 fn parked(to: &Sender[str], _request: &Request) -> Response {
