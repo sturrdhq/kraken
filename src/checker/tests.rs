@@ -3472,7 +3472,11 @@ fn mistakes_come_with_places_and_help() {
     for (name, src, want) in all {
         let first = if src.starts_with("--- ") { "" } else { "--- main.kr\n" };
         let project = project_in(&format!("{first}{src}"));
-        let errors = project.check().2;
+        // What the parser says comes alone, as in `kraken check`.
+        let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();
+        if errors.is_empty() {
+            errors = project.check().2;
+        }
         let errors: Vec<String> = errors.iter().map(|error| project.render(error)).collect();
         let text = errors.join("\n\n").replace("/no-such-folder/", "");
         let text: Vec<&str> = text.lines().map(str::trim_end).collect();

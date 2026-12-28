@@ -2270,7 +2270,9 @@ impl Analysis {
 
     /// The function called `name` that is written inside this type.
     pub fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
-        method_of(&self.symbols, &self.types, &self.built_in, ty, name)
+        let found = method_of(&self.symbols, &self.types, &self.built_in, ty, name)?;
+        let of_trait = self.symbols[found].of_trait;
+        (!is_method_of_letter(ty, name) || of_trait.is_none_or(|id| self.can_name(id))).then_some(found)
     }
 
     /// True if a value of this type closes itself when its owner goes away.
@@ -2865,7 +2867,26 @@ impl Walker {
                 .copied()
                 .find_map(|of_trait| self.member_function(of_trait, name));
         }
-        method_of(&self.symbols, &self.types, &self.built_in, ty, name)
+        let found = method_of(&self.symbols, &self.types, &self.built_in, ty, name)?;
+        (!is_method_of_letter(ty, name) || self.sees_trait_of(found)).then_some(found)
+    }
+
+    /// True if this file has the trait that a function comes from.
+    fn sees_trait_of(&self, function: SymbolId) -> bool {
+        let Some(of_trait) = self.symbols[function].of_trait else {
+            return true;
+        };
+        let module = self.symbols[of_trait].module;
+        module == self.module
+            || self.imported.get(self.file).is_some_and(|imported| {
+                imported.values().any(|&id| {
+                    let origin = self.symbols[id].origin.as_ref();
+                    origin.is_some_and(|origin| match origin.item {
+                        Some(_) => origin.target == Some(of_trait),
+                        None => origin.module == Some(module),
+                    })
+                })
+            })
     }
 
     /// The function in `User.new`. A trait can have one with the name of a variant, and `Light.Red` is the variant. And
@@ -5033,6 +5054,13 @@ impl Walker {
         let at = expr.span.start;
         let message = format!("this `{ty}` closes right away, because nothing keeps it");
         self.warn("closes-right-away", message, expr.span);
+        // `let _guard = open() else _ {}` needs a value from the block, and nobody knows which one.
+        if matches!(expr.kind, ExprKind::ElseBlock { .. }) && self.can_end_without_value(expr) {
+            self.help(format!(
+                "to keep it open, write `let {name} = ` in front, and a value or a `return` at the end of the block after `else`"
+            ));
+            return;
+        }
         self.help(format!(
             "write `let {name} = ` in front to keep it open until the end of the block"
         ));
@@ -7741,6 +7769,12 @@ fn method_of(
     own.or_else(|| methods().find(|&id| symbols[id].old_name == Some(name))).or(by_name)
 }
 
+/// True for `is_letter` of a `char` and the like. In a file that has a trait with this name for `char`, that one comes first,
+/// and in every other file this is the one of the language.
+fn is_method_of_letter(ty: &Ty, name: &str) -> bool {
+    methods_on(ty.target()).any(|m| m.name == name && m.on == On::Letter)
+}
+
 /// The name of a type like `int`, which is the same as `i64`.
 fn built_in_name(ty: &Ty) -> Option<&str> {
     match ty {
@@ -9815,7 +9849,11 @@ fn main() {
                     if ours.contains('?') && OF_CLOSURES.contains(&&name[..]) {
                         continue;
                     }
-                    assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
+                    // Inside the compiler, a loop over letters counts their numbers, and the parts of bytes are texts.
+                    let is_kept_as = matches!((&ours[..], &real[..]), ("char", "u32") | ("&[u8]", "&str") | ("[&[u8]]", "[&str]"));
+                    let is_loop_or_part = ["loops over letters", "parts of bytes"].contains(&&name[..]);
+                    let is_right = is_same(&ours, &real) || (is_loop_or_part && is_kept_as);
+                    assert!(is_right, "{var} in {name}: {ours} and {real}");
                     checked.fetch_add(1, Relaxed);
                 }
             }

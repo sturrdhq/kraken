@@ -87,9 +87,15 @@ struct Parser {
         return self.text[..1]
     }
 }
+
+fn two(parser: &mut Parser) -> bool {
+    let first = parser.word()
+    let second = parser.word()
+    return first == second
+}
 ```
 
-Now, to use two words at the same time, the method says where they come from:
+Now:
 
 ```kraken
 struct Parser {
@@ -100,6 +106,12 @@ struct Parser {
         self.buffer.push(1)
         return self.text[..1]
     }
+}
+
+fn two(parser: &mut Parser) -> bool {
+    let first = parser.word()
+    let second = parser.word()
+    return first == second
 }
 ```
 

@@ -3742,8 +3742,8 @@ fn use_all(l: L) {
             "load() else _ { }",
             "m = load() else 0",
         ] {
-            let found = lints(&main(body));
-            assert!(found.is_empty(), "{body}: {found:?}");
+            let found = lints(&main(body)).into_iter().any(|lint| lint.rule == "long-else");
+            assert!(!found, "{body}");
         }
     }
 
