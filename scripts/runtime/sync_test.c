@@ -2408,6 +2408,233 @@ static void crowd_given_is_ready(void) {
     atomic_store(&kr_tasks.look_helps, helps);
 }
 
+/* ---- New ones that a worker takes from the shared list before it needs them ---- */
+
+enum { TAKEN_LARGE = 500, TAKEN_NEAR = 64, TAKEN_CHILDREN = 20, TAKEN_ALL = 2000, TAKEN_LONG = 20000 };
+static atomic_int taken_near; /* so many of those around the large one have begun */
+static atomic_int taken_all;
+static atomic_int taken_ready; /* workers that wait until the list is full */
+static atomic_bool taken_go;
+static atomic_int taken_later; /* and so many later ones before all of those */
+static atomic_int taken_apart; /* the most that began between a task and the one that it has started */
+
+static void holds_a_worker(void* args) {
+    (void)args;
+    atomic_fetch_add(&taken_ready, 1);
+    while (!atomic_load(&taken_go)) {}
+}
+
+/* So many workers do nothing until `taken_go`. If the list is nearly empty, a worker takes one at a time. When the
+ * watcher sees that they are stuck, others can come. So a test must not need a full list. */
+static void hold_workers(int n) {
+    crowd_workers((size_t)n);
+    atomic_store(&taken_go, false);
+    atomic_store(&taken_ready, 0);
+    for (int i = 0; i < n; i++) kr_spawn(holds_a_worker, NULL, 0);
+    while (atomic_load(&taken_ready) < n) kr_time_sleep_ms(0);
+}
+
+static void is_near_a_large_one(void* args) {
+    int n;
+    memcpy(&n, args, sizeof(n));
+    if (n < TAKEN_LARGE + TAKEN_NEAR) {
+        atomic_fetch_add(&taken_near, 1);
+    } else {
+        if (atomic_load(&taken_near) < TAKEN_LARGE + TAKEN_NEAR) atomic_fetch_add(&taken_later, 1);
+        spin_us(2);
+    }
+    if (n != TAKEN_LARGE) return;
+    while (atomic_load(&taken_near) < TAKEN_LARGE + TAKEN_NEAR) {}
+}
+
+/* Two workers and a long list. One of the workers has a large task, and has taken some that come after it. The other
+ * one begins those long before the list is empty. */
+static void crowd_large_before_taken(void) {
+    bool helps = crowd_no_help();
+    int most = 0;
+    for (int round = 0; round < 10; round++) {
+        atomic_store(&taken_near, 0);
+        atomic_store(&taken_later, 0);
+        hold_workers(2);
+        for (int n = 0; n < TAKEN_LONG; n++) kr_spawn(is_near_a_large_one, &n, sizeof(n));
+        atomic_store(&taken_go, true);
+        CHECK(kr_tasks_wait(60000), "all of them end");
+        int later = atomic_load(&taken_later);
+        if (later > most) most = later;
+    }
+    atomic_store(&kr_tasks.look_helps, helps);
+    if (getenv("SHOW") != NULL) printf("%d later ones before all that were taken with a large one\n", most);
+    CHECK(most < TAKEN_LONG / 2, "a large task does not hold up those that its worker has taken");
+}
+
+static void is_a_child(void* args) {
+    int began;
+    memcpy(&began, args, sizeof(began));
+    int apart = atomic_load(&taken_all) - began;
+    if (apart > atomic_load(&taken_apart)) atomic_store(&taken_apart, apart);
+}
+
+static void starts_a_child(void* args) {
+    int n;
+    memcpy(&n, args, sizeof(n));
+    int began = atomic_fetch_add(&taken_all, 1) + 1;
+    if (n % 50 == 49) kr_spawn(is_a_child, &began, sizeof(began));
+}
+
+/* One worker. What a task starts comes before the ones that its worker has taken. */
+static void crowd_child_before_taken(void) {
+    bool helps = crowd_no_help();
+    atomic_store(&taken_all, 0);
+    atomic_store(&taken_apart, 0);
+    hold_workers(1);
+    for (int n = 0; n < 50 * TAKEN_CHILDREN; n++) kr_spawn(starts_a_child, &n, sizeof(n));
+    atomic_store(&taken_go, true);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    atomic_store(&kr_tasks.look_helps, helps);
+    int apart = atomic_load(&taken_apart);
+    if (getenv("SHOW") != NULL) printf("%d others before one that a task has started\n", apart);
+    CHECK(apart <= 1, "a task that another one starts is next, or the one after it");
+}
+
+static void counts_as_taken(void* args) {
+    (void)args;
+    atomic_fetch_add(&taken_all, 1);
+}
+
+/* Before it ends, it starts the next one. */
+static void goes_on_beside_taken(void* args) {
+    int64_t from;
+    memcpy(&from, args, sizeof(from));
+    if (atomic_load(&taken_all) == 200 || kr_time_timer_ns() - from > 10000000000) return;
+    kr_spawn(goes_on_beside_taken, &from, sizeof(from));
+}
+
+static atomic_bool taken_seen;
+
+static void looks_for_taken(void* args) {
+    (void)args;
+    KrWorker* w = kr_worker_here();
+    if (atomic_load(&kr_tasks.shared[KR_NEW].len) > 0 || kr_queue_is_empty(&w->ready[KR_TAKEN])) return;
+    CHECK(kr_queue_is_empty(&w->ready[KR_NEW]) && kr_worker_has_new(w), "those that were taken are new ones too");
+    atomic_store(&taken_seen, true);
+}
+
+/* One worker, which always has a new one of its own. Those that it has taken begin too. */
+static void crowd_taken_have_a_turn(void) {
+    bool helps = crowd_no_help();
+    atomic_store(&taken_all, 0);
+    hold_workers(1);
+    for (int i = 0; i < 200; i++) {
+        kr_spawn(counts_as_taken, NULL, 0);
+        int64_t from = kr_time_timer_ns();
+        if (i == 5) kr_spawn(goes_on_beside_taken, &from, sizeof(from));
+    }
+    atomic_store(&taken_go, true);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    CHECK(atomic_load(&taken_all) == 200, "and all have begun");
+    /* After a small one, the worker takes the last two. If the system stops it just then, it only takes one. */
+    atomic_store(&taken_seen, false);
+    for (int round = 0; round < 1000 && !atomic_load(&taken_seen); round++) {
+        hold_workers(1);
+        kr_spawn(counts_as_taken, NULL, 0);
+        kr_spawn(looks_for_taken, NULL, 0);
+        kr_spawn(counts_as_taken, NULL, 0);
+        spin_us(100); /* the one that holds the worker has to be a large one, or it takes two at once after that */
+        atomic_store(&taken_go, true);
+        CHECK(kr_tasks_wait(60000), "all of them end");
+    }
+    CHECK(atomic_load(&taken_seen), "a worker takes several small ones");
+    atomic_store(&kr_tasks.look_helps, helps);
+}
+
+enum { WOKEN_PAIRS = 32, WOKEN_WORKERS = 4, WOKEN_ROUNDS = 10 };
+static atomic_int woken_state;   /* 1: the large one runs, 2: all pairs are awake, 3: the large one has looked */
+static atomic_bool woken_waited; /* the one behind it did not begin while it ran */
+static atomic_int woken_rounds;  /* so often, one was behind it when all pairs were awake */
+
+static void is_large_beside_woken(void* args) {
+    (void)args;
+    atomic_store(&woken_state, 1);
+    while (atomic_load(&woken_state) == 1) {}
+    if (!kr_queue_is_empty(&kr_worker_here()->ready[KR_TAKEN])) atomic_fetch_add(&woken_rounds, 1);
+    atomic_store(&woken_state, 3);
+    int64_t from = kr_time_timer_ns();
+    while (atomic_load(&taken_all) < 2 && !atomic_load(&woken_waited)) {
+        if (kr_time_timer_ns() - from > 2000000000) atomic_store(&woken_waited, true);
+    }
+    atomic_store(&hogs_stop, true);
+}
+
+/* One worker has a large task, and has taken a small one that comes after it. All the others always have woken tasks,
+ * so none of them searches, and there are no other new ones. The small one begins all the same, and long before the
+ * large one ends. The others only come when all pairs are awake, or they would search first. */
+static void crowd_taken_beside_woken(void) {
+    static KrChannel* c[WOKEN_PAIRS][2];
+    bool helps = crowd_no_help();
+    int first = 1;
+    atomic_store(&woken_waited, false);
+    atomic_store(&woken_rounds, 0);
+    for (int round = 0; round < WOKEN_ROUNDS; round++) {
+        atomic_store(&hogs_stop, false);
+        atomic_store(&taken_all, 0);
+        atomic_store(&woken_state, 0);
+        crowd_workers(WOKEN_WORKERS);
+        int before = atomic_load(&begun_now);
+        for (int i = 0; i < WOKEN_PAIRS; i++) {
+            for (int k = 0; k < 2; k++) c[i][k] = kr_channel_new(2, sizeof(int));
+            for (int k = 0; k < 2; k++) {
+                PairHalf h = {c[i][k], c[i][1 - k], 0, false};
+                kr_spawn(is_half, &h, sizeof(h));
+            }
+        }
+        while (atomic_load(&begun_now) < before + 2 * WOKEN_PAIRS) kr_time_sleep_ms(0);
+        /* Only one worker may be awake now. The others sleep when they find nothing. */
+        atomic_store(&kr_tasks.allowed, 1);
+        atomic_store(&taken_go, false);
+        atomic_store(&taken_ready, 0);
+        kr_spawn(holds_a_worker, NULL, 0);
+        while (atomic_load(&taken_ready) < 1 || atomic_load(&kr_tasks.awake) > 1) kr_time_sleep_ms(0);
+        kr_spawn(counts_as_taken, NULL, 0);
+        kr_spawn(is_large_beside_woken, NULL, 0); /* after a small one, the worker takes the last two */
+        kr_spawn(counts_as_taken, NULL, 0);
+        spin_us(100); /* the one that holds the worker has to be a large one, or it takes two at once after that */
+        atomic_store(&taken_go, true);
+        while (atomic_load(&woken_state) == 0) {}
+        for (int i = 0; i < WOKEN_PAIRS; i++) (void)kr_channel_send(c[i][0], &first, -1);
+        atomic_store(&woken_state, 2);
+        while (atomic_load(&woken_state) == 2) {}
+        atomic_store(&kr_tasks.allowed, WOKEN_WORKERS);
+        kr_tasks_look(); /* whoever finds a task wakes the next one */
+        CHECK(kr_tasks_wait(60000), "all of them end");
+        for (int i = 0; i < WOKEN_PAIRS; i++) {
+            for (int k = 0; k < 2; k++) channel_free(c[i][k]);
+        }
+    }
+    atomic_store(&kr_tasks.look_helps, helps);
+    if (getenv("SHOW") != NULL) printf("%d rounds with one behind the large one\n", atomic_load(&woken_rounds));
+    CHECK(atomic_load(&woken_rounds) > 0, "a small one is behind the large one");
+    CHECK(!atomic_load(&woken_waited), "woken tasks do not hold up new ones that another worker has taken");
+}
+
+static void is_small_but_counts(void* args) {
+    (void)args;
+    spin_us(5);
+    atomic_fetch_add(&taken_all, 1);
+}
+
+/* A worker that has to stop gives back those that it has taken, and none is lost. */
+static void crowd_gives_back_taken(void) {
+    for (int round = 0; round < 20; round++) {
+        atomic_store(&taken_all, 0);
+        hold_workers(4);
+        for (int i = 0; i < TAKEN_ALL; i++) kr_spawn(is_small_but_counts, NULL, 0);
+        atomic_store(&taken_go, true);
+        while (atomic_load(&taken_all) < 100) {}
+        crowd_workers(1);
+        CHECK(kr_tasks_wait(60000) && atomic_load(&taken_all) == TAKEN_ALL, "each of them runs once");
+    }
+}
+
 static void crowd(void) {
     crowd_lock = kr_mutex_new();
     second_lock = kr_mutex_new();
@@ -2484,6 +2711,11 @@ static void crowd(void) {
 
         crowd_workers(1); /* the same with one processor */
     }
+    crowd_large_before_taken();
+    crowd_child_before_taken();
+    crowd_taken_have_a_turn();
+    crowd_taken_beside_woken();
+    crowd_gives_back_taken();
     kr_mutex_drop(&crowd_lock);
     kr_mutex_drop(&second_lock);
     kr_mutex_drop(&turns_lock);
