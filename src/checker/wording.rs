@@ -258,7 +258,7 @@ pub(super) enum Wanted {
 }
 
 /// `c` or `self.jobs`, as it is written in the program.
-fn simple_place(expr: &Expr) -> Option<String> {
+pub(super) fn simple_place(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Ident(name) => Some(name.clone()),
         ExprKind::Field { object, field } => Some(format!("{}.{}", simple_place(object)?, field.name)),

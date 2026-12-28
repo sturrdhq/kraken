@@ -57,6 +57,33 @@ fn two(parser: &mut Parser) -> bool {
 ```
 
 - Changed: for a parameter of the type `&(fn(int) -> int)`, a pointer to a variable that holds a function, a closure needs a name first: `let f = |x: int| x + 1`, and then `call(&f)`. Before, `call(&|x| x + 1)` worked there. The common type `&fn(int) -> int` takes a closure as before, without a `&`.
+- Changed: a line that is only a value which nobody uses is an error, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives.
+
+  Before:
+
+  ```kraken
+  fn small(x: int) -> bool { return x < 10 }
+
+  fn main() {
+      let found = small(77)
+          || 77 == 77
+      print(found)
+  }
+  ```
+
+  `found` was only `small(77)`, and the second line was a closure that nobody called. Now that line is an error, and the
+  operator goes at the end of the line before:
+
+  ```kraken
+  fn small(x: int) -> bool { return x < 10 }
+
+  fn main() {
+      let found = small(77) ||
+          77 == 77
+      print(found)
+  }
+  //> true
+  ```
 
 ### Easier to write
 

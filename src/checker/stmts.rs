@@ -76,6 +76,7 @@ impl<'a> FnChecker<'a> {
                 continue;
             }
 
+            self.line_before = i > 0;
             let stmt_div = self.check_stmt(stmt);
             if stmt_div {
                 diverges = true;
@@ -353,9 +354,13 @@ impl<'a> FnChecker<'a> {
             }
 
             StmtKind::Expr { expr, .. } => {
+                let after_line = std::mem::take(&mut self.line_before);
                 let around = self.statement.replace(expr.span);
                 let info = self.check_expr_with_mode(expr, None, false);
                 self.statement = around;
+                if self.reject_unused_value(expr, &info, after_line) {
+                    return info.diverges;
+                }
                 self.reject_unhandled_fallible(&info.ty, expr);
                 self.reject_lost_task(&info.ty, expr.span);
                 let gives_optional = match &self.return_type {
@@ -961,6 +966,7 @@ impl<'a> FnChecker<'a> {
                     loop_cond: None,
                     is_closure: false,
                 });
+                self.line_before = i > 0;
                 if self.check_stmt(s) {
                     body_div = true;
                 }

@@ -39,6 +39,7 @@ mod stmts;
 mod taken;
 mod temporary;
 mod traits;
+mod unused_lines;
 mod uses;
 mod wording;
 mod written;
@@ -917,6 +918,8 @@ struct FnChecker<'a> {
     call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
     statement: Option<Span>,
+    /// Whether another line of the same block stands before the statement that is checked now.
+    line_before: bool,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -1042,6 +1045,7 @@ impl<'a> FnChecker<'a> {
             only_reads: false,
             call_before_else: None,
             statement: None,
+            line_before: false,
             closing_now: None,
             remaining_scopes: Vec::new(),
             body: None,

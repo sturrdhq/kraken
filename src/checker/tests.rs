@@ -3825,3 +3825,55 @@ fn with_changes(src: &str, errors: &[Diagnostic]) -> String {
         out
     })
 }
+
+/// A line that is only a value which nobody uses is a mistake: the end of a long expression on a line of its own, which
+/// is then a closure or a calculation of its own, or `==` written for `=`.
+#[test]
+fn a_line_with_a_value_that_nobody_uses_is_refused() {
+    let program = |line: &str| {
+        format!(
+            "struct Point {{ x: int }}\nfn small(x: int) -> bool {{ return x < 10 }}\n\
+             fn main() {{\n    let mut count = 0\n    let x = 5\n    let p = Point(x: 1)\n    let found = small(x)\n{line}\n    \
+             print(found, count, x, p.x)\n}}\n"
+        )
+    };
+    let operator = |op: &str| format!("to go on with the line before, put `{op}` at the end of it and not at the start of this line");
+    let other = "leave it out, or use it".to_string();
+    for (line, what, help) in [
+        ("        || small(x + 1)", "closure", operator("||")),
+        ("        - x", "calculation", operator("-")),
+        ("        &x", "value", operator("&")),
+        ("    count == 1", "comparison", "to give `count` a new value, write `=` instead of `==`".to_string()),
+        ("    p.x == 2", "comparison", "to give `p.x` a new value, write `=` instead of `==`".to_string()),
+        ("    (x + 1) * 2", "calculation", other.clone()),
+        ("    [x, 1]", "list", other.clone()),
+        ("    [\"a\": x]", "map", other.clone()),
+        ("    x", "name", other.clone()),
+        ("    p.x", "field", other.clone()),
+        ("    \"text\"", "text", other.clone()),
+        ("    f\"{x}\"", "text", other.clone()),
+        ("    x as float", "calculation", other.clone()),
+        ("    |y: int| y + x", "closure", other.clone()),
+        ("    x > 1 && found", "condition", other.clone()),
+        ("    found ? 1 : 2", "calculation", other.clone()),
+        // The first line of a block has no line before it to go on with.
+        ("    if found {\n        -x\n    }", "calculation", other.clone()),
+        ("    if found { 1 } else { 2 }", "value", other.clone()),
+    ] {
+        let src = program(line);
+        let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+        let errors = check(&program).expect_err(&src);
+        let found: Vec<_> = errors.iter().filter(|e| e.code == Some("unused-value")).collect();
+        assert!(!found.is_empty(), "{line}: {errors:?}");
+        assert_eq!((&found[0].message[..], found[0].help.as_deref()), (&format!("nothing uses this {what}")[..], Some(&help[..])), "{line}");
+    }
+    // A call does something, also with `try`, `else` or `? :` around it, and so does the value that a block gives.
+    check_ok(
+        "fn note(x: int) -> int {\n    print(x)\n    return x\n}\nfn ready(x: int) -> bool { return note(x) > 0 }\n\
+         fn half(x: int) -> int fails str {\n    if x % 2 == 1 { fail \"odd\" }\n    return x / 2\n}\n\
+         fn twice(x: int) -> int fails str {\n    try half(x)\n    note(x)\n    return x * 2\n}\n\
+         fn main() {\n    let found = note(1) > 0\n    note(2)\n    found ? note(3) : note(4)\n    found && ready(5)\n    \
+         \"7\".parse_int() else 0\n    let y = if found { 1 } else { 2 }\n    let z = when y {\n        1 { \"one\" }\n        _ { \"other\" }\n    }\n    \
+         let add = |a: int| a + y\n    if found { note(6) } else { note(7) }\n    print(z, add(1), twice(2) else 0)\n}\n",
+    );
+}
