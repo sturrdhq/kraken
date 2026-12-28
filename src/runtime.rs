@@ -1807,7 +1807,7 @@ static inline size_t kr_utf8_size(const uint8_t* p, size_t i, size_t len) {
 }
 
 /* Whether the text is valid UTF-8 from `i` on, where a character starts. One character after the other, for a processor that
- * can't do more. */
+ * can't do more, and for texts that are always short. */
 KR_UNUSED static bool kr_utf8_simple(const uint8_t* p, size_t i, size_t len) {
     while (true) {
         i = kr_ascii_until(p, i, len);

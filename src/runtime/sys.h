@@ -126,11 +126,12 @@ KR_UNUSED static int kr_sys_name(KrStrView s, KrStr* out) {
     return 0;
 }
 
-/* Text from the system. */
+/* Text from the system, such as a path or an argument. It is short, so the simple check is enough, and a program that only
+ * reads its arguments doesn't need the other one with its tables. */
 KR_UNUSED static int kr_sys_text(const char* s, KrStr* out) {
     KrStrView v = kr_strview_lit(s, strlen(s));
     *out = (KrStr){NULL, 0, 0};
-    if (!kr_utf8_valid(v)) return KR_ERR_NOT_TEXT;
+    if (!kr_utf8_simple(v.ptr, 0, v.len)) return KR_ERR_NOT_TEXT;
     *out = kr_str_from_view(v);
     return 0;
 }
