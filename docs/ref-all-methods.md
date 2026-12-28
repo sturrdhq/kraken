@@ -1,6 +1,6 @@
 # Methods of Built-in Types
 
-Text, lists, maps, optionals and numbers have these methods without an import.
+Text, lists, bytes, maps, optionals and numbers have these methods without an import.
 
 ## Text
 
@@ -62,6 +62,13 @@ Text, lists, maps, optionals and numbers have these methods without an import.
 | [`.clear`](ref-lists.md#clear) | Removes all items. |
 | [`.reverse`](ref-lists.md#reverse) | Turns the order around. |
 | [`.swap`](ref-lists.md#swap) | Swaps two items. |
+
+## Bytes
+
+| Method | What it does |
+| :--- | :--- |
+| [`.read_u32_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.write_u32_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 
 ## Maps
 

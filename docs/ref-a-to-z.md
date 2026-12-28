@@ -109,18 +109,18 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Call.basic`](std-http.md#callbasic) | `std/http` · Sends a name and a password. |
 | [`Call.bearer`](std-http.md#callbearer) | `std/http` · Sends a token, as most services want their keys: `Authorization: Bearer <token>`. |
 | [`Call.body`](std-http.md#callbody) | `std/http` · Sends these bytes. |
-| [`Call.delete`](std-http.md#calldelete) | `std/http` · . |
+| [`Call.delete`](std-http.md#calldelete) | `std/http` · Starts a `DELETE` call. |
 | [`Call.form`](std-http.md#callform) | `std/http` · Adds a field of a form, as a browser sends it. |
-| [`Call.get`](std-http.md#callget) | `std/http` · . |
-| [`Call.head`](std-http.md#callhead) | `std/http` · . |
+| [`Call.get`](std-http.md#callget) | `std/http` · Starts a `GET` call, to load something. |
+| [`Call.head`](std-http.md#callhead) | `std/http` · Starts a `HEAD` call: only the headers come back. |
 | [`Call.header`](std-http.md#callheader) | `std/http` · Sets a header. |
 | [`Call.json`](std-http.md#calljson) | `std/http` · Sends a value as JSON. |
 | [`Call.max_bytes`](std-http.md#callmax_bytes) | `std/http` · How large the body of the answer can be, also after it is unpacked. |
-| [`Call.new`](std-http.md#callnew) | `std/http` · . |
+| [`Call.new`](std-http.md#callnew) | `std/http` · Starts a call with any method. |
 | [`Call.part`](std-http.md#callpart) | `std/http` · Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. |
-| [`Call.patch`](std-http.md#callpatch) | `std/http` · . |
-| [`Call.post`](std-http.md#callpost) | `std/http` · . |
-| [`Call.put`](std-http.md#callput) | `std/http` · . |
+| [`Call.patch`](std-http.md#callpatch) | `std/http` · Starts a `PATCH` call, to change a part of something. |
+| [`Call.post`](std-http.md#callpost) | `std/http` · Starts a `POST` call, to send something. |
+| [`Call.put`](std-http.md#callput) | `std/http` · Starts a `PUT` call, to replace something. |
 | [`Call.query`](std-http.md#callquery) | `std/http` · Adds a name and a value after the `?` of the address. |
 | [`Call.read_json`](std-http.md#callread_json) | `std/http` · Sends the call, and reads the answer as JSON. |
 | [`Call.redirects`](std-http.md#callredirects) | `std/http` · Follows at most so many redirects. |
@@ -581,6 +581,12 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`read_stdin_bytes_max`](std-os.md#read_stdin_bytes_max) | `std/os` · Reads all remaining standard input as raw bytes, up to `max` bytes. |
 | [`read_stdin_max`](std-os.md#read_stdin_max) | `std/os` · Reads all remaining standard input as UTF-8 text, up to `max` bytes. |
 | [`read_text`](std-c.md#read_text) | `std/c` · Copies a text that C made. |
+| [`read_u16_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`read_u16_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`read_u32_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u32_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`read_u64_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`read_u64_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`real_path`](std-fs.md#real_path) | `std/fs` · Returns the canonical absolute path of `path`, resolving symbolic links. |
 | [`Receiver`](std-sync.md#receiver) | `std/sync` · The end of a channel that values come out of. |
 | [`Receiver.clone_handle`](std-sync.md#receiverclone_handle) | `std/sync` · Returns another receiver for the same channel, for another task. |
@@ -823,11 +829,13 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TcpListener.close_now`](std-net.md#tcplistenerclose_now) | `std/net` · Closes the listening socket immediately (safe to call more than once). |
 | [`TcpListener.port`](std-net.md#tcplistenerport) | `std/net` · Returns the local port this listener is bound to (useful after binding port `0`). |
 | [`TcpStream`](std-net.md#tcpstream) | `std/net` · A connected TCP stream. |
+| [`TcpStream.clone_handle`](std-net.md#tcpstreamclone_handle) | `std/net` · Returns another handle to the same TCP connection so one task can read while others write. |
 | [`TcpStream.close`](std-net.md#tcpstreamclose) | `std/net` · Releases this handle (also runs automatically at end of scope). |
 | [`TcpStream.close_now`](std-net.md#tcpstreamclose_now) | `std/net` · Releases this handle immediately (safe to call more than once). |
 | [`TcpStream.connect`](std-net.md#tcpstreamconnect) | `std/net` · Connects to `host` and `port` within `timeout_ms` (negative for no limit). |
 | [`TcpStream.park`](std-net.md#tcpstreampark) | `std/net` · Parks an idle connection without holding a task stack while waiting. |
 | [`TcpStream.park_with`](std-net.md#tcpstreampark_with) | `std/net` · Parks an idle connection with one extra owned value `state` (which cannot contain borrows). |
+| [`TcpStream.park_writing_with`](std-net.md#tcpstreampark_writing_with) | `std/net` · Parks a connection until there is room to write, without holding a task stack while waiting. |
 | [`TcpStream.read`](std-net.md#tcpstreamread) | `std/net` · Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. |
 | [`TcpStream.sending`](std-net.md#tcpstreamsending) | `std/net` · Tells how much of what was sent hasn't arrived yet, also later, while the stream is parked. |
 | [`TcpStream.shutdown`](std-net.md#tcpstreamshutdown) | `std/net` · Ends the connection at once for all handles and in both directions. |
@@ -848,12 +856,14 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TlsServer.new`](std-tls.md#tlsservernew) | `std/tls` · Creates a TLS server from one or more certificates and an optional ALPN `protocol` (such as `"http/1.1"`, or `""` to skip ALPN). |
 | [`TlsServer.set_certs`](std-tls.md#tlsserverset_certs) | `std/tls` · Replaces all certificates atomically (for example, during certificate renewal). |
 | [`TlsStream`](std-tls.md#tlsstream) | `std/tls` · An encrypted TLS 1.2 or 1.3 connection over TCP. |
+| [`TlsStream.clone_handle`](std-tls.md#tlsstreamclone_handle) | `std/tls` · Returns another handle to the same TLS connection so one task can read while another writes. |
 | [`TlsStream.close`](std-tls.md#tlsstreamclose) | `std/tls` · Releases this handle (also runs automatically at end of scope). |
 | [`TlsStream.close_now`](std-tls.md#tlsstreamclose_now) | `std/tls` · Releases this handle immediately (safe to call more than once). |
 | [`TlsStream.connect`](std-tls.md#tlsstreamconnect) | `std/tls` · Connects to `host` and `port` over TCP and completes a client TLS handshake using `Trust.system()`. |
 | [`TlsStream.connect_with`](std-tls.md#tlsstreamconnect_with) | `std/tls` · Connects to `host` and `port` over TCP and completes a client TLS handshake using `trust` and optional ALPN `protocol` (such as `"http/1.1"`, or `""` for none). |
 | [`TlsStream.park`](std-tls.md#tlsstreampark) | `std/tls` · Parks an idle TLS connection without holding a task stack while waiting. |
 | [`TlsStream.park_with`](std-tls.md#tlsstreampark_with) | `std/tls` · Parks an idle TLS connection with one extra owned value `state` (which cannot contain borrows). |
+| [`TlsStream.park_writing_with`](std-tls.md#tlsstreampark_writing_with) | `std/tls` · Parks a connection until there is room to write, without holding a task stack while waiting. |
 | [`TlsStream.protocol`](std-tls.md#tlsstreamprotocol) | `std/tls` · Returns the ALPN protocol negotiated during the handshake, or `""` if none was chosen. |
 | [`TlsStream.read`](std-tls.md#tlsstreamread) | `std/tls` · Reads up to `max` decrypted bytes into `buf`, waiting up to `timeout_ms` (negative for no limit). |
 | [`TlsStream.shutdown`](std-tls.md#tlsstreamshutdown) | `std/tls` · Ends the connection at once for all handles and in both directions, without a `close_notify`. |
@@ -923,6 +933,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`UnixListener.close`](std-net.md#unixlistenerclose) | `std/net` · Closes the listening socket (also runs automatically at end of scope). |
 | [`UnixListener.close_now`](std-net.md#unixlistenerclose_now) | `std/net` · Closes the listening socket immediately (safe to call more than once). |
 | [`UnixStream`](std-net.md#unixstream) | `std/net` · A connected Unix domain stream socket. |
+| [`UnixStream.close`](std-net.md#unixstreamclose) | `std/net` · Closes the connection and frees its resources (also runs automatically at end of scope). |
+| [`UnixStream.close_now`](std-net.md#unixstreamclose_now) | `std/net` · Drains and closes the connection immediately, waiting up to `timeout_ms`. |
 | [`UnixStream.connect`](std-net.md#unixstreamconnect) | `std/net` · Connects to the Unix socket at `path` within `timeout_ms` (negative for no limit). |
 | [`UnixStream.park`](std-net.md#unixstreampark) | `std/net` · Parks an idle connection without holding a task stack while waiting. |
 | [`UnixStream.park_with`](std-net.md#unixstreampark_with) | `std/net` · Parks an idle connection with one extra owned value `state` (which cannot contain borrows). |
@@ -963,6 +975,12 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.wrapping_add`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
 | [`write_bytes`](std-fs.md#write_bytes) | `std/fs` · Creates or replaces the file at `path` with raw `data` bytes. |
 | [`write_file`](std-fs.md#write_file) | `std/fs` · Creates or replaces the file at `path` with `text`. |
+| [`write_u16_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`write_u16_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`write_u32_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u32_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`write_u64_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`write_u64_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 
 ## X
 
