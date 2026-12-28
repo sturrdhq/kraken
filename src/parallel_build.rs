@@ -1477,6 +1477,7 @@ KR_CALM extern void kr_rt_print_error(KrStrView text);
 struct iovec;
 KR_CALM extern int kr_rt_out_all(int fd, struct iovec* parts, int count);
 KR_CALM extern bool kr_rt_out_is_gone(int fd, int err);
+KR_CALM extern bool kr_rt_c_printed(void);
 
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
@@ -1535,6 +1536,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_error kr_rt_print_error
 #define kr_out_all kr_rt_out_all
 #define kr_out_is_gone kr_rt_out_is_gone
+#define KR_C_PRINTED kr_rt_c_printed()
 #define kr_show_out kr_rt_show_out
 #define kr_show_stop kr_rt_show_stop
 #define kr_show_start kr_rt_show_start
@@ -2036,6 +2038,7 @@ void kr_rt_print_text(const uint8_t* text, size_t len, char after) { kr_print_te
 void kr_rt_print_error(KrStrView text) { kr_print_error(text); }
 int kr_rt_out_all(int fd, struct iovec* parts, int count) { return kr_out_all(fd, parts, count); }
 bool kr_rt_out_is_gone(int fd, int err) { return kr_out_is_gone(fd, err); }
+bool kr_rt_c_printed(void) { return KR_C_PRINTED; }
 void kr_rt_show_out(KrStr* to) { kr_show_out(to); }
 void kr_rt_show_stop(void) { kr_show_stop(); }
 void kr_rt_show_start(KrStr* to) { kr_show_start(to); }

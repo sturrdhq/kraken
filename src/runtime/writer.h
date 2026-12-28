@@ -103,7 +103,7 @@ KR_UNUSED static void kr_writer_send(KrWriter* w, size_t to, KrStrView more) {
     if (to == w->sent && more.len == 0) return;
     struct iovec parts[2] = {{w->text + w->sent, to - w->sent}, {(uint8_t*)(uintptr_t)more.ptr, more.len}};
     if (w->err == 0) {
-        w->err = kr_out_all(w->fd, parts, 2);
+        w->err = kr_out_all(w->fd, parts, more.len > 0 ? 2 : 1); /* `write` is faster than `writev` */
         if (w->err != 0 && kr_writer_is_std(w) && kr_out_is_gone(w->fd, w->err)) {
             /* As for `print`, that is no reason for a message, and no error at all if there never was an output. */
             if (w->err == EBADF) w->err = 0;
@@ -113,11 +113,11 @@ KR_UNUSED static void kr_writer_send(KrWriter* w, size_t to, KrStrView more) {
     w->sent = to;
 }
 
-/* While a thread has the output, no line of another one can get between. What `print` still has comes first. */
+/* While a thread has the output, no line of another one can get between. What C code has printed comes first. */
 KR_UNUSED static void kr_writer_hold(KrWriter* w) {
     if (w->fd == STDOUT_FILENO) {
         flockfile(stdout);
-        fflush(stdout);
+        if (KR_C_PRINTED) fflush(stdout);
     } else if (w->fd == STDERR_FILENO) {
         flockfile(stderr);
     }

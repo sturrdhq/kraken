@@ -8,7 +8,7 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -17,6 +17,10 @@ use common::Source;
 
 const PROGRAM: &str = r#"import "std/os"
 import "std/sync"
+
+extern "C" from "stdio.h" {
+    fn putchar(c: i32) -> i32
+}
 
 fn lines(out: &mut os.Writer, from: int, to: int) {
     for i in from..to { out.write_str(f"line {i}\n") }
@@ -144,6 +148,17 @@ fn main() fails str {
         os.flush()
         out.write_all("no end".bytes())
     }
+    if how == "with-c" {
+        // The C library keeps these letters until somebody asks for them.
+        let _ = putchar(97)
+        out.write_str("b\n")
+        try out.flush()
+        let _ = putchar(99)
+        out.write_str("d ")
+        print("e")
+        let _ = putchar(102)
+        out.write_str("g\n")
+    }
     if how == "heard" {
         lines(&mut out, 0, n)
         out.flush() else err {
@@ -227,6 +242,14 @@ fn a_print_comes_after_what_its_task_has_collected() {
 }
 
 #[test]
+fn what_c_code_has_printed_comes_first() {
+    both(|program| {
+        let (out, stdout, stderr) = run(program, &["with-c"]);
+        assert_eq!((out.status.code(), stdout.as_str()), (Some(0), "ab\ncd e\nfg\n"), "{stderr}");
+    });
+}
+
+#[test]
 fn pieces_of_any_size_come_out_as_they_are() {
     let mut want = Vec::new();
     let mut before = 0;
@@ -293,7 +316,7 @@ fn an_end_in_the_middle_of_writing_leaves_only_whole_lines() {
 }
 
 /// Runs the program with a file that can't get larger than 10 or 20 KB, depending on the shell.
-fn with_a_full_disk(program: &PathBuf, args: &str) -> (Option<i32>, String, String) {
+fn with_a_full_disk(program: &Path, args: &str) -> (Option<i32>, String, String) {
     let file = program.with_extension(format!("{}.txt", args.replace(' ', "-")));
     let script = format!("trap '' XFSZ; ulimit -f 20; exec {} {args} > {}", program.display(), file.display());
     let out = Command::new("sh").args(["-c", &script]).output().expect("run a shell");
