@@ -3619,6 +3619,39 @@ static void closes_at_once(void) {
     }
 }
 
+/* A visitor who doesn't speak TLS. The start fails and gives back its handle, and the other handle can still answer. */
+static void other_handle_goes_on(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    KrTlsServer* s;
+    IS(kr_tls_server(&cert, 1, lit(""), &s), 0, "server");
+    for (int i = 0; i < 8; i++) {
+        int fd;
+        int visitor;
+        KrTls* t;
+        const char asks[] = "GET / HTTP/1.1\r\n\r\n";
+        const char answer[] = "HTTP/1.1 400 Use https\r\n\r\n";
+        pair(&fd, &visitor);
+        int keeps = kr_net_share(fd);
+        CHECK(keeps >= 0, "another handle");
+        CHECK(write(visitor, asks, strlen(asks)) == (ssize_t)strlen(asks), "ask");
+        CHECK(kr_tls_accept(s, &fd, 20000, &t) != 0 && t == NULL && fd == -1, "this is not TLS");
+        IS(kr_net_write(keeps, lit(answer), 20000), 0, "the other handle can still write");
+        kr_net_finish(&keeps, 0);
+        char got[200];
+        size_t len = 0;
+        for (ssize_t n = 1; n > 0 && len < sizeof(got); len += n > 0 ? (size_t)n : 0) {
+            n = read(visitor, got + len, sizeof(got) - len);
+            CHECK(n >= 0, "no reset");
+        }
+        /* TLS may have said before that it doesn't understand this. */
+        CHECK(len >= strlen(answer) && memcmp(got + len - strlen(answer), answer, strlen(answer)) == 0, "the answer");
+        close(visitor);
+    }
+    kr_tls_server_drop(&s);
+    drop_pem(&p);
+}
+
 static void texts(void) {
     for (int err = KR_ERR_TLS_OTHER_KEY; err <= KR_ERR_TLS_CUT; err++) {
         KrStr text = kr_tls_err_text(err);
@@ -3696,6 +3729,7 @@ int main(int argc, char** argv) {
         alerts_after();
         alerts_much();
         both(closes_at_once);
+        both(other_handle_goes_on);
     } else if (strcmp(mode, "texts") == 0) texts();
 #if defined(__APPLE__)
     else if (strcmp(mode, "system_many") == 0) system_many();
