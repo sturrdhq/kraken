@@ -851,7 +851,8 @@ KR_UNUSED static ssize_t kr_net_take_all(int fd, KrStr* to, size_t most, size_t*
         if (n > 0) to->len += (size_t)n;
         if (n > 0 && (size_t)n == want && more > 0) more = kr_net_arrived(fd, more);
     }
-    bool is_large = n > 0 && (size_t)n >= KR_NET_LARGE;
+    /* A read that finds nothing says nothing about the next message. */
+    bool is_large = n > 0 ? (size_t)n >= KR_NET_LARGE : was_large;
     if (f != NULL && KR_UNLIKELY(is_large != was_large)) atomic_store_explicit(&f->large, is_large, memory_order_relaxed);
     *asked = want;
     if (KR_LIKELY(n <= 0 || (size_t)n < want || want == most || !is_plain)) return n;

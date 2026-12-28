@@ -816,9 +816,10 @@ static void large(void) {
         size_t len = i % 3 == 0 ? 20 : LEN - (size_t)i;
         large_arrives(b, a, len, 0);
         CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == len && got.cap <= len + 20, "one after the other");
-        if (kr_poll_known(a) != NULL) CHECK(atomic_load(&kr_poll_known(a)->large) == (len > 20), "it remembers the last one");
         large_is(&got, len);
         CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
+        KrPollFile* f = kr_poll_known(a);
+        if (f != NULL) CHECK(atomic_load(&f->large) == (len > 20), "it still knows how large the last one was");
     }
 
     /* It never takes more than it should. The list at most doubles, as it always does. */
