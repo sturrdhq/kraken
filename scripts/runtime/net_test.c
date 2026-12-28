@@ -800,7 +800,7 @@ static void large_together(void) {
         int a;
         int b;
         room_to_read = 200000;
-        pair(&a, &b);
+        pair(&b, &a);
         room_to_read = 0;
         atomic_store(&large_bytes, 0);
         atomic_store(&large_sum, 0);
@@ -835,9 +835,12 @@ static void large(void) {
     int b;
     size_t n;
     KrStr got = {NULL, 0, 0};
+    /* The end that reads is the one that `room_to_read` is for. */
     room_to_read = 200000;
-    pair(&a, &b);
+    pair(&b, &a);
     room_to_read = 0;
+    /* On Linux, both ends can be ready at once. Then nobody has waited for this one yet, so nothing is known about it. */
+    CHECK(kr_net_read(a, &got, 1, 1, &n) == ETIMEDOUT, "nothing is there yet");
 
     /* A list grows with what has arrived, not with what the caller would take. */
     large_arrives(b, a, 20, 0);
@@ -942,7 +945,7 @@ static void large(void) {
         kr_net_close(&a);
         kr_net_close(&b);
         room_to_read = 200000;
-        pair(&a, &b);
+        pair(&b, &a);
         room_to_read = 0;
     }
 
@@ -974,7 +977,7 @@ static void large(void) {
         large_is(&got, LEN);
         kr_net_close(&b);
         room_to_read = 200000;
-        pair(&a, &b);
+        pair(&b, &a);
         room_to_read = 0;
     }
     kr_str_drop(&answer);

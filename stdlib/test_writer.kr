@@ -269,12 +269,16 @@ fn enter(port: u16, path: &str) -> net.TcpStream fails str {
 
 /// Another task sends something, before the server stops and after it.
 fn send_all(app: &App, text: &str) {
-    app.writers.update(|all| {
-        for i in 0..all.len() { all[i].write_str(text, 5000) else _ { continue } }
-    })
-    app.readers.update(|all| {
-        for i in 0..all.len() { all[i].write_str(text, 5000) else _ { continue } }
-    })
+    app.writers.update(|all| send_to_writers(all, text))
+    app.readers.update(|all| send_to_readers(all, text))
+}
+
+fn send_to_writers(all: &mut [ConnectionWriter], text: &str) {
+    for i in 0..all.len() { all[i].write_str(text, 5000) else _ { continue } }
+}
+
+fn send_to_readers(all: &mut [Connection], text: &str) {
+    for i in 0..all.len() { all[i].write_str(text, 5000) else _ { continue } }
 }
 
 fn visit(port: u16, app: &App, path: &str) -> [str] fails str {

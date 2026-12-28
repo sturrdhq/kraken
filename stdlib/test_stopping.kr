@@ -50,9 +50,11 @@ fn woken(conn: Connection, to: Sender[str], reason: WakeReason) {
     sync.spawn(|| to.send(slowly(&f"a parked conversation, {reason}", 500)))
 }
 
+fn park(conn: Connection, to: Sender[str]) { conn.park_with(-1, to, woken) }
+
 fn parked(to: &Sender[str], _request: &Request) -> Response {
     let to = to.share()
-    return Response.stream("text/plain", |conn| conn.park_with(-1, to.share(), woken))
+    return Response.stream("text/plain", |conn| park(conn, to.share()))
 }
 
 fn endless(_to: &Sender[str], _request: &Request) -> Response {
@@ -61,12 +63,13 @@ fn endless(_to: &Sender[str], _request: &Request) -> Response {
 }
 
 /// A queue of the program. It ends when the server is gone, because nobody can send any more.
-fn work_on(jobs: Receiver[str]) {
+fn work_on(jobs: &Receiver[str]) -> [str] {
+    let mut done: [str] = []
     while true {
         let job = jobs.recv() else { break }
-        print(slowly(&job, 300))
+        done.push(slowly(&job, 300))
     }
-    print("the queue is empty")
+    return done
 }
 
 fn add_job(to: &Sender[str], _request: &Request) -> Response {
@@ -78,16 +81,16 @@ fn with_a_queue() fails str {
     sync.spawn(clean_up)
     let jobs = sync.channel[str](10)
     let from = jobs.receiver
-    let queue = sync.spawn(|| work_on(from))
+    let queue = sync.spawn(|| work_on(&from))
     let mut server = ServerWith.new(jobs.sender)
     try server.get("/job", add_job)
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     sync.spawn2(ask_and_stop, listener.port(), [str("/job"), str("/job")])
     print(ended(server, listener))
-    queue.wait()
+    print(queue.wait())
 }
 
-fn clean_up() { while true { sync.sleep_ms(60000) } }
+fn clean_up() -> int { while true { sync.sleep_ms(60000) } }
 
 /// Asks for the start of one page. The connection stays open.
 fn ask(port: u16, path: &str) -> net.TcpStream fails str {
@@ -188,7 +191,5 @@ fn main() fails str {
 //> in time: true
 //> exit 0
 //> it has ended well
-//> a job
-//> a job
-//> the queue is empty
+//> ["a job", "a job"]
 //> exit 0
