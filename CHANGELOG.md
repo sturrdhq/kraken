@@ -14,7 +14,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
   Before:
 
-  ```kraken
+  ```kraken old
   fn small(x: int) -> bool { return x < 10 }
 
   fn main() {
