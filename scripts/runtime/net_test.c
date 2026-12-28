@@ -89,6 +89,7 @@ static atomic_int sends;
 #define sendmsg(fd, message, flags) (atomic_fetch_add(&sends, 1), sendmsg(fd, message, flags))
 
 #include "net.h"
+#include "most_memory.h"
 #undef getaddrinfo
 #undef send
 #undef sendmsg
@@ -1335,16 +1336,6 @@ static void many_client(void* args) {
     cut(&fd);
 }
 
-static size_t memory_kb(void) {
-    struct rusage u;
-    getrusage(RUSAGE_SELF, &u);
-#if defined(__APPLE__)
-    return (size_t)u.ru_maxrss / 1024u;
-#else
-    return (size_t)u.ru_maxrss;
-#endif
-}
-
 static void many(void) {
     /* As on a Mac where nobody has changed it. The first socket raises it. */
     struct rlimit files;
@@ -1368,10 +1359,10 @@ static void many(void) {
             while (atomic_load(&many_ready) < MANY) kr_time_sleep_ms(1);
         }
         CHECK(kr_tasks_wait(180000), "all of them end");
-        if (again == 0) before = memory_kb();
+        if (again == 0) before = most_memory();
     }
 #if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
-    CHECK(memory_kb() < before + 8192, "no more memory than the first time");
+    CHECK(most_memory() < before + ((size_t)8 << 20), "no more memory than the first time");
 #endif
     (void)before;
 }
@@ -1400,11 +1391,11 @@ static void idle(void) {
     pair(&idle_ends[0], &idle_ends[1]);
     static char bytes[IDLE];
     CHECK(write(idle_first[1], bytes, IDLE) == IDLE, "write");
-    size_t before = memory_kb();
+    size_t before = most_memory();
     for (int i = 0; i < IDLE; i++) kr_spawn(idle_visitor, NULL, 0);
     while (atomic_load(&idle_now) < IDLE) kr_time_sleep_ms(1);
     kr_time_sleep_ms(50);
-    size_t each = (memory_kb() - before) * 1024u / IDLE;
+    size_t each = (most_memory() - before) / IDLE;
 #if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     if (each > (page < 16384u ? 3u * page : page + 4096u)) {
@@ -2078,9 +2069,9 @@ static atomic_int quiet_s[QUIET];
 
 static void park_quiet(void) {
     for (int i = 0; i < QUIET; i++) pair(&quiet_a[i], &quiet_b[i]);
-    size_t before = memory_kb();
+    size_t before = most_memory();
     for (int i = 0; i < QUIET; i++) park_it(quiet_a[i], 60000, &quiet_s[i]);
-    size_t each = (memory_kb() - before) * 1024u / QUIET;
+    size_t each = (most_memory() - before) / QUIET;
 #if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
     if (each > 1000) {
         fprintf(stderr, "each one needs %zu bytes\n", each);
@@ -2802,9 +2793,14 @@ static void visitors_go_in_order(void) {
         else before += waited;
     }
     if (getenv("SHOW") != NULL) printf("%d of %d pairs are in the wrong order\n", before, EACH * EACH);
-    /* When all is right, there are at most 48, because a task sometimes starts in between. If 4 of the 32 go first, there
-     * are 128. */
-    CHECK(before < 100, "those who wait in a task do not go before those who have parked");
+    /* When all is right, there are at most 145, because now and then a task of the shared list has its turn early,
+     * see `kr_worker_sees_others`. In the wrong order there are more than 500. */
+    if (before >= 200) {
+        fprintf(stderr, "%d of %d pairs are in the wrong order. Who had their turn, P has parked:", before, EACH * EACH);
+        for (int i = 0; i < 2 * EACH; i++) fprintf(stderr, order[i] < EACH ? " %d" : " P", order[i]);
+        fprintf(stderr, "\n");
+    }
+    CHECK(before < 200, "those who wait in a task do not go before those who have parked");
     for (int i = 0; i < 2 * EACH; i++) kr_sys_close(&far[i]);
 }
 

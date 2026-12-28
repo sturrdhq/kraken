@@ -463,19 +463,16 @@ def owners(t):
     return of
 
 
-def same_some_time(K, g, h, want, got):
-    """Maps and sets have another order in each run. So a loop over one that leaves out the second item can print another item each time.
-    True if every part of the program printed the same lines in one run of `g` and one of `h`, of up to eight runs."""
-    seen = [{}, {}]
-    for k in range(8):
-        if k: (want, wrong), (got, wrong2) = build_and_run(K, g), build_and_run(K, h)
-        if k and (wrong or wrong2) or want.count('@') != got.count('@'): return False
-        for of, out in zip(seen, (want, got)):
-            for i, x in enumerate(out.split('@')): of.setdefault(i, set()).add(tuple(sorted(x.split('\n'))))
-        differ = [i for i in seen[0] if not seen[0][i] & seen[1][i]]
-        if not differ: return True
-        if k == 3 and any(len(seen[0][i]) == len(seen[1][i]) == 1 for i in differ): return False   # it has no order that changes
-    return False
+def compare_parts(again, first, second):
+    """For two versions of a program that printed something else. Gives the parts, each after a line such as `@7`, that really differ, and
+    those that only have an order of their own: maps and sets have another order in each run, so a loop over one that leaves out the second
+    item can print another item each time. `again` runs the first version once more. A part has an order of its own only if the first version
+    also prints something else for it in one of 20 runs, and prints every line of the second version in some run."""
+    def parts(out): _, *x = re.split(r'^@(\w+)$', out, flags=re.M); return {i: sorted(t.split('\n')) for i, t in zip(x[::2], x[1::2])}
+    second = parts(second); seen = [parts(first)]; differ = {i for i in {*seen[0], *second} if seen[0].get(i) != second.get(i)}
+    while len(seen) <= 20 and any(all(x.get(i) != second.get(i) for x in seen) for i in differ): seen.append(parts(again()))
+    own = {i for i in differ if i in second and any(x.get(i) != seen[0].get(i) for x in seen) and {l for x in seen for l in x.get(i, [])} >= set(second[i])}
+    return differ - own, own
 
 
 def one(K, D, seed, source, methods):
@@ -503,7 +500,7 @@ def one(K, D, seed, source, methods):
         if errors and not without_gap(v, errors): v = Version(t2, r, methods, bad=set(owners(t2).values())); open(h, 'w').write(v.text)
         n['limited'] += len(v.limited); n['wrapped'] += len(v.wrapped); n['own'] += len(v.own); got, wrong2 = build_and_run(K, h)
         if wrong: bad.append(f'{seed} {wrong} in {g}')
-        elif wrong2 or got != want and (source != 'for' or not same_some_time(K, g, h, want, got)):
+        elif wrong2 or got != want and (source != 'for' or compare_parts(lambda: build_and_run(K, g)[0], want, got)[0]):
             a, b = want.split('\n'), got.split('\n'); k = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))); bad.append(f'{seed} ANOTHER OUTPUT of {h}: {wrong2 or repr(b[k:k + 2])}, but {g} prints {a[k:k + 2]!r} in line {k + 1}')
         else: n['ran'] += len(good); os.remove(g); os.remove(h)
     if not methods:

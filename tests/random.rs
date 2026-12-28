@@ -248,8 +248,8 @@ fn the_thread_checker_reports_nothing_when_tasks_take_numbers() {
         assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
         program
     };
-    // It can't start under some emulators. Then not even an empty program runs.
-    if !Command::new(build("empty", "int main(void) { return 0; }\n")).output_in_time().unwrap().status.success() {
+    // It can't start in an emulator, see `is_emulated` in src/runtime.rs.
+    if std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty()) {
         return;
     }
     let file = folder.0.join("main.kr");

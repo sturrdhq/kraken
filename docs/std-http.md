@@ -118,7 +118,7 @@ fn main() {
 
 - **`wait`** pauses here for a second. It ends earlier if the visitor leaves or the server stops, and then it gives another reason than `TimedOut`.
 - **The answer ends** when the function returns.
-- **In the browser,** `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
+- **In the browser,** these are server-sent events (SSE): `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
 
 If the function needs what all pages share, such as a database, put that into a [`Shared`](std-sync.md#shared-1) in `main`. The page takes a handle of it along, because the function still runs when the page has returned:
 

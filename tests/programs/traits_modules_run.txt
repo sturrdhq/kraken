@@ -26,7 +26,7 @@ fn main() {
     let c = sync.channel[int](2)
     let done = c.receiver
     let one = c.sender
-    let two = one.clone_handle()
+    let two = one.share()
     sync.spawn2(run, Job(text: str("a long text on the heap")), one)
     sync.spawn2(run, Job(text: str("a long text on the heap")), two)
     let a = done.recv() else { return }

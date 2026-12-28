@@ -60,7 +60,7 @@ Each `text.split(",")[i]` starts at the front again. To use several parts, keep 
 
 ## Print many lines
 
-Each `print` is a call to the system. [`os.output`](std-os.md#print-a-lot) collects thousands of lines for one call:
+Each `print` is a call to the system. [`os.output`](std-os.md#print-a-lot) collects thousands of lines for one call. For lines that go into a file, [collect them in a text](std-fs.md#many-short-lines).
 
 ```kraken
 import "std/os"

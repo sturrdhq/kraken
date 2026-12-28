@@ -89,13 +89,17 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
 
 /// Leaves out the mistakes that mention a type that couldn't be worked out. Its cause is in the list
 /// too, and says more. Also leaves out the same mistake at the same place, because some types are worked
-/// out twice. Never leaves the list empty.
+/// out twice. If a function stores a pointer where it can't, what its caller would do wrong because of that isn't
+/// a mistake of its own. Never leaves the list empty.
 pub fn drop_consequences(diagnostics: &mut Vec<Diagnostic>) {
     let mut seen = HashSet::new();
     diagnostics.retain(|d| seen.insert((d.span, d.message.clone())));
     let is_cause = |d: &Diagnostic| !d.mentions(REPORTED);
     if diagnostics.iter().any(is_cause) {
         diagnostics.retain(is_cause);
+    }
+    if diagnostics.iter().any(|d| d.code == Some("self-borrow")) {
+        diagnostics.retain(|d| d.labels.iter().all(|label| label.message != borrows::COULD_HAVE_KEPT));
     }
 }
 
@@ -138,7 +142,9 @@ struct BorrowEntry {
     /// Inline struct field path from `target` (`[]` = whole variable).
     /// Stops at the first collection (`[T]`, `[T; N]`, `[K: V]`), optional unwrap, or indirect deref.
     fields: Vec<String>,
-    /// True once the path crossed a collection/array element, optional/enum payload, or indirect deref.
+    /// True once the path crossed a collection/array element, optional/enum payload, or indirect deref. Also after a call
+    /// that could make this a pointer to a part of the data at the path. Only without it, the names that follow are fields of
+    /// the data at the path.
     deep: bool,
     /// True when the pointee of this borrow cannot hold any borrows (`!contains_borrow(pointee_ty)`).
     flat: bool,
@@ -161,6 +167,12 @@ struct BorrowEntry {
     new_value: Option<Rc<NewValue>>,
     /// The part of the value that holds this pointer, if that is known.
     held_in: Option<Rc<HeldIn>>,
+    /// True if it is known that no `&` in the value points at this data or goes through it, so only a `&mut` does. For a
+    /// lock, only what goes through it counts. See `what_can_move`.
+    only_mut: bool,
+    /// The call that this lock is there for, if it is there only because that call could have made a `&` out of a `&mut`, going
+    /// by the types. See `what_can_move`.
+    assumed: Option<Span>,
     mutable: bool,
     span: Span,
 }
@@ -222,6 +234,8 @@ impl BorrowEntry {
             self.came_in = None;
         }
         self.held_in = HeldIn::common(self.held_in.as_ref(), other.held_in.as_ref());
+        self.only_mut &= other.only_mut;
+        self.assumed = self.assumed.and(other.assumed);
     }
 
     /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
@@ -231,6 +245,12 @@ impl BorrowEntry {
             from_mut_reborrow: true,
             ..self
         }
+    }
+
+    /// The lock that a `&` needs that goes through this data, or through what this locks.
+    fn view(&self) -> Self {
+        let lock = if self.is_way_to_other_data() { self.clone() } else { self.clone().lock_only() };
+        Self { mutable: false, several: false, only_mut: false, assumed: None, ..lock }
     }
 
     /// The same borrow, kept in some other data. Then it is no longer the reborrow of a variable.
@@ -285,6 +305,8 @@ impl BorrowEntry {
             in_new: self.in_new,
             new_value: self.new_value.clone(),
             held_in: None,
+            only_mut: false,
+            assumed: None,
             mutable: self.mutable && mutable,
             span,
         }
@@ -330,7 +352,8 @@ fn hops(path: &[String]) -> usize {
     path.iter().filter(|step| *step == HOP).count()
 }
 
-/// Paths stop here, because recursive types would make them endless.
+/// Paths stop here, because recursive types would make them endless. A path with this many stands for everything from there
+/// on, so whoever asks about one has to answer as if all of it were meant, and never "nothing is there".
 const MAX_HOPS: usize = 3;
 
 /// A loop is checked again and again until nothing changes. That always happens, but a program that
@@ -353,7 +376,8 @@ fn same_but_for_deep(a: &BorrowEntry, b: &BorrowEntry) -> bool {
 
 /// For two entries with the same place: true if the same is known about their pointers.
 fn same_pointers(a: &BorrowEntry, b: &BorrowEntry) -> bool {
-    a.several == b.several && a.came_in == b.came_in && a.held_in == b.held_in
+    let is_known = |b: &BorrowEntry| (b.several, b.only_mut, b.assumed.is_some());
+    is_known(a) == is_known(b) && a.came_in == b.came_in && a.held_in == b.held_in
 }
 
 /// Adds a borrow, which may be the one that is already there.
@@ -380,6 +404,12 @@ fn combine_borrows(list: &mut Vec<BorrowEntry>, more: Vec<BorrowEntry>) {
         list[..before].iter_mut().for_each(|old| mark_two_pointers(old, &mut entry));
         push_borrow_unique(list, entry);
     }
+}
+
+/// The entries of a pointer, for new pointers to what is behind it. Each of those can be a `&`.
+fn for_new_pointers(mut borrows: Vec<BorrowEntry>) -> Vec<BorrowEntry> {
+    borrows.iter_mut().for_each(|b| b.only_mut = false);
+    borrows
 }
 
 fn dedup_borrows(list: &mut Vec<BorrowEntry>) {
@@ -550,12 +580,15 @@ impl ExprInfo {
         }
     }
 
-    /// The value of an `if`, a `when` or a ternary, once the variables declared inside it are gone.
-    /// Later variables get the same ids, from `base_len` on. If the value points at something
-    /// through such a variable, it also has an entry for what the variable pointed at.
-    fn leave_branch(mut self, base_len: usize) -> Self {
-        self.borrowed_vars.retain(|b| b.target < base_len);
-        self.err_borrows.retain(|b| b.target < base_len);
+    /// This value once the variables from `first_var` on are gone, because the block they are in has ended. It has to
+    /// forget them right there: the next variables get the same ids. If the value points at something through such a
+    /// variable, it also has an entry for what the variable pointed at.
+    fn leave_block(mut self, first_var: VarId) -> Self {
+        self.borrowed_vars.retain(|b| b.target < first_var);
+        self.err_borrows.retain(|b| b.target < first_var);
+        if let Some(gives) = &mut self.gives {
+            gives.borrows.retain(|b| b.target < first_var);
+        }
         self
     }
 }
@@ -723,6 +756,14 @@ impl Stored {
             self.places.len() - 1
         });
         &mut self.places[at].1
+    }
+
+    /// After a call that could change the pointers at `path`: each can point at a part of its data now.
+    fn can_be_parts(&mut self, path: &[String]) {
+        for (_, entries) in self.places.iter_mut().filter(|(at, _)| paths_overlap(at, path)) {
+            let before = std::mem::take(entries);
+            before.into_iter().for_each(|b| push_borrow_unique(entries, BorrowEntry { deep: true, ..b }));
+        }
     }
 
     /// Adds those of `other` that point at a variable below `end`.
@@ -1120,9 +1161,10 @@ impl<'a> FnChecker<'a> {
         is_mut: bool,
         value_depth: usize,
         write_depth: usize,
-        holds_borrows: Vec<BorrowEntry>,
+        mut holds_borrows: Vec<BorrowEntry>,
     ) -> VarId {
         let Ident { name, span } = name.clone();
+        self.add_views(&ty, &mut holds_borrows);
         if let Some(old_id) = self.lookup_var(&name)
             && self.vars[old_id].declared_depth == self.block_depth
         {
@@ -1162,6 +1204,7 @@ impl<'a> FnChecker<'a> {
     fn pop_scope(&mut self) {
         self.scopes.pop();
         let first = self.scope_starts.pop().unwrap_or(0);
+        leave_out_from(&mut self.vars, first);
         for v in self.vars.iter_mut().skip(first) {
             v.holds_borrows.clear();
             v.shadowed = true;
@@ -1200,6 +1243,8 @@ struct Moved {
     is_new: bool,
     /// True if only what is behind it can be stored, so that it only locks the way to that.
     only_lock: bool,
+    /// True for the lock that a `&` needs, next to the mutable entry for the same data.
+    is_view: bool,
     /// See `could_point_back`. Most of them are never asked.
     points_back: OnceCell<bool>,
 }
@@ -1269,7 +1314,35 @@ struct ErrMeta {
     borrows: Vec<BorrowEntry>,
 }
 
+/// Leaves only the first `len` of `vars`, a list of all variables or a copy of one, because the others are gone. No entry
+/// can name one of those any more: the next variables get the same ids. Whatever shortens such a list goes through here.
+fn cut_vars(vars: &mut Vec<VarInfo>, len: usize) {
+    vars.truncate(len);
+    leave_out_from(vars, len);
+}
+
+/// Leaves out what the variables hold of those from `first` on, which are gone. See `ExprInfo::leave_block`.
+fn leave_out_from(vars: &mut [VarInfo], first: VarId) {
+    for var in vars {
+        var.holds_borrows.retain(|b| b.target < first);
+        var.stored.keep_below(first);
+    }
+}
+
+/// Whether the variable of `b` is in `vars`, and not gone.
+fn is_there(vars: &[VarInfo], b: &BorrowEntry) -> bool {
+    vars.get(b.target).is_some_and(|var| !var.gone)
+}
+
+/// The same for everything that `vars` hold.
+fn all_are_there(vars: &[VarInfo]) -> bool {
+    let live = || vars.iter().filter(|var| !var.gone);
+    let stored = live().flat_map(|var| &var.stored.places).flat_map(|(_, entries)| entries);
+    live().flat_map(|var| &var.holds_borrows).chain(stored).all(|b| is_there(vars, b))
+}
+
 fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
+    debug_assert!(all_are_there(src), "a copy of the variables names one that isn't there any more");
     let n = dst.len().min(src.len());
     for i in 0..n {
         merge_moves(&mut dst[i], &src[i]);

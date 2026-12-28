@@ -1,0 +1,3139 @@
+=== a `&` that a function made out of a `&mut` in a list, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0]))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same out of an array, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways: [&mut [int]; 1] = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0]))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same out of a map, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways: [int: &mut [int]] = [:]
+    ways[1] = &mut data
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[1]))
+        put(&mut t)
+    }
+    *ways[1] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same out of a field of an item, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+struct Has { w: &mut [int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [Has(w: &mut data)]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0].w))
+        put(&mut t)
+    }
+    *ways[0].w = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same out of an item of a field, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+struct Holds { l: [&mut [int]] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = Holds(l: [&mut data])
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways.l[0]))
+        put(&mut t)
+    }
+    *ways.l[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways.l` while it is borrowed
+
+=== the same out of a list in a list, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [[&mut data]]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0][0]))
+        put(&mut t)
+    }
+    *ways[0][0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same out of a pointer in a list, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+struct Has { w: &mut [int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut far = Has(w: &mut data)
+    let mut ways = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0].w))
+        put(&mut t)
+    }
+    *ways[0].w = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same out of a list behind a pointer, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut far = [&mut data]
+    let ways = &mut far
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0]))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same out of an optional, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways: &mut [int]? = &mut data
+    let mut kept: [&[int]] = []
+    if true {
+        if let m = &mut ways {
+            let mut t = Two(a: &mut kept, b: view(&mut *m))
+            put(&mut t)
+        }
+    }
+    if let m = &mut ways { *m = [7, 8, 9, 10] }
+    print(kept[0])
+}
+//> cannot mutably borrow `ways` while it is borrowed
+
+=== the same out of an enum, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+enum Way {
+    To(&mut [int])
+    Nothing
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = Way.To(&mut data)
+    let mut kept: [&[int]] = []
+    if true {
+        when &mut ways {
+            To(m) {
+                let mut t = Two(a: &mut kept, b: view(&mut **m))
+                put(&mut t)
+            }
+            Nothing {}
+        }
+    }
+    when &mut ways {
+        To(m) { **m = [7, 8, 9, 10] }
+        Nothing {}
+    }
+    print(kept[0])
+}
+//> cannot mutably borrow `ways` while it is borrowed
+
+=== the same out of a list that a function got, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn go(ways: &mut [&mut [int]]) {
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0]))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut far = [&mut data]
+    go(&mut far)
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same out of a struct that a function got, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+struct Holds { l: [&mut [int]] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn go(got: Holds) {
+    let mut ways = got
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways.l[0]))
+        put(&mut t)
+    }
+    *ways.l[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let far = Holds(l: [&mut data])
+    go(far)
+}
+//> cannot mutate `ways.l` while it is borrowed
+
+=== the same, and the function takes a `&`, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn look(p: &[int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: look(&mut *ways[0]))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, without a function, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: &mut *ways[0])
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and first it is a variable, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let v: &[int] = &mut *ways[0]
+        let mut t = Two(a: &mut kept, b: v)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and it can be `none`, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn half(p: &mut [int]) -> &[int]? { return if p.len() > 0 { &*p } else { none } }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let v = half(&mut *ways[0]) else { return }
+        let mut t = Two(a: &mut kept, b: v)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and a function makes the struct, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn two_mut(a: &mut [&[int]], b: &mut [int]) -> Two { return Two(a: a, b: b) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = two_mut(&mut kept, &mut *ways[0])
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and it is packed next to a `&mut`, and it changes
+struct Both {
+    a: &mut [&[int]]
+    b: &[int]
+    m: &mut [int]
+}
+
+struct Pair {
+    b: &[int]
+    m: &mut [int]
+}
+
+fn put_both(t: &mut Both) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn pack(v: &[int], m: &mut [int]) -> Pair { return Pair(b: v, m: m) }
+
+fn main() {
+    let mut other = [5]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let p = pack(view(&mut *ways[0]), &mut other)
+        let mut t = Both(a: &mut kept, b: p.b, m: p.m)
+        put_both(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and the struct was used before, and it changes
+struct Both {
+    a: &mut [&[int]]
+    b: &[int]
+    m: &mut [int]
+}
+
+fn put_both(t: &mut Both) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn nothing(t: &mut Both) { t.m[0] += 0 }
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut other = [5]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Both(a: &mut kept, b: view(&mut *ways[0]), m: &mut other)
+        nothing(&mut t)
+        nothing(&mut t)
+        put_both(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and a function gets the `&mut` itself, and it changes
+struct Move {
+    a: &mut [&[int]]
+    from: &mut [&[int]]
+}
+
+struct Mut {
+    a: &mut [&[int]]
+    m: &mut [int]
+}
+
+fn move_on(t: &mut Move) {
+    let v = t.from[0]
+    t.a.push(v)
+}
+
+fn put_value(t: Mut) { t.a.push(&*t.m) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut first: [&[int]] = []
+    let mut kept: [&[int]] = []
+    if true {
+        put_value(Mut(a: &mut first, m: &mut *ways[0]))
+        let mut t = Move(a: &mut kept, from: &mut first)
+        move_on(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and that function keeps a `&mut` too, and it changes
+struct Pair {
+    b: &[int]
+    m: &mut [int]
+}
+
+struct Mixed {
+    a: &mut [Pair]
+    m: &mut [int]
+    o: &mut [int]
+}
+
+struct Out {
+    a: &mut [&[int]]
+    from: &mut [Pair]
+}
+
+fn move_out(t: &mut Out) {
+    let v = t.from[0].b
+    t.a.push(v)
+}
+
+fn put_pair(t: Mixed) { t.a.push(Pair(b: &*t.m, m: t.o)) }
+
+fn main() {
+    let mut other = [5]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut first: [Pair] = []
+    let mut kept: [&[int]] = []
+    if true {
+        put_pair(Mixed(a: &mut first, m: &mut *ways[0], o: &mut other))
+        let mut t = Out(a: &mut kept, from: &mut first)
+        move_out(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot use `ways` while it is mutably borrowed
+
+=== the same, and it is moved on from a list, and it changes
+struct Move {
+    a: &mut [&[int]]
+    from: &mut [&[int]]
+}
+
+fn move_on(t: &mut Move) {
+    let v = t.from[0]
+    t.a.push(v)
+}
+
+fn store(a: &mut [&[int]] from b, b: &mut [int]) { a.push(b) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut first: [&[int]] = []
+    let mut kept: [&[int]] = []
+    if true {
+        store(&mut first, &mut *ways[0])
+        let mut t = Move(a: &mut kept, from: &mut first)
+        move_on(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, through a generic function, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn same[T](v: T) -> T { return v }
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(same(&mut *ways[0])))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and it is one of two, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let empty = [0]
+    let mut other = [5]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let v = if other.len() > 9 { &empty } else { &mut *ways[0] }
+        let mut t = Two(a: &mut kept, b: v)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and it goes in by value, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+struct Has { w: &mut [int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view_of(h: Has) -> &[int] { return &*h.w }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view_of(Has(w: &mut *ways[0])))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and the struct is in another one, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+struct Nested { t: Two }
+
+fn put_nested(t: &mut Nested) {
+    let v = t.t.b
+    t.t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Nested(t: Two(a: &mut kept, b: view(&mut *ways[0])))
+        put_nested(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and a method stores it, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+
+    fn put(&mut self) { self.a.push(self.b) }
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0]))
+        t.put()
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and it was in a map, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut views: [int: &[int]] = [:]
+        views[1] = view(&mut *ways[0])
+        for k, v in views {
+            let mut t = Two(a: &mut kept, b: v)
+            put(&mut t)
+        }
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and a closure makes it, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let f = |p: &mut [int]| view(p)
+        let mut t = Two(a: &mut kept, b: f(&mut *ways[0]))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and a closure stores it, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn run(f: &mut fn()) { f() }
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let v = view(&mut *ways[0])
+        let mut t = Two(a: &mut kept, b: v)
+        run(|| put(&mut t))
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and a closure gives the `&mut`, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick_mut(f: &mut fn() -> &mut [int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: pick_mut(|| &mut *ways[0]))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and a function stores what a closure gives, and it changes
+struct Move {
+    a: &mut [&[int]]
+    from: &mut [&[int]]
+}
+
+fn move_on(t: &mut Move) {
+    let v = t.from[0]
+    t.a.push(v)
+}
+
+fn store_from(a: &mut [&[int]] from f, f: &mut fn() -> &mut [int]) { a.push(f()) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut first: [&[int]] = []
+    let mut kept: [&[int]] = []
+    if true {
+        store_from(&mut first, || &mut *ways[0])
+        let mut t = Move(a: &mut kept, from: &mut first)
+        move_on(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and it comes into the struct later, and it changes
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let empty = [0]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: &empty)
+        t.b = view(&mut *ways[0])
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure gives the `&mut`, a function makes a `&` of it, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &mut fn() -> &mut [int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(|| &mut *ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, with `from`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &mut fn() -> &mut [int]) -> &[int] from f { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(|| &mut *ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, next to a `&mut`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(|| &*ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, for any type, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn pick[T](f: &mut fn() -> T) -> T { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(|| view(ways[0]))
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, and the caller makes the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &mut fn() -> &mut [int]) -> &mut [int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q0 = pick(|| &mut *ways[0])
+        let q = &*q0
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure gives the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(|| &*ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure gives the `&` that a function made, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn pick(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(|| view(ways[0]))
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure gives the `&mut` through two functions, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &mut fn() -> &mut [int]) -> &[int] { return f() }
+
+fn pass(f: &mut fn() -> &mut [int]) -> &[int] { return pick(f) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pass(|| &mut *ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure makes the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn pick(b: &mut [int], f: &mut fn(&mut [int]) -> &[int]) -> &[int] { return f(b) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(ways[0], |b| view(b))
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure that changes something makes the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn pick(b: &mut [int], f: &fn(&mut [int]) -> &[int]) -> &[int] { return f(b) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(ways[0], |b| view(b))
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure gives the `&mut` of a loop, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &mut fn() -> &mut [int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut all: [&[int]] = []
+        for w in &mut ways { all.push(pick(|| &mut **w)) }
+        let q = all[0]
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the `&` come out of `map`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let qs = ways.map(|w| &**w)
+        let q = qs[0]
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure in a variable makes the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let f = |b: &mut [int]| view(b)
+        let q = f(ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure in a variable gets the `&mut`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let f = |b: &mut [int]| &*b
+        let q = f(ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a function in a variable makes the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let f: fn(&mut [int]) -> &[int] = view
+        let q = f(ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure in a struct makes the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+struct Kept { f: fn(&mut [int]) -> &[int] }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let s = Kept(f: |b| view(b))
+        let q = s.f(ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, called by a function, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+struct Kept { f: fn(&mut [int]) -> &[int] }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let s = Kept(f: view)
+        let q = s.f(ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, called by a method, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+struct Kept {
+    f: fn(&mut [int]) -> &[int]
+
+    fn run(&self, b: &mut [int]) -> &[int] from b { return self.f(b) }
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let s = Kept(f: |b| view(b))
+        let q = s.run(ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a function in a list makes the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let fs: [fn(&mut [int]) -> &[int]] = [view]
+        let q = fs[0](ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a method gets the closure, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct See {
+    n: int
+
+    fn run(&self, f: &mut fn() -> &mut [int]) -> &[int] from f { return f() }
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let s = See(n: 1)
+        let q = s.run(|| &mut *ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a function of a trait makes the `&`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct See { p: &mut [int] }
+
+trait Looks { fn see(&mut self) -> &[int] from self }
+
+impl Looks for See {
+    fn see(&mut self) -> &[int] from self { return &*self.p }
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut s = See(p: &mut *ways[0])
+        let q = s.see()
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== the same, for any type with the trait, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct See { n: int }
+
+trait Looks { fn see(&self, b: &mut [int]) -> &[int] from b }
+
+impl Looks for See {
+    fn see(&self, b: &mut [int]) -> &[int] from b { return b }
+}
+
+fn pick[T: Looks](t: &T, b: &mut [int]) -> &[int] from b { return t.see(b) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let s = See(n: 1)
+        let q = pick(&s, ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a function of a trait gives a `&` through its own field, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct See { p: &mut [int] }
+
+trait Looks { fn see(&mut self) -> &[int] from self }
+
+impl Looks for See {
+    fn see(&mut self) -> &[int] from self { return &*self.p }
+}
+
+fn pick[T: Looks](t: &mut T) -> &[int] from t { return t.see() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut s = See(p: &mut *ways[0])
+        let q = pick(&mut s)
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a function of a trait gets the closure, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct See { n: int }
+
+trait Looks { fn see(&self, f: &mut fn() -> &mut [int]) -> &[int] from f }
+
+impl Looks for See {
+    fn see(&self, f: &mut fn() -> &mut [int]) -> &[int] from f { return f() }
+}
+
+fn pick[T: Looks](t: &T, f: &mut fn() -> &mut [int]) -> &[int] from f { return t.see(f) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let s = See(n: 1)
+        let q = pick(&s, || &mut *ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a closure gives the `&mut` in a struct, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct See { p: &mut [int] }
+
+fn pick(f: &mut fn() -> See) -> See { return f() }
+
+fn look(s: See) -> &[int] from s { return s.p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = look(pick(|| See(p: &mut *ways[0])))
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== a `&` through a `&` to the list with the `&mut`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn first(b: &[&mut [int]]) -> &[int] { return &*b[0] }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: first(conv(&mut items)))
+        put(&mut t)
+    }
+    *items[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== the same, out of a `&mut` to the list, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn first_mut(b: &mut [&mut [int]]) -> &[int] from b { return &*b[0] }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: first_mut(&mut items))
+        put(&mut t)
+    }
+    *items[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== the same, and the `&` comes out of a struct, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct H { p: &mut [&mut [int]], n: int }
+
+fn inner(h: &mut H) -> &[&mut [int]] from h { return &*h.p }
+
+fn first(b: &[&mut [int]]) -> &[int] { return &*b[0] }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut h = H(p: &mut items, n: 1)
+        let q = inner(&mut h)
+        let mut t = Two(a: &mut kept, b: first(q))
+        put(&mut t)
+    }
+    *items[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a function makes a second `&` in the same struct, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct S { b: &[&mut [int]], c: &[int] }
+
+fn part(s: &mut S) { s.c = &*s.b[0] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn main() {
+    let empty = [0]
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut s = S(b: conv(&mut items), c: &empty)
+        part(&mut s)
+        let v = s.c
+        let mut t = Two(a: &mut kept, b: v)
+        put(&mut t)
+    }
+    *items[0] = [7, 8, 9, 10]
+    print(kept[0], empty[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== the same, and it is used in place, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct S { b: &[&mut [int]], c: &[int] }
+
+fn part(s: &mut S) { s.c = &*s.b[0] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn main() {
+    let empty = [0]
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut s = S(b: conv(&mut items), c: &empty)
+        part(&mut s)
+        let mut t = Two(a: &mut kept, b: s.c)
+        put(&mut t)
+    }
+    *items[0] = [7, 8, 9, 10]
+    print(kept[0], empty[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== the same, and it goes into the list at once, and it changes
+struct S { b: &[&mut [int]], c: &[int] }
+
+fn part(s: &mut S) { s.c = &*s.b[0] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn main() {
+    let empty = [0]
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut s = S(b: conv(&mut items), c: &empty)
+        part(&mut s)
+        kept.push(s.c)
+    }
+    *items[0] = [7, 8, 9, 10]
+    print(kept[0], empty[0])
+}
+//> cannot use `items` while it is mutably borrowed
+
+=== a function puts it next to a `&mut`, and it changes
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+struct Keep { v: &[int], m: (&mut str)? }
+
+struct X { a: &mut [Keep], b: &[&mut [int]] }
+
+fn take(x: &mut X) { x.a.push(Keep(v: &*x.b[0], m: none)) }
+
+struct Out { a: &mut [&[int]], from: &mut [Keep] }
+
+fn move_out(t: &mut Out) {
+    let v = t.from[0].v
+    t.a.push(v)
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut ks: [Keep] = []
+        let mut x = X(a: &mut ks, b: conv(&mut items))
+        take(&mut x)
+        let mut t = Out(a: &mut kept, from: &mut ks)
+        move_out(&mut t)
+    }
+    *items[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== the same, and the list is given as a `&mut`, and it changes
+struct Keep { v: &[int], m: (&mut str)? }
+
+struct X { a: &mut [Keep], b: &[&mut [int]] }
+
+fn take(x: &mut X) { x.a.push(Keep(v: &*x.b[0], m: none)) }
+
+struct Out { a: &mut [&[int]], from: &mut [Keep] }
+
+fn move_out(t: &mut Out) {
+    let v = t.from[0].v
+    t.a.push(v)
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut ks: [Keep] = []
+        let mut x = X(a: &mut ks, b: &mut items)
+        take(&mut x)
+        let mut t = Out(a: &mut kept, from: &mut ks)
+        move_out(&mut t)
+    }
+    *items[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a closure gives the list that has the `&mut`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn f(g: &mut fn() -> &mut [&mut [int]]) -> &[int] {
+    let x = g()
+    return &*x[0]
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut h = [&mut data]
+    let mut spare = [5]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: f(|| &mut h))
+        put(&mut t)
+    }
+    *h[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `h` while it is borrowed
+
+=== a closure gives the struct that has the `&mut`, and it changes
+struct Way { w: &mut [int], n: int }
+
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn f(g: &mut fn() -> &mut Way) -> &[int] {
+    let x = g()
+    return &*x.w
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut h = Way(w: &mut data, n: 1)
+    let mut spare = [5]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: f(|| &mut h))
+        put(&mut t)
+    }
+    *h.w = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `h.w` while it is borrowed
+
+=== a struct given by value has a `&` to a `&mut` to the data, and it changes
+struct Kept { v: &[int], m: (&mut str)? }
+
+struct Far { w: &mut &mut [int] }
+
+struct Sink { a: &mut [Kept], b: &&mut &mut [int] }
+
+struct Two { a: &mut [&[int]], b: &mut &[int] }
+
+fn far(w: &mut &mut [int]) -> Far { return Far(w: w) }
+
+fn sink(p: Sink) { p.a.push(Kept(v: &***p.b, m: none)) }
+
+fn first(l: &mut [Kept]) -> &mut &[int] { return &mut l[0].v }
+
+fn put(t: &mut Two) {
+    let v = *t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut way = far(&mut ways[0])
+        let mut list: [Kept] = []
+        sink(Sink(a: &mut list, b: &mut way.w))
+        let mut t = Two(a: &mut kept, b: first(&mut list))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
+
+=== three pointers behind a struct given by value, and the data is gone
+struct Kept { v: &[int], n: int }
+
+struct W1 { m: &mut [int] }
+
+struct W2 { m: &mut W1 }
+
+struct Part { b: &mut W2 }
+
+struct Nest { a: &mut [Kept], p: Part }
+
+fn view(p: Part) -> &[int] { return &*p.b.m.m }
+
+fn sink(p: Nest) { p.a.push(Kept(v: view(p.p), n: 1)) }
+
+fn main() {
+    let mut kept: [Kept] = []
+    if true {
+        let mut data = [1, 2, 3]
+        let mut w1 = W1(m: &mut data)
+        let mut w2 = W2(m: &mut w1)
+        sink(Nest(a: &mut kept, p: Part(b: &mut w2)))
+    }
+    print(kept[0].v[0])
+}
+//> cannot store a borrow of `p` into `p` itself
+
+=== the same, and the data changes
+struct Kept { v: &[int], n: int }
+
+struct W1 { m: &mut [int] }
+
+struct W2 { m: &mut W1 }
+
+struct Part { b: &mut W2 }
+
+struct Nest { a: &mut [Kept], p: Part }
+
+fn view(p: Part) -> &[int] { return &*p.b.m.m }
+
+fn sink(p: Nest) { p.a.push(Kept(v: view(p.p), n: 1)) }
+
+fn main() {
+    let mut kept: [Kept] = []
+    let mut data = [1, 2, 3]
+    if true {
+        let mut w1 = W1(m: &mut data)
+        let mut w2 = W2(m: &mut w1)
+        sink(Nest(a: &mut kept, p: Part(b: &mut w2)))
+    }
+    data = [7, 8, 9]
+    print(kept[0].v[0])
+}
+//> cannot store a borrow of `p` into `p` itself
+
+=== a function takes the `&mut` out of a struct and puts it back as a `&`
+struct W { a: (&mut [int])?, v: &[int] }
+
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn w0(a: &mut [int], b: &[int]) -> W { return W(a: a, v: b) }
+
+fn turn(p: &mut W) {
+    let v0 = p.v
+    let mut old = replace(p, W(a: none, v: v0))
+    if let a = old.a.take() { old.v = a }
+    *p = old
+}
+
+fn main() {
+    let mut o = [0]
+    let small = [0]
+    let mut data = [1, 2, 3]
+    let mut one = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut w = W(a: &mut *one[0], v: &small)
+        turn(&mut w)
+        let g = w.v
+        let mut t = Two(a: &mut kept, b: g)
+        put(&mut t)
+    }
+    *one[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `one` while it is borrowed
+
+=== a function takes the `&mut` out of a struct and puts it in another list
+struct S { a: (&mut [int])?, v: &[int] }
+
+struct Q1 { v: &[int], n: int }
+
+struct Q2 { v: &[int], m: (&mut str)? }
+
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct Tm { a: &mut [&[int]], b: &mut [&[int]] }
+
+fn putm(t: &mut Tm) {
+    let v = t.b[0]
+    t.a.push(v)
+}
+
+fn w0(a: &mut [int], b: &[int]) -> S { return S(a: a, v: b) }
+
+struct Bo { q: &mut [Q1], p: &mut S }
+
+fn go(b: Bo) {
+    if let a = b.p.a.take() {
+        if let o0 = b.q.pop() {
+            let mut o1 = o0
+            o1.v = a
+            b.q.push(o1)
+        }
+    }
+}
+
+fn main() {
+    let mut o = [0]
+    let small = [0]
+    let mut o2 = [0]
+    let mut extra = [0]
+    let mut data = [1, 2, 3]
+    let mut one = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut w = S(a: &mut *one[0], v: &small)
+        let mut q: [Q1] = [Q1(v: &small, n: 1)]
+        go(Bo(q: &mut q, p: &mut w))
+        let g = q[0].v
+        let mut t = Two(a: &mut kept, b: g)
+        put(&mut t)
+    }
+    *one[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `one` while it is borrowed
+
+=== a struct in an optional is taken out, and its `&mut` becomes a `&`
+struct Y { v: &[int] }
+
+struct W { m: &mut [int], y: &[int] }
+
+struct K { x: &mut W?, v: &[int] }
+
+struct Kept { v: &[int] }
+
+struct Two { k: &mut [K], a: &mut Kept }
+
+fn view(w: &mut W) -> &[int] { return &*w.m }
+
+fn copy(t: &mut Two) { t.a.v = t.k[0].v }
+
+fn f(k: &mut [K]) {
+    let mut old = k.pop() else { return }
+    old.v = view(replace(&mut old.x, none) else { return })
+    k.push(old)
+}
+
+fn main() {
+    let empty: [int] = [0]
+    let mut data = [1, 2, 3]
+    let mut kept = Kept(v: &empty)
+    let mut w = W(m: &mut data, y: &empty)
+    if true {
+        let mut ks = [K(x: &mut w, v: &empty)]
+        f(&mut ks)
+        let mut two = Two(k: &mut ks, a: &mut kept)
+        copy(&mut two)
+    }
+    for i in 0..100 { w.m.push(i) }
+    print(kept.v[0])
+}
+//> cannot push into `w.m` while it is borrowed
+
+=== a closure used a variable of its own that is gone
+fn call(f: &mut fn()) { f() }
+
+fn id(x: &mut [int]) -> &[int] { return x }
+
+fn main() {
+    let mut data = [1, 2]
+    let mut two = [3, 4]
+    let mut t: &mut [int] = &mut two
+    let mut kept: [&[int]] = []
+    call(|| {
+        let mut v = &mut data
+        call(|| t = &mut *v)
+        kept.push(id(&mut *t))
+    })
+}
+//> cannot mutably borrow `v` while it is mutably borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: a field
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+
+        let mut z13 = X15(a: &mut x12, b: &mut w10.f0)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: a `let` with a type
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let v: &[&mut &mut [int]] = &mut w10.f0
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: an argument
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+
+        let mut z13 = X15(a: &mut x12, b: same(&mut w10.f0))
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: an assignment
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let mut v: &[&mut &mut [int]] = &other
+        v = &mut w10.f0
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: an item of a list
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let mut vs: [&[&mut &mut [int]]] = []
+        vs.push(&mut w10.f0)
+        let mut z13 = X15(a: &mut x12, b: vs[0])
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: a value of a map
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let mut m: [int: &[&mut &mut [int]]] = [:]
+        m[1] = &mut w10.f0
+        let mut z13 = X15(a: &mut x12, b: m[1])
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: an optional
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let o: (&[&mut &mut [int]])? = &mut w10.f0
+        let v = o else { return }
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: a value of an enum
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let e = Maybe.One(v: &mut w10.f0)
+        let v = when e {
+            One(x) { x }
+            No { return }
+        }
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: one side of an `if`
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let v: &[&mut &mut [int]] = if yes { &mut w10.f0 } else { &other }
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`: what a closure gives
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let v = call(|| &mut w10.f0)
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from `for v in &mut`
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [], f1: 1, g: [[&mut d7]], o: none, m: [:], e: May.B, a: [&mut a7])
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        for v in &mut w10.g {
+            let mut z13 = X15(a: &mut x12, b: v)
+            first(&mut z13)
+        }
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    **w10.g[0][0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.g` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from `if let v = &mut`
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [], f1: 1, g: [], o: [&mut d7], m: [:], e: May.B, a: [&mut a7])
+    let mut s0 = Out(w: &mut d9, n: 1)
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        if let v = &mut s0.w.o {
+            let mut z13 = X15(a: &mut x12, b: v)
+            first(&mut z13)
+        }
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    if let z = &mut s0.w.o { **z[0] = [7, 8, 9] }
+    print(kept[0])
+}
+//> cannot mutably borrow `s0.w` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from `when &mut`
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(
+        f0: [],
+        f1: 1,
+        g: [],
+        o: none,
+        m: [:],
+        e: May.A(f0: [&mut d7]),
+        a: [&mut a7],
+    )
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        when &mut w10.e {
+            A(v) {
+                let mut z13 = X15(a: &mut x12, b: v)
+                first(&mut z13)
+            }
+            B {}
+        }
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    when &mut w10.e {
+        A(z) { **z[0] = [7, 8, 9] }
+        B {}
+    }
+    print(kept[0])
+}
+//> cannot mutably borrow `w10.e` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from a function for any type
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1, g: [], o: none, m: [:], e: May.B, a: [&mut a7])
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+
+        let mut z13 = X15(a: &mut x12, b: same(&mut w10.f0))
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from a closure
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1, g: [], o: none, m: [:], e: May.B, a: [&mut a7])
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+
+        let mut z13 = X15(a: &mut x12, b: call(|| &mut w10.f0))
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    **w10.f0[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `w10.f0` while it is borrowed
+
+=== a function could take the `&mut` out of the optional and keep a `&`
+struct Work { names: &mut [&str], log: (&mut str)? }
+
+fn step(w: &mut Work) {
+    if let log = &mut w.log { log.push_str("abc") }
+    w.names.push("fixed")
+}
+
+fn main() {
+    let mut names: [&str] = []
+    let mut buffer = str("")
+    if true {
+        let mut work = Work(names: &mut names, log: &mut buffer)
+        step(&mut work)
+    }
+    buffer.push_str("more")
+    print(names.len())
+}
+//> cannot mutably borrow `buffer` while it is borrowed

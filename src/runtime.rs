@@ -47,6 +47,9 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+/* For small helpers in loops, too. `clang` keeps a helper as a call if it takes the loop for one that hardly ever runs, as
+ * after many `if`s in a long function. Then the place in the text goes through memory in every step: 1251 ns for a
+ * text of 1000 bytes instead of 294. Measure before you use it: the slice of a text got slower with it in loops that were good. */
 #define KR_INLINE static inline __attribute__((always_inline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
@@ -156,8 +159,15 @@ KR_UNUSED KR_COLD static _Noreturn void kr_crash(void) {
    `has_place` says that the message has the place of the crash already. */
 KR_COLD static void kr_calls_show(bool has_place);
 #if defined(KR_SHOWS_CALLS)
-extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
-extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
+/* The stack in use ends at `high`, or 0 if that isn't known. While a task does something on the stack of its worker, the
+   functions that led there are on its own stack, from `above_low` to `above_high`. */
+typedef struct KrCallStacks {
+    uintptr_t high;
+    uintptr_t above_low;
+    uintptr_t above_high;
+} KrCallStacks;
+extern void kr_calls_list(bool has_place, KrCallStacks stacks) KR_HIDDEN;
+extern void kr_calls_list_overflow(const void* context, KrCallStacks stacks) KR_HIDDEN;
 #endif
 
 /* KR_C_PRINTED: C code has printed something that the C library still has. */
@@ -330,6 +340,8 @@ KR_UNUSED static void kr_stack_guard_start(void) {}
 KR_UNUSED static void kr_stack_guard_end(void) {}
 #if defined(KR_TASKS)
 KR_UNUSED static void kr_stack_guard_use(uintptr_t low, uintptr_t high) { (void)low; (void)high; }
+KR_UNUSED static void kr_stack_guard_below(uintptr_t low, uintptr_t high) { (void)low; (void)high; }
+KR_UNUSED static void kr_stack_guard_back(void) {}
 KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) { *low = *high = 0; }
 #endif
 
@@ -352,6 +364,8 @@ KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) { *low
 typedef struct KrStackGuard {
     uintptr_t low; /* this thread's stack, or 0 if not known */
     uintptr_t high;
+    uintptr_t above_low; /* that of the task, while it does something on the stack of its worker */
+    uintptr_t above_high;
     void* own;     /* the stack for the handler */
     size_t own_size;
 } KrStackGuard;
@@ -390,7 +404,7 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
 #if defined(KR_SHOWS_CALLS)
-        kr_calls_list_overflow(context, g->high);
+        kr_calls_list_overflow(context, (KrCallStacks){g->high, g->above_low, g->above_high});
 #endif
         abort();
     }
@@ -498,6 +512,18 @@ KR_UNUSED static void kr_stack_guard_use(uintptr_t low, uintptr_t high) {
     atomic_signal_fence(memory_order_seq_cst);
 }
 
+/* The same around something that a task does on the stack of its worker. */
+KR_UNUSED static void kr_stack_guard_below(uintptr_t low, uintptr_t high) {
+    kr_stack_guard.above_low = kr_stack_guard.low;
+    kr_stack_guard.above_high = kr_stack_guard.high;
+    kr_stack_guard_use(low, high);
+}
+
+KR_UNUSED static void kr_stack_guard_back(void) {
+    kr_stack_guard_use(kr_stack_guard.above_low, kr_stack_guard.above_high);
+    kr_stack_guard.above_low = kr_stack_guard.above_high = 0;
+}
+
 KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) {
     *low = kr_stack_guard.low;
     *high = kr_stack_guard.high;
@@ -528,9 +554,10 @@ KR_COLD static void kr_calls_show(bool has_place) {
 #if !defined(KR_SHOWS_CALLS)
     (void)has_place;
 #elif defined(KR_HAS_STACK_GUARD)
-    kr_calls_list(has_place, kr_stack_guard.high);
+    const KrStackGuard* g = &kr_stack_guard;
+    kr_calls_list(has_place, (KrCallStacks){g->high, g->above_low, g->above_high});
 #else
-    kr_calls_list(has_place, 0);
+    kr_calls_list(has_place, (KrCallStacks){0, 0, 0});
 #endif
 }
 
@@ -3078,6 +3105,7 @@ mod tests {
                 ("tls.h", KRAKEN_TLS_H),
                 ("compress.h", KRAKEN_COMPRESS_H),
                 ("calls.c", KRAKEN_CALLS_C),
+                ("most_memory.h", include_str!("../scripts/runtime/most_memory.h")),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }
@@ -3113,12 +3141,24 @@ mod tests {
         }
     }
 
-    /// The flags for ThreadSanitizer. It cannot start under some emulators, such as
-    /// amd64 Docker on an Apple silicon Mac. Only skip it if an empty program fails too.
+    /// Whether these tests run in an emulator, such as amd64 Docker on an Apple silicon Mac. ThreadSanitizer can't start
+    /// there, and signals get lost. Only there may a test leave something out: nobody sees what a test prints if it passes.
+    /// `scripts/linux-test.sh` sets the variable.
+    fn is_emulated() -> bool {
+        std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty())
+    }
+
+    /// The flags for ThreadSanitizer, or `None` in an emulator. Anywhere else, the test fails if it can't start.
     pub(super) fn thread_sanitizer(dir: &TempDir) -> Option<&'static [&'static str]> {
+        if is_emulated() {
+            return None;
+        }
         let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
         let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
-        Command::new(&empty).output_in_time().unwrap().status.success().then_some(threads)
+        let out = Command::new(&empty).output_in_time().unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "ThreadSanitizer can't start, so this test would find nothing: {errors}");
+        Some(threads)
     }
 
     pub(super) fn run(bin: &PathBuf, args: &[&str]) -> String {
@@ -3191,9 +3231,7 @@ mod tests {
             &[],
         );
         let loses_signals = run_crash(&lost, &[], 8192).0.is_none();
-        if loses_signals {
-            eprintln!("skipped `sent`, because this system loses signals");
-        }
+        assert!(!loses_signals || is_emulated(), "this system loses signals");
 
         let large = largest_stack(32768);
         std::thread::scope(|s| {
@@ -3427,7 +3465,7 @@ fn main() {
 
         match thread_sanitizer(&dir) {
             Some(threads) => builds.push(("alloc_threads", threads)),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         }
 
         std::thread::scope(|s| {

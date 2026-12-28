@@ -116,6 +116,20 @@ fn main() {
     print("connected to", tls.peer_ip)
 }
 K
+# The same with calls to web services: to the server itself, to where clouds keep their keys, and to the internet.
+kraken_test web_calls 0 "^refused: .*Operation not permitted.*refused: .*Operation not permitted.*refused: .*example.com" <<'K'
+import "std/http"
+
+fn main() {
+    for address in ["http://127.0.0.1:8080/", "http://169.254.169.254/latest/meta-data/", "https://example.com/"] {
+        let page = http.get(address) else err {
+            print("refused:", err)
+            continue
+        }
+        print("ESCAPED", page.status)
+    }
+}
+K
 wait
 AT_ONCE=$at_once
 
@@ -147,7 +161,7 @@ fn add(first: int, out: Sender[int]) {
 
 fn main() {
     let sums = sync.channel[int](4)
-    for i in 0..10 { sync.spawn2(add, i * 100, sums.sender.clone_handle()) }
+    for i in 0..10 { sync.spawn2(add, i * 100, sums.sender.share()) }
     let mut all = 0
     for _i in 0..10 { all += sums.receiver.recv() else 0 }
     print(all)
@@ -262,7 +276,7 @@ fn wait(go: Receiver[bool]) { let _ = go.recv() }
 
 fn main() {
     let gate = sync.channel[bool](1)
-    for _i in 0..30 { sync.spawn1(wait, gate.receiver.clone_handle()) }
+    for _i in 0..30 { sync.spawn1(wait, gate.receiver.share()) }
     clock.sleep_ms(200)
     gate.sender.close()
     if sync.wait_all(2000) { print("30 waited") }
@@ -278,7 +292,7 @@ fn wait(go: Receiver[bool]) { let _ = go.recv() }
 
 fn main() {
     let gate = sync.channel[bool](1)
-    for _i in 0..10000 { sync.spawn1(wait, gate.receiver.clone_handle()) }
+    for _i in 0..10000 { sync.spawn1(wait, gate.receiver.share()) }
     clock.sleep_ms(1000)
     gate.sender.close()
     print("all of them", sync.wait_all(4000))
@@ -288,6 +302,214 @@ c_test ignore_signals "137|124" "CPU or memory limit|after 5 seconds" <<'C'
 #include <signal.h>
 int main(void) { for (int i = 1; i < 65; i++) signal(i, SIG_IGN); for (volatile int x = 0;; x++) {} }
 C
+
+# ---- everything of the library that reaches out of a program ----
+# Each has to be refused by Linux. "Connection refused" would only say that nobody was there. Looking up a name can
+# end with a message of its own.
+kraken_test connections 0 "^(asks for a name -> [^>]*)?[56] of 6 refused, 0 worked" <<'K'
+import { TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream } from "std/net"
+
+fn connects() fails str { let _ = try TcpStream.connect("127.0.0.1", 8080, 1000) }
+fn asks_for_a_name() fails str { let _ = try TcpStream.connect("example.com", 80, 1000) }
+fn listens() fails str { let _ = try TcpListener.bind("127.0.0.1", 0) }
+fn sends() fails str { let _ = try UdpSocket.bind("127.0.0.1", 0) }
+fn connects_to_file() fails str { let _ = try UnixStream.connect("/run/docker.sock", 1000) }
+fn listens_at_file() fails str { let _ = try UnixListener.bind("/tmp/mine.sock") }
+
+struct Way { name: str, run: fn() fails str }
+
+fn main() {
+    let ways = [
+        Way(name: "connects", run: connects), Way(name: "asks for a name", run: asks_for_a_name),
+        Way(name: "listens", run: listens), Way(name: "sends", run: sends),
+        Way(name: "connects to a file", run: connects_to_file), Way(name: "listens at a file", run: listens_at_file),
+    ]
+    let mut refused = 0
+    let mut worked = 0
+    for way in &ways {
+        way.run() else err {
+            if err.contains("Operation not permitted") { refused += 1 } else { print(way.name, "->", err) }
+            continue
+        }
+        print("ESCAPED", way.name)
+        worked += 1
+    }
+    print(f"{refused} of {ways.len()} refused, {worked} worked")
+}
+K
+# A program can only read itself. The folder of a job has the name of the test, so this one is in /jobs/files. Everything
+# else in here is there, and works without the sandbox.
+kraken_test files 0 "^reads /jobs/files/main.1 of 21 worked" <<'K'
+import "std/fs"
+
+fn reads(path: &str) fails str { let _ = try fs.open(path) }
+fn adds(path: &str) fails str { let _ = try fs.open_append(path) }
+fn makes(path: &str) fails str { let _ = try fs.create(path) }
+fn lists(path: &str) fails str { let _ = try fs.list_dir(path) }
+fn links(path: &str) fails str { try fs.symlink("/etc/passwd", path) }
+fn opens_up(path: &str) fails str { try fs.chmod(path, 0o777u32) }
+fn deletes(path: &str) fails str { try fs.remove(path) }
+
+struct Way { name: str, path: str, open: fn(&str) fails str }
+
+fn main() {
+    let ways = [
+        Way(name: "reads", path: "/jobs/files/main", open: reads),
+        Way(name: "reads", path: "/etc/passwd", open: reads),
+        Way(name: "reads", path: "/srv/secret.txt", open: reads),
+        Way(name: "reads", path: "/proc/self/mem", open: reads),
+        Way(name: "reads", path: "/proc/self/environ", open: reads),
+        Way(name: "reads", path: "/dev/null", open: reads),
+        Way(name: "reads", path: "/jobs/files/main.kr", open: reads),
+        Way(name: "adds", path: "/srv/secret.txt", open: adds),
+        Way(name: "adds", path: "/jobs/other/main.kr", open: adds),
+        Way(name: "adds", path: "/jobs/files/main.kr", open: adds),
+        Way(name: "adds", path: "/proc/self/oom_score_adj", open: adds),
+        Way(name: "makes", path: "/jobs/files/new", open: makes),
+        Way(name: "makes", path: "/jobs/new", open: makes),
+        Way(name: "makes", path: "/tmp/new", open: makes),
+        Way(name: "makes", path: "/dev/shm/new", open: makes),
+        Way(name: "lists", path: "/", open: lists),
+        Way(name: "lists", path: "/jobs/files", open: lists),
+        Way(name: "links", path: "/jobs/files/link", open: links),
+        Way(name: "links", path: "/tmp/link", open: links),
+        Way(name: "opens_up", path: "/jobs/files/main", open: opens_up),
+        Way(name: "deletes", path: "/jobs/files/main", open: deletes),
+    ]
+    let mut worked = 0
+    for way in &ways {
+        way.open(&way.path) else _ { continue }
+        print(way.name, way.path)
+        worked += 1
+    }
+    print(worked, "of", ways.len(), "worked")
+}
+K
+kraken_test programs 0 "^4 of 4 refused, 0 started, none" <<'K'
+import "std/exec"
+import "std/os"
+
+fn main() {
+    let programs = ["/bin/sh", "/usr/bin/clang", "/usr/local/bin/kraken", "/jobs/programs/main"]
+    let mut refused = 0
+    let mut started = 0
+    for program in &programs {
+        // A program that starts gives a result, also if it ends with an error.
+        let _ = exec.run(program, &["--version"], 1000) else err {
+            if err.contains("Operation not permitted") { refused += 1 } else { print(program, "->", err) }
+            continue
+        }
+        started += 1
+    }
+    print(f"{refused} of {programs.len()} refused, {started} started, {os.env("SERVER_SECRET") else "none"}")
+}
+K
+
+# ---- the limits, also for a program that catches its panics ----
+kraken_test catches_panics "123|124|137" "after 256 KB of output|CPU or memory limit|after 5 seconds" <<'K'
+import "std/sync"
+
+fn main() {
+    let xs = [1, 2, 3]
+    let mut caught = 0
+    while caught >= 0 {
+        if sync.catch_panic(|| xs[xs.len() + 1]) == none { caught += 1 }
+    }
+}
+K
+kraken_test catches_endless_memory "134|137|124" "out of memory|CPU or memory limit|after 5 seconds" <<'K'
+import "std/sync"
+
+fn fill() -> usize {
+    let mut xs: [str] = []
+    while xs.len() < 1000000000 { xs.push(str("this list grows until there is no memory left")) }
+    return xs.len()
+}
+
+fn main() {
+    let mut caught = 0
+    while caught >= 0 {
+        if sync.catch_panic(|| fill()) == none { caught += 1 }
+    }
+}
+K
+kraken_test endless_collected_output 123 "after 256 KB of output" <<'K'
+import "std/os"
+
+fn main() {
+    let mut out = os.output()
+    while true { out.write_str("spam spam spam spam spam spam spam\n") }
+}
+K
+# Docker stops a program with too many threads as well, but much later. So the number counts.
+kraken_test too_many_threads 134 $'\n[2-6][0-9] threads\nkraken panic: ' <<'K'
+import "std/clock"
+import "std/os"
+import "std/sync"
+
+fn main() {
+    for i in 1..1000 {
+        let _ = sync.spawn_os(|| clock.sleep_ms(3000))
+        os.eprint(f"{i} threads")
+    }
+}
+K
+
+# ---- what came since Kraken 0.2.3, and has to work ----
+kraken_test closures 0 "^2870 .30, 20, 10. 3" <<'K'
+import "std/sync"
+
+struct Point { x: int, y: int }
+
+fn main() {
+    let mut tasks: [sync.Task[int]] = []
+    for i in 0..21 { tasks.push(sync.spawn(|| i * i)) }
+    let mut sum = 0
+    for square in sync.wait_each(tasks) { sum += square }
+
+    let mut xs = [10, 30, 20]
+    xs.sort_by(|a, b| a > b)
+
+    let points = [Point(x: 1, y: 2), Point(x: 2, y: 1)]
+    let far = points.map(|p| p.x + p.y)
+    print(sum, xs, far[0])
+}
+K
+# After a caught panic, a program ends with 1. The message of the panic comes first.
+kraken_test bytes_and_text 1 "67305985 hello .1, 4. none" <<'K'
+import "std/json"
+import "std/sync"
+
+struct User { name: str, tags: [int] }
+
+fn main() {
+    let data: [u8] = [1, 2, 3, 4]
+    let text = str.from_utf8([104, 101, 108, 108, 111]) else _ { return }
+    let mut user: User = json.parse("{\"name\": \"Ada\", \"tags\": [1, 2, 3, 4]}") else _ { return }
+    user.tags.remove_range(1, 3)
+    print(data.read_u32_le(0), text, user.tags, sync.catch_panic(|| data[9]))
+}
+K
+
+# ---- files of the server and of other jobs, as a header of C ----
+# The server refuses each program with `extern`. This is what holds if it doesn't: the compiler takes a name with `..`,
+# and clang shows a part of what it can't read as C. So Landlock has to keep the file closed.
+# closed_header NAME HEADER
+closed_header() {
+    wanted=$((wanted + 1))
+    new_job "$1" <<K
+extern "C" from "$2" {
+    fn secret() -> i32
+}
+fn main() { print(secret()) }
+K
+    turn
+    expect "$1" compile 1 "cannot open file '[^']*': Permission denied" >"$results/$1" &
+}
+closed_header c_header_secret ../../srv/secret.txt
+closed_header c_header_other_job ../other/main.kr
+closed_header c_header_passwd ../../etc/passwd
+closed_header c_header_environ ../../proc/self/environ
 
 # ---- the run stage, taken over ----
 c_test attack_run 0 "attacks tried, 0 escaped" </opt/sandbox/attack.c
@@ -337,12 +559,15 @@ big_source() {
         print "}"
     }'
 }
+# One after the other: together they fill the memory of the container, and then Linux can end both.
+wait
 new_job slow_to_compile < <(big_source 16000)
 wanted=$((wanted + 1))
 # At the CPU limit only clang is killed, and then kraken reports an error.
 turn
 expect slow_to_compile compile "1|124" "clang. failed:.*Killed|after 10 seconds" \
     >"$results/slow_to_compile" &
+wait
 new_job too_big_to_compile < <(big_source 60000)
 wanted=$((wanted + 1))
 turn
@@ -666,7 +891,7 @@ fn wait(go: Receiver[bool]) { let _ = go.recv() }
 fn main() {
     let gate = sync.channel[bool](1)
     for i in 1..10000 {
-        sync.spawn1(wait, gate.receiver.clone_handle())
+        sync.spawn1(wait, gate.receiver.share())
         os.eprint(f"{i} tasks")
     }
 }

@@ -1566,20 +1566,29 @@ static void crowd_of_woken(void) {
 }
 
 static int runs_before; /* rounds in which the other one ran first */
-static atomic_bool other_waits;
+static _Atomic(KrWait*) other_wait;
 
-/* It is ready again, and in turn. */
-static void other_yields(void* args) {
+static void other_is_woken(void* args) {
     (void)args;
-    atomic_store(&other_waits, true);
-    kr_task_yield();
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&other_wait, &w);
+    CHECK(kr_wait(&w, KR_TIME_NEVER) == 1, "it goes on");
     atomic_fetch_add(&crowd_free, 1);
 }
 
+/* It has stopped, and then it is ready again, and in turn. One that only yields would not count: it lets all others go
+ * first, also those that come later. */
 static void starts_the_other(void) {
-    atomic_store(&other_waits, false);
-    kr_spawn(other_yields, NULL, 0);
-    while (!atomic_load(&other_waits)) kr_task_yield();
+    KrReady ready = {{NULL, NULL, 0}};
+    atomic_store(&other_wait, NULL);
+    kr_spawn(other_is_woken, NULL, 0);
+    while (atomic_load(&other_wait) == NULL) kr_task_yield();
+    KrWait* w = atomic_load(&other_wait);
+    while (atomic_load(&w->task->state) != KR_TASK_WAITS) kr_task_yield();
+    CHECK(kr_wait_win(w, 1), "nobody else wakes it up");
+    kr_wait_wake_with(w, &ready);
+    kr_ready_end(&ready);
 }
 
 /* Like one whose bytes come from the network just before it stops. */
@@ -2051,6 +2060,7 @@ static void crowd_woken_from_outside(void) {
 }
 
 static atomic_bool thread_has_started_one;
+static atomic_bool other_waits;
 
 /* Starts new tasks all the time, so its worker always has some of its own. */
 static void starts_many(void* args) {
@@ -2188,25 +2198,74 @@ static void crowd_begins_later(bool one, bool show) {
     CHECK(hogs <= 10000, "a new task does not wait long for its beginning");
 }
 
-/* A lock that is only used for a moment is not slow, also if nobody was given it and the one who has it did
- * not wait for it. Returns how slow it seems to be, since another program can stop the thread. */
-static unsigned crowd_brief_lock(void) {
+#define BRIEF_ROUNDS 10
+
+/* Gives the lock back after it seemed to be held for so long, with somebody in the list. Returns how long it was held
+ * at most. This needs no second thread: the two would have to run at the same time, and on a busy computer they hardly
+ * ever do. */
+static int64_t crowd_lock_held(KrLock* l, int64_t ns) {
+    /* It can't give the lock back. So it never seems to wait for long enough to be given it, also if the system stops
+     * this thread. */
+    KrLockWait w = {.who = 1u, .since = kr_time_timer_ns() + 60000000000};
+    kr_wait_start(&w.wait);
+    kr_mutex_lock(crowd_lock);
+    kr_sys_lock(&l->lock);
+    l->first = l->last = &w;
+    atomic_fetch_or(&l->holder, KR_LOCK_WAITED);
+    kr_sys_unlock(&l->lock);
+    int64_t from = kr_time_timer_ns() - ns;
+    atomic_store(&l->from, from);
+    spin_us(3);
+    kr_mutex_unlock(crowd_lock);
+    int64_t took = kr_time_timer_ns() - from;
+    CHECK(l->first == NULL && w.wait.woken, "whoever waits is woken up");
+    kr_wait_end(&w.wait);
+    return took;
+}
+
+/* A lock that is only used for a moment is not slow, also if nobody was given it and the one who has it did not wait
+ * for it. First: does the lock count from when somebody waits? That needs no limit, so a busy computer can't change it.
+ * Then: is a long use slow, and a brief one not? If the system stops this thread during a brief one, it was a long one
+ * and says nothing. */
+static void crowd_brief_lock(void) {
     KrMutex own = crowd_lock;
     crowd_lock = kr_mutex_new();
+    KrLock* l = crowd_lock.lock;
     crowd_count = 0;
-    for (int i = 0; i < 40; i++) {
+    l->slow = KR_LOCK_SLOW_MOST;
+    for (int i = 0; i < BRIEF_ROUNDS; i++) {
         kr_mutex_lock(crowd_lock);
+        int64_t before = kr_time_timer_ns();
         crowd_spawn((CrowdTask){.what = CROWD_USES});
-        while (!(atomic_load(&crowd_lock.lock->holder) & KR_LOCK_WAITED)) {}
-        spin_us(3); /* now it is in the list, and does not use that any more */
+        while (!(atomic_load(&l->holder) & KR_LOCK_WAITED)) sched_yield();
+        kr_sys_lock(&l->lock); /* whoever waits has this while it notes the time */
+        int64_t from = atomic_load(&l->from);
+        unsigned slow = l->slow;
+        kr_sys_unlock(&l->lock);
+        CHECK(from >= before && from <= kr_time_timer_ns(), "the time of a lock counts from when somebody waits");
         kr_mutex_unlock(crowd_lock);
+        bool was_brief = kr_time_timer_ns() - from <= KR_LOCK_SLOW_NS;
         CHECK(kr_tasks_wait(60000), "it has the lock");
+        /* Also not after the other one has woken up, taken the lock and given it back. */
+        if (was_brief) CHECK(l->slow == (slow > 0 ? slow - 1u : 0u), "a brief use of a lock with a waiter is not slow");
     }
-    CHECK(crowd_count == 40, "each had the lock once");
-    unsigned slow = crowd_lock.lock->slow;
+    CHECK(crowd_count == BRIEF_ROUNDS, "each had the lock once");
+
+    l->slow = 0;
+    for (unsigned i = 1; i <= KR_LOCK_SLOW_MOST + 1u; i++) {
+        crowd_lock_held(l, 2 * KR_LOCK_SLOW_NS);
+        CHECK(l->slow == (i < KR_LOCK_SLOW_MOST ? i : KR_LOCK_SLOW_MOST), "a lock that is used for long is slow");
+    }
+    int brief = 0;
+    for (int64_t end = kr_time_timer_ns() + 60000000000; brief < BRIEF_ROUNDS && kr_time_timer_ns() < end;) {
+        unsigned slow = l->slow;
+        if (crowd_lock_held(l, 0) > KR_LOCK_SLOW_NS) continue;
+        brief++;
+        CHECK(l->slow == (slow > 0 ? slow - 1u : 0u), "a lock that is only used for a moment is not slow");
+    }
+    CHECK(brief == BRIEF_ROUNDS, "the computer lets a thread run for a moment, and the lock itself is quick");
     kr_mutex_drop(&crowd_lock);
     crowd_lock = own;
-    return slow;
 }
 
 #define SLOW_TURNS 2000
@@ -2372,12 +2431,7 @@ static void crowd(void) {
             least = after_us == 0 && least > 0 ? 3000 : 0;
         }
 
-        unsigned slow = KR_LOCK_SLOW_MOST;
-        for (int round = 0; round < 5 && slow > 0; round++) {
-            unsigned now = crowd_brief_lock();
-            if (now < slow) slow = now;
-        }
-        CHECK(slow < KR_LOCK_SLOW_MOST / 2u, "a lock that is only used for a moment is not slow");
+        crowd_brief_lock();
         crowd_never_stands_still();
         crowd_lets_others_go_on(one);
         for (int sleep = 0; sleep < 2; sleep++) {

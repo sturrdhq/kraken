@@ -4,12 +4,13 @@
 //! that call them, and sees for each function where all of its calls are. A large program is cut into files, so that they
 //! can be compiled at the same time. These rules give each file what the same code needs to be as fast there:
 //!
-//! 1. A function with a single call moves into the file of its caller, if the call runs often.
+//! 1. A function that only one function calls moves into the file of that one, if a call runs often.
 //! 2. Small functions that run often are copied into the files that call them.
-//! 3. A function that no other file names is `static`, and one with a single call in each file that has a copy of it.
+//! 3. A function that no other file names is `static`, and one that only one function calls is `static` in each file that
+//!    has a copy of that function.
 //! 4. A function that runs often takes and frees small blocks of memory without a call.
 //!
-//! A function whose only call is in a recursion stays as it is: inside its caller, its variables would be on the stack once
+//! A function whose only caller is in a recursion stays as it is: inside its caller, its variables would be on the stack once
 //! for each call.
 //!
 //! "Often" means in a loop, or in a function that is called in one. Unlike `-flto`, this works with every linker, and
@@ -158,10 +159,12 @@ struct CFn<'a> {
     is_static: bool,
     /// A copy of it would be something else, or would never be used.
     stays_alone: bool,
-    /// Nothing else names it than the only call of it. Then it can be static wherever that call is.
-    has_one_call: bool,
-    /// That call is in a recursion.
+    /// Nothing else names it than the calls in one function. Then it can be static wherever that function is.
+    has_one_caller: bool,
+    /// That function is in a recursion.
     keeps_frame: bool,
+    /// If it is static, clang puts it into its caller however large it is. With several calls, only if it is small.
+    has_one_call: bool,
 }
 
 /// A name of this length and a shorter one count the same.
@@ -203,8 +206,9 @@ impl<'a> CFn<'a> {
             has_jump: false,
             is_static: false,
             stays_alone: false,
-            has_one_call: false,
+            has_one_caller: false,
             keeps_frame: false,
+            has_one_call: false,
         };
         // Where each block starts, and the lines of each loop: between the start of a block and a jump back to it.
         let mut blocks: HashMap<&str, usize> = HashMap::new();
@@ -437,14 +441,18 @@ impl<'a> Placement<'a> {
     }
 
     /// In a small program, clang always puts a function with a single call into its caller. It can't know that there is
-    /// only one if the caller is in another file. Only for calls that run often: everything else that moves would make the
-    /// largest files larger, and the next build with a change in one of them slower.
+    /// only one if the caller is in another file. With several calls in one function, it first puts the values that each
+    /// call gives the same into the function, which is then often short enough to go into each call. Only for calls that
+    /// run often: everything else that moves would make the largest files larger, and the next build with a change in one
+    /// of them slower.
     fn move_to_callers(&mut self) {
-        // The function with the only call of each one. `None` for the ones with more, and if something else names it.
+        // The only function that calls each one. `None` for the ones that more functions call, and if something else names it.
         let mut callers: HashMap<&str, Option<usize>> = HashMap::new();
+        let mut calls: HashMap<&str, usize> = HashMap::new();
         for (at, f) in self.functions.iter().enumerate() {
             for name in f.used().iter().filter(|name| self.declared.contains_key(name.text)) {
-                callers.entry(name.text).and_modify(|caller| *caller = None).or_insert(Some(at));
+                *calls.entry(name.text).or_default() += 1;
+                callers.entry(name.text).and_modify(|caller| *caller = caller.filter(|by| *by == at)).or_insert(Some(at));
             }
         }
         let others = self.program.others.iter().flat_map(|c| generated_names(c));
@@ -455,8 +463,9 @@ impl<'a> Placement<'a> {
         let is_recursive = self.recursive();
         for f in self.functions.iter_mut().filter(|f| !f.is_static) {
             let caller = callers.get(f.name).copied().flatten();
-            f.has_one_call = caller.is_some();
+            f.has_one_caller = caller.is_some();
             f.keeps_frame = caller.is_some_and(|by| is_recursive[by]);
+            f.has_one_call = calls.get(f.name) == Some(&1);
         }
         let statics: HashSet<(usize, &str)> = self.functions.iter().filter(|f| f.is_static).map(|f| (f.file, f.name)).collect();
         let of_file = |name: &str, file: usize| {
@@ -654,8 +663,8 @@ impl<'a> Placement<'a> {
             (files[*at], is_missing[*at]) = (files[*at] + 1, true);
         }
         let is_static = |f: &CFn| {
-            let can_be = |at: &usize| files[*at] == 1 || (f.has_one_call && !is_missing[*at]);
-            f.is_static || (!f.keeps_frame && self.declared.get(f.name).is_some_and(can_be))
+            let can_be = |at: &usize| files[*at] == 1 || (f.has_one_caller && !is_missing[*at]);
+            f.is_static || (!(f.keeps_frame && f.has_one_call) && self.declared.get(f.name).is_some_and(can_be))
         };
 
         let write = |(at, file): (usize, &CFile)| {
@@ -1005,9 +1014,11 @@ mod tests {
         // Neither, also if the caller is small.
         assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", cold()), main()]])), [(0, false)]);
         assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", call("one")), main()]])), [(0, false)]);
-        // It has two calls, in one function or in two files.
-        assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", caller() + &call("one")), main()]])), [(0, false)]);
+        // It has two calls in one function, as `step(&a, w, &mut b)` and `step(&b, w, &mut a)` in a loop.
+        assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", caller() + &call("one")), main()]])), [(1, true)]);
+        // Two functions call it, in one file or in two.
         let again = ("main", call("caller") + &call("one"));
+        assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", caller()), again.clone()]])), [(0, false)]);
         assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", caller())], &[again]])), [(0, false)]);
         // It is too large, or must not be inlined.
         assert_eq!(place(&Files::new(&[&[("one", code(MAX_MOVED_FN))], &[("caller", caller()), main()]])), [(0, false)]);
@@ -1111,12 +1122,13 @@ mod tests {
         assert_eq!(files.places_of("one"), [(0, true), (1, true)]);
         assert!(made[1].contains("gnu_inline)) int kr_fn_caller(") && !made[1].contains("gnu_inline)) int kr_fn_one("), "{}", made[1]);
         assert!(!made[2].contains("kr_fn_one"), "{}", made[2]);
-        // A second call, or something else that names it.
+        // Something else names it.
         files.others = "kr_fn_one".to_string();
         assert_eq!(files.places_of("one"), [(0, false)]);
         assert!(files.placed()[1].contains("gnu_inline)) int kr_fn_one("));
         // There is no room for the copy, so that file needs the real one.
-        let large = Files::new(&[&[("one", code(MAX_SHARED_FN)), ("caller", call_in_loop("one"))], &[("main", main())]]);
+        let other = ("other", code(MAX_SHARED_FN) + &call("caller"));
+        let large = Files::new(&[&[("one", code(MAX_SHARED_FN)), ("caller", call_in_loop("one"))], &[("main", main())], &[other]]);
         assert_eq!(large.places_of("one"), [(0, false)]);
     }
 
@@ -1135,14 +1147,23 @@ mod tests {
         }
         let files = Files::new(&[&[("one", large())], &[("down", down("other")), main()], &[("other", large())]]);
         assert_eq!(files.places_of("one"), [(1, true)]);
+        // With two calls it doesn't move either, but where it is alone in a file with its caller, it's static.
+        let twice = || ("down", down("down") + &call("one"));
+        assert_eq!(Files::new(&[&[("one", large())], &[twice(), main()]]).places_of("one"), [(0, false)]);
+        assert_eq!(Files::new(&[&[("one", large()), twice()], &[main()]]).places_of("one"), [(0, true)]);
     }
 
     #[test]
     fn a_function_that_is_called_in_a_loop_gets_small_copies() {
         let some = MAX_SHARED_BELOW_LOOP - 100;
+        // Each has two callers, so that none moves.
         let is_copied = |size: usize, call_of_shade: String| {
-            let shade = code(MAX_SHARED_FN) + &call("dot") + &call("dot");
-            let files = Files::new(&[&[("dot", code(size))], &[("shade", shade)], &[("main", call_of_shade.clone() + &call_of_shade)]]);
+            let shade = code(MAX_SHARED_FN) + &call("dot");
+            let files = Files::new(&[
+                &[("dot", code(size)), ("near", call("dot"))],
+                &[("shade", shade)],
+                &[("main", call_of_shade.clone()), ("again", call_of_shade)],
+            ]);
             files.placed()[1].contains("gnu_inline)) int kr_fn_dot(")
         };
         assert!(is_copied(some, call_in_loop("shade")));

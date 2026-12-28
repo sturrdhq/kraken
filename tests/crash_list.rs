@@ -515,6 +515,56 @@ fn main() {
     }
 }
 
+/// A task looks up an address on the stack of its worker, because the system needs a lot of stack for that. The functions
+/// that led there are on its own stack. This program has a lookup of its own, which never gets to its end.
+#[test]
+fn a_crash_on_the_stack_of_the_worker_has_a_list() {
+    let lookup = r#"#include <netdb.h>
+
+static int deeper(volatile char* before) {
+    volatile char here[1000];
+    here[0] = before[0];
+    return deeper(here) + here[0];
+}
+
+int getaddrinfo(const char* host, const char* service, const struct addrinfo* want, struct addrinfo** out) {
+    volatile char here[1] = {1};
+    return deeper(here);
+}
+"#;
+    let program = r#"import "std/net"
+import "std/sync"
+
+fn reach(port: u16) -> bool {
+    let stream = @connect@net.TcpStream.connect("127.0.0.1", port, 1000) else { return false }
+    return true
+}
+
+fn job(port: u16) { print(@reach@reach(port)) }
+
+fn main() {
+    let task = sync.spawn(|| @job@job(80))
+    task.wait()
+}
+"#;
+    let wanted = "kraken panic: stack overflow
+  --> @connect@
+     in reach
+     called by job at @reach@
+     called by task 1 in main at @job@
+";
+    let folder = Folder::new();
+    let (program, wanted) = with_places(program, wanted);
+    let manifest =
+        "[package]\nname = \"lookup\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\n\n[c]\nsources = [\"lookup.c\"]\n";
+    for (name, text) in [("kraken.toml", manifest), ("lookup.c", lookup), ("main.kr", &program)] {
+        folder.write(name, text);
+    }
+    for mode in MODES {
+        assert_eq!(folder.run(mode, "main.kr"), wanted, "{mode}");
+    }
+}
+
 /// Many tasks crash on several threads. The lines of a message stay together.
 #[test]
 fn messages_of_many_tasks_stay_whole() {

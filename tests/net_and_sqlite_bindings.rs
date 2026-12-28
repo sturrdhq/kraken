@@ -607,7 +607,7 @@ fn tcp() fails str {
 
     let mut out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there = try listener.accept(1000)
-    there.park_with(5000, Visitor(name: str("ann"), said: said.sender.clone_handle()), answer)
+    there.park_with(5000, Visitor(name: str("ann"), said: said.sender.share()), answer)
     try out.write_str("hello", 1000)
     print(sync.wait_all(5000), said.receiver.recv() else str("nothing"))
 
@@ -759,7 +759,7 @@ struct Reply {
 fn send(stream: TcpStream, reply: Reply) {
     let mut stream = stream
     let mut reply = reply
-    let said = reply.said.clone_handle()
+    let said = reply.said.share()
     while reply.at < reply.text.len() {
         // The first 10 bytes are a text of their own, like the start of an answer from a web server.
         let head = reply.at < 10 ? reply.text[reply.at..10] : reply.text[0..0]
@@ -806,7 +806,7 @@ fn large() -> [u8] {
 fn visitor(listener: &TcpListener, said: &Sender[str], timeout_ms: int) -> TcpStream fails str {
     let out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there = try listener.accept(1000)
-    send(there, Reply(text: large(), at: 0, timeout_ms: timeout_ms, said: said.clone_handle()))
+    send(there, Reply(text: large(), at: 0, timeout_ms: timeout_ms, said: said.share()))
     return out
 }
 
@@ -832,7 +832,7 @@ fn closed(listener: &TcpListener, said: &Sender[str]) fails str {
     print("nothing to send:", try out.write_some(&[], &[]))
     out.close_now(0)
     refused(&mut out)
-    let reply = Reply(text: [], at: 0, timeout_ms: 0, said: said.clone_handle())
+    let reply = Reply(text: [], at: 0, timeout_ms: 0, said: said.share())
     out.park_writing_with(100, reply, go_on)
 }
 

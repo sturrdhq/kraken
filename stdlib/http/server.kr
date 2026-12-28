@@ -575,7 +575,7 @@ fn accept_one[A](
     read_timeout_ms: int,
 ) fails str {
     let stream = try listener.accept(-1)
-    let visitor = Visitor(site: site.clone_handle(), count: 0, quiet_since: 0)
+    let visitor = Visitor(site: site.share(), count: 0, quiet_since: 0)
     stream.park_with(read_timeout_ms, visitor, go_on[A])
 }
 
@@ -723,7 +723,7 @@ fn leaver[A](stream: net.TcpStream, half: Half[A], start: [u8]) -> Leaver {
         stream: stream,
         start: start,
         reader: half.reader,
-        waiting: site.waiting.clone_handle(),
+        waiting: site.waiting.share(),
         config: site.config.copy(),
     )
 }
@@ -779,6 +779,9 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         if reading.is_moving {
             reading.from = sent
             reading.is_moving = is_moving
+            // On a computer that is too busy, this look can come late. What has gone out until now counts for nothing, so
+            // the visitor still gets all the time after it.
+            if !is_moving { reading.ends_at += now - reading.moves_until }
         } else if sent - reading.from >= PART_BYTES {
             reading.from = sent
             reading.ends_at = now + limit_ms * 1000000

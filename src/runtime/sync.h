@@ -144,13 +144,12 @@ KR_UNUSED KR_NOINLINE static void kr_mutex_unlock_slow(KrLock* l) {
     else if (!slow && l->slow > 0) l->slow--;
     atomic_store(&l->holder, give ? w->who | waited : 0);
     kr_wait_win(&w->wait, give ? KR_LOCK_GIVEN : KR_LOCK_TRY);
-    bool in_turn = l->slow >= KR_LOCK_SLOW_MOST / 2u;
+    bool is_slow = l->slow >= KR_LOCK_SLOW_MOST / 2u;
     kr_sys_unlock(&l->lock);
     KrTask* t = w->wait.task;
-    if (in_turn) {
-        KrReady ready = {{NULL, NULL, 0}};
-        kr_wait_wake_with(&w->wait, &ready);
-        kr_ready_end(&ready);
+    if (is_slow) {
+        /* Those that need no lock don't have to wait for each of them. */
+        kr_wait_wake_as(&w->wait, KR_YIELDED, NULL);
         return;
     }
     if (give && t != NULL && atomic_load_explicit(&t->hurried, memory_order_relaxed) < KR_TASK_HURRIES) {

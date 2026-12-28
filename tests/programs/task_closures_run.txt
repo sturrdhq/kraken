@@ -1181,13 +1181,13 @@ fn main() {
     // "give the closure a handle of its own, made before it"
     let five = sync.shared(5)
     for n in 0..2 {
-        let own = five.clone_handle()
+        let own = five.share()
         sync.spawn(|| print(own.get(), n)).wait()
     }
     let c = sync.channel[int](5)
     let out = c.sender
     for n in 0..2 {
-        let own = out.clone_handle()
+        let own = out.share()
         sync.spawn(|| own.send(n)).wait()
     }
     print(c.receiver.recv() else -1)
@@ -1199,7 +1199,7 @@ fn main() {
     }
     let shared = sync.shared(File(path: str("shared")))
     for n in 0..2 {
-        let own = shared.clone_handle()
+        let own = shared.share()
         sync.spawn(|| print(own.get().path, n)).wait()
     }
     pointers("p", &user)

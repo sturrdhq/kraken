@@ -75,7 +75,7 @@ pub struct Response {
     /// `sync.shared` makes it from the bytes.
     pub fn shared_file(name: &str, content: &Shared[[u8]]) -> Response {
         let mut response = Response.file(name, [])
-        response.body = Body.Shared(content.clone_handle())
+        response.body = Body.Shared(content.share())
         return response
     }
 

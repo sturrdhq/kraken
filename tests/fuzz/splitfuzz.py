@@ -10,7 +10,8 @@ written once as one file, and once as a project:
 
 For each project:
 - The compiler has to refuse the same programs, with the same text in the first error.
-- What is left of right programs has to print the same as the one file, with the address checker or as a release build.
+- What is left of right programs has to print the same as the one file, with the address checker or as a release build. The last line counts
+  those that print something else each time because of the order of a map or a set.
 - `kraken test` has to run a `test` block for each program, and count one that fails on purpose.
 - Without one of the `pub`, a program that uses that name has to be refused: once for a type, a trait, a function and a constant each.
 
@@ -24,7 +25,7 @@ Usage: splitfuzz.py <kraken> <out> <seed> <count>, with one project for each of 
 import collections, concurrent.futures as cf, importlib, os, random, re, shutil, subprocess, sys
 from storefuzz import build_and_run, build_as_users_do, errors, write
 from jobs import JOBS
-from traitfuzz import Version
+from traitfuzz import Version, compare_parts
 
 NAMES = r'^(?:pub )?(?:struct|enum|trait|fn|const) (\w+)'
 
@@ -152,8 +153,10 @@ def one(K, D, seed):
     if both and not bad:
         run = build_and_run if r.random() < .5 else build_as_users_do; f, _ = one_file(D, imports, shared, both); out, end = run(K, f); g, _ = project(D, r, imports, shared, both, qualified); out2, end2 = run(K, g)
         place = lambda e: re.sub(r'0x[0-9a-f]+|/\S+', '', e)
-        # Maps have another order in each run.
-        if (sorted(out.split('\n')), place(end)[:40]) != (sorted(out2.split('\n')), place(end2)[:40]): bad.append(f'{seed} DIFFERS in the output, {f} and {g}: {end or "ends"}, {end2 or "ends"}')
+        if place(end)[:40] != place(end2)[:40]: bad.append(f'{seed} DIFFERS in the end, {f} and {g}: {end or "ends"}, {end2 or "ends"}')
+        elif out != out2:
+            differ, own = compare_parts(lambda: run(K, f)[0], out, out2); n['own order'] += len(own)
+            if differ: bad.append(f'{seed} DIFFERS in the output of {", ".join(f"go_{i}" for i in sorted(differ))}, {f} and {g}')
         if not end and not end2:
             # `kraken test` with a block for each, and one that fails.
             t = open(g).read(); write(g, t + ''.join(f'test "go {i}" {{ go_{i}() }}\n' for i in both) + 'test "wrong" { assert(1 == 2) }\n')
@@ -178,4 +181,4 @@ if __name__ == '__main__':
     with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
     n = sum((x for x, _ in results), collections.Counter()); bad = [b for _, bs in results for b in bs]
     for b in bad: print(b)
-    print(f'{n["accepted"]} programs accepted and {n["refused"]} refused in the same way in more than one file, {n["tests"]} ran in `kraken test`, {n["private"]} private names refused, {n["two"]} calls of two traits with one name, {n["wrong"]} wrong `impl`s in another file refused; {len(bad)} problems')
+    print(f'{n["accepted"]} programs accepted and {n["refused"]} refused in the same way in more than one file, {n["tests"]} ran in `kraken test`, {n["private"]} private names refused, {n["two"]} calls of two traits with one name, {n["wrong"]} wrong `impl`s in another file refused, {n["own order"]} programs with an order of their own; {len(bad)} problems')

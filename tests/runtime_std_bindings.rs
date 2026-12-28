@@ -671,7 +671,7 @@ fn many() fails str {
     let shared = sync.mutex(try fs.create("many.txt"))
     let mut tasks: [sync.Task[void]] = []
     for who in 0..8 {
-        let file = shared.clone_handle()
+        let file = shared.share()
         tasks.push(sync.spawn(|| {
             for i in 0..50 {
                 file.update(|file| {

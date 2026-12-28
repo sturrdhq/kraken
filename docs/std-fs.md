@@ -67,6 +67,59 @@ fn main() fails str {
 //> 5
 ```
 
+## Keep a file open
+
+`append_file` opens the file again each time. [`open_append`](#open_append) opens it once, for example for a log. It can read what is there, and it adds to the end:
+
+```kraken
+import "std/fs"
+
+fn main() fails str {
+    let folder = try fs.make_temp_dir()
+    let path = f"{folder}/news.log"
+    let mut log = try fs.open_append(&path)
+    for n in 1..4 { try log.write_str(&f"line {n}\n") }
+    try log.truncate(14)     // keeps the first 14 bytes, which are two lines
+    try log.write_str("the end\n")
+    print(try fs.read_file(&path))
+    try fs.remove_all(&folder)
+}
+//> line 1
+//> line 2
+//> the end
+//>
+```
+
+- **Each write goes to the end** that the file has at that moment. So two programs can write to the same log, and neither overwrites the other.
+- **Read first, then write.** After a write, [`read`](#fileread) goes on at the end of the file.
+- **After `write_str`, the text is safe** if the program crashes. Only [`sync`](#filesync), the `fsync` of C and Python, also makes it safe if the computer loses its power. It takes milliseconds, so call it when something is complete, and not after each line. On a Mac, it does more than `fsync` in C, which can leave the data in the memory of the disk.
+- **An error comes from the call that writes.** If the file is a pipe and its reader has gone, that is `Broken pipe`.
+
+[`create`](#create) keeps a file open too, but it starts with an empty file and can only write.
+
+### Many short lines
+
+Each `write_str` is a call to the system, and nothing is collected in between. So put short lines into a text first:
+
+```kraken check
+import "std/fs"
+
+fn save(path: &str) fails str {
+    let mut file = try fs.create(path)
+    let mut lines = str("")
+    for n in 0..200000 {
+        lines.push_str(&f"line {n}\n")
+        if lines.len() > 65536 {
+            try file.write_str(&lines)
+            lines = str("")
+        }
+    }
+    try file.write_str(&lines)
+}
+```
+
+On a Mac, these 200,000 lines take about 4 ms, and about 770 ms with a call for each line. For what the program prints, [`os.output()`](std-os.md#print-a-lot) collects by itself.
+
 ## Errors
 
 Every function that touches the disk can fail. The error says what went wrong, but not for which path. If somebody has to know that, put the path in front:

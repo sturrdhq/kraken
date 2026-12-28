@@ -170,7 +170,7 @@ fn a_closure_stays_until_it_is_done() {
     let ways = [
         // Another task, which learns it from a lock.
         "let step = sync.mutex(0)
-    let seen = step.clone_handle()
+    let seen = step.share()
     on_event(|n| {
         seen.update(|at| { *at = 1 })
         while seen.with_lock(|at| *at) != 2 { sync.yield_now() }
@@ -987,7 +987,7 @@ fn threads_of_c_and_tasks_work_together() {
 fn keeps() -> int {
     let names = [str(\"a text that is long enough for a block of memory\"), str(\"b\")]
     let count = sync.mutex(0)
-    let counts = count.clone_handle()
+    let counts = count.share()
     threads_keep(4, || {
         let long = f\"{names[0]} and {names[1]}\"
         counts.update(|n| { *n += long.len() as int })

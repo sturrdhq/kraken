@@ -187,7 +187,7 @@ pub struct Call {
     /// Trusts these certificates, and not those of the system. This is for servers of your own.
     pub fn trust(self, trust: &Trust) -> Call {
         let mut call = self
-        call.own_trust = trust.clone_handle()
+        call.own_trust = trust.share()
         return call
     }
 
@@ -234,7 +234,7 @@ pub struct Call {
             let answer = try self.finish(wire, &mut reader, &address, false, ends_at)
             fail CallError.Status(answer)
         }
-        let trust = if let own = &self.own_trust { own.clone_handle() } else { none }
+        let trust = if let own = &self.own_trust { own.share() } else { none }
         let talk = Talk(wire: wire, reader: reader, address: address, own_trust: trust)
         return Incoming.new(talk, self)
     }
@@ -404,7 +404,7 @@ pub struct Call {
 
     fn trust_for(&self, address: &Address) -> Trust? fails CallError {
         if !address.is_https { return none }
-        if let own = &self.own_trust { return own.clone_handle() }
+        if let own = &self.own_trust { return own.share() }
         return Trust.system() else err { fail CallError.NotTrusted(address.place(), err) }
     }
 

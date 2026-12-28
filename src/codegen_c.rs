@@ -14093,7 +14093,7 @@ fn call_in_start(f: &IrFunction, from: &str) -> String {
 
 /// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
 /// valid UTF-8. Even so, this never reads past the end of it.
-const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
+const TEXT_NEXT: &str = "KR_UNUSED KR_INLINE bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
     if (*pos >= s.len) return false;
     uint32_t c = s.ptr[(*pos)++];
     if (c >= 0x80u) {
@@ -17694,6 +17694,32 @@ fn main() {
     }
 
     #[test]
+    fn the_way_to_a_pointer_can_still_be_read() {
+        run_programs(include_str!("../tests/programs/view_locks_run.txt"), 25);
+    }
+
+    #[test]
+    fn stored_views_of_data_behind_a_mut_run() {
+        run_programs(include_str!("../tests/programs/stored_views_run.txt"), 41);
+    }
+
+    #[test]
+    fn pointers_to_parts_run() {
+        run_programs(include_str!("../tests/programs/pointers_to_parts_run.txt"), 31);
+    }
+
+    #[test]
+    fn values_of_branches_run() {
+        run_programs(include_str!("../tests/programs/branch_values_run.txt"), 7);
+    }
+
+    /// Ordinary programs in which a function gets several pointers in one struct.
+    #[test]
+    fn structs_with_pointers_run() {
+        run_programs(include_str!("../tests/programs/structs_with_pointers_run.txt"), 13);
+    }
+
+    #[test]
     fn parts_that_run_sometimes_or_later_run() {
         run_programs(include_str!("../tests/programs/order_run.txt"), 31);
     }
@@ -20812,11 +20838,11 @@ fn main() {
     let logs = Mutex[[str]].new([])
 
     for i in 0..32 {
-        sync.spawn3(fiber_worker, i, ch.sender.clone_handle(), counter.clone_handle())
+        sync.spawn3(fiber_worker, i, ch.sender.share(), counter.share())
     }
-    sync.spawn_os3(os_worker, ch.sender, logs.clone_handle(), cfg.clone_handle())
+    sync.spawn_os3(os_worker, ch.sender, logs.share(), cfg.share())
     for _ in 0..8 {
-        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.sender.clone_handle())
+        sync.spawn3(shared_reader, cfg.share(), text.share(), nums.sender.share())
     }
 
     let mut received = 0
@@ -20919,6 +20945,10 @@ fn main() {
         ];
 
         for (label, flags) in modes {
+            // ThreadSanitizer can't start in an emulator, see `is_emulated` in src/runtime.rs.
+            if *label == "tsan" && std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty()) {
+                continue;
+            }
             let bin = std::env::temp_dir().join(format!(
                 "kraken_sync_{label}_{}_{id}",
                 std::process::id()
@@ -20928,9 +20958,6 @@ fn main() {
             #[cfg(target_os = "linux")]
             cmd.arg("-lpthread");
             let cc = cmd.output().expect("clang failed");
-            if *label == "tsan" && !cc.status.success() {
-                continue;
-            }
             assert!(
                 cc.status.success(),
                 "{label} clang failed:\n{}",
@@ -20939,12 +20966,6 @@ fn main() {
             let run = Command::new(&bin).output().expect("binary failed");
             let _ = fs::remove_file(&bin);
             let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
-            if *label == "tsan"
-                && !run.status.success()
-                && String::from_utf8_lossy(&run.stderr).contains("FATAL: ThreadSanitizer")
-            {
-                continue;
-            }
             assert!(
                 run.status.success(),
                 "{label} runtime failed:\n{}",

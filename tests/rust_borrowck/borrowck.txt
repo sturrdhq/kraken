@@ -1193,8 +1193,8 @@ fn assign3(x: &mut Shared[int]) {
 
 fn main() {
     let mut x = sync.shared(1)
-    imm(x.clone_handle())
-    mut2(x.clone_handle())
+    imm(x.share())
+    mut2(x.share())
     print(*extend(&x), *extend_mut1(&x), *extend_mut2(&mut x))
     assign3(&mut x)
     print(*x.get())

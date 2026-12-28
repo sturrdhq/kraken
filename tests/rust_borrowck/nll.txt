@@ -3027,8 +3027,8 @@ fn find_base(first: Shared[Foo]) -> Shared[Foo] {
     while true {
         when x.get() {
             Next(n) {
-                x = n.clone_handle()            //! OK cannot reassign `x` while it is borrowed
-                let next = n.clone_handle()     //+
+                x = n.share()                   //! OK cannot reassign `x` while it is borrowed
+                let next = n.share()            //+
                 x = next                        //+
             }
             Base(_) { return x }
