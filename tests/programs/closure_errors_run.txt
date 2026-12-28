@@ -376,10 +376,6 @@ fn main() {
     print(pool.with(|| [], |list| list.len()), pool.items.len())
     print(pool.with(|| [], |list| try odd(list[0])) else -1)
     print(pool.with(|| fail_to_make(), |list| list.len()))
-    let run: fn(bool, &fn() -> int, &fn() -> int) -> int = either
-    print(run(true, || 3, || 4))
-    let say: fn(bool, &fn(), &fn()) = either
-    say(true, || print("three"), || print("four"))
     let named = either[int, void]
     print(named(false, || 3, || 4))
 }
@@ -426,9 +422,33 @@ fn fail_to_make() -> [int] { return [0] }
 //> 1 1
 //> -1
 //> 1
-//> 3
-//> three
 //> 4
+
+=== the_type_of_a_value_says_what_is_nothing
+// The type of a function as a value says that there is no error, or nothing at all.
+fn twice[R, E](f: fn() -> R fails E) -> R fails E {
+    let _ = try f()
+    return try f()
+}
+
+fn five() -> int { return 5 }
+
+fn hello() { print("hello") }
+
+fn load() -> str fails int { fail 404 }
+
+fn main() {
+    let numbers: fn(fn() -> int) -> int = twice
+    print(numbers(five))
+    let greet: fn(fn()) = twice
+    greet(hello)
+    let texts: fn(fn() -> str fails int) -> str fails int = twice
+    print(texts(load) else "nothing")
+}
+//> 5
+//> hello
+//> hello
+//> nothing
 
 === a_default_still_counts
 // A default still counts, as before: this call can fail.

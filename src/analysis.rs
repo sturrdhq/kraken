@@ -2388,14 +2388,34 @@ struct Arg {
 }
 
 impl Arg {
-    /// True if this is a function that says that the type parameter `param` is nothing: it never fails, or gives nothing.
-    /// This follows `nothing` in the checker.
-    fn says_nothing(&self, param: &str) -> bool {
+    /// The type of the function that this argument has to be.
+    fn wanted_function(&self) -> Option<&FnTy> {
         let mut written = &self.written;
         while let Ty::Ref { inner, .. } | Ty::Opt(inner) = written {
             written = inner;
         }
-        let Ty::Fn(f) = written else { return false };
+        match written {
+            Ty::Fn(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// True if this is a closure that decides what the type parameter `param` is, but its type isn't known here.
+    fn hides(&self, param: &str) -> bool {
+        let is_unknown =
+            |ty: &Ty| matches!(ty, Ty::Named(name) if name == param).then_some(Ty::Unknown);
+        self.wanted_function().is_some()
+            && !self.actual.is_known()
+            && self.written.map(&is_unknown) != self.written
+            && !self.says_nothing(param)
+    }
+
+    /// True if this is a function that says that the type parameter `param` is nothing: it never fails, or gives nothing.
+    /// This follows `nothing` in the checker.
+    fn says_nothing(&self, param: &str) -> bool {
+        let Some(f) = self.wanted_function() else {
+            return false;
+        };
         let gives_nothing = match self.actual.target() {
             Ty::Fn(f) => match f.result() {
                 Ty::Fails(ok, _) => *ok == Ty::Void,
@@ -2482,6 +2502,7 @@ impl GenericCall {
         if let Some(ty) = expected {
             let filled = self.inside_optional(ty);
             self.value().fit(filled, &self.params, &mut found);
+            self.fit_nothing(filled, &mut found);
             if !ty.is_known() {
                 // The expected type could decide the rest, so a literal would only be a guess.
                 return (found, false);
@@ -2498,6 +2519,29 @@ impl GenericCall {
             }
         }
         (found, guessed)
+    }
+
+    /// For a function as a value: if the type `expected` gives nothing or can't fail, the type parameter in that place is
+    /// nothing. This follows `fill_from_type` in the checker.
+    fn fit_nothing(&self, expected: &Ty, found: &mut Types) {
+        let (Ty::Fn(own), Ty::Fn(expected), true) = (&self.result, expected, self.args.is_empty())
+        else {
+            return;
+        };
+        let has = |word: &str| {
+            expected
+                .results
+                .iter()
+                .any(|(other, ty, _)| *other == word && *ty != Ty::Void)
+        };
+        for (word, ty, _) in &own.results {
+            if let Ty::Named(param) = ty
+                && self.params.contains(param)
+                && !has(word)
+            {
+                found.entry(param.clone()).or_insert(Ty::Void);
+            }
+        }
     }
 
     /// The type of the result if nothing goes wrong. `try` and `else` take the error away.
@@ -2527,7 +2571,9 @@ impl GenericCall {
         // Unless the expected type can still decide it.
         if expected.is_none_or(Ty::is_known) {
             for (param, ty) in &self.defaults {
-                found.entry(param.clone()).or_insert_with(|| ty.clone());
+                if !self.args.iter().any(|arg| arg.hides(param)) {
+                    found.entry(param.clone()).or_insert_with(|| ty.clone());
+                }
             }
         }
         let has_default = found.len() > before;
@@ -8841,11 +8887,19 @@ pub(crate) mod tests {
 
     /// In these programs, a type parameter is what a closure gives, as in `conv(&words, |w| w.len())`. This file can't work
     /// that out yet, because it doesn't know the type of `w`.
-    /// The last one has a closure with a `fail`, and more than its last statement tells what that one gives.
-    const OF_CLOSURES: [&str; 3] = [
+    /// The third one has a closure with a `fail`, and more than its last statement tells what that one gives. The others are
+    /// about the errors of closures, which it doesn't know either.
+    const OF_CLOSURES: [&str; 10] = [
         "types_come_from_the_function",
         "in_generic_code",
         "can_fail_and_give_owned_values",
+        "can_fail_or_not",
+        "fails_in_one_branch_only",
+        "something_before_and_after",
+        "functions_as_values",
+        "every_way_to_use_nothing",
+        "a_default_still_counts",
+        "nothing_borrows_nothing",
     ];
 
     /// Many programs without a mistake, with their names.
@@ -8947,7 +9001,7 @@ fn main() {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!((open, of_closures), (24, 9));
+        assert_eq!((open, of_closures), (24, 43));
         assert!(checked > 700, "{checked}");
     }
 
