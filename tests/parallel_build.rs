@@ -852,8 +852,8 @@ fn main() {
     }
 }
 
-/// The same program as in `bytes_run.txt`, but with so many functions that it is built in parts.
-/// The program never names the types of `boxes.kr` and of `std/json`, only the library copies, compares and drops them.
+/// A program with so many functions that it is built in parts. It never names the types of `boxes.kr` and of
+/// `std/json`, only the library copies, compares and drops them.
 #[test]
 fn types_that_only_a_library_uses_in_a_large_program() {
     let dir = TempDir::new("library_types");
@@ -889,6 +889,7 @@ pub fn is_same(a: &str, b: &str) -> bool { return make(a) == make(b) }
     }
 }
 
+/// The same program as in `bytes_run.txt`, but with so many functions that it is built in parts.
 #[test]
 fn numbers_in_bytes_in_a_large_program() {
     let dir = TempDir::new("numbers_in_bytes");

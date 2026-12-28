@@ -576,6 +576,17 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
     }
 }
 
+/// Says that there is no compiled header if the work that makes it panics, so the files that wait for it give up and
+/// the build ends.
+struct NoHeaderAtPanic<'a>(&'a OnceLock<Option<PathBuf>>);
+
+impl Drop for NoHeaderAtPanic<'_> {
+    fn drop(&mut self) {
+        // Without a panic, the header is set already, and this changes nothing.
+        let _ = self.0.set(None);
+    }
+}
+
 fn ensure_cached_pch(
     pch_dir: &Path,
     header_hash_hex: &str,
@@ -915,8 +926,10 @@ fn compile_sharded_once(
     if want_pch {
         // The first one, so no file can wait for it before it has started.
         work.push(Box::new(|| {
+            let no_header = NoHeaderAtPanic(&header);
             let made = ensure_cached_pch(&pch_cache_dir, &shared_prefix_hex, &sharded.shared_header, &shard_flags, needed);
             let _ = header.set(made.as_ref().ok().cloned());
+            drop(no_header);
             made.map(drop)
         }));
     }
