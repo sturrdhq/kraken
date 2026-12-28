@@ -1,23 +1,50 @@
 """Programs with several steps in a row. Each step takes a pointer out of what the step before gave, makes a `&` out of it, or puts it in another field, a list or a variable.
 At the end a `&[int]` is kept, and everything in between is gone. No form is written by hand: the types and the steps are chosen at random. The program runs once and prints
 which list the `&` leads to. Then it gets a line that changes exactly this list before the `&` is read, or the list ends before it is read, and both have to be refused.
+In some programs all structs have open types, such as `G2[&mut [int], int]`, and methods for their fields. Some run as a closure in a task. In every fourth batch, the types and the helper functions are in a second file.
 Usage: chainfuzz.py <kraken> <out> <seed> <count> [-v] [--old <kraken>]   (--old: also counts programs without the change that only the other compiler accepts)"""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
-import deepfuzz as d
 from ask import ask, run, QUIET
-from storefuzz import build_and_run, errors, write
+from storefuzz import build_and_run, write
 from jobs import JOBS
 OLD = os.path.abspath(sys.argv[sys.argv.index('--old') + 1]) if '--old' in sys.argv else None
 PROGRAMS = 60
 SHORT = 'ends before'
 D = ('D',); R = ('ref', D); M = ('mut', D); O = ('other',); N = ('int',); E = ('maybe', M); F = ('maybe', O)   # O: a `&mut` to a text, that has nothing to do with the lists
-d.SHARED = 'fn call(f: &mut fn()) { f() }\n'
+AB = 'ABC'
+
+
+def struct(n):
+    """A struct with `n` open types, and methods that lend, take, store and swap each field."""
+    G = f'G{n}[{", ".join(AB[:n])}]'; given = ', '.join(f'p{k}: {t}' for k, t in enumerate(AB[:n])); out = [f'struct {G} {{', *(f'    p{k}: {t}' for k, t in enumerate(AB[:n]))]
+    out.append(f'    fn new({given}) -> {G} {{ return G{n}({", ".join(f"p{k}: p{k}" for k in range(n))}) }}')
+    for k, t in enumerate(AB[:n]):
+        out += [f'    fn get{k}(&self) -> &{t} {{ return &self.p{k} }}', f'    fn mut{k}(&mut self) -> &mut {t} {{ return &mut self.p{k} }}', f'    fn into{k}(self) -> {t} {{ return self.p{k} }}']
+        out += [f'    fn set{k}(&mut self from v, v: {t}) {{ self.p{k} = v }}', f'    fn swap{k}(&mut self from v, v: {t}) -> {t} {{ return replace(&mut self.p{k}, v) }}']
+    return '\n'.join([*out, '}']) + '\n'
+
+
+SHARED = '''fn call(f: &mut fn()) { f() }
+fn same[T](x: T) -> T { return x }
+fn unbox[T](b: G1[T]) -> T { return b.p0 }
+fn boxed[T](x: T) -> G1[T] { return G1.new(x) }
+fn one_of[T](x: T, y: T) -> T from x, y { let o: T? = x; return o else y }
+''' + ''.join(struct(n) for n in (1, 2, 3))
 
 
 class No(Exception): pass
 
 
 def r_choice(r, weighted): return r.choices([x for x, _ in weighted], [w for _, w in weighted])[0]
+
+
+def flat(e):
+    """Whether each bracket in `e` is closed in it."""
+    n = 0
+    for c in e:
+        n += (c in '([') - (c in ')]')
+        if n < 0: return False
+    return n == 0
 
 
 def bare(e):
@@ -31,7 +58,7 @@ class Program:
         # What the program tries most. deep: three to five pointers in a row, few steps, and each function hands on what it gets. turns: a function takes a struct out of a list and turns
         # the `&mut` in it into a `&`. loose: most `&` are written as `&mut`, and most steps give a struct with room for a `&mut`. nested: a struct in a struct, with the same names.
         # tree: a struct with a list of itself, and a function that moves a pointer of its caller further down.
-        self.style = r.choices(['', 'deep', 'turns', 'loose', 'nested', 'tree'], [5, 3, 3, 3, 2, 2])[0]; self.deep, self.turns, self.loose, self.nested, self.tree = (self.style == x for x in ('deep', 'turns', 'loose', 'nested', 'tree')); self.branches = r.random() < 0.3; self.jumps = r.random() < 0.35
+        self.style = r.choices(['', 'deep', 'turns', 'loose', 'nested', 'tree'], [5, 3, 3, 3, 2, 2])[0]; self.deep, self.turns, self.loose, self.nested, self.tree = (self.style == x for x in ('deep', 'turns', 'loose', 'nested', 'tree')); self.branches = r.random() < 0.3; self.jumps = r.random() < 0.35; self.generic = not self.tree and r.random() < 0.25; self.task = r.random() < 0.15
         self.lists, self.changes = 9, {}   # each list has a number of its own as its items, so the output says which one is read
 
     def data(self): self.lists += 1; return f'[{self.lists}, {self.lists}]'
@@ -50,6 +77,7 @@ class Program:
         if t[0] == 'tree':
             if (key := ('tree', t[2])) not in self.structs: self.structs[key] = f'T{len(self.structs)}_{self.i}'
             return self.structs[key]
+        if self.generic and t[0] == 'st': return f'G{len(t[1])}[{", ".join(self.text(f) for f in t[1])}]'
         if t not in self.structs: self.structs[t] = ''; self.structs[t] = f'{"E" if t[0] == "enum" else "S"}{len(self.structs)}_{self.i}'; [self.text(f) for f in (t[1] if t[0] == 'st' else t[1:])]
         return self.structs[t]
 
@@ -140,8 +168,23 @@ class Program:
         for _ in range(12):
             try: e, is_from = self.want(y, at, spare)
             except No: continue
-            if is_from: return self.branch(y, e, at, spare) if self.branches and self.r.random() < 0.35 else e
+            if not is_from: continue
+            if self.branches and self.r.random() < 0.35: e = self.branch(y, e, at, spare)
+            return self.by_a_method(y, e, at, spare) if self.generic and '\n' not in e else e
         raise No()
+
+    def by_a_method(self, y, e, at, spare):
+        """The same value, but a method gives the field, or it goes through a generic function or a struct with an open type."""
+        r = self.r; m = re.match(r'&(mut )?([\w.\[\]()*]+)\.p(\d)$', e)
+        if m and flat(m[2]) and r.random() < 0.5: e = f'{m[2]}.{"mut" if m[1] else "get"}{m[3]}()'
+        if r.random() < 0.7: return e
+        box = f'G1[{self.text(y)}].new({e})'; how = r.randrange(6)
+        if how == 0: return f'same({e})'
+        if how == 1: return f'unbox(boxed({e}))'
+        if how == 2: return f'G1.new({e}).into0()'
+        if how == 3: return f'{box}.into0()'
+        if how == 4 and y[0] == 'ref': return f'(*{box}.get0())'
+        return f'one_of({e}, {self.want(y, at, spare)[0]})'
 
     def branch(self, y, e, at, spare):
         """The same value out of an `if`, a `when` or a `? :`, often with a variable of the block on the way. The other branch never runs, and can have a `&mut` where this one has a `&`."""
@@ -372,6 +415,7 @@ class Program:
             cut = r.choice([0, 0, 0, r.randint(0, len(self.body))]); seed = r.random(); n = self.n
             def loop(lines):   # the same loop each time the program is written
                 self.r, self.n = random.Random(seed), n; out = self.around(lines, [''] if kind == 'gives' else ['break', 'break', 'break', 'continue'] + ['return'] * 2 * (kind in ('stores', 'closure'))); self.r, self.n = r, max(n, self.n); return out + ['return other'] * (kind == 'gives')
+        if self.generic and r.random() < 0.5: self.fns = [re.sub(r'\b(t|old|k)\.p(\d) = ([^;\n{}]+?)( \}|;|\n|$)', lambda m: f'{m[1]}.set{m[2]}({m[3]}){m[4]}' if flat(m[3]) else m[0], f) for f in self.fns]
         head = f'fn go_{self.i}() {{'; kept, end = 'let mut kept: [&[int]] = []', 'print(kept[0])'
         def whole(change, keep=True):
             steps = [*self.body, *(last if last and keep else [push(cur[0] if keep else self.other)])]
@@ -395,6 +439,7 @@ class Program:
                 fns = [[*top, *then, kept, *steps, *change, end], [head, *first, f'in_{self.i}({given})']]
             elif kind == 'stores': fns = [[f'fn in_{self.i}(kept: &mut [&[int]] from {named}, root: &mut {T}, other: &[int]) {{', *then, *steps], [head, *first, 'let other = [9, 9]', kept, f'in_{self.i}(&mut kept, &mut root, &other)', *change, end]]
             else: fns = [[f'fn in_{self.i}(root: &mut {T}, other: &[int]) -> &[int] from {named} {{', *then, *steps], [head, *first, 'let other = [9, 9]', f'let kept = [in_{self.i}(&mut root, &other)]', *change, end]]
+            if self.task: fns = [[head, 'let task = sync.spawn(|| {', *f[1:], '})', 'task.wait()'] if f[0] == head else f for f in fns]
             return '\n'.join([*TYPES, *self.fns, *('\n'.join([f[0], *('    ' + l for l in f[1:]), '}']) for f in fns)]) + '\n'
         return whole, {k: SHORT for k in range(10, self.lists + 1)} if short else self.changes
 
@@ -412,11 +457,48 @@ def program(r, i):
         except No: pass
 
 
+def in_two_files(name): return int(name.split('_')[0]) % 4 == 3
+
+
+def parts(text): return [x.rstrip('\n') for x in re.split(r'^(?=(?:struct|enum|fn) )', text, flags=re.M) if x.strip()]
+
+
+def public(x):
+    first, *more = x.split('\n')
+    if first.startswith('struct'): first = re.sub(r'\bp(\d): ', r'pub p\1: ', first); more = [re.sub(r'^    (?=p\d|fn\b)', '    pub ', l) for l in more]
+    return '\n'.join(['pub ' + first, *more])
+
+
+def all_of(D_, name, programs):
+    """One program with all of them, in one file or in two. Gives the name of its main file, and the lines where each of them starts, in the second file and in the main one."""
+    task = ['import "std/sync"'] * any('sync.spawn' in t for t in programs.values()); shared = parts(SHARED); lib, main, starts, two = [], [], {}, in_two_files(name); lines = lambda xs: sum(x.count('\n') + 1 for x in xs)
+    if two: lib = [public(x) for x in shared]; names = [re.match(r'\w+ (\w+)', x)[1] for x in shared]
+    else: main = [*task, *shared]
+    for i, text in programs.items():
+        mine = parts(text); there = [x for x in mine if not re.match(rf'fn go_{i}\b', x) and (i % 2 or not re.match(rf'fn in_{i}\b', x))] if two else []; starts[i] = (lines(lib) + 1, lines(main) + 1 + two * (1 + len(task)))
+        if two: lib += [public(x) for x in there]; names += [re.match(r'\w+ (\w+)', x)[1] for x in there]
+        main += [x for x in mine if x not in there]
+    main += ['fn main() {', *(f'    print("@{i}")\n    go_{i}()' for i in programs), '    print("@end")', '}']
+    if not two: return write(f'{D_}/{name}.kr', '\n'.join(main) + '\n'), starts
+    os.makedirs(f'{D_}/{name}', exist_ok=True); write(f'{D_}/{name}/lib.kr', '\n'.join(lib) + '\n')
+    return write(f'{D_}/{name}/main.kr', '\n'.join([*task, f'import {{ {", ".join(names)} }} from "lib"', *main]) + '\n'), starts
+
+
+def errors(K, f, starts):
+    """The errors by program, as in storefuzz.py, but also for those in the second file."""
+    q, wrong = ask(K, 'check', f); found = collections.defaultdict(list)
+    for e in re.split(r'^(?=error: )', q.stderr if q else '', flags=re.M)[1:]:
+        at = re.findall(rf'^ *(?:-->|:::) (?:.*/)?(lib\.kr|{re.escape(os.path.basename(f))}):(\d+):', e, re.M); own = None
+        for file, line in at: own = own if own is not None else next((i for i, s in reversed(starts.items()) if s[file != 'lib.kr'] <= int(line)), None)
+        found[own].append(e.split('\n')[0][7:])
+    return found, wrong, bool(q) and q.returncode == 0
+
+
 def accepted(K, D_, name, all_):
     """The programs that are accepted, the first error of each one that is refused, and where the compiler stops with a crash. That isn't a refusal: it can hide that the program is accepted."""
     left, why = dict(all_), {}
     while left:
-        f, starts = d.all_of(D_, name, left); found, wrong, ok = errors(K, f, starts)
+        f, starts = all_of(D_, name, left); found, wrong, ok = errors(K, f, starts)
         if ok: break
         if wrong or not any(i in left for i in found):
             if len(left) == 1: return {}, why, {next(iter(left)): f'THE COMPILER STOPS at {f}: {wrong or dict(found)}'[:400].replace('\n', ' ')}
@@ -443,7 +525,7 @@ def one(K, D_, seed):
     def stopped_at(stops): n['stops'] += len(stops); bad.extend(f'{seed} {s}' for s in stops.values())
     safe, why, stops = accepted(K, D_, f'{seed}_safe', quiet); n['safe'] += len(safe); stopped_at(stops)
     if not safe: return n, bad, why
-    f, _ = d.all_of(D_, f'{seed}_run', safe); out, stopped = output(K, f)
+    f, _ = all_of(D_, f'{seed}_run', safe); out, stopped = output(K, f)
     if stopped: bad.append(f'{seed} STOPPED without a change, {f}: {stopped[:150]}')
     # Which list the kept `&` leads to. That one is changed.
     read = {int(i): int(k) for i, k in re.findall(r'@(\d+)\n\[(\d+), ', out)}
@@ -452,10 +534,10 @@ def one(K, D_, seed):
     alone, _, stops = accepted(K, D_, f'{seed}_alone', {i: ps[i][0]([ps[i][1][read[i]]], False) for i in changed}); changed = {i: t for i, t in changed.items() if i in alone}; stopped_at(stops)
     if OLD:
         old, _, _ = accepted(OLD, D_, f'{seed}_old', quiet); lost = {i: quiet[i] for i in old if i in why}; n['lost'] += len(lost); n['new'] += sum(i not in old for i in safe)
-        for i, t in lost.items(): f, _ = d.all_of(D_, f'{seed}_lost_{i}', {i: t}); bad.append(f'{seed} LOST {f}: {why[i]}')
+        for i, t in lost.items(): f, _ = all_of(D_, f'{seed}_lost_{i}', {i: t}); bad.append(f'{seed} LOST {f}: {why[i]}')
     wrong, _, stops = accepted(K, D_, f'{seed}_wrong', changed); n['tested'] += len(changed.keys() - stops.keys()); stopped_at(stops)
     for i in wrong:
-        f, _ = d.all_of(D_, f'{seed}_wrong_{i}', {i: changed[i]}); out, stopped = build_and_run(K, f)
+        f, _ = all_of(D_, f'{seed}_wrong_{i}', {i: changed[i]}); out, stopped = build_and_run(K, f)
         bad.append(f'{seed} ACCEPTED a wrong program, {f}: {stopped[:70] or "no memory error, output " + out[:40]!r}'); n['holes'] += 1
     return n, bad, why
 
