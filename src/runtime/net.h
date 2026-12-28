@@ -646,7 +646,9 @@ KR_UNUSED static void kr_net_stop_all(void* why) {
     kr_poll_stop_all();
 }
 
-/* After this, `kr_stop_asked` works as `stop` for the functions in events.h. */
+/* After this, `kr_stop_asked` works as `stop` for the functions in events.h. If the program ends while tasks still
+ * wait, the leak checker on Linux reports this one note: it is in a list that goes through the stacks of those tasks, and
+ * the checker does not read them. */
 KR_UNUSED static int kr_net_stop_reaches_all(void) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static atomic_bool done;

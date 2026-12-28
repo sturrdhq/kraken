@@ -120,6 +120,34 @@ fn main() {
 - **The answer ends** when the function returns.
 - **In the browser,** `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
 
+If the function needs what all pages share, such as a database, put that into a [`Shared`](std-sync.md#shared-1) in `main`. The page takes a handle of it along, because the function still runs when the page has returned:
+
+```kraken check
+import { Connection, Request, Response, ServerWith } from "std/http"
+import "std/sync"
+import { Shared } from "std/sync"
+
+struct App { name: str }
+
+fn news(app: &Shared[App], _request: &Request) -> Response {
+    let app = app.share()
+    return Response.stream("text/event-stream", |conn| tell(app.get(), conn))
+}
+
+fn tell(app: &App, conn: Connection) {
+    let mut conn = conn
+    conn.write_str(&f"data: {app.name}\n\n", 5000) else _ { return }
+}
+
+fn main() fails str {
+    let mut server = ServerWith.new(sync.shared(App(name: "Kraken News")))
+    try server.get("/news", news)
+    try server.listen("127.0.0.1", 8080)
+}
+```
+
+This works for a WebSocket too.
+
 ## WebSockets and other protocols
 
 [`Response.take_over`](#responsetake_over) leaves HTTP. The server agrees to the other protocol, and the function gets the [`Connection`](#connection):
@@ -315,6 +343,7 @@ Everything in `std/http`:
 | [`get`](#get) | Loads an address, such as `http.get("https://example.com")`. |
 | [`parse_form`](#parse_form) | Reads a form that was sent as `multipart/form-data`, which is the way to send files. |
 | [`mime_type`](#mime_type) | Returns what kind of file this is, for the `Content-Type` header. |
+| [`save`](#save) | Loads an answer into a file, without holding all of it in memory, such as `http.save(&Call.get(address), "model.bin")`. |
 | [`serve`](#serve) | Answers all requests with one function, until the program is asked to stop. |
 | [`serve_with`](#serve_with) | Does the same as `serve` with another configuration. |
 | [`parse_query`](#parse_query) | Reads the part of an address after the `?`, or a form that a browser sent as `application/x-www-form-urlencoded`. |
@@ -326,11 +355,13 @@ Everything in `std/http`:
 | [`Connection`](#connection) | A connection that has left HTTP, such as for WebSockets. |
 | [`SameSite`](#samesite) | Which requests that start on another website get a cookie. |
 | [`Cookie`](#cookie) | A cookie for the browser to keep, see `Response.set_cookie`. |
+| [`Event`](#event) | One message of a stream of events, the format `text/event-stream`. |
 | [`Part`](#part) | One value or file in a form that was sent as `multipart/form-data`. |
 | [`Form`](#form) | The values and files of a form, in the order they were sent. |
 | [`FormLimits`](#formlimits) | How large a form can be. |
 | [`Header`](#header) | One header of a request or a response. |
 | [`Headers`](#headers) | The headers of a request or a response. |
+| [`Incoming`](#incoming) | An answer that is still coming, from `Call.open` |
 | [`Method`](#method) | What a request asks for. |
 | [`RequestReader`](#requestreader) | Reads the requests of one connection. |
 | [`Request`](#request) | A request that has arrived completely and follows the rules of HTTP/1.1. |
@@ -399,6 +430,19 @@ fn mime_type(path: &str) -> &str from path
 Returns what kind of file this is, for the `Content-Type` header. Only the end of the name counts:
 `text/css; charset=utf-8` for `site/main.css`. A browser saves a file of an unknown kind and doesn't
 show it.
+
+### save
+
+```api
+fn save(call: &Call, path: &str) fails CallError
+```
+
+Loads an answer into a file, without holding all of it in memory, such as
+`http.save(&Call.get(address), "model.bin")`. Until everything is there, it goes to another file next to it, which only
+you can read. So there is never half a file with this name. It can have 1 GB, and `max_bytes` changes that.
+
+A file that is there already gets the new content and keeps its permissions. If `path` is a link, that is the file it
+points to. What isn't a file, such as `/dev/null`, is an error.
 
 ### serve
 
@@ -658,6 +702,17 @@ fn send(&self) -> Answer fails CallError
 
 Sends the call, and waits for the whole answer. The same call can be sent again.
 
+### Call.open
+
+```api
+fn open(&self) -> Incoming fails CallError
+```
+
+Sends the call, and returns when the answer begins. So you can read a long one while the server still writes it,
+such as the answer of an AI service. `timeout_ms` then counts for the beginning, and again for each time that you
+wait for more. `max_bytes` counts for one line or one event, and not for the whole answer. If the server answers with
+an error such as 500, all of that answer is in the error, and so `max_bytes` counts for all of it.
+
 ### Call.read_json
 
 ```api
@@ -718,6 +773,7 @@ received it. So then it is safe to send it again, also if it pays something. Wit
 | `Moved(address: str, reason: str)` | The server sends us to another address, and the call can't just follow. |
 | `Status(Answer)` | The server has answered, but not with a status from 200 to 299. |
 | `NotJson(json.ParseError)` | The answer isn't the JSON that was expected. |
+| `NotSaved(path: str, reason: str)` | `save` can't write the file. |
 
 ### CallError.is_status
 
@@ -851,10 +907,10 @@ Says that no more will be written. Reading still works. `timeout_ms` is for an e
 has to send something for that. If another handle is writing, this first waits for its end, which can take
 longer than `timeout_ms`.
 
-### Connection.clone_handle
+### Connection.share
 
 ```api
-fn clone_handle(&self) -> Connection
+fn share(&self) -> Connection
 ```
 
 Returns another handle for the same connection, so that one task can read while others write. Two that write at
@@ -976,6 +1032,37 @@ Returns the value for the header `Set-Cookie`.
 It fails if a text could end its part of the header and add something else, or if browsers ignore
 such a cookie. A value can't have spaces, quotes, commas, `;`, `\` or characters such as `é` in it.
 Use `percent_encode` for such a value, and `percent_decode` when it comes back.
+
+## Event
+
+```api
+struct Event
+```
+
+One message of a stream of events, the format `text/event-stream`. Services for AI send their answers like this.
+
+| Field | Meaning |
+| :--- | :--- |
+| `name: str` | `message`, if the server has given it no name. |
+| `data: str` | The text. If it has several lines, there is a `\n` between them. |
+| `id: str` | The last id that the server has sent, also with an event before this one. It can be empty. |
+
+### Event.new
+
+```api
+fn new(data: &str) -> Event
+```
+
+Makes an event with this text, the name `message` and no id.
+
+### Event.to_text
+
+```api
+fn to_text(&self) -> str
+```
+
+Returns what a server has to send for this event. Line ends in the name and in the id are left out, because they
+would start something else.
 
 ## Part
 
@@ -1135,6 +1222,57 @@ fn remove(&mut self, name: &str)
 ```
 
 Removes every header with this name.
+
+## Incoming
+
+```api
+struct Incoming
+```
+
+An answer that is still coming, from `Call.open`:
+
+```api
+let mut answer = try Call.post(address).bearer(&key).json(&question).open()
+while true {
+    let event = (try answer.next_event()) else { break }
+    print(event.data)
+}
+```
+
+If the connection ends too early, that is an error. There is one exception: with `http`, an answer without a length and
+without chunks is over when the connection ends, so nobody can know if that was too early. With `https`, it's an error.
+
+| Field | Meaning |
+| :--- | :--- |
+| `status: int` | The number, such as 200. |
+| `headers: Headers` | The headers that the server has sent. |
+| `address: str` | Where it comes from, after all redirects. |
+
+### Incoming.read
+
+```api
+fn read(&mut self, into: &mut [u8], most: usize) -> usize fails CallError
+```
+
+Adds the next bytes of the answer to the end of `into`, at most `most`, and returns how many. It returns `0` only at
+the end of the answer.
+
+### Incoming.next_line
+
+```api
+fn next_line(&mut self) -> str? fails CallError
+```
+
+Returns the next line without its end, or `none` at the end of the answer. Some services send one JSON value in each
+line.
+
+### Incoming.next_event
+
+```api
+fn next_event(&mut self) -> Event? fails CallError
+```
+
+Returns the next event of a stream with the type `text/event-stream`, or `none` at the end of the answer.
 
 ## Method
 
@@ -1540,7 +1678,7 @@ If the request didn't ask for this protocol, the visitor gets `426 Upgrade Requi
 too many connections are taken over already, it is `503 Service Unavailable`, see
 `ServerConfig.max_taken_connections`.
 
-A panic in `run` ends only this visitor. If you have made more handles with `Connection.clone_handle`, the
+A panic in `run` ends only this visitor. If you have made more handles with `Connection.share`, the
 connection stays open until the last one is gone or calls `shutdown`.
 
 The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who

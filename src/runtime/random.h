@@ -36,8 +36,17 @@ static _Thread_local KrRandom kr_random;
 
 KR_RANDOM_LINK KR_NOINLINE KR_COLD KR_CALM uint64_t kr_random_start(void);
 
+/* ThreadSanitizer does not look at `kr_random_here` and `kr_random_step`, the only two functions that read or write a
+ * state. All tasks of a thread use the same one. They can't do that at the same time, because a thread runs only one task
+ * at once, and none of them stops between the read and the write. But for ThreadSanitizer each task is a thread, so it
+ * would report nearly every program where several tasks take numbers.
+ *
+ * It could be told about the order instead. But then it would believe that everything else in these tasks is in order
+ * too, and miss real mistakes. What it can't find any more is two threads with one state. `tasks_never_share_a_state`
+ * tests that. */
+
 /* The state of this thread. A loop asks only once whether it is started, because clang knows that it is afterwards. */
-KR_UNUSED KR_CALM static inline KrRandomState* kr_random_here(void) {
+KR_UNUSED KR_CALM __attribute__((no_sanitize("thread"))) static inline KrRandomState* kr_random_here(void) {
     if (KR_UNLIKELY(!kr_random.is_started)) {
         kr_random.state = kr_random_start();
         kr_random.is_started = true;
@@ -62,7 +71,7 @@ KR_RANDOM_LINK KR_NOINLINE KR_CALM __attribute__((const)) KrRandomState* kr_rand
 #endif
 
 /* The next state of this thread. The number to add is the one in `Random.next`. */
-KR_UNUSED KR_CALM static inline uint64_t kr_random_step(void) {
+KR_UNUSED KR_CALM __attribute__((no_sanitize("thread"))) static inline uint64_t kr_random_step(void) {
 #if defined(KR_RANDOM_TASKS)
     KrRandomState* state = kr_random_place(kr_random_moved);
 #else

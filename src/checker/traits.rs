@@ -10,7 +10,7 @@ use super::limits::{has_mistake, lacks_trait};
 use super::own_names::Used;
 use super::wording::built_in_methods;
 use super::*;
-use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, without_impls};
+use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, name_now, without_impls};
 use crate::types::{CODABLE, DEBUG, FROM, FROM_FN, HasTrait, ImplDef, Limit, STRING, TraitDef, TraitFn, version_name};
 use std::sync::Arc;
 
@@ -740,7 +740,7 @@ fn signature_text(f: &FnDecl) -> String {
     f.signature_text()
 }
 
-/// The function that a call means because of a trait.
+/// The function that a call means because of a trait, or because it has another name now.
 pub(super) struct ByTrait {
     /// The name that it is stored under, at the place where it is written.
     pub(super) name: Ident,
@@ -755,7 +755,7 @@ type Lookup = Result<Option<ByTrait>, Option<Box<Diagnostic>>>;
 impl<'a> FnChecker<'a> {
     /// The function behind `value.name()`, if the type of the value has it because of an `impl`.
     pub(super) fn method_by_trait(&self, ty: &Type, name: &Ident) -> Lookup {
-        if self.registry.impls.is_empty() {
+        if self.registry.impls.is_empty() && name_now(&name.name).is_none() {
             return Ok(None);
         }
         let Some(owner) = TypeRegistry::owner_name(ty) else {
@@ -770,6 +770,17 @@ impl<'a> FnChecker<'a> {
             return Ok(None);
         }
         self.of_impls(owner, name)
+    }
+
+    /// The new name of a function in a type of the library, if `old` is the one from before. The caller puts it into the
+    /// program, so both names are the same function from there on.
+    pub(super) fn by_old_name(&self, owner: &str, old: &str) -> Option<&'static str> {
+        let now = name_now(old)?;
+        let has = |name: &str| {
+            self.registry.functions.contains_key(&format!("{owner}.{name}")) || self.method_template(owner, name).is_some()
+        };
+        let is_renamed = self.registry.declared_name(owner).starts_with("std/") && has(now) && !has(old);
+        is_renamed.then_some(now)
     }
 
     /// The function that a limit has decided on, if this is a version of generic code. None if it has not.
@@ -829,6 +840,9 @@ impl<'a> FnChecker<'a> {
     }
 
     fn of_impls(&self, owner: &str, name: &Ident) -> Lookup {
+        if let Some(now) = self.by_old_name(owner, &name.name) {
+            return Ok(Some(ByTrait { name: Ident::new(now, name.span), of_limit: None }));
+        }
         let registry = self.registry;
         let is_own = registry.functions.contains_key(&format!("{owner}.{}", name.name))
             || self.method_template(owner, &name.name).is_some();

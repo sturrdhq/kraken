@@ -1,0 +1,196 @@
+/// One message of a stream of events, the format `text/event-stream`. Services for AI send their answers like this.
+pub struct Event {
+    /// `message`, if the server has given it no name.
+    pub name: str
+    /// The text. If it has several lines, there is a `\n` between them.
+    pub data: str
+    /// The last id that the server has sent, also with an event before this one. It can be empty.
+    pub id: str
+
+    /// Makes an event with this text, the name `message` and no id.
+    pub fn new(data: &str) -> Event {
+        return Event(name: str("message"), data: str(data), id: str(""))
+    }
+
+    /// Returns what a server has to send for this event. Line ends in the name and in the id are left out, because they
+    /// would start something else.
+    pub fn to_text(&self) -> str {
+        let mut out = str("")
+        if !self.name.is_empty() && self.name != "message" {
+            out.push_str(&f"event: {without_line_ends(&self.name)}\n")
+        }
+        if !self.id.is_empty() { out.push_str(&f"id: {without_line_ends(&self.id)}\n") }
+        out.push_str("data: ")
+        let mut is_return = false
+        for c in &self.data {
+            if c == '\r' || c == '\n' && !is_return {
+                out.push_str("\ndata: ")
+            } else if c != '\n' {
+                out.push(c)
+            }
+            is_return = c == '\r'
+        }
+        out.push_str("\n\n")
+        return out
+    }
+}
+
+fn without_line_ends(text: &str) -> str {
+    let mut out = str("")
+    for c in text {
+        if c != '\r' && c != '\n' { out.push(c) }
+    }
+    return out
+}
+
+/// Puts events together from their lines, with the rules that browsers have.
+struct EventReader {
+    name: str
+    data: str
+    has_data: bool
+    id: str
+    // Whether this is the very first line, which can start with a mark for the byte order.
+    is_first: bool
+
+    fn new() -> EventReader {
+        return EventReader(
+            name: str(""),
+            data: str(""),
+            has_data: false,
+            id: str(""),
+            is_first: true,
+        )
+    }
+
+    /// Takes the next line, without its end. Returns the event that ends with it.
+    fn add(&mut self, full_line: &str) -> Event? {
+        let mut line = full_line
+        if self.is_first && line.starts_with("\u{FEFF}") { line = line[3..line.len()] }
+        self.is_first = false
+        if line.is_empty() { return self.finish() }
+        let colon = line.find(":") else line.len()
+        let mut value = line.slice(colon + 1, line.len()) else ""
+        if value.starts_with(" ") { value = value[1..value.len()] }
+        when line[0..colon] {
+            "event" { self.name = str(value) }
+            "data" {
+                if self.has_data { self.data.push('\n') }
+                self.data.push_str(value)
+                self.has_data = true
+            }
+            "id" {
+                if !value.contains("\0") { self.id = str(value) }
+            }
+            // A comment, or something that we don't know.
+            _ {}
+        }
+        return none
+    }
+
+    /// Returns the event that has been read, if it has data. The end of an answer also ends its last event, if we know
+    /// that it is the end and not a connection that was cut off.
+    fn finish(&mut self) -> Event? {
+        let name = replace(&mut self.name, str(""))
+        let data = replace(&mut self.data, str(""))
+        if !replace(&mut self.has_data, false) { return none }
+        return Event(name: name.is_empty() ? str("message") : name, data: data, id: self.id.copy())
+    }
+
+    /// How much memory it needs for what has arrived.
+    fn size(&self) -> usize { return self.name.len() + self.data.len() + self.id.len() }
+}
+
+/// Splits what arrives into lines.
+struct LineReader {
+    input: [u8]
+    // Where the next line starts, and how many bytes of an incomplete line have been checked already.
+    at: usize
+    checked: usize
+    // In a stream of events, `\r` alone also ends a line.
+    ends_with_return: bool
+    // The last line has ended with `\r`. A `\n` that comes now belongs to it, and isn't another line.
+    skips_newline: bool
+
+    fn new(ends_with_return: bool) -> LineReader {
+        return LineReader(
+            input: [],
+            at: 0,
+            checked: 0,
+            ends_with_return: ends_with_return,
+            skips_newline: false,
+        )
+    }
+
+    /// Returns the next line without its end, or `none` if that hasn't arrived.
+    fn next(&mut self) -> str? {
+        if self.skips_newline && self.at < self.input.len() {
+            if self.input[self.at] == 0x0A { self.at += 1 }
+            self.skips_newline = false
+        }
+        let start = self.at
+        let new = self.input[start + self.checked..self.input.len()]
+        let mut size = new.index_of(0x0A) else new.len()
+        let mut is_return = false
+        if self.ends_with_return {
+            if let first = new[0..size].index_of(0x0D) {
+                size = first
+                is_return = true
+            }
+        }
+        let mut end = start + self.checked + size
+        if size == new.len() {
+            self.checked = end - start
+            self.drop_input()
+            return none
+        }
+        self.at = end + 1
+        self.checked = 0
+        self.skips_newline = is_return
+        if !self.ends_with_return && end > start && self.input[end - 1] == 0x0D { end -= 1 }
+        return to_text_always(self.input[start..end])
+    }
+
+    /// Returns what has arrived after the last end of a line. This is for the end of the stream.
+    fn rest(&mut self) -> str? {
+        let line = to_text_always(self.input[self.at..self.input.len()])
+        self.input = []
+        self.at = 0
+        self.checked = 0
+        return line.is_empty() ? none : line
+    }
+
+    /// How many bytes of an incomplete line have arrived.
+    fn size(&self) -> usize { return self.input.len() - self.at }
+
+    /// Adds what has arrived, and empties `bytes`.
+    fn add(&mut self, bytes: &mut [u8]) {
+        if self.at == self.input.len() {
+            self.input.clear()
+            self.at = 0
+        }
+        if self.input.is_empty() {
+            self.input = replace(bytes, [])
+        } else {
+            self.input.extend(bytes)
+        }
+        bytes.clear()
+    }
+
+    /// Moves at most `most` bytes to the end of `into`, and returns how many.
+    fn take(&mut self, into: &mut [u8], most: usize) -> usize {
+        let size = self.size() < most ? self.size() : most
+        into.extend(self.input[self.at..self.at + size])
+        self.at += size
+        self.checked = 0
+        self.skips_newline = false
+        return size
+    }
+
+    fn drop_input(&mut self) {
+        let left = self.input.len() - self.at
+        if self.at < left { return }
+        for i in 0..left { self.input[i] = self.input[self.at + i] }
+        self.input.truncate(left)
+        self.at = 0
+    }
+}
