@@ -170,9 +170,7 @@ KR_UNUSED static int kr_thread_start(void* (*run)(void*), void* arg) {
 typedef enum KrTaskState {
     KR_TASK_RUNS = 0, /* or it is in a queue */
     KR_TASK_WAITS,
-    /* Somebody woke it up before it had really stopped. */
-    KR_TASK_WOKEN_FIRST,
-    KR_TASK_WOKEN_IN_TURN,
+    KR_TASK_WOKEN, /* before it had really stopped. The number of the queue for it is added to this. */
 } KrTaskState;
 
 /* This is at the top of its stack, followed by the arguments. A task that starts later has no
@@ -229,7 +227,7 @@ typedef enum KrTaskStop {
 typedef enum KrKind {
     KR_FIRST,
     KR_IN_TURN, /* those that waited for a connection or a time */
-    KR_YIELDED, /* those that let others go first, see kr_worker_next_in_turn */
+    KR_YIELDED, /* those that let others go first, and those that get a slow lock, see kr_worker_next_in_turn */
     KR_NEW,
     KR_QUEUES,
     KR_GIVEN = KR_QUEUES, /* see below */
@@ -1074,9 +1072,9 @@ KR_UNUSED static bool kr_wait_win(KrWait* w, int what) {
     return atomic_compare_exchange_strong(&w->won, &nobody, what);
 }
 
-/* Only for the one who has won, and only once. With `ready`, the caller wakes up several,
- * and then calls `kr_ready_end`. */
-KR_UNUSED static void kr_wait_wake_with(KrWait* w, KrReady* ready) {
+/* Only for the one who has won, and only once. The task goes into the queue `kind`. With `ready`, the caller wakes up
+ * several, all in turn, and then calls `kr_ready_end`. */
+KR_UNUSED static void kr_wait_wake_as(KrWait* w, KrKind kind, KrReady* ready) {
     KrTask* t = w->task;
     if (t == NULL) {
         kr_sys_lock(&w->lock);
@@ -1086,13 +1084,18 @@ KR_UNUSED static void kr_wait_wake_with(KrWait* w, KrReady* ready) {
         return;
     }
     kr_order_give(t);
-    bool first = ready == NULL && t->low != NULL;
+    if (kind == KR_FIRST && t->low == NULL) kind = KR_IN_TURN;
     /* If it has not really stopped yet, its worker sees this and keeps it going. */
-    if (atomic_exchange(&t->state, first ? KR_TASK_WOKEN_FIRST : KR_TASK_WOKEN_IN_TURN) == KR_TASK_WAITS) {
+    if (atomic_exchange(&t->state, KR_TASK_WOKEN + (int)kind) == KR_TASK_WAITS) {
         atomic_store(&t->state, KR_TASK_RUNS);
         if (ready != NULL) kr_ready_add(ready, t);
-        else kr_task_ready_on(kr_worker_here(), t, first ? KR_FIRST : KR_IN_TURN);
+        else kr_task_ready_on(kr_worker_here(), t, kind);
     }
+}
+
+/* `ready` can be NULL. Then it is the only one, and goes first. */
+KR_UNUSED static void kr_wait_wake_with(KrWait* w, KrReady* ready) {
+    kr_wait_wake_as(w, ready == NULL ? KR_FIRST : KR_IN_TURN, ready);
 }
 
 KR_UNUSED static void kr_wait_wake(KrWait* w) { kr_wait_wake_with(w, NULL); }
@@ -1455,7 +1458,7 @@ KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
         int runs = KR_TASK_RUNS;
         if (!atomic_compare_exchange_strong(&t->state, &runs, KR_TASK_WAITS)) {
             atomic_store(&t->state, KR_TASK_RUNS);
-            kr_task_ready_on(w, t, runs == KR_TASK_WOKEN_FIRST ? KR_FIRST : KR_IN_TURN);
+            kr_task_ready_on(w, t, (KrKind)(runs - KR_TASK_WOKEN));
         }
     }
 }
