@@ -176,14 +176,18 @@ struct Waiting {
     ) -> usize? {
         let mut found: usize? = none
         let mut most: usize = 0
+        // A group has two rings, and there the longest silent one goes first.
+        let mut oldest = since
         for i in 0..RINGS {
             if step == 1 && i < GROUPS || step == 2 && i >= GROUPS { continue }
             let group = i % GROUPS
             if group != (only else group) { continue }
             let place = next[i]
             if place < RINGS || self.entries[place].moved_at > since { continue }
-            if needs[group] >= most {
+            let moved_at = self.entries[place].moved_at
+            if needs[group] > most || needs[group] == most && moved_at <= oldest {
                 most = needs[group]
+                oldest = moved_at
                 found = i
             }
         }
