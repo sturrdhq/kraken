@@ -54,6 +54,28 @@ fn every_key_is_freed_once() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Of two equal values that nobody can tell apart, a `Set` keeps the new one and frees the old one, which is faster in a
+/// program that fills large sets again and again. For all others, `hashable_run.txt` says that the first one stays.
+#[test]
+fn a_set_takes_the_new_value_only_where_nobody_can_tell() {
+    let swaps = |types: &str, value: &str| {
+        let code = format!(
+            "import {{ Set }} from \"std/collections\"\n\n{types}\n\nfn main() {{\n    let mut set = Set.of(&[{value}])\n    \
+             print(set.insert({value}))\n}}\n"
+        );
+        let made = Source::new("swaps", &code).kraken(&["emit-c"]);
+        assert!(made.status.success(), "{code}{}", text(&made.stderr));
+        text(&made.stdout).matches("old = m->entries[slot].key;").count()
+    };
+    let with_key = "struct User { id: int, note: str }\n\nimpl Hashable for User { fn key(&self) -> int { return self.id } }";
+    assert_eq!(swaps("", "f\"text\""), 1);
+    assert_eq!(swaps("struct Two { name: str, id: int }", "Two(name: \"a\", id: 1)"), 1);
+    assert_eq!(swaps("", "5"), 0, "nothing is freed");
+    assert_eq!(swaps("struct Two { name: str, at: &str }", "Two(name: \"a\", at: \"b\")"), 0, "`same_place` shows it");
+    assert_eq!(swaps(with_key, "User(id: 1, note: \"a\")"), 0, "the note can be another one");
+    assert_eq!(swaps(&format!("{with_key}\n\nstruct Team {{ lead: User }}"), "Team(lead: User(id: 1, note: \"a\"))"), 0);
+}
+
 /// From 60 functions on, a program is compiled in several parts, and the functions of a map are only in one of them.
 #[test]
 fn large_programs_find_their_keys_too() {
