@@ -10298,11 +10298,12 @@ impl<'a> CGenerator<'a> {
                             (IntMathOp::SaturatingMul, false) => format!("({ct}){max_c}"),
                             _ => unreachable!(),
                         };
-                        writeln!(
-                            self.out,
-                            "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}"
-                        )
-                        .unwrap();
+                        if *op == IntMathOp::SaturatingMul && matches!(ty, IntType::I128 | IntType::U128) {
+                            // The empty `__asm__` keeps the jump, see `asks_for_overflow`.
+                            writeln!(self.out, "    {{ {ct} _r = 0; if (KR_UNLIKELY({ovf})) {{ __asm__(\"\"); _r = {clamp}; }} v{dst} = _r; }}").unwrap();
+                        } else {
+                            writeln!(self.out, "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}").unwrap();
+                        }
                     }
                 }
             }
@@ -11238,7 +11239,10 @@ impl<'a> CGenerator<'a> {
                 then_bb,
                 else_bb,
             } => {
-                let c = self.val_expr(*cond);
+                let mut c = self.val_expr(*cond);
+                if asks_for_overflow(bb, *cond) {
+                    c = format!("KR_LIKELY({c})");
+                }
                 let t = self.target_label(*then_bb);
                 let e = self.target_label(*else_bb);
                 if then_bb == else_bb {
@@ -14784,6 +14788,18 @@ fn int_bounds(it: IntType) -> (&'static str, &'static str) {
         IntType::U128 => ("0", "KR_U128_MAX"),
         IntType::Usize => ("0", "SIZE_MAX"),
     }
+}
+
+/// Whether `cond`, at the end of `bb`, says that a `checked_add`, `checked_sub` or `checked_mul` right before had room for its
+/// result. That is nearly always so. If clang knows it, it makes a jump, and the next step of a loop doesn't wait for the
+/// check. Rust does the same.
+fn asks_for_overflow(bb: &IrBlock, cond: LocalId) -> bool {
+    let mut before = bb.insts.iter().rev();
+    let Some(IrInst::IsSome { dst, opt, .. }) = before.next() else { return false };
+    *dst == cond
+        && before.any(|inst| {
+            matches!(inst, IrInst::IntMath { dst, op: IntMathOp::CheckedAdd | IntMathOp::CheckedSub | IntMathOp::CheckedMul, .. } if dst == opt)
+        })
 }
 
 fn int_overflow_call(op: IntMathOp, ty: IntType, left: LocalId, right: LocalId) -> String {
@@ -18498,6 +18514,21 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
                 assert!(c.contains("#define KR_STOP_TIME 1"));
             }
         }
+    }
+
+    /// See `asks_for_overflow`. Another function that gives a `T?` gets no hint.
+    #[test]
+    fn clang_knows_that_a_checked_result_is_nearly_always_there() {
+        let has_hint = |body: &str| {
+            let src = format!("--- main.kr\nfn some(a: int) -> int? {{ return if a > 3 {{ a }} else {{ none }} }}\nfn main() {{\n let mut a = 5\n for i in 0..9 {{ {body} }}\n print(a)\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            emit_c(&ir::lower(&program, &registry), &registry).contains("(bool)(KR_LIKELY(")
+        };
+        for op in ["add", "sub", "mul"] {
+            assert!(has_hint(&format!("a = a.checked_{op}(i) else 7")), "{op}");
+        }
+        assert!(!has_hint("a = some(a + i) else 7"));
     }
 
     /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
