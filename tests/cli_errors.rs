@@ -54,8 +54,9 @@ fn refused(err: &str) -> Said {
     (Some(1), String::new(), format!("{err}\n"))
 }
 
-const USAGES: [(&str, &str); 17] = [
+const USAGES: [(&str, &str); 18] = [
     ("new", "usage: kraken new <name>"),
+    ("docs", "usage: kraken docs [<name>] [--page [<page>]]"),
     ("lex", "usage: kraken lex <file.kr>"),
     ("ast", "usage: kraken ast <file.kr>"),
     ("check", "usage: kraken check [file.kr] [--error-format=human|json]"),
@@ -102,6 +103,46 @@ fn help() {
         }
     }
     assert_eq!(kraken(&folder.0, &["check", "a.kr", "--help"]).0, Some(0));
+}
+
+#[test]
+fn docs() {
+    let folder = Folder::with(&[("kraken.toml", "this isn't right")]);
+    let (code, found, err) = kraken(&folder.0, &["docs", "json.parse"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(found.starts_with("## json.parse\n\n```kraken\nfn parse"), "{found}");
+    // Several words are one name, and without any, it is the language on one page.
+    assert_eq!(kraken(&folder.0, &["docs", "for", "each"]), kraken(&folder.0, &["docs", "for each"]));
+    let (code, page, _) = kraken(&folder.0, &["docs"]);
+    assert!(code == Some(0) && page.starts_with("# Cheat Sheet\n"), "{page}");
+    assert_eq!(kraken(&folder.0, &["docs", "--page", "cheat-sheet"]).1.lines().next(), Some("# Cheat Sheet"));
+
+    let nothing = refused("error: the docs have nothing called `splitt`\nhelp: similar names: `split`, `splitn`, `splice`");
+    assert_eq!(kraken(&folder.0, &["docs", "splitt"]), nothing);
+    let wrong = refused("error: unknown option `--pages`\nhelp: did you mean `--page`?");
+    assert_eq!(kraken(&folder.0, &["docs", "--pages"]), wrong);
+}
+
+/// A name from another language, in the message of the compiler.
+#[test]
+fn docs_in_messages() {
+    let help = |line: &str| {
+        let folder = Folder::with(&[("a.kr", &format!("fn main() {{\n    let text = \"a b\"\n    {line}\n    print(text)\n}}\n"))]);
+        let err = kraken(&folder.0, &["check", "a.kr"]).2;
+        err.lines().find_map(|line| line.trim().strip_prefix("= help: ")).unwrap_or("").to_string()
+    };
+    for (line, name) in [
+        ("for c in text.chars() { print(c) }", "chars"),
+        ("println(text)", "println"),
+        ("let m: HashMap[str, int] = [:]", "HashMap"),
+        ("let v = Vec.new()", "Vec"),
+        ("console.log(text)", "console"),
+    ] {
+        assert_eq!(help(line), format!("`kraken docs {name}` shows what to use in Kraken"), "{line}");
+    }
+    // The name is almost right, or it is a variable that isn't there.
+    assert_eq!(help("print(text.contain(\"a\"))"), "did you mean `contains`?");
+    assert_eq!(help("print(last)"), "");
 }
 
 #[test]

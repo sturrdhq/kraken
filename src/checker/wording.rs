@@ -5,6 +5,7 @@ use super::json::{self, Way, is_json};
 use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
+use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
 use crate::types::{IntType, SigPlaces, TraitDef, built_in_members};
 
@@ -38,6 +39,15 @@ pub(super) fn or_similar<'n>(
     }
     let declared = known[better.as_str()];
     found.with_label(declared, label).with_help(format!("did you mean `{better}`?"))
+}
+
+/// Adds where the docs have what to use for `name`, if it is one from another language and nothing better was found.
+pub(super) fn or_in_docs(found: Diagnostic, name: &str) -> Diagnostic {
+    let is_variable = found.code == Some("unknown-variable");
+    match docs::instead_of(short(name), is_variable).filter(|_| found.help.is_none()) {
+        Some(help) => found.with_help(help),
+        None => found,
+    }
 }
 
 /// The items that could be meant by `name`: the ones of its own module. What a file imports was looked
@@ -247,7 +257,7 @@ impl<'a> FnChecker<'a> {
         }
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
         let found = or_similar(found, name, built_in.chain(own), "defined here");
-        self.with_trait_for(found, ty, method)
+        or_in_docs(self.with_trait_for(found, ty, method), name)
     }
 
     /// Adds which `impl` is missing, if a trait that can be used here has a function with this name.
@@ -309,7 +319,7 @@ impl<'a> FnChecker<'a> {
         }
         let mut known = self.known_methods(owner, false);
         known.extend(self.functions_by_traits(owner, false, member.span));
-        or_similar(found, name, known, "defined here")
+        or_in_docs(or_similar(found, name, known, "defined here"), name)
     }
 
     /// `value.field`, where the type of the value has no such field.
@@ -380,7 +390,7 @@ impl<'a> FnChecker<'a> {
         let variables = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
         let consts = self.constants_near(module_of(name), span).filter(|_| !is_assigned);
         // A variable hides a constant with the same name.
-        or_similar(found, name, consts.chain(variables), "declared here")
+        or_in_docs(or_similar(found, name, consts.chain(variables), "declared here"), name)
     }
 
     pub(super) fn unknown_function(&self, name: &str, span: Span) -> Diagnostic {
@@ -401,7 +411,7 @@ impl<'a> FnChecker<'a> {
         let structs = types.filter(|(key, _)| is_struct(key));
         let own = in_module_of(name, ordinary.chain(generic).filter(is_plain).chain(structs));
         let built_in = ["print", "str", "read_file", "assert", "replace"].map(|name| (name, Span::default()));
-        or_similar(found, name, built_in.into_iter().chain(own), "defined here")
+        or_in_docs(or_similar(found, name, built_in.into_iter().chain(own), "defined here"), name)
     }
 
     /// The error for changing something that can't change. Without a place, it is a temporary value.
