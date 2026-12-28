@@ -1827,7 +1827,8 @@ KR_UTF8_CODE static inline KrBytes16 kr_utf8_mistakes(KrBytes16 before, KrBytes1
     return found ^ (third_or_fourth & TWICE);
 }
 
-/* Goes on with the check at `i`, where a character starts, and gives the same as `kr_utf8_valid_up_to`. */
+/* Goes on with the check at `i`, where a character starts, and gives the same as `kr_utf8_valid_up_to`. The whole text has at
+ * least 16 bytes. */
 KR_UTF8_CODE KR_NOINLINE static size_t kr_utf8_fast(const uint8_t* p, size_t i, size_t len) {
     const uint64_t marks = UINT64_C(0x8080808080808080);
     KrBytes16 before = {0};
@@ -1852,9 +1853,11 @@ KR_UTF8_CODE KR_NOINLINE static size_t kr_utf8_fast(const uint8_t* p, size_t i, 
         if (kr_utf8_any(kr_utf8_mistakes(before, now), UINT64_MAX)) goto back;
         before = now;
     }
-    /* The zeros after the end show a last character that was cut off. */
-    KrBytes16 last = {0};
-    memcpy(&last, p + i, len - i);
+    /* The last 16 bytes of the text, moved so that they begin at `i`, with zeros after the end. The zeros show a last character
+     * that was cut off. A copy of less than 16 bytes would take longer than all of this. */
+    static const uint8_t places[32] = {0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  12,  13,  14,  15,
+                                       255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+    KrBytes16 last = kr_utf8_pick(kr_utf8_load(p + len - 16), kr_utf8_load(places + 16 - (len - i)));
     if (!kr_utf8_any(kr_utf8_mistakes(before, last), UINT64_MAX)) return len;
 back:
     /* The mistake is in the next 64 bytes, or in a last character in front of them that goes on there. */
@@ -1922,7 +1925,7 @@ KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
 #if defined(KR_UTF8_FAST)
         /* For a single umlaut in a short text, the loop here is faster. So the other way needs two such characters in a row, or
          * a longer text. It does all of the rest, so that this function doesn't have to keep anything for later. */
-        if (len - i >= 8 && (p[i] >= 0x80u || len - i >= 128) && kr_utf8_can()) return kr_utf8_fast(p, i, len);
+        if (len >= 16 && len - i >= 8 && (p[i] >= 0x80u || len - i >= 128) && kr_utf8_can()) return kr_utf8_fast(p, i, len);
 #endif
     }
     return len;
