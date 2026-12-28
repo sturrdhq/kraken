@@ -21,8 +21,8 @@ const TERMS: &str = include_str!("../scripts/docs-terms.txt");
 
 /// The pages about types that need no import, and what their methods are called here: `list.get`.
 const OWN_TYPES: [(&str, &str); 8] = [
-    ("ref-text", "str"),
     ("ref-lists", "list"),
+    ("ref-text", "str"),
     ("ref-bytes", "bytes"),
     ("ref-maps", "map"),
     ("ref-optionals", "optional"),
@@ -433,10 +433,12 @@ fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
     if called.iter().any(|entry| entry.names().any(is_same)) {
         called.retain(|entry| entry.name.is_none() || entry.names().any(is_same));
     }
+    // Most people who look for `split` mean the one of a text and not the one of bytes, so the types come in this order.
+    let place_of = |page: &str| OWN_TYPES.iter().position(|(own, _)| *own == page).unwrap_or(OWN_TYPES.len());
     called.sort_by_key(|entry| match entry {
-        Entry { name: Some(_), .. } => 0,
-        _ if entry.is_page() => 1,
-        _ => 2,
+        Entry { name: Some(_), .. } => (0, place_of(entry.page)),
+        _ if entry.is_page() => (1, 0),
+        _ => (2, 0),
     });
     let is_whole = |entry: &&Entry| name.contains('.') && entry.names().any(|own| own.eq_ignore_ascii_case(name));
     let whole: Vec<&Entry> = called.iter().copied().filter(is_whole).collect();
@@ -853,7 +855,7 @@ fn parse_int(&self) -> int?
         for same in ["str.parse_int", ".parse_int", "parse_int()", "PARSE_INT", "`parse_int`", "String.parse_int"] {
             assert_eq!(docs(same), found, "{same}");
         }
-        assert_eq!(first_lines("split"), ["## str.split", "## regex.Regex.split"]);
+        assert_eq!(first_lines("split"), ["## str.split", "## bytes.split", "## regex.Regex.split"]);
         assert_eq!(first_lines("std/fs.read"), ["## fs.File.read"]);
         assert_eq!(first_lines("sha512"), ["## crypto.sha512"]);
         assert_eq!(first_lines("Sha512"), ["## crypto.Sha512"]);
