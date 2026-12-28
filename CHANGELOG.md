@@ -28,6 +28,7 @@ struct User {
 
 ### New
 
+- **A pointer to a number is read where a number is needed**: with `r: &int`, you can write `r + 1`, `xs[r]`, `if r > 3` and `let n: int = r`, or give `r` to a function that takes an `int`. The same goes for all other numbers, `bool` and `char`. `*r + 1` still works, and the program is the same. Changing the number still needs the `*`, as in `*n += 1`, so everybody sees that it changes something outside. Two pointers beside each other, as in `a == b`, stay pointers.
 - **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
 - **A type can say when two of its values are equal**: `impl Equatable for User { fn equals(&self, other: &User) -> bool { return self.id == other.id } }`. `==`, `!=`, `contains` and `index_of` use it, also inside of lists and other structs. In generic code, `[T: Equatable]` takes every type that `==` can compare, and `a.equals(b)` compares two of them. A function `equals` that is written in the type itself works as before.
 
