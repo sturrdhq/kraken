@@ -3889,12 +3889,15 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
     let other = |what: &str| (format!("nothing uses this {what}"), Some("leave it out, or use it".to_string()));
     assert_eq!(found[0], other("text"));
     assert!(found[1].0.contains("does not return a value on every path"), "{found:?}");
-    // `none` alone, and the last line of an `else` block, have errors of their own that say more.
+    // `none` alone, and a last line with `;` in an `else` block that has to give a value, have errors of their own that
+    // say more.
     let first = |src: &str| errors(src).remove(0);
     let none = first("fn main() {\n    let mut n = 0\n    n += 1\n    none\n    print(n)\n}\n");
     assert_eq!(none.0, "cannot infer type of `none`");
-    let src = "fn may() -> int fails int { fail 1 }\nfn main() {\n    let mut a = 1\n    let n = may() else e {\n        a = e\n        0\n    }\n    print(a, n)\n}\n";
-    assert_eq!(errors(src).into_iter().map(|e| e.0).collect::<Vec<_>>(), ["`else` block must exit with `return`, `fail`, `break`, or `continue`"]);
+    let with_semi = "fn may() -> int fails int { fail 1 }\nfn main() {\n    let mut a = 1\n    let n = may() else e {\n        a = e\n        0;\n    }\n    print(a, n)\n}\n";
+    assert_eq!(errors(with_semi).into_iter().map(|e| e.0).collect::<Vec<_>>(), ["this block has to give a value of type `i64`, or leave"]);
+    // Without the `;`, the last line is the value of the block.
+    check_ok(&with_semi.replace("0;", "0"));
     // A value that closes itself doesn't close on such a line either, but at the end of its block.
     let src = "struct Lock {\n    id: int\n    auto fn close(self) { print(self.id) }\n}\nstruct Holder { lock: Lock }\n\
                fn main() {\n    let a = Lock(id: 1)\n    let h = Holder(lock: Lock(id: 2))\n    a\n    h.lock\n    print(3)\n}\n";
