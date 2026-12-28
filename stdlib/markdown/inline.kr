@@ -9,6 +9,8 @@ enum Piece {
     Entity(name: &str)
     // A line end in it is shown as a space.
     Code(text: &str)
+    // Code without a line end and without a character that HTML shows in another way.
+    SafeCode(text: &str)
     Break(hard: bool)
     // What is between `<` and `>`. It is a link and its text.
     Address(address: &str)
@@ -155,19 +157,30 @@ struct Inline {
         }
     }
 
-    /// Returns where the next `size` backticks are, or none if there are none.
-    fn closing_ticks(&mut self, size: usize) -> usize? {
+    /// Returns where the next `size` backticks are, or none if there are none. `is_safe` becomes `false` if the text
+    /// before them can't be a `SafeCode`.
+    fn closing_ticks(&mut self, size: usize, is_safe: &mut bool) -> usize? {
         if self.knows_ticks {
             let last = size <= FEW_TICKS ?
                 self.last_ticks[size] :
                 *(self.more_ticks.get(size) else &0)
             if last < self.at { return none }
         }
-        let mut end = next_tick(self.text, self.at)
+        let mut end = self.at
+        let mut seen = 0u8
         while end < self.text.len() {
+            let byte = self.text.byte(end) else 0u8
+            seen |= ESCAPED[byte] | (byte == 10u8) as u8
+            if byte as char != '`' {
+                end += 1
+                continue
+            }
             let found = count(self.text, end, '`')
-            if found == size { return end }
-            end = next_tick(self.text, end + found)
+            if found == size {
+                if seen != 0 { *is_safe = false }
+                return end
+            }
+            end += found
         }
         self.find_ticks()
         return none
@@ -241,7 +254,8 @@ struct Inline {
         let start = self.at
         let size = count(self.text, start, '`')
         self.at += size
-        let end = self.closing_ticks(size) else {
+        let mut is_safe = true
+        let end = self.closing_ticks(size, &mut is_safe) else {
             self.push_text(start, self.at, false)
             return
         }
@@ -253,7 +267,7 @@ struct Inline {
             while is_shown_as_space(code, i) { i += 1 }
             if i < code.len() { code = code[1..code.len() - 1] }
         }
-        self.pieces.push(Piece.Code(code))
+        self.pieces.push(is_safe ? Piece.SafeCode(code) : Piece.Code(code))
     }
 
     /// Reads an address between `<` and `>`.
@@ -439,6 +453,7 @@ struct Inline {
             Bracket(image) { out.push_str(image ? "![" : "[") }
             Entity(name) { add_entity(out, name) }
             Code(text) { out.push_str(&text.replace("\n", " ")) }
+            SafeCode(text) { out.push_str(text) }
             Break(_) { out.push(' ') }
             Address(address) { out.push_str(address) }
             Mail(address) { out.push_str(address) }
@@ -495,6 +510,11 @@ struct Inline {
                 } else {
                     add_escaped(out, text)
                 }
+                out.push_str("</code>")
+            }
+            SafeCode(text) {
+                out.push_str("<code>")
+                out.push_str(text)
                 out.push_str("</code>")
             }
             Break(hard) { out.push_str(hard ? "<br>\n" : "\n") }
