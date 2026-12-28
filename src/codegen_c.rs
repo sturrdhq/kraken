@@ -338,7 +338,9 @@ pub(crate) fn cached_sqlite_object(
 pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
     // `-ffp-contract=off`: by default, clang makes one instruction out of `a * b + c` on ARM and rounds only
     // once. That gives another number than on x86-64, and than in Rust.
-    let mut flags = vec!["-std=c11", "-fwrapv", "-ffp-contract=off", "-Wall", "-Wextra"];
+    // `-fno-strict-float-cast-overflow`: see `KR_FLOAT_TO` in runtime.rs.
+    let mut flags = vec!["-std=c11", "-fwrapv", "-ffp-contract=off", "-fno-strict-float-cast-overflow", "-DKR_CASTS_FIT"];
+    flags.extend(["-Wall", "-Wextra"]);
     flags.extend_from_slice(if werror {
         &["-Werror"]
     } else {
@@ -8362,21 +8364,12 @@ impl<'a> CGenerator<'a> {
                 if matches!(src_ty, Type::Float(_))
                     && let Type::Int(it) = to
                 {
-                    let helper = match it {
-                        IntType::I8 => "kr_f64_to_i8",
-                        IntType::I16 => "kr_f64_to_i16",
-                        IntType::I32 => "kr_f64_to_i32",
-                        IntType::I64 => "kr_f64_to_i64",
-                        IntType::Isize => "kr_f64_to_isize",
-                        IntType::I128 => "kr_f64_to_i128",
-                        IntType::U8 => "kr_f64_to_u8",
-                        IntType::U16 => "kr_f64_to_u16",
-                        IntType::U32 => "kr_f64_to_u32",
-                        IntType::U64 => "kr_f64_to_u64",
-                        IntType::Usize => "kr_f64_to_usize",
-                        IntType::U128 => "kr_f64_to_u128",
-                    };
-                    writeln!(self.out, "    v{dst} = {helper}((double){v});").unwrap();
+                    let (name, ct) = (it.as_str(), self.c_type(to));
+                    if it.bits() == 128 {
+                        writeln!(self.out, "    v{dst} = kr_f64_to_{name}((double){v});").unwrap();
+                    } else {
+                        writeln!(self.out, "    v{dst} = KR_FLOAT_TO({name}, {ct}, {v});").unwrap();
+                    }
                 } else {
                     let ct = self.c_type(to);
                     writeln!(self.out, "    v{dst} = ({ct}){v};").unwrap();
@@ -16490,6 +16483,64 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn generics_run() {
         run_programs(include_str!("../tests/programs/generics_run.txt"), 25);
+    }
+
+    /// `x as int` and all others cut off the decimals. NaN gives 0, and what doesn't fit gives the nearest limit.
+    #[test]
+    fn decimal_numbers_become_whole_ones_as_in_rust() {
+        let mut doubles = vec![0.0, 0.5, 0.999_999_999_999_999_9, 1.0, 1.5, 300.7, 1e10, 1e30, 1e300, f64::MAX, 5e-324, f64::INFINITY];
+        let mut singles = vec![0.0f32, 0.5, 0.99999994, 1.0, 1.5, 300.7, 1e10, 1e30, f32::MAX, 1e-45, f32::INFINITY];
+        for bits in [7, 8, 15, 16, 31, 32, 63, 64, 127, 128] {
+            let limit = 2f64.powi(bits);
+            doubles.extend([limit, limit.next_down(), limit.next_up(), limit - 1.0, limit + 1.0, limit - 0.5, limit - 1.5]);
+            // 2 to the power of 128 is too large for an `f32`, and becomes infinite.
+            let limit = limit as f32;
+            singles.extend([limit, limit.next_down(), limit.next_up(), limit - 1.0, limit + 1.0, limit - 0.5, limit - 1.5]);
+        }
+        doubles.extend(doubles.clone().iter().map(|x| -x));
+        singles.extend(singles.clone().iter().map(|x| -x));
+        doubles.push(f64::NAN);
+        singles.push(f32::NAN);
+
+        let types = ["i8", "i16", "i32", "int", "isize", "i128", "u8", "u16", "u32", "u64", "usize", "u128"];
+        macro_rules! in_rust {
+            ($all:expr, $($to:ty),*) => {{
+                let mut out = String::new();
+                $(out += &$all.iter().map(|x| (*x as $to).to_string() + "\n").collect::<String>();)*
+                out
+            }};
+        }
+        let of_doubles = in_rust!(doubles, i8, i16, i32, i64, isize, i128, u8, u16, u32, u64, usize, u128);
+        let of_singles = in_rust!(singles, i8, i16, i32, i64, isize, i128, u8, u16, u32, u64, usize, u128);
+        let literal = |x: String, float: &str| match x.as_str() {
+            "NaN" => format!("{float}.nan"),
+            "inf" => format!("{float}.inf"),
+            "-inf" => format!("-{float}.inf"),
+            _ => format!("{x}{float}"),
+        };
+        let doubles: Vec<String> = doubles.iter().map(|x| literal(format!("{x:?}"), "f64")).collect();
+        let singles: Vec<String> = singles.iter().map(|x| literal(format!("{x:?}"), "f32")).collect();
+
+        // Once as numbers that clang knows, once from a list, which it turns into several at a time.
+        let mut known = String::new();
+        let mut lists = String::new();
+        for (float, all) in [("f64", &doubles), ("f32", &singles)] {
+            lists += &format!("    let {float}s = [{}]\n", all.join(", "));
+            for to in types {
+                known.extend(all.iter().map(|x| format!("    print({x} as {to})\n")));
+                lists += &format!("    let mut {float}_{to}: [{to}] = []\n    for _ in {float}s {{ {float}_{to}.push(1) }}\n");
+                lists += &format!("    for i in 0..{float}s.len() {{ {float}_{to}[i] = {float}s[i] as {to} }}\n");
+                lists += &format!("    for x in {float}_{to} {{ print(x) }}\n");
+            }
+        }
+        let want = of_doubles + &of_singles;
+        for code in [known, lists] {
+            let got = run_stdout(&format!("fn main() {{\n{code}}}\n"));
+            let wrong = got.lines().zip(want.lines()).position(|(a, b)| a != b);
+            let all = doubles.iter().chain(&singles).count();
+            assert_eq!(wrong.map(|at| (at, at % all, got.lines().nth(at), want.lines().nth(at))), None);
+            assert_eq!(got.lines().count(), want.lines().count());
+        }
     }
 
     #[test]

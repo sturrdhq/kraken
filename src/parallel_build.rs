@@ -1762,6 +1762,10 @@ KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out)
     kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
     return ub > limit / ua;
 }
+#if defined(KR_CASTS_FIT) && __clang_major__ >= 14
+#define KR_FLOAT_TO(name, type, v) ((type)(v))
+#else
+#define KR_FLOAT_TO(name, type, v) kr_f64_to_##name((double)(v))
 KR_UNUSED static inline int8_t kr_f64_to_i8(double v) {
     if (isnan(v)) return 0; if (v <= -128.0) return INT8_MIN; if (v >= 127.0) return INT8_MAX; return (int8_t)v;
 }
@@ -1776,9 +1780,6 @@ KR_UNUSED static inline int64_t kr_f64_to_i64(double v) {
 }
 KR_UNUSED static inline ptrdiff_t kr_f64_to_isize(double v) {
     return sizeof(ptrdiff_t) == 8 ? (ptrdiff_t)kr_f64_to_i64(v) : (ptrdiff_t)kr_f64_to_i32(v);
-}
-KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
-    if (isnan(v)) return 0; if (v <= -0x1p127) return KR_I128_MIN; if (v >= 0x1p127) return KR_I128_MAX; return (kr_i128)v;
 }
 KR_UNUSED static inline uint8_t kr_f64_to_u8(double v) {
     if (isnan(v) || v <= 0.0) return 0; if (v >= 255.0) return UINT8_MAX; return (uint8_t)v;
@@ -1795,7 +1796,13 @@ KR_UNUSED static inline uint64_t kr_f64_to_u64(double v) {
 KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
     return sizeof(size_t) == 8 ? (size_t)kr_f64_to_u64(v) : (size_t)kr_f64_to_u32(v);
 }
+#endif
+KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
+    if (v > -0x1p63 && v < 0x1p63) return (int64_t)v;
+    if (isnan(v)) return 0; if (v <= -0x1p127) return KR_I128_MIN; if (v >= 0x1p127) return KR_I128_MAX; return (kr_i128)v;
+}
 KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
+    if (v >= 0.0 && v < 0x1p64) return (uint64_t)v;
     if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p128) return KR_U128_MAX; return (kr_u128)v;
 }
 #if defined(__aarch64__)
@@ -2145,11 +2152,12 @@ mod tests {
         };
         assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));
         let defines = |c: &'static str| {
-            let is_one = |line: &&str| ["#define KR_FIXED(", "#define KR_INLINE "].iter().any(|start| line.starts_with(start));
+            let starts = ["#define KR_FIXED(", "#define KR_INLINE ", "#define KR_FLOAT_TO(", "#if defined(KR_CASTS_FIT)"];
+            let is_one = |line: &&str| starts.iter().any(|start| line.starts_with(start));
             c.lines().filter(is_one).collect::<Vec<_>>()
         };
         assert_eq!(defines(KR_SHARED_RUNTIME_H), defines(KRAKEN_RUNTIME_H));
-        assert_eq!(defines(KR_SHARED_RUNTIME_H).len(), 4);
+        assert_eq!(defines(KR_SHARED_RUNTIME_H).len(), 7);
 
         // All that writes C code, and the C code that goes into the parts as it is. `std_main.c` has the last ones.
         let mut writers = vec![
