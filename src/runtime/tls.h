@@ -527,6 +527,11 @@ KR_UNUSED static uint8_t* kr_tls_file(const char* name, size_t* size) {
     return text;
 }
 
+/* Whether a line ends here, or the text. */
+KR_UNUSED static bool kr_tls_line_ends(const char* at) {
+    return *at == '\n' || *at == 0 || (*at == '\r' && at[1] == '\n');
+}
+
 /* The names in a list. NULL if there is something else in it than certificates, or something is wrong.
  * Then AWS-LC reads it, which knows more forms and all errors. */
 KR_UNUSED static KrTlsRoots* kr_tls_roots_read(const char* file) {
@@ -554,13 +559,17 @@ KR_UNUSED static KrTlsRoots* kr_tls_roots_read(const char* file) {
     at = (const char*)text;
     for (size_t i = 0; i < count && good; i++) {
         KrTlsRoot* one = &r->all[i];
-        at = strstr(at, begin) + sizeof(begin) - 1;
-        good = strncmp(at, kind, sizeof(kind) - 1) == 0;
+        at = strstr(at, begin);
+        /* It has to be a line of its own. People switch a certificate off with a `#` before it. */
+        good = at == (const char*)text || at[-1] == '\n';
+        at += sizeof(begin) - 1;
+        good = good && strncmp(at, kind, sizeof(kind) - 1) == 0 && kr_tls_line_ends(at + sizeof(kind) - 1);
         if (!good) break;
         const uint8_t* from = (const uint8_t*)at + sizeof(kind) - 1;
         one->der = to;
         to = kr_tls_base64(&from, to, table);
-        good = to != NULL && strncmp((const char*)from, end, sizeof(end) - 1) == 0;
+        good = to != NULL && from[-1] == '\n' && strncmp((const char*)from, end, sizeof(end) - 1) == 0
+               && kr_tls_line_ends((const char*)from + sizeof(end) - 1);
         if (!good) break;
         one->len = (uint32_t)(to - one->der);
         one->ready = false;
@@ -573,11 +582,9 @@ KR_UNUSED static KrTlsRoots* kr_tls_roots_read(const char* file) {
     return NULL;
 }
 
-/* Makes the certificates with this name ready, or all of them if it is NULL. Returns whether there are
- * new ones. */
-KR_UNUSED static bool kr_tls_roots_ready(KrTlsTrust* t, const uint8_t* name, size_t len) {
+/* Makes the certificates with this name ready, or all of them if it is NULL. */
+KR_UNUSED static void kr_tls_roots_ready(KrTlsTrust* t, const uint8_t* name, size_t len) {
     KrTlsRoots* r = t->roots;
-    bool any = false;
     kr_sys_lock(&r->lock);
     for (size_t i = 0; i < r->count && r->left > 0; i++) {
         KrTlsRoot* one = &r->all[i];
@@ -590,10 +597,8 @@ KR_UNUSED static bool kr_tls_roots_ready(KrTlsTrust* t, const uint8_t* name, siz
         if (x == NULL) continue; /* A damaged one can't have signed anything. */
         if (X509_STORE_add_cert(SSL_CTX_get_cert_store(t->settings), x) != 1) kr_fatal("out of memory");
         X509_free(x);
-        any = true;
     }
     kr_sys_unlock(&r->lock);
-    return any;
 }
 
 KR_UNUSED static void kr_tls_roots_ready_for(KrTlsTrust* t, X509_NAME* name) {
@@ -613,9 +618,14 @@ KR_UNUSED static int kr_tls_check_chain(X509_STORE_CTX* check, void* trust) {
         kr_tls_roots_ready_for(t, X509_get_subject_name(x));
         kr_tls_roots_ready_for(t, X509_get_issuer_name(x));
     }
+    /* Another connection can make them ready while this check runs. It has only seen all if they were ready before. */
+    kr_sys_lock(&t->roots->lock);
+    bool sees_all = t->roots->left == 0;
+    kr_sys_unlock(&t->roots->lock);
     if (X509_verify_cert(check) == 1) return 1;
+    if (sees_all) return 0;
     /* Two names can also be the same if they are not written the same way. */
-    if (!kr_tls_roots_ready(t, NULL, 0)) return 0;
+    kr_tls_roots_ready(t, NULL, 0);
     X509_STORE_CTX* again = (X509_STORE_CTX*)kr_tls_need(X509_STORE_CTX_new());
     X509_STORE* store = SSL_CTX_get_cert_store(t->settings);
     if (X509_STORE_CTX_init(again, store, X509_STORE_CTX_get0_cert(check), sent) != 1) kr_fatal("out of memory");

@@ -2193,7 +2193,7 @@ fn encrypted_connections_work() {
     } else {
         all.extend(["list_file", "list_folder", "list_none", "list_bad"]);
         all.extend(["list_empty", "list_long", "list_other", "list_refuses", "list_at_once"]);
-        all.extend(["list_spelling", "list_reader"]);
+        all.extend(["list_spelling", "list_reader", "list_edits"]);
     }
     check_tls(dir, "tls", TLS_TEST, &all);
 

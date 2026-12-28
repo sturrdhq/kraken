@@ -820,15 +820,17 @@ static void accepted(SSL_CTX* with, const char* host, const char* why) {
     ended(&s);
 }
 
-static SSL_CTX* list_good;
-static SSL_CTX* list_unknown;
+typedef struct ListArgs {
+    KrTlsTrust* trust;
+    int fd;
+    int want;
+} ListArgs;
 
 static void list_task(void* args) {
-    int i, fd;
-    memcpy(&i, args, sizeof(i));
-    memcpy(&fd, (char*)args + sizeof(i), sizeof(fd));
+    ListArgs a;
+    memcpy(&a, args, sizeof(a));
     KrTls* t;
-    IS(kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, 60000, &t), i % 5 == 4 ? KR_ERR_TLS_ISSUER : 0, "at once");
+    IS(kr_tls_client(&a.fd, lit("kraken.test"), lit(""), a.trust, 60000, &t), a.want, "at once");
     if (t != NULL) echo(t, 100);
     kr_tls_finish(&t, 20000);
     atomic_fetch_add(&many_done, 1);
@@ -873,8 +875,8 @@ static void list_long(const char* mode) {
     CHECK(fd >= 0 && write(fd, all.ptr, all.len) == (ssize_t)all.len && close(fd) == 0, "write");
     setenv("SSL_CERT_FILE", "roots.pem", 1);
 
-    SSL_CTX* good = list_good = settings(HOSTS, 10, NULL, NULL);
-    SSL_CTX* unknown = list_unknown = settings(HOSTS, 10, nobody, key);
+    SSL_CTX* good = settings(HOSTS, 10, NULL, NULL);
+    SSL_CTX* unknown = settings(HOSTS, 10, nobody, key);
     SSL_CTX* old = settings(HOSTS, -1, NULL, NULL);
     SSL_CTX* seventh = settings(HOSTS, 10, others[7], key);
     SSL_CTX* by_damaged = settings(HOSTS, 10, damaged, key);
@@ -894,13 +896,24 @@ static void list_long(const char* mode) {
     CHECK(other_form || (count == 24 && trust->roots->left == 24), "only the names");
     if (strcmp(mode, "list_at_once") == 0) {
         static Server servers[60];
-        for (int i = 0; i < 60; i++) {
-            int args[2] = {i, start(&servers[i], i % 5 == 4 ? unknown : good, ECHOES)};
-            kr_spawn(list_task, args, sizeof(args));
+        int started = 0;
+        /* Each time with a new list. With only two, one can make all ready while the other one is checked. */
+        for (int round = 0; round < 100; round++) {
+            int many = round == 0 ? 60 : 2;
+            KrTlsTrust* list = kr_tls_trust_new();
+            IS(kr_tls_trust_list(list), 0, mode);
+            CHECK(list->roots != NULL && list->roots->left == 24, "only the names");
+            for (int i = 0; i < many; i++) {
+                SSL_CTX* with = i % 5 == 4 ? unknown : round > 0 || i % 5 == 3 ? by_loud : good;
+                ListArgs args = {list, start(&servers[i], with, ECHOES), with == unknown ? KR_ERR_TLS_ISSUER : 0};
+                kr_spawn(list_task, &args, sizeof(args));
+            }
+            started += many;
+            CHECK(kr_tasks_wait(120000) && atomic_load(&many_done) == started, "all of them");
+            for (int i = 0; i < many; i++) ended(&servers[i]);
+            CHECK(list->roots->left == 0, "one had to look at all");
+            kr_tls_trust_drop(&list);
         }
-        CHECK(kr_tasks_wait(120000) && atomic_load(&many_done) == 60, "all of them");
-        for (int i = 0; i < 60; i++) ended(&servers[i]);
-        CHECK(trust->roots->left == 0, "one had to look at all");
     }
     if (strcmp(mode, "list_refuses") == 0) {
         refused(unknown, ECHOES, "kraken.test", KR_ERR_TLS_ISSUER, "nobody knows who signed it");
@@ -939,12 +952,104 @@ static void list_long(const char* mode) {
     kr_str_drop(&all);
 }
 
+/* What our own reader finds in this list is what AWS-LC finds in it. AWS-LC stops at a damaged certificate and ours
+ * goes on, because that one harms nobody. With `strict`, ours also refuses the lines that AWS-LC refuses. Returns
+ * whether ours has read it. */
+static bool list_same(const char* text, size_t len, bool strict) {
+    int fd = open("random.pem", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, text, len) == (ssize_t)len && close(fd) == 0, "write");
+    KrTlsRoots* r = kr_tls_roots_read("random.pem");
+    if (r == NULL) return false;
+    BIO* b = BIO_new_mem_buf(text, (int)len);
+    size_t at = 0;
+    for (;;) {
+        X509* real = PEM_read_bio_X509(b, NULL, NULL, NULL);
+        uint32_t err = ERR_peek_last_error();
+        bool ends = real == NULL && ERR_GET_LIB(err) == ERR_LIB_PEM && ERR_GET_REASON(err) == PEM_R_NO_START_LINE;
+        CHECK(!strict || real != NULL || ends || ERR_GET_LIB(err) != ERR_LIB_PEM, "AWS-LC doesn't take these lines");
+        ERR_clear_error();
+        if (real == NULL && !ends) break;
+        X509* own = NULL;
+        while (own == NULL && at < r->count) {
+            const uint8_t* der = r->all[at].der;
+            own = d2i_X509(NULL, &der, (long)r->all[at++].len);
+            ERR_clear_error();
+        }
+        CHECK((real == NULL) == (own == NULL), "as many as AWS-LC");
+        if (real == NULL || own == NULL) break;
+        CHECK(X509_cmp(real, own) == 0, "the same certificate");
+        X509_free(real);
+        X509_free(own);
+    }
+    BIO_free(b);
+    kr_tls_roots_drop(r);
+    return true;
+}
+
+/* Somebody has switched one off, or has written something next to the lines that count. */
+static void list_edits(void) {
+    EVP_PKEY* key = new_key(false);
+    X509* first = new_cert("First", NULL, 100, key, NULL, NULL);
+    KrStr one = {NULL, 0, 0};
+    KrStr two = {NULL, 0, 0};
+    add_cert(&one, "CERTIFICATE", first);
+    add_cert(&two, "CERTIFICATE", root);
+    static const char* const before[] = {"", "#", "# ", "off ", " ", "\t", "\r", "-", "x\n", "\n\n", "# x\r\n"};
+    static const char* const ends[] = {"\n", "\r\n", " \n", "x\n", " # off\n", "\r", "\n\n"};
+    char* text = (char*)malloc(2 * (one.len + two.len) + 100);
+    const char* list = (const char*)two.ptr;
+    size_t first_line = strlen("-----BEGIN CERTIFICATE-----");
+    size_t last_line = strlen("-----END CERTIFICATE-----");
+    size_t middle = two.len - first_line - last_line - 2;
+    size_t read = 0;
+    for (size_t i = 0; i < 11 * 7 * 11 * 7; i++) {
+        size_t a = i % 11, c = i / 11 % 7, d = i / 77 % 11, e = i / 847;
+        /* Most of these change something in both lines. That is not needed twice. */
+        if ((a > 0) + (c > 0) + (d > 0) + (e > 0) > 2) continue;
+        int len = sprintf(text, "%.*s%s%.*s%s%.*s\n%s%.*s%s%.*s", (int)one.len, (const char*)one.ptr, before[a],
+                          (int)first_line, list, ends[c], (int)middle - 1, list + first_line + 1, before[d],
+                          (int)last_line, list + two.len - last_line - 1, ends[e], (int)one.len, (const char*)one.ptr);
+        /* Ours goes on after an empty line between the letters. */
+        read += list_same(text, (size_t)len, strcmp(before[d], "\n\n") != 0);
+    }
+    CHECK(read > 20, "it can read some of them");
+    CHECK(list_same((const char*)two.ptr, two.len, true), "without a change");
+
+    static const char odd[] = "#- \n\r\t=A";
+    unsigned seed = 11;
+    read = 0;
+    for (int round = 0; round < 6000; round++) {
+        size_t len = 0;
+        const KrStr* parts[3] = {&one, &two, &one};
+        for (int i = 0; i < 3; i++) memcpy(text + len, parts[i]->ptr, parts[i]->len), len += parts[i]->len;
+        for (int k = rand_r(&seed) % 3; k >= 0; k--) {
+            /* Next to one of the lines, or anywhere. */
+            size_t near = rand_r(&seed) % 2 ? one.len : one.len + two.len;
+            size_t at = rand_r(&seed) % 4 ? near - 30 + (size_t)rand_r(&seed) % 60 : (size_t)rand_r(&seed) % len;
+            if (rand_r(&seed) % 3 == 0) {
+                memmove(text + at, text + at + 1, --len - at);
+            } else {
+                memmove(text + at + 1, text + at, len++ - at);
+                text[at] = odd[(size_t)rand_r(&seed) % (sizeof(odd) - 1)];
+            }
+        }
+        read += list_same(text, len, false);
+    }
+    CHECK(read > 500, "it can read some of them");
+    free(text);
+    kr_str_drop(&one);
+    kr_str_drop(&two);
+    X509_free(first);
+    EVP_PKEY_free(key);
+}
+
 /* Our own reader gives the same as AWS-LC, and nothing in a list makes it read or write somewhere else. */
 static void list_reader(void) {
     static const char spaces[] = "\n\r \t";
     uint8_t table[256];
     memset(table, 0xff, sizeof(table));
-    for (int i = 0; i < 64; i++) table[(uint8_t)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i]] = (uint8_t)i;
+    const char* digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; i++) table[(uint8_t)digits[i]] = (uint8_t)i;
     unsigned seed = 7;
     size_t right = 0;
     for (int round = 0; round < 60000; round++) {
@@ -3087,6 +3192,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "system_late") == 0) both(system_late);
 #else
     else if (strcmp(mode, "list_reader") == 0) list_reader();
+    else if (strcmp(mode, "list_edits") == 0) list_edits();
     else if (strcmp(mode, "list_long") == 0 || strcmp(mode, "list_other") == 0) list_long(mode);
     else if (strcmp(mode, "list_spelling") == 0) list_long(mode);
     else if (strcmp(mode, "list_refuses") == 0 || strcmp(mode, "list_at_once") == 0) list_long(mode);
