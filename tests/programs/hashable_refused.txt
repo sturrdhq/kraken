@@ -21,6 +21,7 @@ fn main() {
     print(m.len())
 }
 //> `key` can't give a `Place`
+//> give the text of each `Place` instead: `-> str`, with `f"{self.at}"`
 
 === key_gives_a_decimal_number
 struct Temp { c: float }
@@ -31,6 +32,7 @@ impl Hashable for Temp {
 
 fn main() {}
 //> `key` can't give a `float`
+//> give a whole number, such as hundredths, instead: `-> int`, with `(self.c * 100.0).round() as int`
 
 === key_gives_a_list
 struct List { xs: [int] }
@@ -41,6 +43,7 @@ impl Hashable for List {
 
 fn main() {}
 //> `key` can't give a `&[int]`
+//> give the text of the list instead: `-> str`, with `f"{self.xs}"`
 
 === keys_that_give_each_other
 struct A { id: int }
@@ -57,6 +60,7 @@ impl Hashable for B {
 
 fn main() {}
 //> `key` can't give a `B`
+//> give what counts, for example only `id`: `fn key(&self) -> int { return self.id }`
 
 === a_key_that_gives_itself
 struct A { id: int }
@@ -67,6 +71,25 @@ impl Hashable for A {
 
 fn main() {}
 //> `key` can't give a `A`
+//> give what counts, for example only `id`: `fn key(&self) -> int { return self.id }`
+
+=== key_gives_a_list_that_it_makes
+struct List { n: int }
+
+impl Hashable for List {
+    fn key(&self) -> [int] { return [self.n] }
+}
+
+fn main() {}
+//> `key` can't give a `[int]`
+//> give the text of the list instead: `-> str`
+
+=== only_a_map_calls_the_key_of_any_type
+fn first[T: Hashable](x: &T) -> int { return x.key() }
+
+fn main() { print(first(&1)) }
+//> `&T` has no method `key`
+//> only a map can use its `key`, because each type gives something else there
 
 === an_empty_impl_with_a_decimal_number
 struct Place { x: float, y: float, name: str }
