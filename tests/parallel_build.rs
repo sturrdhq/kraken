@@ -853,6 +853,42 @@ fn main() {
 }
 
 /// The same program as in `bytes_run.txt`, but with so many functions that it is built in parts.
+/// The program never names the types of `boxes.kr` and of `std/json`, only the library copies, compares and drops them.
+#[test]
+fn types_that_only_a_library_uses_in_a_large_program() {
+    let dir = TempDir::new("library_types");
+    let library = r#"struct Label { text: str }
+enum Kind { Plain, Named(Label) }
+struct Box { kind: Kind, inside: [Label], next: Box? }
+
+fn make(name: &str) -> Box {
+    let inside = [Label(text: name.copy()), Label(text: "b".copy())]
+    return Box(kind: Kind.Named(Label(text: name.copy())), inside: inside, next: none)
+}
+
+pub fn copies(name: &str) -> int {
+    let first = make(name)
+    let mut all = [first.copy(), make("other")]
+    all.push(first)
+    return all.copy().len() as int
+}
+
+pub fn is_same(a: &str, b: &str) -> bool { return make(a) == make(b) }
+"#;
+    fs::write(dir.path().join("boxes.kr"), library).unwrap();
+    let mut program = "import \"boxes\"\nimport \"std/json\"\n\n".to_string();
+    program.extend((0..130).map(|n| format!("fn f{n}(x: int) -> int {{ return x + {n} }}\n")));
+    program += "fn main() {\n    print(boxes.copies(\"a\"), boxes.is_same(\"a\", \"a\"), boxes.is_same(\"a\", \"b\"), f0(1) + f129(2))\n    \
+        let value = json.parse(\"[1, {\\\"a\\\": [true]}]\") else { return }\n    print(value.copy() == value)\n}\n";
+    let source = dir.path().join("main.kr");
+    fs::write(&source, program).unwrap();
+    for args in [&["--debug"][..], &["--release"], &["--release", "--overflow=check"]] {
+        let out = dir.path().join("main");
+        build_with_args(&dir.tmp_dir(), &source, &out, args);
+        assert_eq!(run_bin(&out, &[]), "3 true false 132\ntrue\n", "{args:?}");
+    }
+}
+
 #[test]
 fn numbers_in_bytes_in_a_large_program() {
     let dir = TempDir::new("numbers_in_bytes");
