@@ -1911,7 +1911,7 @@ fn main() {
 //>    |
 //> 13 |     spawn1(work, c.clone_handle())
 //>    |                    ^^^^^^^^^^^^
-//>    = help: a channel has two ends now: give the task the one that it needs, `c.sender` or `c.receiver`. For more tasks, both have `clone_handle()`, but a receiver waits until every sender is gone
+//>    = help: a channel has two ends now: give the task the one that it needs, `c.sender` or `c.receiver`. For more tasks, both have `share()`, but a receiver waits until every sender is gone
 //>
 //> error: `std/sync.Channel[i64]` has no method `recv`
 //>   --> main.kr:14:13

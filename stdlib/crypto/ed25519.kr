@@ -92,7 +92,7 @@ pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     a[31] &= 127u8
     a[31] |= 64u8
 
-    let pk = ge_p3_to_bytes(&ge_scalarmult_base(&a))
+    let a_pt = ge_scalarmult_base(&a)
 
     // r = SHA-512(prefix || msg) mod L
     let mut r_hash = Sha512.new()
@@ -100,8 +100,11 @@ pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     r_hash.update(msg)
     let r = sc_reduce(&r_hash.finish())
 
-    // R = [r]B
-    let r_bytes = ge_p3_to_bytes(&ge_scalarmult_base(&r))
+    // R = [r]B. Both points as bytes need 1/z, and one inversion is enough for that: 1/z1 = z2/(z1*z2).
+    let r_pt = ge_scalarmult_base(&r)
+    let both = fe_invert(&fe_times(&a_pt.z, &r_pt.z))
+    let pk = ge_to_bytes(&a_pt.x, &a_pt.y, &fe_times(&both, &r_pt.z))
+    let r_bytes = ge_to_bytes(&r_pt.x, &r_pt.y, &fe_times(&both, &a_pt.z))
 
     // k = SHA-512(R || A || msg) mod L
     let mut k_hash = Sha512.new()
@@ -823,21 +826,14 @@ fn ge_sub(p: &GeP3, q: &GeCached) -> GeP1P1 {
     return GeP1P1(x: fe_sub(&a, &b), y: fe_add(&a, &b), z: fe_sub(&d, &c), t: fe_add(&d, &c))
 }
 
-fn ge_p3_to_bytes(p: &GeP3) -> [u8; 32] {
-    let recip = fe_invert(&p.z)
-    let x = fe_times(&p.x, &recip)
-    let y = fe_times(&p.y, &recip)
-    let mut s = fe_to_bytes(&y)
-    s[31] |= fe_is_negative(&x) << 7
-    return s
-}
+fn ge_p3_to_bytes(p: &GeP3) -> [u8; 32] { return ge_to_bytes(&p.x, &p.y, &fe_invert(&p.z)) }
 
-fn ge_p2_to_bytes(p: &GeP2) -> [u8; 32] {
-    let recip = fe_invert(&p.z)
-    let x = fe_times(&p.x, &recip)
-    let y = fe_times(&p.y, &recip)
-    let mut s = fe_to_bytes(&y)
-    s[31] |= fe_is_negative(&x) << 7
+fn ge_p2_to_bytes(p: &GeP2) -> [u8; 32] { return ge_to_bytes(&p.x, &p.y, &fe_invert(&p.z)) }
+
+/// A point as bytes, for its `x` and `y` and `1/z`.
+fn ge_to_bytes(x: &[u64; 5], y: &[u64; 5], recip: &[u64; 5]) -> [u8; 32] {
+    let mut s = fe_to_bytes(&fe_times(y, recip))
+    s[31] |= fe_is_negative(&fe_times(x, recip)) << 7
     return s
 }
 
@@ -872,61 +868,66 @@ fn ct_mask_eq(a: u64, b: u64) -> u64 {
     return hidden((diff | 0u64.wrapping_sub(diff)) >> 63).wrapping_sub(1)
 }
 
-fn select_comb_point(
-    ypx_tbl: &[[u64; 5]; 15],
-    ymx_tbl: &[[u64; 5]; 15],
-    xy2d_tbl: &[[u64; 5]; 15],
-    idx: u64,
-) -> GePrecomp {
+/// `digit` times the point of a row in `BASE`, for a digit from -8 to 8. The digit is secret, so this always reads all 8
+/// points, and no jump depends on it.
+fn select_base(row: &[[[u64; 5]; 3]; 8], digit: i8) -> GePrecomp {
+    // All ones for a negative digit, and zero for all others.
+    let sign = digit as i64 >> 63
+    let size = ((digit as i64 ^ sign) - sign) as u64
     let mut ypx = FE_ZERO
     let mut ymx = FE_ZERO
     let mut xy2d = FE_ZERO
-    for m in 0usize..15 {
-        // Constant-time equality mask: all-1s when idx == target, 0 otherwise.
-        let mask = ct_mask_eq(idx, (m + 1) as u64)
+    for j in 0usize..8 {
+        let mask = ct_mask_eq(size, j as u64 + 1)
         for k in 0usize..5 {
-            ypx[k] |= ypx_tbl[m][k] & mask
-            ymx[k] |= ymx_tbl[m][k] & mask
-            xy2d[k] |= xy2d_tbl[m][k] & mask
+            ypx[k] |= row[j][0][k] & mask
+            ymx[k] |= row[j][1][k] & mask
+            xy2d[k] |= row[j][2][k] & mask
         }
     }
     // For 0 it's the neutral point: y + x and y - x are 1.
-    let one = ct_mask_eq(idx, 0) & 1
+    let one = ct_mask_eq(size, 0) & 1
     ypx[0] |= one
     ymx[0] |= one
+    // The negative of a point has `y + x` and `y - x` the other way round, and the negative of `2dxy`.
+    let minus = fe_neg(&xy2d)
+    let mask = hidden(sign as u64)
+    for k in 0usize..5 {
+        let swap = (ypx[k] ^ ymx[k]) & mask
+        ypx[k] ^= swap
+        ymx[k] ^= swap
+        xy2d[k] ^= (xy2d[k] ^ minus[k]) & mask
+    }
     return GePrecomp(ypx: ypx, ymx: ymx, xy2d: xy2d)
 }
 
-/// Constant-time basepoint scalar multiplication `[a]B` using two 4-combs (31 doublings + 64 adds).
+/// `a * B` in constant time, for `a` below 2^255: 64 additions of points from a table and 4 doublings.
 fn ge_scalarmult_base(a: &[u8; 32]) -> GeP3 {
-    let w0 = a.read_u32_le(0) as u64
-    let w1 = a.read_u32_le(4) as u64
-    let w2 = a.read_u32_le(8) as u64
-    let w3 = a.read_u32_le(12) as u64
-    let w4 = a.read_u32_le(16) as u64
-    let w5 = a.read_u32_le(20) as u64
-    let w6 = a.read_u32_le(24) as u64
-    let w7 = a.read_u32_le(28) as u64
+    // `a` as 64 digits from -8 to 8, each worth 16 times the one before.
+    let mut digits = [0i8; 64]
+    for i in 0usize..32 {
+        digits[2 * i] = (a[i] & 15) as i8
+        digits[2 * i + 1] = (a[i] >> 4) as i8
+    }
+    let mut carry = 0i8
+    for i in 0usize..63 {
+        let digit = digits[i] + carry
+        carry = (digit + 8) >> 4
+        digits[i] = digit - (carry << 4)
+    }
+    digits[63] += carry
 
+    // The table has 256^i * B, so the digits in odd places come first, and their sum is multiplied by 16.
     let mut r = ge_p3_zero()
-    let mut j = 32usize
-    while j > 0 {
-        j -= 1
-        let shift = j as u64
-        if j < 31 { r = ge_p1p1_to_p3(&ge_p3_dbl(&r)) }
-        let idx0 = ((w0 >> shift) & 1u64) |
-            (((w1 >> shift) & 1u64) << 1) |
-            (((w2 >> shift) & 1u64) << 2) |
-            (((w3 >> shift) & 1u64) << 3)
-        let q0 = select_comb_point(&COMB0_YPX, &COMB0_YMX, &COMB0_XY2D, idx0)
-        r = ge_p1p1_to_p3(&ge_madd(&r, &q0))
-
-        let idx1 = ((w4 >> shift) & 1u64) |
-            (((w5 >> shift) & 1u64) << 1) |
-            (((w6 >> shift) & 1u64) << 2) |
-            (((w7 >> shift) & 1u64) << 3)
-        let q1 = select_comb_point(&COMB1_YPX, &COMB1_YMX, &COMB1_XY2D, idx1)
-        r = ge_p1p1_to_p3(&ge_madd(&r, &q1))
+    for i in 0usize..32 {
+        r = ge_p1p1_to_p3(&ge_madd(&r, &select_base(&BASE[i], digits[2 * i + 1])))
+    }
+    let mut p = ge_p1p1_to_p2(&ge_p3_dbl(&r))
+    p = ge_p1p1_to_p2(&ge_p2_dbl(&p))
+    p = ge_p1p1_to_p2(&ge_p2_dbl(&p))
+    r = ge_p1p1_to_p3(&ge_p2_dbl(&p))
+    for i in 0usize..32 {
+        r = ge_p1p1_to_p3(&ge_madd(&r, &select_base(&BASE[i], digits[2 * i])))
     }
     return r
 }
@@ -1030,110 +1031,8 @@ fn ge_double_scalarmult_vartime(a: &[u8; 32], pt_a: &GeP3, b: &[u8; 32]) -> GeP2
     return r
 }
 
-// Precomputed affine tables for constant-time two-4-comb basepoint multiplication and wNAF verify.
+// B, 3B, 5B and so on, for `ge_double_scalarmult_vartime`.
 
-const COMB0_YPX: [[u64; 5]; 15] = [
-    [0x493c6f58c3b85, 0xdf7181c325f7, 0xf50b0b3e4cb7, 0x5329385a44c32, 0x7cf9d3a33d4b],
-    [0x5b69f7b85c5e8, 0x17a2d175650ec, 0x4cc3e6dbfc19e, 0x73e1d3873be0e, 0x3a5f6d51b0af8],
-    [0x56a74a76c971f, 0x3e0e73f09b025, 0x40ae04073b289, 0x37b93e8361e20, 0x7edc1cc603190],
-    [0x265e777d1f515, 0xf1f54c1e39a5, 0x2f01b95522646, 0x4fdd8db9dde6d, 0x654878cba97cc],
-    [0x5c585601e59e8, 0x56cc901cc000a, 0x11791321e4cd0, 0x7959f0a55687f, 0x26ead8e64813c],
-    [0x993c7738657c, 0xe8e3037a415e, 0x27b052aa7ed29, 0x10e2aeef3d59f, 0xb9ec7f637c83],
-    [0x687d874d2cda7, 0x35c4ff645fd6, 0x24eb732e010b7, 0x40b0ab22ab696, 0x11442d28e3a17],
-    [0x639c12ddb0a4, 0x6180490cd7ab3, 0x3f3918297467c, 0x74568be1781ac, 0x7a195152e095],
-    [0x7f69a17d3a339, 0xa6d403e3d6be, 0x4068886017985, 0x4c7847315b6cd, 0xaf8325038f18],
-    [0xea4159dc4791, 0x57167540b1f95, 0x3a65bac3eb8f6, 0x637df099cb7a7, 0x379d09bb51936],
-    [0x17558ec02dcd8, 0x5ae6842b6191d, 0x5fcdf31c39b54, 0x2d5ad682341e4, 0x2c610ab3c1d68],
-    [0x5e9f32381ad37, 0x7d72d9a0a0438, 0x542af2b0d00a0, 0x6dbfdef723898, 0x31b24deec8fc9],
-    [0x444a6972952b6, 0x6fe774a4f8b08, 0x793b5d468b92b, 0x537ad6a7ffa60, 0x4c05a24b3e78b],
-    [0x185d8b26499e1, 0x1079d6b32d431, 0x7dbc91306f188, 0x1e418e6d59ae, 0x649754af630b2],
-    [0x1138312eced9, 0x29fa1caf3b3d5, 0x75a39f217a753, 0x79791845d2811, 0x36b2632bf6983],
-]
-const COMB0_YMX: [[u64; 5]; 15] = [
-    [0x3905d740913e, 0xba2817d673a2, 0x23e2827f4e67c, 0x133d2e0c21a34, 0x44fd2f9298f81],
-    [0x68756a60dac5f, 0x55d757b8aec26, 0x3383df45f80bd, 0x6783f8c9f96a6, 0x20234a7789ecd],
-    [0x519ad43ba112a, 0x75d7a75b2a00, 0xb3cfc3af6835, 0x27af9fb5c861f, 0xde1829ba60cd],
-    [0x38ec78df6b0fe, 0x13caebea36a22, 0x5ebc6e54e5f6a, 0x32804903d0eb8, 0x2102fdba2b20d],
-    [0x5b8b69c8462a4, 0xacfa639af96e, 0x4d0bd8b761bf, 0x797e68cb97644, 0x975b5970fc12],
-    [0x17f7d88035653, 0x211a4a0d1c15d, 0x7a32685fedec, 0xcdb1947e071e, 0x5441585e50fe2],
-    [0x3358507f0c5d4, 0x732b6038419d8, 0x284c50fee79fb, 0x2cd854349c1ef, 0x16c63a61f5f8c],
-    [0x7a9c59c2ec4de, 0x7e9f09e79652d, 0x6a3e422f22d86, 0x2ae8e3b836c8b, 0x63b795fc7ad32],
-    [0x2be89bdf01e71, 0x4386501a1f798, 0x3cdb1619d63e7, 0x6607952b66f66, 0x1cdfbf7e80faa],
-    [0x1a1bf614affb, 0xc420725d56cc, 0xd246620d8322, 0x2162433999e2b, 0x3224a6ff049c],
-    [0x333f4e10c024f, 0x48ce470d99578, 0x1efc8113e0527, 0x339dd68b8e27, 0x4cea190be78f5],
-    [0x60eed2b76ccbb, 0x56a9b04eea582, 0x78297a5b7570d, 0x2a03f93c1086a, 0x76fc47cc59cf],
-    [0x455b2bf346a2e, 0x7a726bc6ca249, 0x45257eb440e90, 0x57682bf625e65, 0xed10782715b],
-    [0x3d80eb81e44c9, 0x5ff9f76e1547f, 0x7e53d5bdf2e63, 0x2577a552f1567, 0x688d5981126d0],
-    [0x1f3f1f87a7d71, 0x50f161ae5a335, 0x6966efd801df5, 0x1c8c490ebb080, 0x262e84e2f8407],
-]
-const COMB0_XY2D: [[u64; 5]; 15] = [
-    [0x11205877aaa68, 0x479955893d579, 0x50d66309b67a0, 0x2d42d0dbee5ee, 0x6f117b689f0c6],
-    [0x20db67178b252, 0x73aa3da2c0eda, 0x79045c01c70d3, 0x1b37b15251059, 0x7cd682353cffe],
-    [0x72c0e2ab6034b, 0x2bc901e685ea8, 0x33b499af536fd, 0x27bea21e93886, 0x4fe5ca429c2db],
-    [0x6e405055ce6a1, 0x5024a35a532d3, 0x1f69054daf29d, 0x15d1d0d7a8bd5, 0xad725db29ecb],
-    [0x72303da5ba743, 0x2a5e374dcc79, 0x1cd9f6812fe76, 0x2f5199bc86855, 0x534670479df6c],
-    [0x2864c640f0146, 0x4c62fde1a796a, 0x656ed76515889, 0x389dc3b7a620a, 0x4ed2f874af7f7],
-    [0x6638cd6fed546, 0x167006321dbda, 0x185368c6af6d8, 0x7447062b78ab5, 0x4c548569edc6],
-    [0x68f02389e5fc8, 0x59f1bc877506, 0x504990e410cec, 0x9bd7d0feaee2, 0x3e8fe83d032f0],
-    [0x688fb39bfb3b2, 0x6c0f80df02e60, 0x6c6ea0fd24f0d, 0x5305ed3046146, 0x2990e0a263ecc],
-    [0x67a306fb88974, 0x49f1f7320bc4, 0x315ec36fae13e, 0x6f8b014dbdc8c, 0x60670bbea2357],
-    [0x53a7902f3325f, 0x117f157bd31b1, 0x74668315272f5, 0xbe4ed0d07b08, 0x718bf518372c8],
-    [0x661d85f61df81, 0x4a9d5d8b7b7be, 0x5f3e1bbeed5ff, 0x6caad53882f74, 0xa448b6d8d3c],
-    [0x4db33d51a6122, 0x6c2c6ec659415, 0x365284dc6f16, 0x1fd471a6b80d8, 0x55a768b27af60],
-    [0x29f908cbd0ffe, 0x6c4d3533b7676, 0x439f4d3e988fe, 0x3285a5cadcbfb, 0xd4247a02a21e],
-    [0x70136d3285253, 0x48028249c59b8, 0x4a8b7e5fffc9e, 0x398714d6489ed, 0x1d3bdc3866338],
-]
-const COMB1_YPX: [[u64; 5]; 15] = [
-    [0x304bfacad8ea2, 0x502917d108b07, 0x43176ca6dd0f, 0x5d5158f2c1d84, 0x2b5449e58eb3b],
-    [0x6bffb305b2f51, 0x5b112b2d712dd, 0x35774974fe4e2, 0x4af87a96e3a3, 0x57968290bb3a0],
-    [0x6b27c7b784751, 0x588f1d7549354, 0x3b01a3cc92fb0, 0x53ff4f6847335, 0x2201f3381289e],
-    [0x5cc9dc80c1ac0, 0x683671486d4cd, 0x76f5f1a5e8173, 0x6d5d3f5f9df4a, 0x7da0b8f68d7e7],
-    [0x11ad0e6315df, 0xbc55d652047d, 0x57561b02d9434, 0x6f75bdd07acd3, 0x43eedd45e1f4],
-    [0x7af892f4951df, 0x6b5f4dd6daf3a, 0x315a3922281ba, 0x676ac18ab1e12, 0x66707a19aeb26],
-    [0x1db0a01c923e9, 0x1765d8f4a39ad, 0x546010f0257f3, 0x429b5ebe3bc0a, 0xda33c93b6bde],
-    [0x600c9193b877f, 0x21c1b8a0d7765, 0x379927fb38ea2, 0x70d7679dbe01b, 0x5f46040898de9],
-    [0x756a4fdcdba71, 0x212472737c113, 0x4ffb37b740c98, 0x11997fe8c01e6, 0x3508c3552852b],
-    [0x2749f3fddfe3, 0x2ef37d58a4ee2, 0x2e9531c24ec4c, 0x7c960d2e60dd, 0x7cc2effd82ed2],
-    [0x38dc22fc777, 0x2b3ac0e5bd0ab, 0x1521bc753bb, 0x340841487fdf3, 0x4a3a9ac23da24],
-    [0x4f973cd52cc12, 0x4605fa63751de, 0x7d1e946ec37c3, 0x4892f0a6f8137, 0x9867330be09d],
-    [0x51b908128f86b, 0x4bcdbafc6131c, 0x226e04498fc4f, 0x74a68356718cb, 0x573293484f23e],
-    [0x4e768921f8aab, 0x46dddc8f2a7a6, 0x7e8f3dcdd1afa, 0x135f70168d52c, 0x3273e234daef1],
-    [0x8efaf191a8dc, 0x79ce4c6b204cf, 0x809b47a37f33, 0x2278abe49b155, 0x4e32caad4a5d1],
-]
-const COMB1_YMX: [[u64; 5]; 15] = [
-    [0x27562eb3dbe47, 0x291d7b4170be7, 0x5d1ca67dfa8e1, 0x2a88061f298a2, 0x1304e9e71627d],
-    [0x7974e8c58aedc, 0x7757e083488c6, 0x601c62ae7bc8b, 0x45370c2ecab74, 0x2f1b78fab143a],
-    [0x6f93f1d82d9e5, 0x2a715f2f71116, 0x64321e71d4f6d, 0x6928df9d8b091, 0x138e33b33633e],
-    [0x2014385675a6, 0x6155fb53d1def, 0x37ea32e89927c, 0x59a668f5a82e, 0x46115aba1d4dc],
-    [0x147f2c7073217, 0x33e75fa419ed8, 0x107e00b1946e4, 0x39f12c7edfeb8, 0x173c4fa94f450],
-    [0x310e2747396e1, 0x4499dbcf9cd82, 0x5178a6c3b9001, 0x3244d1ebb0116, 0x204cbd043f0cf],
-    [0x7fb0a349903cd, 0x7acc98d1ebe77, 0x5eb3a380d8bda, 0x181dbae3970be, 0x12813206c26de],
-    [0x58845832fcedb, 0x135cd7f0c6e73, 0x53ffbdfe8e35b, 0x22f195e06e55b, 0x73937e8814bce],
-    [0x2a0140c6804c2, 0x609625a152ed, 0x411cffcdf1020, 0x7a008143f140f, 0x3d2910dddc487],
-    [0x630fe627c7b1c, 0x1b1b05f85ffcb, 0x6fce51f5b78c, 0x77b5bcc0d88e, 0x6ef7953795569],
-    [0x797fd2f1518f2, 0x736f2c7e27b98, 0x29e8ee18674e8, 0xde7ff70d467a, 0x35b6adfeb05fc],
-    [0x4ecd2d63f6ac3, 0x21c00defca8e3, 0x14d2434346279, 0x6ac62eb29ebbe, 0x11994587720a1],
-    [0x7cff51a4756d4, 0x14d7105d22049, 0x1d7d4cec0818c, 0x6f35aeafb8190, 0x324509d078b94],
-    [0xca72d35a83cd, 0x400357d436ae8, 0x3086c58337805, 0x611fdbd3fb576, 0x1bf2d13b048a],
-    [0x3891d563adb50, 0x363ece3b9dd93, 0xb465f235e2c7, 0x4bc34b0b88a94, 0x1ae2643a5573a],
-]
-const COMB1_XY2D: [[u64; 5]; 15] = [
-    [0x14d26adc9cfe, 0x7f1691ba16f13, 0x5e71828f06eac, 0x349ed07f0fffc, 0x4468de2d7c2dd],
-    [0x2b8430a20e101, 0x1a49e1d88fee3, 0x38bbb47ce4d96, 0x1f0e7ba84d437, 0x7dc43e35dc2aa],
-    [0x55f377b9cd213, 0x1e40c6c2136d6, 0x43464d4a26346, 0x58e05aa83f760, 0x9f8a06ae7915],
-    [0x71953c3b5da76, 0x6642233d37a81, 0x2c9658076b1bd, 0x5a581e63010ff, 0x5a5f887e83674],
-    [0x1ea60928df9c4, 0xc66e6ac5a7ae, 0x2554ac96df9e0, 0x2396cd828a651, 0x1e2a7024993cc],
-    [0x454e8379e42ae, 0x19e258eec8564, 0x79f1b9a4321d6, 0x287362fe967b2, 0x289e7f37cf80a],
-    [0x2eb864d21fb37, 0x4fae0df9411d0, 0x61bcd0de139aa, 0x64d672e280cbc, 0x749a29cb86222],
-    [0x37116297bf48d, 0x45a9e0d069720, 0x25af71aa744ec, 0x41af0cb8aaba3, 0x2cf8a4e891d5e],
-    [0x56e4e8c0e2780, 0x6c28f6e55bc02, 0x7df488e5a58d1, 0x5de1aeb74df0a, 0x7a8ce344732f5],
-    [0x3d4c938ac1d9d, 0x57a874919062f, 0x6e91f1c482c8a, 0x716e9b9b48d12, 0x444f44ebdde79],
-    [0x2edaa94c5a6ab, 0x7544a387da84a, 0x2b9c0dfd0f122, 0x117fb174c18fa, 0xf5e3b9db185b],
-    [0x456a8042830c3, 0x75d92d19dc2b2, 0x7c99bd2b7792, 0x2610f765f12f5, 0x28b6fd853cb56],
-    [0x5cd9962140ea0, 0x6e6cb67de0cee, 0x5972d5b590b4d, 0x2db00c80dd1f, 0x2b939509cf83f],
-    [0x28bba71ce9ab2, 0x676c38e410789, 0x3e78847dcf0ba, 0x678b9c2cf7adc, 0x6a321b746d310],
-    [0x36fb74fcf2434, 0x415f32b48012c, 0x6470adf762078, 0x5567108d44af, 0x6a50999cfd490],
-]
 const BI_YPX: [[u64; 5]; 8] = [
     [0x493c6f58c3b85, 0xdf7181c325f7, 0xf50b0b3e4cb7, 0x5329385a44c32, 0x7cf9d3a33d4b],
     [0x5b0a84cee9730, 0x61d10c97155e4, 0x4059cc8096a10, 0x47a608da8014f, 0x7a164e1b9a80f],

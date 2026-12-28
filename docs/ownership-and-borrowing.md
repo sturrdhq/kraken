@@ -46,11 +46,13 @@ All details: [Ownership](ref-ownership.md)
 
 The type of a parameter says what a function does with a value:
 
-| Parameter | Call | The function can |
+| Parameter | Call | What happens |
 | :--- | :--- | :--- |
-| `user: &User` | `show(&ada)` | Look at it |
-| `user: &mut User` | `birthday(&mut ada)` | Change it |
-| `user: User` | `save(ada)` | Keep it |
+| `user: &User` | `show(&ada)` | The function looks at it |
+| `user: &mut User` | `birthday(&mut ada)` | The function can change it |
+| `user: User` | `save(ada)` | The function keeps it, and you can't use it any more |
+| `user: User` | `save(ada.copy())` | The function keeps a copy, and you keep yours |
+| `user: Shared[User]` | `greet(ada.share())` | Both use the same one. [This needs a `Shared`](#share-a-struct) |
 
 ```kraken
 struct User { name: str, age: int }
@@ -85,6 +87,30 @@ fn main() {
 }
 //> 2
 ```
+
+## Share a struct
+
+`share()` gives somebody else the same thing, without a copy. Only things that are made for it have it, such as a [`Mutex`](std-sync.md#mutex-1), a connection or the end of a channel. A struct of your own doesn't, so put it into a [`Shared`](std-sync.md#shared-1) first:
+
+```kraken
+import "std/sync"
+import { Shared, shared } from "std/sync"
+
+struct User { name: str, age: int }
+
+fn greet(user: Shared[User]) { print("hello", user.get().name) }
+
+fn main() {
+    let ada = shared(User(name: "Ada", age: 36))
+    let other = ada.share()
+    sync.spawn(|| greet(other)).wait()
+    print(ada.get().age)
+}
+//> hello Ada
+//> 36
+```
+
+`get()` lets you look at the user, and nobody can change it. If tasks have to change it, use a [`Mutex`](concurrency.md#change-the-same-value). If each one needs its own, use `.copy()`.
 
 ## Many readers, or one writer
 

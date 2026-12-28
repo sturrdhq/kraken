@@ -71,6 +71,57 @@ fn weather(city: &str, day: &str) -> Answer fails CallError {
 
 `weather("New York", "today")` loads `/weather/New%20York?day=today`. With an `f"..."`, somebody could type `../admin` as the city and get to another place.
 
+## Read an answer while it comes
+
+Some answers take long, such as the text of an AI service. [`open`](std-http.md#callopen) returns when the answer begins, and `next_event` waits for the next piece:
+
+```kraken check
+import { Call, CallError } from "std/http"
+import "std/json"
+
+struct Question { text: str }
+struct Piece { text: str }
+
+fn ask(text: &str, key: &str) fails CallError {
+    let call = Call.post("https://api.example.com/ask").bearer(key)
+    let mut answer = try call.json(&Question(text: text)).open()
+    while true {
+        let event = (try answer.next_event()) else { break }
+        let piece: Piece = json.parse(&event.data) else _ { continue }
+        print(piece.text)
+    }
+}
+```
+
+| The service sends | Read it with |
+| :--- | :--- |
+| Events, with the type `text/event-stream` | [`next_event`](std-http.md#incomingnext_event) |
+| One JSON value in each line | [`next_line`](std-http.md#incomingnext_line) |
+| Anything else | [`read`](std-http.md#incomingread), which gives the next bytes |
+
+The [time limit](#limits) counts until the answer begins, and then again for each piece.
+
+## Load a large file
+
+[`http.save`](std-http.md#save) writes the answer into a file while it comes, so it never holds all of it in memory:
+
+```kraken check
+import "std/http"
+
+fn main() {
+    let call = http.Call.get("https://example.com/model.bin").max_bytes(5000000000)
+    http.save(&call, "model.bin") else err {
+        print("It didn't work:", err)
+        return
+    }
+    print("saved")
+}
+```
+
+- **There is never half a file.** Until everything is there, it goes to another file next to it. If something goes wrong, an older `model.bin` stays as it was.
+- **It can have 1 GB.** `max_bytes` changes that, here to 5 GB.
+- **A file that is there already** gets the new content and keeps its permissions.
+
 ## If it doesn't work
 
 An answer such as 404 or 500 is an error too. `is_status` finds the one that you expect:
@@ -99,13 +150,17 @@ To send a call again, look at the [error](std-http.md#callerror) first:
 | `WrongCall`, `NoSuchHost`, `NotConnected`, `NotTrusted` | Safe, because the service hasn't received it |
 | All others | The service may have done it already, so don't send a payment twice |
 
+**A few old servers can't read the start of an `https://` connection.** It is sent in two packets, because its key also protects against quantum computers. Go and Rust's rustls do the same. The error then says `the server ended the connection at the start of TLS (Connection reset by peer)`.
+
 ## Limits
 
 | | Without a word from you | To change it |
 | :--- | :--- | :--- |
 | Time, for all of it | 60 seconds | `.timeout_ms(5000)` |
-| Size of the answer | 10 MB | `.max_bytes(1000000)` |
+| Size of the answer | 10 MB, or 1 GB with `http.save` | `.max_bytes(1000000)` |
 | Redirects, for `get` and `head` | 10 | `.redirects(0)` |
+
+**In a page of your own server,** give a call less time than the server has to stop, which is [`shutdown_timeout_ms`](building-web-apps.md#stop-the-server) and normally 5 seconds. Otherwise, a stop during a call can take all of that time, and the program ends with exit code 1.
 
 The certificate of an `https://` address is always checked. For a server of your own with a certificate of its own, use [`.trust(..)`](std-http.md#calltrust).
 

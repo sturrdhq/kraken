@@ -11996,6 +11996,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 f.name == "std/fs::metadata"
             ),
             "std/fs::chmod" => fallible_unit(&ret_ct, &format!("kr_fs_chmod(v{}, v{})", p(0), p(1))),
+            "std/fs::make_private" => fallible_unit(&ret_ct, &format!("kr_fs_make_private(v{})", p(0))),
             "std/fs::mkdir" => fallible_unit(&ret_ct, &format!("kr_fs_make_folder(v{})", p(0))),
             "std/fs::symlink" => {
                 fallible_unit(&ret_ct, &format!("kr_fs_symlink(v{}, v{})", p(0), p(1)))
@@ -12370,7 +12371,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             ),
             "std/net::handles_of" => format!("    return kr_net_handles((int)v{}->f_fd);", p(0)),
             "std/net::number_of" => format!("    return kr_net_share((int)v{}->f_fd);", p(0)),
-            "std/net::TcpStream.clone_handle" => format!(
+            "std/net::TcpStream.share" => format!(
                 "\
     {ret_ct} _out;
     _out.f_fd = kr_net_share((int)v{0}->f_fd);
@@ -13008,7 +13009,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _ch == NULL || kr_channel_has_ended(_ch);",
                 p(0)
             ),
-            "std/sync::Sender.clone_handle" | "std/sync::Receiver.clone_handle" => {
+            "std/sync::Sender.share" | "std/sync::Receiver.share" => {
                 let side = if template.starts_with("std/sync::Sender") { "sender" } else { "receiver" };
                 format!(
                     "\
@@ -13123,7 +13124,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                     p(1)
                 )
             }
-            "std/sync::Mutex.clone_handle" => format!(
+            "std/sync::Mutex.share" => format!(
                 "\
     void* _b = (void*)(uintptr_t)v{0}->f_raw;
     if (_b != NULL) kr_shared_keep(_b);
@@ -13201,7 +13202,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                     p(0)
                 )
             }
-            "std/sync::Shared.clone_handle" => format!(
+            "std/sync::Shared.share" => format!(
                 "\
     void* _p = (void*)(uintptr_t)v{0}->f_raw;
     if (_p != NULL) kr_shared_keep(_p);
@@ -13499,7 +13500,7 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
 
     Some(match name {
         "Trust.from_pem" => handle(&format!("KrTlsTrust* _h = NULL;\n    int _err = kr_tls_trust(v{}, &_h);", p(0))),
-        "Trust.clone_handle" => another("KrTlsTrust", "kr_tls_trust_share") + "    return _out;",
+        "Trust.share" => another("KrTlsTrust", "kr_tls_trust_share") + "    return _out;",
         "Trust.close" => format!(
             "    KrTlsTrust* _h = (KrTlsTrust*)(uintptr_t)v{}.f_raw;\n    if (_h != NULL) kr_tls_trust_drop(&_h);",
             p(0)
@@ -13523,7 +13524,7 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
             p(1),
             &format!("{closed} ? EBADF : kr_tls_accept({}, &_fd, v{}, &_t)", own("KrTlsServer"), p(2)),
         ),
-        "TlsServer.clone_handle" => another("KrTlsServer", "kr_tls_server_share") + "    return _out;",
+        "TlsServer.share" => another("KrTlsServer", "kr_tls_server_share") + "    return _out;",
         "TlsServer.close" => format!(
             "    KrTlsServer* _h = (KrTlsServer*)(uintptr_t)v{}.f_raw;\n    if (_h != NULL) kr_tls_server_drop(&_h);",
             p(0)
@@ -13585,7 +13586,7 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
             fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_wait_to_read({}, v{})", own("KrTls"), p(1)))
         }
         "TlsStream.shutdown" => format!("    if (!({closed})) kr_tls_end_all({});", own("KrTls")),
-        "TlsStream.clone_handle" => {
+        "TlsStream.share" => {
             another("KrTls", "kr_tls_share")
                 + &format!(
                     "    _out.f_peer_ip = kr_str_clone(v{0}->f_peer_ip);\n    _out.f_peer_port = v{0}->f_peer_port;\n    return _out;",
@@ -13886,6 +13887,8 @@ KR_UNUSED KR_NOINLINE static void kr_show_start(KrShown* shown, KrStr* to) {
 
 KR_UNUSED KR_NOINLINE static void kr_show_end(const KrShown* shown) { *kr_shown_here() = shown->outer; }
 
+KR_UNUSED KR_COLD KR_NOINLINE static bool kr_show_is_open(void) { return *kr_shown_here() != NULL; }
+
 /* The task crashes. The next line starts on a line of its own. */
 KR_COLD KR_NOINLINE static void kr_show_cut(void) {
     KrShown** here = kr_shown_here();
@@ -13893,7 +13896,7 @@ KR_COLD KR_NOINLINE static void kr_show_cut(void) {
     *here = NULL;
     for (; shown != NULL; shown = shown->outer) {
         struct iovec parts[2] = {{shown->text->ptr, shown->text->len}, {(char[]){'\n'}, 1}};
-        if (shown->text->len > 0 || kr_line.holds) (void)kr_line_out(parts, 2, true);
+        if (shown->text->len > 0 || kr_line.holds || kr_writers_in_line()) (void)kr_line_out(parts, 2, true);
     }
 }
 
@@ -17740,22 +17743,28 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         });
     }
 
-    /// Only a program that asks how long ago the stop was has the code that writes it down.
+    /// Only a program that asks how long ago the stop was has the code that writes it down. This is so in one C file, in
+    /// several, and for `kraken test`.
     #[test]
     fn the_time_of_the_stop_is_only_there_if_needed() {
-        let c_of = |body: &str, in_parts: bool| {
-            let src = format!("--- main.kr\nimport \"std/net\"\nfn main() {{\n {body}\n}}\n");
+        let c_of = |body: &str, in_test: bool| {
+            let start = if in_test { "test \"one\"" } else { "fn main()" };
+            let src = format!("--- main.kr\nimport \"std/net\"\n{start} {{\n {body}\n}}\n");
             let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
             assert!(errors.is_empty(), "{errors:?}");
-            let module = ir::lower(&program, &registry);
-            if !in_parts {
-                return emit_c(&module, &registry);
-            }
-            emit_c_sharded(&module, &registry, false, false, "", "").std_main_shard.expect("has std/net")
+            let mut module = if in_test { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
+            // As in a real build. Before this, the module has all functions of `std/net`.
+            crate::unused::remove_unused_std(&mut module, &registry);
+            let parts = emit_c_sharded(&module, &registry, false, in_test, "", "");
+            [emit_c(&module, &registry), parts.std_main_shard.expect("has std/net")]
         };
-        for in_parts in [false, true] {
-            assert!(!c_of("print(net.stopping())", in_parts).contains("#define KR_STOP_TIME 1"));
-            assert!(c_of("print(net.stopping_ms())", in_parts).contains("#define KR_STOP_TIME 1"));
+        for in_test in [false, true] {
+            for c in c_of("print(net.stopping())", in_test) {
+                assert!(!c.contains("#define KR_STOP_TIME 1"));
+            }
+            for c in c_of("print(net.stopping_ms())", in_test) {
+                assert!(c.contains("#define KR_STOP_TIME 1"));
+            }
         }
     }
 

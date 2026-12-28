@@ -54,7 +54,12 @@ These methods are the same as for a list:
 | [`get`](ref-lists.md#get), [`slice`](ref-lists.md#slice) | An item or a part, or `none` |
 | [`contains`](ref-lists.md#contains), [`index_of`](ref-lists.md#index_of) | Search |
 | [`swap`](ref-lists.md#swap) | Swaps two items |
+| [`sort_by`](ref-lists.md#sort_by) | Sorts the items |
+| [`map`](ref-lists.md#map), [`filter`](ref-lists.md#filter) | A new list |
+| [`find`](ref-lists.md#find), [`any`](ref-lists.md#any), [`all`](ref-lists.md#all), [`count`](ref-lists.md#count) | Search with a function |
 | [`copy`](ref-lists.md#copy) | A second array |
+
+A `[u8; N]` can also [read and write numbers](ref-bytes.md#numbers) as a list of bytes does.
 
 ## As a parameter
 
