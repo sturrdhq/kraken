@@ -222,9 +222,11 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
         let Some(part) = parts[item.file] else { continue };
         for (name, span) in &item.names {
             let kinds = graph.kinds(name);
-            let other = file_of.get(name.as_str()).copied();
+            // A name of C is in the file whose `extern` block has it. With `pub`, other modules can use it too.
+            let c_file = || names::c_file(module_of(name));
+            let other = file_of.get(name.as_str()).copied().or_else(c_file);
             // What the part has itself is in its list anyway, and so is the header of a C function.
-            if kinds.is_empty() || other.is_some_and(|other| parts[other] == Some(part)) || is_c_name(module_of(name)) {
+            if kinds.is_empty() || other.is_some_and(|other| parts[other] == Some(part)) {
                 continue;
             }
             let through = other.map(|other| {
