@@ -32,6 +32,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about 65% less time, and `checked_add` 35% less.
 - **Writing CSV with short values in quotes is faster**, such as `4"` or `a, b`. Values in quotes with 9 to 15 letters take slightly longer than before.
 - **Dropping a value that contains itself is faster**, such as a tree or a `Json`. So reading a JSON text of an unknown shape takes less time too, above all for short messages and for files with many numbers.
+- **Reading JSON with long decimal numbers is faster**: a list of numbers with 16 to 19 digits, such as `0.30000000000000004`, takes about 10% less time on Linux with x86-64 and on a Mac.
 
 ### Repaired
 

@@ -256,13 +256,16 @@ fn write_num(out: &mut str, value: float) {
     if value.is_finite() { out.push_str(f"{value}") } else { out.push_str("null") }
 }
 
-// The C code of the compiler takes the place of these three bodies. The first two look at 16 bytes at once.
+// The C code of the compiler takes the place of these bodies. The first two look at 16 bytes at once.
 
 /// Writes text in quotes, with an escape for each `"`, `\` and control character.
 fn write_text(_out: &mut str, _text: &str) {}
 
 /// Where the first of these bytes is, from `start` on. Without one, this is the end of the text.
 fn plain_end(_text: &str, start: usize) -> usize { return start }
+
+/// The nearest float to the number that `digits` make, with the last `behind` of them behind the point.
+fn nearest_float(_digits: u64, _behind: usize) -> float { return 0.0 }
 
 /// A copy that only has as much memory as it needs. Then `out` is empty, but keeps its own memory.
 fn take_copy(out: &mut str) -> str { return (*out).copy() }
