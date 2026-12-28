@@ -5,6 +5,7 @@ use super::json::{self, Way, is_json};
 use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
+use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
 use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
 
@@ -38,6 +39,15 @@ pub(super) fn or_similar<'n>(
     }
     let declared = known[better.as_str()];
     found.with_label(declared, label).with_help(format!("did you mean `{better}`?"))
+}
+
+/// Adds where the docs have what to use for `name`, if it is one from another language and nothing better was found.
+pub(super) fn or_in_docs(found: Diagnostic, name: &str) -> Diagnostic {
+    let is_variable = found.code == Some("unknown-variable");
+    match docs::instead_of(short(name), is_variable).filter(|_| found.help.is_none()) {
+        Some(help) => found.with_help(help),
+        None => found,
+    }
 }
 
 /// The items that could be meant by `name`: the ones of its own module. What a file imports was looked
@@ -281,17 +291,17 @@ impl<'a> FnChecker<'a> {
         self.registry.stand_ins.contains(name) && !self.registry.limited.contains(name)
     }
 
-    /// Whether this is a type of the library that gives another handle to the same value with `clone_handle()`.
+    /// Whether this is a type of the library that gives another handle to the same value with `share()`.
     pub(super) fn has_handles(&self, ty: &Type) -> bool {
         TypeRegistry::named(ty).is_some_and(|owner| {
-            let own = || self.registry.functions.contains_key(&format!("{owner}.clone_handle"));
-            self.registry.declared_name(owner).starts_with("std/") && (own() || self.method_template(owner, "clone_handle").is_some())
+            let own = || self.registry.functions.contains_key(&format!("{owner}.share"));
+            self.registry.declared_name(owner).starts_with("std/") && (own() || self.method_template(owner, "share").is_some())
         })
     }
 
     /// `value.method()`, where the type of the value has no such method.
-    pub(super) fn no_method(&self, ty: &Type, method: &Ident) -> Diagnostic {
-        let name = &method.name;
+    pub(super) fn no_method(&mut self, value: &ExprInfo, object: &Expr, method: &Ident) -> Diagnostic {
+        let (ty, name) = (&value.ty, &method.name);
         let found =
             Diagnostic::error(format!("`{ty}` has no method `{name}`"), method.span).with_code("no-such-member");
         let owner = TypeRegistry::named(ty);
@@ -300,6 +310,11 @@ impl<'a> FnChecker<'a> {
         }
         if owner.is_some_and(|owner| self.is_only_a_field(owner, name)) {
             return found.with_help(format!("`{name}` is a field; access it without `()`"));
+        }
+        if name == "clone"
+            && let Some(help) = self.another_handle(ty, object)
+        {
+            return found.with_help(help);
         }
         let mut own = owner.map(|owner| self.known_methods(owner, true)).unwrap_or_default();
         if let Some(owner) = TypeRegistry::owner_name(ty) {
@@ -312,7 +327,73 @@ impl<'a> FnChecker<'a> {
         }
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
         let found = or_similar(found, name, built_in.chain(own), "defined here");
-        self.with_trait_for(found, ty, method)
+        let found = self.with_trait_for(found, ty, method);
+        let found = match name.as_str() {
+            _ if found.help.is_some() => found,
+            "share" => found.with_some_help(self.how_to_share(value, object)),
+            "clone" if !self.registry.is_auto_copy(ty.behind_pointers()) => {
+                let copy = simple_place(object).and_then(|place| self.copy_of(ty, &place));
+                found.with_some_help(copy.map(|copy| format!("write `{copy}`")))
+            }
+            _ => found,
+        };
+        // The docs have no answer for a type of the program.
+        if owner.is_some() { found } else { or_in_docs(found, name) }
+    }
+
+    /// The help for somebody who wants to copy a value of the library that several can use.
+    pub(super) fn another_handle(&self, ty: &Type, object: &Expr) -> Option<String> {
+        let place = simple_place(object).unwrap_or_default();
+        self.has_handles(ty).then(|| format!("write `{place}.share()` for another handle to the same value"))
+    }
+
+    /// The help for `user.share()`, where `user` is an ordinary value. It only says what the compiler takes there.
+    fn how_to_share(&mut self, value: &ExprInfo, object: &Expr) -> Option<String> {
+        let (inner, registry) = (value.ty.behind_pointers(), self.registry);
+        if registry.is_auto_copy(inner) || registry.contains_borrow(inner) || registry.holds_c_pointer(inner) {
+            return None;
+        }
+        let import = "with `import { shared } from \"std/sync\"`";
+        let Some(place) = simple_place(object) else {
+            let is_new = self.can_give(value, object.span) && value.place.is_none();
+            return is_new.then(|| format!("put the value into `shared(...)` first, {import}"));
+        };
+        let copy = self.copy_of(&value.ty, &place);
+        let own = match value.place.is_some() && self.can_give(value, object.span) {
+            true => place.clone(),
+            false => copy.clone()?,
+        };
+        let name = place.rsplit('.').next().filter(|name| *name != "self").unwrap_or("value");
+        let or_copy = copy.map(|copy| format!(", or give a copy: `{copy}`")).unwrap_or_default();
+        Some(format!("write `let {name} = shared({own})` first, {import}{or_copy}"))
+    }
+
+    /// How to copy the value at `place`, also if it is behind a pointer there.
+    fn copy_of(&self, ty: &Type, place: &str) -> Option<String> {
+        let can_copy = |ty: &Type| !matches!(ty, Type::Ref { .. }) && self.registry.can_explicit_copy(ty);
+        match ty {
+            Type::Ref { mutable, inner } if can_copy(inner) => {
+                Some(if *mutable { format!("(*{place}).copy()") } else { format!("{place}.copy()") })
+            }
+            _ => can_copy(ty).then(|| format!("{place}.copy()")),
+        }
+    }
+
+    /// Whether `value`, and not only a pointer to it, can move away at `at`.
+    fn can_give(&mut self, value: &ExprInfo, at: Span) -> bool {
+        if matches!(value.ty, Type::Ref { .. }) {
+            return false;
+        }
+        let given: Vec<usize> = self.closures.iter().map(|closure| closure.given_away.len()).collect();
+        let (can_move, _) = self.try_out(|me| {
+            let before = me.diagnostics.len();
+            me.consume_value(value, at);
+            me.diagnostics.len() == before
+        });
+        for (closure, len) in self.closures.iter_mut().zip(given) {
+            closure.given_away.truncate(len);
+        }
+        can_move
     }
 
     /// Adds which `impl` is missing, if a trait that can be used here has a function with this name.
@@ -341,9 +422,9 @@ impl<'a> FnChecker<'a> {
             "recv_timeout" => format!("`{channel}.receiver.{name}(...)`"),
             "close_channel" => format!("`{channel}.sender.close()`"),
             "close" => format!("`{channel}.sender.close()` or `{channel}.receiver.close()`"),
-            "clone_handle" => format!(
+            "share" | "clone_handle" | "clone" => format!(
                 "give the task the one that it needs, `{channel}.sender` or `{channel}.receiver`. For more tasks, both \
-                 have `clone_handle()`, but a receiver waits until every sender is gone"
+                 have `share()`, but a receiver waits until every sender is gone"
             ),
             _ => return None,
         };
@@ -398,8 +479,10 @@ impl<'a> FnChecker<'a> {
             let help = format!("use `.get(\"{name}\")`, or read the text into a struct: `let value: User = ");
             return found.with_help(help + "json.parse(text) ...`");
         }
-        let fields = owner.map(|owner| self.known_fields(owner)).unwrap_or_default();
-        or_similar(found, name, fields, "defined here")
+        match owner {
+            Some(owner) => or_similar(found, name, self.known_fields(owner), "defined here"),
+            None => or_in_docs(found, name),
+        }
     }
 
     /// The fields of a struct that can be used here.
@@ -445,7 +528,7 @@ impl<'a> FnChecker<'a> {
         let variables = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
         let consts = self.constants_near(module_of(name), span).filter(|_| !is_assigned);
         // A variable hides a constant with the same name.
-        or_similar(found, name, consts.chain(variables), "declared here")
+        or_in_docs(or_similar(found, name, consts.chain(variables), "declared here"), name)
     }
 
     pub(super) fn unknown_function(&self, name: &str, span: Span) -> Diagnostic {
@@ -466,7 +549,7 @@ impl<'a> FnChecker<'a> {
         let structs = types.filter(|(key, _)| is_struct(key));
         let own = in_module_of(name, ordinary.chain(generic).filter(is_plain).chain(structs));
         let built_in = ["print", "str", "read_file", "assert", "replace"].map(|name| (name, Span::default()));
-        or_similar(found, name, built_in.into_iter().chain(own), "defined here")
+        or_in_docs(or_similar(found, name, built_in.into_iter().chain(own), "defined here"), name)
     }
 
     /// The error for changing something that can't change. Without a place, it is a temporary value.

@@ -37,7 +37,7 @@ fn main() fails str {
 
 ## Read and write at the same time
 
-`clone_handle` gives another task a handle for the same connection. So one can wait for what arrives while the other one writes:
+[`share`](std-sync.md#share) gives another task a handle for the same connection. So one can wait for what arrives while the other one writes:
 
 ```kraken
 import "std/net"
@@ -69,7 +69,7 @@ fn main() fails str {
     sync.spawn(|| echo(listener))
 
     let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
-    let reader = stream.clone_handle()
+    let reader = stream.share()
     let answer = sync.spawn(|| read_all(reader))
     for word in ["one ", "two ", "three"] { try stream.write_str(word, 5000) }
     try stream.shutdown_write()
@@ -259,7 +259,7 @@ struct TcpStream
 ```
 
 A connected TCP stream. Closed automatically when it goes out of scope.
-Two tasks can share one connection via `clone_handle` (one reading and one writing).
+Two tasks can share one connection via `share` (one reading and one writing).
 
 | Field | Meaning |
 | :--- | :--- |
@@ -392,10 +392,10 @@ more before you give up.
 After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
 then, instead of parking again.
 
-### TcpStream.clone_handle
+### TcpStream.share
 
 ```api
-fn clone_handle(&self) -> TcpStream
+fn share(&self) -> TcpStream
 ```
 
 Returns another handle to the same TCP connection so one task can read while others write. Two that write at

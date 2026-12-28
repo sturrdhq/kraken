@@ -39,6 +39,8 @@ enum AnswerStage {
 /// three things that real servers do it isn't: a line before the body can end with `\n` alone, the same length can
 /// come twice, and a header can have other bytes than UTF-8.
 struct AnswerReader {
+    // Whether anything has been read for it.
+    has_read: bool
     input: [u8]
     // Where the next line or part of the body starts in `input`, and how many bytes of an incomplete line have been
     // checked already.
@@ -70,6 +72,7 @@ struct AnswerReader {
 
     fn new(is_head: bool, wants_switch: bool, most: usize) -> AnswerReader {
         return AnswerReader(
+            has_read: false,
             input: [],
             at: 0,
             checked: 0,
@@ -117,6 +120,21 @@ struct AnswerReader {
         return !self.input.is_empty() ||
             self.stage != AnswerStage.FirstLine ||
             self.early_answers > 0
+    }
+
+    /// Whether the status and the headers are there.
+    fn has_head(&self) -> bool {
+        return self.stage != AnswerStage.FirstLine && self.stage != AnswerStage.Headers
+    }
+
+    fn is_done(&self) -> bool { return self.stage == AnswerStage.Done }
+
+    /// Sets how large the body can get, also after a part of it has arrived.
+    fn limit(&mut self, most: usize) fails BadAnswer {
+        self.most = most
+        // In an answer without a length, `left` is only what the old limit allowed.
+        let left = self.stage == AnswerStage.Rest ? 0usize : self.left
+        if self.body.len() > most || left > most - self.body.len() { fail BadAnswer.TooLarge }
     }
 
     /// How many bytes can go straight to the end of `body`, because nothing else comes before them. `add_body` has to

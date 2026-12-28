@@ -68,7 +68,17 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 | Method | What it does |
 | :--- | :--- |
 | [`.read_u32_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u16_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u16_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u32_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u64_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u64_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`.write_u32_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u16_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u16_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u32_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u64_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u64_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 
 ## Maps
 
@@ -102,8 +112,14 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 | [`.clamp`](ref-integers.md#clamp) | The number itself, or low if it is smaller, or high if it is larger. |
 | [`.abs`](ref-integers.md#abs) | The number without its sign. |
 | [`.checked_add`](ref-integers.md#checked_add) | The result, or none if it doesn't fit. |
+| [`.checked_sub`](ref-integers.md#checked_add) | The result, or none if it doesn't fit. |
+| [`.checked_mul`](ref-integers.md#checked_add) | The result, or none if it doesn't fit. |
 | [`.wrapping_add`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
+| [`.wrapping_sub`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
+| [`.wrapping_mul`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
 | [`.saturating_add`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
+| [`.saturating_sub`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
+| [`.saturating_mul`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
 
 ## Floats
 

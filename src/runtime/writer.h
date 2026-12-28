@@ -144,6 +144,13 @@ KR_UNUSED static void kr_writer_hand_over(KrWriter* w, size_t len, KrStrView mor
     atomic_store_explicit(&w->len, w->used, memory_order_release);
 }
 
+/* `memory_order_release` has to stay. On ARM Linux it costs up to 2 ns for a very short text, but without it another
+ * thread can see the new length before the text. In a test in which one hands over all the time, wrong bytes came out
+ * within seconds. A `BufWriter` in Rust doesn't need it: nobody else can read its text, so that is lost if the program
+ * ends in the middle. A barrier (`dmb ishst`) and a plain store cost about the same, and a fence much more.
+ *
+ * It is enough, also when the text starts at 0 again: whoever reads the text has the lock, and the owner needs that lock
+ * to move the text or to make the length smaller. */
 KR_UNUSED static inline void kr_writer_copy(KrWriter* w, KrStrView data) {
     if (data.len > 0) memcpy(w->text + w->used, data.ptr, data.len);
     w->used += data.len;
@@ -254,6 +261,13 @@ static int kr_writers_all(int* waits) {
 
 #define KR_WRITERS_BOTH (STDOUT_FILENO | STDERR_FILENO)
 
+/* Whether it is for one of these outputs, and this task has collected something in it. */
+static bool kr_writer_waits(KrWriter* w, int outputs, KrWriterStack stack) {
+    if (!kr_writer_is_std(w) || (outputs & w->fd) == 0) return false;
+    size_t len = atomic_load_explicit(&w->len, memory_order_relaxed);
+    return len > atomic_load_explicit(&w->sent, memory_order_relaxed) && kr_writer_is_mine(w, stack);
+}
+
 /* The first writer for one of these outputs in which this task has collected something. With `locks` it comes with its lock,
  * and the caller has the output. Nobody has the lock of a writer without the output, so that never waits. */
 static KrWriter* kr_writers_mine(int outputs, bool locks) {
@@ -261,44 +275,85 @@ static KrWriter* kr_writers_mine(int outputs, bool locks) {
     KrWriterStack stack = kr_writer_stack();
     pthread_mutex_lock(&kr_writers.lock);
     KrWriter* w = kr_writers.first;
-    for (; w != NULL; w = w->next) {
-        if (!kr_writer_is_std(w) || (outputs & w->fd) == 0) continue;
-        size_t len = atomic_load_explicit(&w->len, memory_order_relaxed);
-        if (len > atomic_load_explicit(&w->sent, memory_order_relaxed) && kr_writer_is_mine(w, stack)) break;
-    }
+    while (w != NULL && !kr_writer_waits(w, outputs, stack)) w = w->next;
     if (locks && w != NULL) pthread_mutex_lock(&w->lock);
     pthread_mutex_unlock(&kr_writers.lock);
     return w;
 }
 
 /* Writes what this task has collected for these outputs. If that is nothing, it waits for none of them, because it can take
- * long until somebody reads what is in a full pipe. */
-static void kr_writers_mine_out(int outputs) {
+ * long until somebody reads what is in a full pipe. With `lines`, the start of a line stays, and what comes after it. */
+static void kr_writers_mine_out(int outputs, bool lines) {
     for (int fd = STDOUT_FILENO; fd <= STDERR_FILENO; fd++) {
         if ((outputs & fd) == 0 || kr_writers_mine(fd, false) == NULL) continue;
         FILE* file = fd == STDOUT_FILENO ? stdout : stderr;
         flockfile(file);
         if (fd == STDOUT_FILENO && KR_C_PRINTED) fflush(stdout);
-        for (KrWriter* w; (w = kr_writers_mine(fd, true)) != NULL;) {
-            kr_writer_send_up_to(w, atomic_load_explicit(&w->len, memory_order_acquire));
+        bool stays = false;
+        for (KrWriter* w; !stays && (w = kr_writers_mine(fd, true)) != NULL;) {
+            /* Only once, because it grows if the writer has gone to another task. */
+            size_t len = atomic_load_explicit(&w->len, memory_order_acquire);
+            size_t end = lines ? kr_writer_lines(w->text, len) : len;
+            kr_writer_send_up_to(w, end);
+            stays = end < len;
             pthread_mutex_unlock(&w->lock);
         }
         funlockfile(file);
     }
 }
 
-/* Before this task reads, or shows the message of a crash: what it has collected for the two outputs comes first. */
-void kr_writers_here(void) { kr_writers_mine_out(KR_WRITERS_BOTH); }
+/* Before this task reads: what it has collected for the two outputs comes first. */
+void kr_writers_here(void) { kr_writers_mine_out(KR_WRITERS_BOTH, false); }
 
 /* Before this task prints: the same, and then `flockfile`. What is for this output goes out with the lock, so that no line
  * of another task gets between. What is for the other one goes out without it, because that can take long. */
 void kr_writers_lock(FILE* file) {
     int own = file == stdout ? STDOUT_FILENO : STDERR_FILENO;
     bool has_some = kr_writers_mine(KR_WRITERS_BOTH, false) != NULL;
-    if (has_some) kr_writers_mine_out(KR_WRITERS_BOTH & ~own);
+    if (has_some) kr_writers_mine_out(KR_WRITERS_BOTH & ~own, false);
     flockfile(file);
-    if (has_some) kr_writers_mine_out(own);
+    if (has_some) kr_writers_mine_out(own, false);
 }
+
+typedef struct KrWritersText {
+    bool lines; /* it starts with whole lines */
+    bool half;  /* it ends in the middle of a line */
+} KrWritersText;
+
+/* What this task has collected for the output. It waits for nobody who writes: if another thread has the lock of a writer,
+ * then this task doesn't write there. It needs that lock, because a writer that has gone to another task still seems to be
+ * mine, and that task can free the text. */
+static KrWritersText kr_writers_text(void) {
+    KrWritersText all = {false, false};
+    if (kr_writers_mine(STDOUT_FILENO, false) == NULL) return all;
+    KrWriterStack stack = kr_writer_stack();
+    bool first = true;
+    pthread_mutex_lock(&kr_writers.lock);
+    for (KrWriter* w = kr_writers.first; w != NULL; w = w->next) {
+        if (!kr_writer_waits(w, STDOUT_FILENO, stack) || pthread_mutex_trylock(&w->lock) != 0) continue;
+        size_t len = atomic_load_explicit(&w->len, memory_order_acquire);
+        size_t sent = atomic_load_explicit(&w->sent, memory_order_relaxed);
+        if (len > sent) {
+            if (first) all.lines = kr_writer_lines(w->text, len) > sent;
+            all.half = w->text[len - 1u] != '\n';
+            first = false;
+        }
+        pthread_mutex_unlock(&w->lock);
+    }
+    pthread_mutex_unlock(&kr_writers.lock);
+    return all;
+}
+
+/* Before the message of a crash: the same. But if the crash cuts a line that the task prints, the half line that it has
+ * collected can be the start of that one. Then it stays, and `kr_show_cut` writes both after the message, with one lock.
+ * Nobody has the output while the message goes out, because that can take long. */
+void kr_writers_before_crash(bool in_line) {
+    if (!in_line || kr_writers_text().lines) kr_writers_mine_out(STDOUT_FILENO, in_line);
+    kr_writers_mine_out(STDERR_FILENO, false);
+}
+
+/* Whether what this task has collected for the output ends in the middle of a line. */
+bool kr_writers_in_line(void) { return kr_writers_text().half; }
 
 /* Before a crash ends the program. The message of the crash matters more than an error here. */
 void kr_writers_crash(bool in_handler) {

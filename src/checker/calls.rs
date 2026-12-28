@@ -3,7 +3,7 @@ use super::c_structs::ZERO_REST;
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
 use super::*;
-use crate::names::module_of;
+use crate::names::{module_of, name_before};
 use crate::types::{GET_OR_INSERT, STRING};
 
 /// Whether formatted text has to become a `&str` to fit the type that is expected of it.
@@ -686,7 +686,8 @@ impl<'a> FnChecker<'a> {
             ExprKind::Field { object, .. } if self.unknown_name(object) => return,
             ExprKind::Field { object, field } => {
                 if let Some(owner) = self.type_without(object, &field.name) {
-                    let found = self.no_method(&Type::Struct(owner), field);
+                    let value = ExprInfo { ty: Type::Struct(owner), ..ExprInfo::error() };
+                    let found = self.no_method(&value, object, field);
                     self.report(found);
                     return;
                 }
@@ -811,6 +812,19 @@ impl<'a> FnChecker<'a> {
         ExprInfo::error()
     }
 
+    /// The full name of a function that is called, with its old name if that one is written between the places in `at`.
+    fn as_called(&self, sig: &FnSig, at: std::ops::Range<usize>) -> String {
+        let name = sig.name.trim_start_matches(':');
+        let is_there = |now: &str| {
+            let mut names = self.findings.names.iter();
+            names.any(|(span, name)| at.contains(&span.start) && name == now)
+        };
+        match name.rsplit_once('.').and_then(|(owner, now)| Some((owner, now, name_before(now)?))) {
+            Some((owner, now, old)) if is_there(now) => format!("{owner}.{old}"),
+            _ => name.to_string(),
+        }
+    }
+
     /// Checks a call to a declared function. For `object.method(...)`, `receiver` is the object and
     /// what was found out about it, and fills the `self` parameter.
     pub(super) fn check_user_fn_call(
@@ -823,7 +837,9 @@ impl<'a> FnChecker<'a> {
         let self_count = usize::from(receiver.is_some());
         if args.len() + self_count != sig.params.len() {
             let takes = count(sig.params.len() - self_count, "argument");
-            let message = format!("`{}` takes {takes}, found {}", sig.name.trim_start_matches(':'), args.len());
+            let start = receiver.as_ref().map_or(span.start, |(object, _)| object.span.end);
+            let name = self.as_called(sig, start..args.first().map_or(span.end, |arg| arg.span.start));
+            let message = format!("`{name}` takes {takes}, found {}", args.len());
             self.report(Diagnostic::error(message, span).with_code("argument-count"));
             self.check_args(args);
             return ExprInfo::error();
@@ -2368,6 +2384,7 @@ impl<'a> FnChecker<'a> {
         if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
             self.use_function(owner, method, &by_trait);
         }
+        let written = &method.name;
         let method = match &by_trait {
             Some(found) => &found.name,
             None => method,
@@ -2402,7 +2419,7 @@ impl<'a> FnChecker<'a> {
             return self.check_user_fn_call(&sig, Some((object, recv)), args, span);
         }
         if types.is_some() {
-            self.report(Diagnostic::error(not_generic(&method.name), method.span).with_code("not-generic-method"));
+            self.report(Diagnostic::error(not_generic(written), method.span).with_code("not-generic-method"));
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -2501,7 +2518,8 @@ impl<'a> FnChecker<'a> {
                 let found = self.cannot_copy(&out_ty, &recv.ty, span);
                 let behind = object.short_text().filter(|_| matches!(&recv.ty, Type::Ref { mutable: true, inner }
                     if self.registry.can_explicit_copy(inner)));
-                let found = found.with_some_help(behind.map(|p| format!("to copy what is behind it, write `(*{p}).copy()`")));
+                let help = behind.map(|p| format!("to copy what is behind it, write `(*{p}).copy()`"));
+                let found = found.with_some_help(help.or_else(|| self.another_handle(&recv.ty, object)));
                 self.report(found);
                 return ExprInfo::error();
             }
@@ -2609,7 +2627,7 @@ impl<'a> FnChecker<'a> {
                     self.check_number_args(&base_ty, method, (object, &recv, deref_place.as_ref()), args, span)
                 }
                 _ => {
-                    let found = self.no_method(&recv.ty, method);
+                    let found = self.no_method(&recv, object, method);
                     self.report(found);
                     ExprInfo::error()
                 }
@@ -2645,7 +2663,7 @@ impl<'a> FnChecker<'a> {
                     found
                 }
                 _ => {
-                    let found = self.no_method(&recv.ty, method);
+                    let found = self.no_method(&recv, object, method);
                     self.report(found);
                     ExprInfo::error()
                 }
@@ -2742,7 +2760,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 _ => {
-                    let found = self.no_method(&recv.ty, method);
+                    let found = self.no_method(&recv, object, method);
                     self.report(found);
                     ExprInfo::error()
                 }
@@ -2898,7 +2916,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 _ => {
-                    let found = self.no_method(&recv.ty, method);
+                    let found = self.no_method(&recv, object, method);
                     self.report(found);
                     ExprInfo::error()
                 }
@@ -2982,7 +3000,7 @@ impl<'a> FnChecker<'a> {
                 }
                 _ => {
                     let resizes = ListOp::method(&method.name).is_some_and(|op| op != ListOp::Reverse);
-                    let found = self.no_method(&recv.ty, method);
+                    let found = self.no_method(&recv, object, method);
                     let found = match resizes || matches!(method.name.as_str(), "push" | "pop") {
                         true => found.with_note("fixed arrays cannot change size"),
                         false => found,
@@ -3075,14 +3093,14 @@ impl<'a> FnChecker<'a> {
                     self.taken_out(recv, deref_place.as_ref(), *v_ty)
                 }
                 _ => {
-                    let found = self.no_method(&recv.ty, method);
+                    let found = self.no_method(&recv, object, method);
                     self.report(found);
                     ExprInfo::error()
                 }
             },
 
             _ => {
-                let mut found = self.no_method(&recv.ty, method);
+                let mut found = self.no_method(&recv, object, method);
                 let form = self.form_since_change(&recv.ty, object, method);
                 if let Some(help) = form.or_else(|| self.only_with_lock(&recv.ty, object, method)) {
                     found = found.with_help(help);

@@ -456,7 +456,7 @@ fn about_module<'a>(
 
 /// The comment at the start of a file, if there is an empty line after it. If its first lines start
 /// with `///`, the rest isn't for the users of the module.
-fn comment_at_the_start(text: &str) -> String {
+pub fn comment_at_the_start(text: &str) -> String {
     let text = text.trim_start_matches('\u{FEFF}');
     let is_comment = |line: &&str| line.starts_with("//");
     let lines: Vec<&str> = text.lines().take_while(is_comment).collect();
@@ -3193,10 +3193,11 @@ impl Doc {
         let symbol = &self.analysis.symbols[id];
         let mut all = self.analysis.same_function(id).into_iter();
         if all.any(|id| self.is_in_library(&self.analysis.symbols[id], open)) {
-            return Some(format!(
-                "`{}` is part of the standard library, so it can't be renamed",
-                symbol.name
-            ));
+            let written = self.token_at(pos).map(|i| self.tokens[i].span).and_then(|at| self.text.src.get(at.start..at.end));
+            let old = symbol.old_name.filter(|old| written == Some(old));
+            let (name, now) = (old.unwrap_or(&symbol.name), &symbol.name);
+            let more = if old.is_some() { format!(". It is called `{now}` now, and a quick fix changes that") } else { String::new() };
+            return Some(format!("`{name}` is part of the standard library, so it can't be renamed{more}"));
         }
         let mut others = self.analysis.same_function(id).into_iter().filter(|&id| !self.is_next_to(id));
         if let Some(library) = others.find_map(|id| self.library_of(id)) {
@@ -15802,6 +15803,39 @@ fn main() {
             let found = hover(&main(line));
             assert!(found.contains(wanted), "{line}: {found}");
         }
+    }
+
+    /// Only the new name of a function is offered, but the old one is still known.
+    #[test]
+    fn a_function_with_a_new_name() {
+        let main = |line: &str| format!("import \"std/sync\"\n\nfn main() {{\n    let count = sync.mutex(1)\n    {line}\n}}\n");
+        let found = labels(&main("count.|"));
+        let has = |name: &str| found.iter().any(|label| label == name);
+        assert!(has("share") && !has("clone_handle"), "{found:?}");
+        for line in ["let a = count.sha|re()", "let a = count.clone_ha|ndle()"] {
+            let found = hover(&main(line));
+            assert!(found.contains("share(&self) -> sync.Mutex[") && found.contains("another handle"), "{line}: {found}");
+        }
+        // The type of the result is known too.
+        assert!(labels(&main("count.clone_handle().|")).contains(&"with_lock".to_string()));
+
+        let old = main("print(count.clone_ha|ndle().with_lock(|n| *n))");
+        let renamed = ask(&old, "rename", vec![("newName", "other".into())]);
+        assert_eq!(
+            renamed.get("error").get("message").as_str(),
+            Some(
+                "`clone_handle` is part of the standard library, so it can't be renamed. It is called `share` now, and a \
+                 quick fix changes that"
+            )
+        );
+        let (_, position, _) = open(&old);
+        let range = Json::obj([("start", position.clone()), ("end", position)]);
+        let reply = ask(&old, "codeAction", vec![("range", range)]);
+        let first = &reply.get("result").as_arr()[0];
+        assert_eq!(first.get("title").as_str(), Some("Rename to `share`"));
+        assert!(first.get("isPreferred") == &Json::Bool(true));
+        let fixed = edited(&old, first.get("edit").get("changes").get(URI));
+        assert_eq!(fixed, main("print(count.share().with_lock(|n| *n))"));
     }
 
     /// `sync.catch_panic` returns a `bool` for a function without a result.
