@@ -18,6 +18,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
 - On a Mac, a task that waits for a connection no longer sleeps on although something has arrived. This could happen if several tasks used the same connection at the same moment, for example a `TcpStream` in a `Shared`.
 - A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
+- On Linux with x86-64, a change in one place of a program can no longer make a loop in another function up to 10% slower or faster. That happened because the loop was then at another place in memory. Programs don't get faster by this on average. But if a program takes longer after a change, the change itself is now the reason.
 
 ## 0.4.1
 

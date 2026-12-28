@@ -332,7 +332,14 @@ pub(crate) const APART: &[&str] =
 /// `-mno-outline`: for ARM, Apple's clang moves equal pieces of code into small functions of their own to save space,
 /// also out of loops, and each round then has two jumps more. Without that, the code of most programs changes by less
 /// than 1%. In small ones it can be 4% bigger.
-pub(crate) const FAST: [&str; 3] = ["-O3", "-fno-math-errno", "-mno-outline"];
+/// `-falign-functions=64`: each function starts at a new part of 64 bytes, which is how much a processor with x86-64 loads
+/// at once. Without that, a change anywhere in a program moves all functions behind it, and the same loop can then take
+/// up to 10% longer. The code gets 1 to 4% bigger.
+pub(crate) const FAST: &[&str] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    &["-O3", "-fno-math-errno", "-mno-outline", "-falign-functions=64"]
+} else {
+    &["-O3", "-fno-math-errno", "-mno-outline"]
+};
 
 /// For a debugger, in a debug build. `calls.rs` reads version 4 too.
 pub(crate) const DEBUG: &str = "-gdwarf-4";
@@ -2461,11 +2468,29 @@ fn main() {
         if release {
             let names = Command::new("nm").arg(out_bin).output().unwrap();
             assert!(names.status.success());
-            assert!(!String::from_utf8(names.stdout).unwrap().contains("OUTLINED"), "clang moved code into its own functions");
+            let names = String::from_utf8(names.stdout).unwrap();
+            assert!(!names.contains("OUTLINED"), "clang moved code into its own functions");
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                all_start_at_a_multiple_of_64(&names);
+            }
         }
         let out = Command::new(out_bin).output().unwrap();
         assert!(out.status.success());
         (stats, String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// `names` is what `nm` says about a program. The code for a crash is only small.
+    fn all_start_at_a_multiple_of_64(names: &str) {
+        let own = names.lines().filter_map(|line| match line.split(' ').collect::<Vec<_>>()[..] {
+            [place, "t" | "T", name] if name.starts_with("kr_") => {
+                Some((u64::from_str_radix(place, 16).unwrap(), name))
+            }
+            _ => None,
+        });
+        let own: Vec<(u64, &str)> = own.filter(|(_, name)| !KRAKEN_CALLS_C.contains(&format!(" {name}("))).collect();
+        assert!(!own.is_empty(), "no functions: {names}");
+        let others: Vec<_> = own.iter().filter(|(place, _)| place % 64 != 0).collect();
+        assert!(others.is_empty(), "{others:?}");
     }
 
     #[test]
