@@ -4004,6 +4004,7 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         assert_eq!(found, ["this line does nothing"], "{src}");
     }
     // A constant and a function can't get a new value. In a test, a comparison alone was meant as a check.
+    let errors = |src: &str| all(src).into_iter().map(|e| (e.message, e.help)).collect::<Vec<_>>();
     let first_help = |src: &str| errors(src).remove(0).1;
     let constant = first_help("const N: int = 1\nfn main() {\n    print(N)\n    N == 1\n}\n");
     assert_eq!(constant.as_deref(), Some("leave it out, or use it"));
@@ -4013,11 +4014,10 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         let test = first_help(&format!("fn main() {{}}\ntest \"one\" {{\n    let a = 1\n    {line}\n}}\n"));
         assert_eq!(test.as_deref(), Some("to check it, write `assert(` in front of it and `)` after it"), "{line}");
     }
-    // A value of another type would not fit there.
-    let found = errors(&format!("fn f(x: int) -> int {{\n    print(x)\n    \"one\"\n}}{main}"));
-    let other = |what: &str| (format!("nothing uses this {what}"), Some("leave it out, or use it".to_string()));
-    assert_eq!(found[0], other("text"));
-    assert!(found[1].0.contains("does not return a value on every path"), "{found:?}");
+    // A value of another type gets the same error alone, which says to add a `return` after it.
+    let found = errors("fn f(x: int) -> int {\n    print(x)\n    \"one\"\n}\nfn main() { print(f(1)) }\n");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].0.contains("can finish without returning a value"), "{found:?}");
     // `none` alone, and a last line with `;` in an `else` block that has to give a value, have errors of their own that
     // say more.
     let first = |src: &str| errors(src).remove(0);
