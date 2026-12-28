@@ -2460,6 +2460,8 @@ KR_UNUSED KR_NOINLINE KR_COMPACT static int kr_out_all(int fd, struct iovec* par
             if (poll(&room, 1, -1) > 0 && (room.revents & POLLNVAL) != 0) nanosleep(&moment, NULL);
         } else if (n < 0 && errno != EINTR) {
             return errno;
+        } else if (n == 0) {
+            return EIO; /* no system does this, but it would never end */
         }
         for (size_t done = n > 0 ? (size_t)n : 0; done > 0;) {
             size_t part = done < parts->iov_len ? done : parts->iov_len;
