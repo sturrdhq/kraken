@@ -453,7 +453,7 @@ def check_own(out):
 
 
 def check_deep(out):
-    """For deepfuzz.py, which writes a safe and a wrong program for each choice. A bit more than half of the safe ones are accepted."""
+    """For deepfuzz.py, which writes a safe and a wrong program for each choice. About two thirds of the safe ones are accepted."""
     return check_stored(out, least=0.3)
 
 
@@ -737,7 +737,7 @@ def main():
         ),
         (
             "deepfuzz",
-            [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 2))],
+            [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 4))],
             check_deep,
         ),
         (
