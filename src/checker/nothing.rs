@@ -173,6 +173,10 @@ impl Rewrite for Nothing {
     }
 
     fn block(&mut self, stmts: &mut Vec<Stmt>) {
+        // Without its `try`, a value has another place. So all of those go first, and the next round finds the rest.
+        if !self.handled.is_empty() {
+            return;
+        }
         for stmt in std::mem::take(stmts) {
             let span = stmt.span;
             let alone = |expr: Expr| Stmt { kind: StmtKind::Expr { expr, has_semi: true }, span };
