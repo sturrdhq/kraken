@@ -2763,6 +2763,138 @@ static void share(void) {
     kr_net_close(&listener);
 }
 
+/* ---- handles ---- */
+
+#define HANDLES 8
+#define HANDLE_TEXTS 4
+#define HANDLE_TEXT ((size_t)3000)
+
+typedef struct Handle {
+    int fd;
+    int number;
+} Handle;
+
+static atomic_int handles_failed;
+
+static void handle_writes(void* args) {
+    Handle h;
+    memcpy(&h, args, sizeof(h));
+    uint8_t text[HANDLE_TEXT];
+    memset(text, 'a' + h.number, sizeof(text));
+    for (int i = 0; i < HANDLE_TEXTS; i++) {
+        CHECK(kr_net_write(h.fd, (KrStrView){text, sizeof(text)}, 20000) == 0, "write");
+        if (h.number % 2 == 0) kr_task_yield();
+    }
+    if (h.number % 3 == 0) kr_net_finish(&h.fd, 0);
+    else kr_net_close(&h.fd);
+    CHECK(h.fd == -1, "it has given back its handle");
+}
+
+/* Many write, each with a handle of its own, while one waits to read. The last one closes the connection, and the next
+ * round gets its number. */
+static void handles_storm(void) {
+    for (int round = 0; round < 100; round++) {
+        int a;
+        int b;
+        atomic_int s;
+        pair(&a, &b);
+        CHECK(kr_net_shared(a) == NULL, "a new connection has one handle");
+        int number = a;
+        int reader = kr_net_share(a);
+        park_it(reader, -1, &s);
+        for (int i = 0; i < HANDLES; i++) {
+            Handle h = {kr_net_share(a), i};
+            kr_spawn(handle_writes, &h, sizeof(h));
+        }
+        kr_net_close(&a);
+        KrStr got = {NULL, 0, 0};
+        size_t n;
+        while (got.len < HANDLES * HANDLE_TEXTS * HANDLE_TEXT) {
+            CHECK(kr_net_read(b, &got, 65536, 20000, &n) == 0 && n > 0, "all of it arrives");
+        }
+        for (size_t i = 0; i < got.len; i++) {
+            CHECK(got.ptr[i] == got.ptr[i - i % HANDLE_TEXT], "nobody writes into the text of another");
+        }
+        kr_str_drop(&got);
+        CHECK(atomic_load(&s) == 0, "the reader still waits");
+        CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
+        starts_with(&s, 0);
+        others_end();
+        expect(reader, "x");
+        CHECK(kr_net_wait(b, 0) == ETIMEDOUT, "it is still open");
+        kr_net_close(&reader);
+        CHECK(kr_net_wait(b, 20000) == 0, "it is closed");
+        expect(b, "");
+        CHECK(kr_net_shared(number) == NULL, "nothing is left of the handles");
+        kr_net_close(&b);
+    }
+}
+
+static void handle_waits(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n = 1;
+    CHECK(kr_net_wait(fd, 60000) == 0, "it wakes up");
+    CHECK(kr_net_read(fd, &got, 10, 0, &n) == 0 && n == 0, "that is the end");
+    kr_net_close(&fd);
+}
+
+static void handle_is_stuck(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    CHECK(kr_net_write(fd, (KrStrView){room_text, ROOM_TEXT}, 60000) != 0, "nobody has read all of it");
+    size_t sent;
+    CHECK(kr_net_write_some(fd, lit("x"), (KrStrView){NULL, 0}, &sent) != 0 && sent == 0, "nothing can follow");
+    atomic_fetch_add(&handles_failed, 1);
+    kr_net_close(&fd);
+}
+
+/* It ends for everybody, in every way in which one can wait. */
+static void handles_end(void) {
+    for (int round = 0; round < 40; round++) {
+        int a;
+        int b;
+        atomic_int reads;
+        atomic_int writes;
+        small_pair(&a, &b, 4096);
+        size_t sent = 1;
+        while (sent > 0) {
+            CHECK(kr_net_write_some(a, (KrStrView){room_text, ROOM_TEXT}, (KrStrView){NULL, 0}, &sent) == 0, "fill");
+        }
+        atomic_store(&handles_failed, 0);
+        int reader = kr_net_share(a);
+        int writer = kr_net_share(a);
+        park_it(reader, -1, &reads);
+        park_to_write(writer, -1, &writes);
+        for (int i = 0; i < 3; i++) {
+            int waiter = kr_net_share(a);
+            int stuck = kr_net_share(a);
+            kr_spawn(handle_waits, &waiter, sizeof(waiter));
+            kr_spawn(handle_is_stuck, &stuck, sizeof(stuck));
+        }
+        if (round % 2 == 0) kr_task_sleep_ms(round % 4 == 0 ? 1 : 5);
+        kr_net_end(a);
+        kr_net_close(&a);
+        starts_with(&reads, 0);
+        while (atomic_load(&writes) == 0) kr_task_sleep_ms(1);
+        CHECK(atomic_load(&writes) == 1000, "that is no limit and no closed file");
+        others_end();
+        CHECK(atomic_load(&handles_failed) == 3, "nobody can write");
+        kr_net_close(&reader);
+        kr_net_close(&writer);
+        kr_net_close(&b);
+    }
+}
+
+static void handles(void) {
+    int closed = -1;
+    CHECK(kr_net_share(closed) == -1, "nothing to share");
+    kr_net_end(closed);
+    handles_storm();
+    handles_end();
+}
+
 /* ---- wait ---- */
 
 #define WAITERS 200
@@ -3827,6 +3959,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();
+    else if (strcmp(mode, "handles") == 0) handles();
     else if (strcmp(mode, "wait") == 0) waiting();
     else if (strcmp(mode, "ends") == 0) ends();
     else if (strcmp(mode, "udp") == 0) udp();
