@@ -337,7 +337,8 @@ pub(crate) const APART: &[&str] =
 /// than 1%. In small ones it can be 4% bigger.
 /// `-falign-functions=64`: each function starts at a new part of 64 bytes, which is how much a processor with x86-64 loads
 /// at once. Without that, a change anywhere in a program moves all functions behind it, and the same loop can then take
-/// up to 10% longer. The code gets 1 to 4% bigger.
+/// up to 10% longer. The program gets 1 to 6% bigger, most of all one with many short functions. With 32, a program that
+/// calls itself all the time (`trees`) still depends on it: 7.5% between the best and the worst order, and 2.2% with 64.
 pub(crate) const FAST: &[&str] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     &["-O3", "-fno-math-errno", "-mno-outline", "-falign-functions=64"]
 } else {
