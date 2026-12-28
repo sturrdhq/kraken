@@ -31,7 +31,8 @@
  * is still there afterwards. */
 typedef struct KrCatch {
     struct _Unwind_Exception walk;
-    uintptr_t sp; /* where the stack was when it called the function */
+    uintptr_t sp;     /* where the stack was when it called the function */
+    bool is_expected; /* see `kr_crash_is_expected` */
     jmp_buf back;
 } KrCatch;
 
@@ -43,7 +44,7 @@ typedef struct KrCrashes {
 
 static KrCrashes* kr_crashes_here(void); /* in tasks.h */
 
-static atomic_bool kr_crashed; /* any task, at any time */
+static atomic_bool kr_crashed; /* any task, at any time, without the expected ones */
 
 /* The system calls this for each function on the stack, before it runs the cleaning code. */
 KR_UNUSED static _Unwind_Reason_Code kr_crash_step(int version, _Unwind_Action actions,
@@ -68,7 +69,7 @@ KR_CRASH_LINK KR_NOINLINE KR_COLD _Noreturn void kr_crash(void) {
         kr_c_says_why(here);
         abort();
     }
-    atomic_store(&kr_crashed, true);
+    if (!here->catch->is_expected) atomic_store(&kr_crashed, true);
     here->off = 1; /* until `kr_crash_catch` goes on */
     memset(&here->catch->walk, 0, sizeof(here->catch->walk));
     _Unwind_ForcedUnwind(&here->catch->walk, kr_crash_step, here->catch);
@@ -82,6 +83,7 @@ KR_NOINLINE KR_NO_THREAD_CHECK static bool kr_crash_catch(void (*run)(void* arg)
     KrCrashes* here = kr_crashes_here();
     const KrCrashes before = *here;
     KrCatch c;
+    c.is_expected = false;
 #if defined(__aarch64__)
     __asm__("mov %0, sp" : "=r"(c.sp));
 #else
@@ -99,11 +101,15 @@ KR_NOINLINE KR_NO_THREAD_CHECK static bool kr_crash_catch(void (*run)(void* arg)
     return crashed;
 }
 
+/* In a test, a crash that `sync.catch_panic` catches is not a mistake. So the function that it runs
+ * calls this first, and the exit code stays 0. */
+KR_NO_THREAD_CHECK static void kr_crash_is_expected(void) { kr_crashes_here()->catch->is_expected = true; }
+
 /* A crash between these two ends the whole program. They can be nested. */
 KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_crash_off(void) { kr_crashes_here()->off++; }
 KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_crash_on(void) { kr_crashes_here()->off--; }
 
-/* The exit code of the program: not 0 if a task has crashed. */
+/* The exit code of the program: not 0 if there was a crash, apart from the expected ones. */
 KR_CRASH_LINK KR_UNUSED int kr_exit_code(int code) { return code == 0 && atomic_load(&kr_crashed) ? 1 : code; }
 
 #else

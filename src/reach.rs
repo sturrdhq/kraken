@@ -153,11 +153,11 @@ impl<'a> Graph<'a> {
             })
         };
         for item in items {
-            let Some(name) = &item.item else { continue };
-            let own = number(name, &mut graph, &mut named_by);
+            // Nobody can name a test, but what it names has to be known too.
+            let own = item.item.as_ref().map(|name| number(name, &mut graph, &mut named_by));
             for (other, _) in &item.names {
                 let other = number(other, &mut graph, &mut named_by);
-                named_by[other].push(own);
+                named_by[other].extend(own);
             }
         }
         while let Some((item, kind)) = open.pop_front() {
@@ -222,9 +222,11 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
         let Some(part) = parts[item.file] else { continue };
         for (name, span) in &item.names {
             let kinds = graph.kinds(name);
-            let other = file_of.get(name.as_str()).copied();
+            // A name of C is in the file whose `extern` block has it. With `pub`, other modules can use it too.
+            let c_file = || names::c_file(module_of(name));
+            let other = file_of.get(name.as_str()).copied().or_else(c_file);
             // What the part has itself is in its list anyway, and so is the header of a C function.
-            if kinds.is_empty() || other.is_some_and(|other| parts[other] == Some(part)) || is_c_name(module_of(name)) {
+            if kinds.is_empty() || other.is_some_and(|other| parts[other] == Some(part)) {
                 continue;
             }
             let through = other.map(|other| {
@@ -430,6 +432,7 @@ mod tests {
             ),
             // The code of a test runs only if somebody tests this module.
             ("import \"std/fs\"\ntest \"red\" { assert(fs.exists(\"x\")) }", "files only in tests: std/fs 2:24"),
+            ("test \"red\" { print(read_file(\"x\") else _ { return }) }", "files only in tests: read_file 1:20"),
             ("import \"std/fs\"\nfn a() -> bool { return fs.exists(\"x\") }\ntest \"red\" { assert(fs.exists(\"x\")) }", "files: std/fs 2:28"),
         ];
         let found = cases.iter().map(|(file, want)| (file, colors_with(file, ""), want));
