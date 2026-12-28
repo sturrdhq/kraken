@@ -700,6 +700,8 @@ struct OfFunction<'a> {
     has_struct: bool,
     /// The calls whose result a function gives back as it is, see `handed_on_at`.
     handed_on: HashSet<(BlockId, usize)>,
+    /// The calls that must not become a jump, if others in this function can, see `is_part_of_param`.
+    comes_back: HashSet<(BlockId, usize)>,
     /// The locals of this function that are declared where they get their value.
     declared_later: HashSet<LocalId>,
     /// The arguments that a function of the program gets itself, and not a copy, see `joined`.
@@ -8330,8 +8332,16 @@ impl<'a> CGenerator<'a> {
         let kept = self.declare_kept(&cname);
         self.func.has_struct = !guards.in_struct.is_empty();
         self.func.handed_on = f.blocks.iter().filter_map(|bb| self.handed_on_at(bb)).collect();
-        let stays_in_list = !self.func.handed_on.is_empty() || self.gives_a_part_on(f);
-        let all_calls = if stays_in_list { "KR_NO_JUMPS " } else { "" };
+        let gives_whole = self.func.given_for_good.iter().any(|(_, _, arg)| is_param(f, *arg));
+        let parts = self.func.given_for_good.iter().filter(|(_, _, arg)| self.is_part_of_param(f, *arg));
+        self.func.comes_back = parts.map(|&(block, at, _)| (block, at)).collect();
+        // A call with a whole argument can become a jump, as with a small one, and a function that calls itself 50 million
+        // times needs that. Then only the others come back.
+        let makes_no_jump = !self.func.handed_on.is_empty() || (!gives_whole && !self.func.comes_back.is_empty());
+        if makes_no_jump {
+            self.func.comes_back.clear();
+        }
+        let all_calls = if makes_no_jump { "KR_NO_JUMPS " } else { "" };
         let outside = f.captured();
 
         let use_noalias_worker = !fn_hoists.is_empty();
@@ -8768,6 +8778,9 @@ impl<'a> CGenerator<'a> {
             } else {
                 self.emit_inst(f, inst);
             }
+            if self.func.comes_back.contains(&(bb.id, idx)) {
+                self.out.push_str("    KR_COMES_BACK;\n");
+            }
             update_const_ints_for_inst(inst, &self.func.addr_taken, &mut self.func.const_ints);
             if block_end == Some(idx) {
                 self.out.push_str("    }\n");
@@ -8805,18 +8818,12 @@ impl<'a> CGenerator<'a> {
         (is_plain && is_last).then_some((bb.id, at))
     }
 
-    /// Whether the function takes a value out of a large argument of its own and gives it on to another function, as in
-    /// `let found = user else { .. }` and then `return show(found)`. The other one gets the address of a part of what this
-    /// one has got, so clang could jump there, and this function would be missing in the message of a crash.
-    ///
-    /// Not if it also gives a whole argument on. Such a call can become a jump, as with a small argument, and a function
-    /// that calls itself 50 million times needs that. Without it there is no way back here that takes no stack: whoever
-    /// calls this function with something larger than it got itself has to make that first.
-    fn gives_a_part_on(&self, f: &IrFunction) -> bool {
-        let is_own = |id: LocalId| f.params.iter().any(|(param, _, _)| *param == id);
-        let whole = |id| std::iter::successors(Some(id), |part| self.func.inside.get(part).copied()).last().unwrap_or(id);
-        let given: Vec<LocalId> = self.func.given_for_good.iter().map(|&(_, _, arg)| arg).collect();
-        given.iter().any(|&arg| !is_own(arg) && is_own(whole(arg))) && !given.iter().any(|&arg| is_own(arg))
+    /// Whether a value that the function gives on is a part of a large argument of its own, as in
+    /// `let found = user else { .. }` and then `return show(found)`. The other function gets the address of a part of what
+    /// this one has got, so clang could jump there, and this function would be missing in the message of a crash.
+    fn is_part_of_param(&self, f: &IrFunction, arg: LocalId) -> bool {
+        let whole = std::iter::successors(Some(arg), |part| self.func.inside.get(part).copied()).last();
+        whole.is_some_and(|whole| whole != arg && is_param(f, whole))
     }
 
     /// If a block ends by failing: where the result is made, and the result in one piece. With a local for it, clang would
@@ -17064,6 +17071,10 @@ fn collect_fn_addr_taken(f: &IrFunction, targeted_bbs: &HashSet<BlockId>) -> Has
     addr_taken
 }
 
+fn is_param(f: &IrFunction, id: LocalId) -> bool {
+    f.params.iter().any(|(param, _, _)| *param == id)
+}
+
 fn update_const_ints_for_inst(
     inst: &IrInst,
     addr_taken: &HashSet<LocalId>,
@@ -18236,20 +18247,26 @@ fn main() {
     }
 
     /// Only a function that gives a part of its large argument on has to stay in the list of calls. The others can become a
-    /// loop, as those with a small argument.
+    /// loop, as those with a small argument. If it does both, only the call with the part comes back.
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn a_function_that_gives_a_part_of_its_argument_on_makes_no_jump() {
         let start = "struct User { id: int, name: str, tags: [str] }\n\
                      fn make(n: int) -> User { return User(id: n, name: f\"{n}\", tags: []) }\n\
                      fn age(user: User, n: int) -> int { return user.id + n }\n";
-        let makes_none = |f: &str| {
+        let c_of = |f: &str| {
             let src = format!("{start}{f}\nfn main() {{}}\n");
             let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
             let registry = checker::check(&program).unwrap_or_else(|e| panic!("{f}: {e:?}"));
             let c = emit_c(&ir::lower(&program, &registry), &registry);
             let at = c.rfind(" kr_fn_f(").expect("the function");
-            c[..at].rsplit('\n').next().is_some_and(|line| line.starts_with("KR_NO_JUMPS "))
+            let start = c[..at].rfind('\n').map_or(0, |end| end + 1);
+            c[start..].split("\n}\n").next().unwrap_or("").to_string()
+        };
+        let comes_back = |f: &str| c_of(f).matches("KR_COMES_BACK").count();
+        let makes_none = |f: &str| {
+            assert_eq!(comes_back(f), 0, "{f}");
+            c_of(f).starts_with("KR_NO_JUMPS ")
         };
         assert!(makes_none("fn f(o: User?) -> int { let user = o else { return 0 }; return age(user, 1) }"));
         assert!(!makes_none("fn f(user: User) -> int { return age(user, 1) }"));
@@ -18257,7 +18274,11 @@ fn main() {
         assert!(!makes_none("fn f(n: int) -> int { let user = make(n); return age(user, 1) }"));
         // It gives all of it on as well.
         let both = "fn f(o: User?, n: int) -> int { if n > 0 { return f(o, n - 1) }; let user = o else { return 0 }; return age(user, 1) }";
-        assert!(!makes_none(both));
+        let c = c_of(both);
+        let lines: Vec<&str> = c.lines().collect();
+        let after = |call: &str| lines[lines.iter().position(|line| line.contains(call)).expect(call) + 1];
+        assert!(!c.starts_with("KR_NO_JUMPS ") && comes_back(both) == 1, "{c}");
+        assert!(after("*/kr_fn_age(").contains("KR_COMES_BACK") && !after("*/kr_fn_f(").contains("KR_COMES_BACK"), "{c}");
     }
 
     #[test]

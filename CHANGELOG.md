@@ -74,6 +74,7 @@ fn two(parser: &mut Parser) -> bool {
 
 ### Repaired
 
+- **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
 - **A method that puts something into a variant without fields**, called directly on it as in `Light.Red.turn()`, never freed it: memory stayed until the end of the program, and a file or connection in it stayed open. Now it is freed or closed at the end of the statement, as in Rust.
 - **A memory error with a `&mut str` as the key of a map** is refused now: in `m[key].push(change(key))` and `m[key][change(key)]`, the map looked for the key after the call, and read freed memory if the call had changed the text. This was possible since 0.2.0 at least. Now `m[key]` follows the same rule as `m[*key]`: the key can't change in the same statement. So `m[key] += change(key)` is refused too. Write `let n = change(key)` before it.
 - **A loop from a negative number has the type of its end**: with `c: i8`, `x` in `for x in -100..c` is an `i8`, as with a variable at the start. Before, it was an `int`.
