@@ -54,7 +54,9 @@ struct Script {
     /// Prints what the next call has sent. The port is another one each time.
     fn show(&mut self) {
         let text = self.asked.recv() else str("nothing")
-        for line in text.split("\r\n") { print(f"  > {self.without_port(line)}") }
+        for line in text.split("\r\n") {
+            print(line.is_empty() ? str("  >") : f"  > {self.without_port(line)}")
+        }
     }
 
     fn without_port(&self, text: &str) -> str {

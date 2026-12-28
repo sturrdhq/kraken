@@ -668,6 +668,8 @@ struct CGenerator<'a> {
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// If the C code goes into several files, the functions that only one of them uses.
     in_one_file: HashSet<String>,
+    /// See `crashes::has_tls`.
+    has_tls: bool,
     /// The structs of C that are a part of a union.
     in_unions: HashSet<String>,
     /// The functions that C calls and that can wait, in a program with tasks. True for one that C keeps.
@@ -859,6 +861,7 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
+            has_tls: crashes::has_tls(module, registry),
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
@@ -954,10 +957,6 @@ impl<'a> CGenerator<'a> {
 
     fn uses_std_sqlite(&self) -> bool {
         self.uses_std_module("std/sqlite::")
-    }
-
-    fn uses_std_tls(&self) -> bool {
-        self.uses_std_module("std/tls::")
     }
 
     fn uses_std_compress(&self) -> bool {
@@ -1131,7 +1130,7 @@ impl<'a> CGenerator<'a> {
         let uses_clock_mod = self.uses_std_clock();
         let uses_fs = self.uses_std_fs();
         let uses_exec = self.uses_std_exec();
-        let uses_tls = self.uses_std_tls();
+        let uses_tls = self.has_tls;
         let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_compress = self.uses_std_compress();
@@ -1334,7 +1333,7 @@ impl<'a> CGenerator<'a> {
         let uses_clock_mod = self.uses_std_clock();
         let uses_fs = self.uses_std_fs();
         let uses_exec = self.uses_std_exec();
-        let uses_tls = self.uses_std_tls();
+        let uses_tls = self.has_tls;
         let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_compress = self.uses_std_compress();
@@ -10763,6 +10762,14 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         }
         let template = self.template_of(f);
 
+        // A program can add functions of its own to a type of the library. Those are in another module.
+        let is_tls = crate::names::module_of(template) == "std/tls";
+        if is_tls && !self.has_tls {
+            // See `crashes::has_tls`. If it is ever wrong, the program must not go on with a value that means nothing.
+            let body = "kr_fatal(\"std/tls was left out of this program, which is a mistake in Kraken\");";
+            writeln!(self.out, "{} {{ {body} }}\n", self.fn_sig_string(f)).unwrap();
+            return true;
+        }
         if let Some(call) = in_text_h(template) {
             writeln!(self.out, "{} {{ {call}(v{}, v{}); }}\n", self.fn_sig_string(f), p(0), p(1)).unwrap();
             return true;
@@ -11732,7 +11739,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             "std/net::stopping" => "    return kr_net_stopping();".to_string(),
 
             // ---- std/tls ----
-            name if name.starts_with("std/tls::") => {
+            name if is_tls => {
                 let body = std_tls_body(&name["std/tls::".len()..], &ret_ct, &p);
                 let Some(body) = body else {
                     return false;

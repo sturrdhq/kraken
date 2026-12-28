@@ -4274,6 +4274,21 @@ def tidy(kraken, command):
     return None if code == 0 and "warning" not in out + err else out + err
 
 
+LIBRARIES = threading.Lock()
+
+
+def libraries(kraken, path, c_source):
+    """Returns the C libraries for TLS and gzip, if the program needs them. They aren't in its own C code. `kraken build`
+    makes them, and keeps them in its folder."""
+    if "SSL_new(" not in c_source:
+        return []
+    top = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    with LIBRARIES, tempfile.TemporaryDirectory() as folder:
+        run([kraken, "build", path, "-o", os.path.join(folder, "program")], timeout=1800)
+        places = [os.path.join(top, "kraken", name) for name in ("libawslc-*", "libdeflate-*")]
+        return [max(glob.glob(place), key=os.path.getmtime) for place in places]
+
+
 def build(kraken, path, out, flags):
     """Compiles a program, and returns what went wrong."""
     if flags == DEBUG:
@@ -4286,7 +4301,8 @@ def build(kraken, path, out, flags):
     with open(f"{out}.c", "w") as f:
         f.write(c_source)
     # This takes 8 seconds at most, but many minutes on a computer that is busy with other things.
-    code, _, err = run([*flags, f"{out}.c", "-o", out, "-lm"], timeout=1800)
+    more = libraries(kraken, path, c_source)
+    code, _, err = run([*flags, f"{out}.c", "-o", out, *more, "-lm"], timeout=1800)
     return None if code == 0 else f"clang: {err[:2000]}"
 
 

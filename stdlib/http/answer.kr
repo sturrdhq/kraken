@@ -106,7 +106,9 @@ struct AnswerReader {
         if self.stage == AnswerStage.Rest { self.stage = AnswerStage.Done }
         if self.stage == AnswerStage.Done { return }
         fail broken(
-            self.has_started() ? "the connection ended in the middle of it" : "the connection ended before it came",
+            self.has_started() ?
+                "the connection ended in the middle of it" :
+                "the connection ended before it came",
         )
     }
 
