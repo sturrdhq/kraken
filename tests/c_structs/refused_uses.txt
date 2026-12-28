@@ -20,7 +20,7 @@ error: `point` has no field `z`
 13 |     print(p.z, q.x + 1)
    |             ^
 
-error: cannot apply `+` to `f32` and `i64`
+error: cannot apply `+` to `f32` and `int`
   --> main.kr:13:16
    |
 13 |     print(p.z, q.x + 1)

@@ -765,7 +765,7 @@ impl FnChecker<'_> {
     /// that a type can be a key.
     pub(super) fn check_key_by_limit(&mut self, key: &Type, at: Span) {
         if matches!(key, Type::Struct(name) if self.registry.limited.contains(name)) {
-            self.report(wrong_map_key(key, at));
+            self.report(wrong_map_key(self.registry, key, None, at));
         }
     }
 

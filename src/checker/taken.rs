@@ -576,8 +576,8 @@ impl<'a> FnChecker<'a> {
         Some(found.with_help(match (ty, self.own_texts_help(ty)) {
             (Type::StrView, _) => format!("make a text of its own first: `let {} = str({name})`", last_name(name)),
             (_, Some(help)) => help,
-            (Type::Ref { inner, .. }, _) if self.registry.can_explicit_copy(inner) => {
-                format!("make a copy first: `let own = {name}.copy()`")
+            (Type::Ref { inner, mutable }, _) if self.registry.can_explicit_copy(inner) => {
+                format!("make a copy first: `let own = {}.copy()`", if *mutable { format!("(*{name})") } else { name.to_string() })
             }
             _ if what == POINTS => "let it use a value without pointers, such as a copy".to_string(),
             _ if what == UNKNOWN => "let it use only the fields that it needs".to_string(),
@@ -607,6 +607,9 @@ impl<'a> FnChecker<'a> {
         let copy = last_name(name);
         let is_whole = copy == pointer;
         found.with_some_help(self.registry.can_explicit_copy(&one.ty).then(|| match is_whole {
+            true if matches!(self.vars[one.root].ty, Type::Ref { mutable: true, .. }) => {
+                format!("make a copy first: `let own = (*{pointer}).copy()`")
+            }
             true => format!("make a copy first: `let own = {pointer}.copy()`"),
             false => format!("make a copy first: `let {copy} = {name}.copy()`"),
         }))

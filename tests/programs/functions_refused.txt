@@ -4,19 +4,19 @@
 fn size(s: &str) -> int { return 1 }
 
 fn main() { let f: fn(int) -> int = size }
-//> type mismatch: expected `fn(i64) -> i64`, found `fn(&str) -> i64`
+//> type mismatch: expected `fn(int) -> int`, found `fn(&str) -> int`
 
 === other_result
 fn size(s: &str) -> int { return 1 }
 
 fn main() { let f: fn(&str) -> bool = size }
-//> type mismatch: expected `fn(&str) -> bool`, found `fn(&str) -> i64`
+//> type mismatch: expected `fn(&str) -> bool`, found `fn(&str) -> int`
 
 === a_function_that_cannot_fail
 fn one() -> int { return 1 }
 
 fn main() { let f: fn() -> int fails str = one }
-//> type mismatch: expected `fn() -> i64 fails str`, found `fn() -> i64`
+//> type mismatch: expected `fn() -> int fails str`, found `fn() -> int`
 
 === a_function_that_borrows_more
 fn pick(a: &str, b: &str) -> &str { return b }
@@ -218,7 +218,7 @@ fn main() { let f = User.title }
 fn one() -> int { return 1 }
 
 fn main() { let same = one == one }
-//> cannot compare `fn() -> i64` with `==`: functions cannot be compared
+//> cannot compare `fn() -> int` with `==`: functions cannot be compared
 
 === a_struct_with_a_function_compared
 struct Route { path: str, handler: fn() }
@@ -230,7 +230,7 @@ fn same(a: Route, b: Route) -> bool { return a == b }
 
 === a_map_key
 fn main() { let m: [fn(int): int] = [:] }
-//> `fn(i64)` cannot be used as a map key
+//> `fn(int)` cannot be used as a map key
 
 === assigned_to_a_function
 fn one() -> int { return 1 }
@@ -264,7 +264,7 @@ fn main() {
 fn double(n: int) -> int { return n * 2 }
 
 fn main() { print([double][0]("a")) }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === an_optional_function_called
 struct R { f: (fn(int) -> int)? }
@@ -273,7 +273,7 @@ fn main() {
     let r = R(f: none)
     print(r.f(1))
 }
-//> cannot call optional `(fn(i64) -> i64)?` directly
+//> cannot call optional `(fn(int) -> int)?` directly
 
 === a_variable_hides_a_function
 fn size() -> int { return 1 }
@@ -282,11 +282,11 @@ fn main() {
     let size = 3
     print(size())
 }
-//> `size` has type `i64` and cannot be called
+//> `size` has type `int` and cannot be called
 
 === a_number_called
 fn main() { print([1][0](2)) }
-//> value of type `i64` cannot be called
+//> value of type `int` cannot be called
 
 === an_error_not_handled
 fn parse(n: int) -> int fails str { fail f"{n}" }
@@ -322,7 +322,7 @@ fn main() {}
 fn call(f: fn(a: &str) -> int from a) {}
 
 fn main() {}
-//> a returned `i64` cannot hold a borrow from `a`
+//> a returned `int` cannot hold a borrow from `a`
 
 === a_parameter_that_cannot_store
 fn call(f: fn(a: &str from b, b: &str)) {}
@@ -359,7 +359,7 @@ struct R { a: &mut [int], b: &[int] }
 fn both(a: &mut [int], b: &[int]) -> R { return R(a: a, b: b) }
 
 fn main() { let f: fn(a: &mut [int], b: &[int]) -> R from a = both }
-//> type mismatch: expected `fn(a: &mut [i64], b: &[i64]) -> R from a`, found `fn(&mut [i64], &[i64]) -> R`
+//> type mismatch: expected `fn(a: &mut [int], b: &[int]) -> R from a`, found `fn(&mut [int], &[int]) -> R`
 
 === argument_that_holds_a_view
 struct Key { name: &str }

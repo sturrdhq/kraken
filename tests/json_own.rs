@@ -212,7 +212,7 @@ fn types_that_cannot_be_used() {
         ]
     );
     let call = "impl Encodable for Date {\n    fn encode(&self) -> fn(int) -> int { return same }\n}\nfn same(n: int) -> int { return n }";
-    assert_eq!(errors(call), ["JSON has nothing for a `fn(i64) -> i64`, so it can't be written as JSON"]);
+    assert_eq!(errors(call), ["JSON has nothing for a `fn(int) -> int`, so it can't be written as JSON"]);
 
     let written = "impl Encodable for Date {\n    fn encode(&self) -> int { return self.y }\n}\nstruct Row { d: [Date] }\n";
     let read = "impl Decodable for Date {\n    fn decode(y: int) -> Date { return Date(y: y) }\n}\nstruct Row { d: [Date] }\n";

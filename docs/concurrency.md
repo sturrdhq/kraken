@@ -232,7 +232,7 @@ fn main() {
 ```
 
 ```text
-error: cannot return `&i64` from a mutex lock
+error: cannot return `&int` from a mutex lock
   = help: return owned data without borrows instead
 ```
 

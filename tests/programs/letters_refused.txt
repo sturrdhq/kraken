@@ -63,7 +63,7 @@ fn main() {
 fn main() {
     let x: int = 'a'
 }
-//> type mismatch: expected `i64`, found `char`
+//> type mismatch: expected `int`, found `char`
 === an i8
 fn main() {
     let x: i8 = 'a'
@@ -74,12 +74,12 @@ fn main() {
     let i = 1
     print(i == 'a')
 }
-//> cannot compare `i64` and `char` with `==`
+//> cannot compare `int` and `char` with `==`
 === plus an int
 fn main() {
     print(1 + 'a')
 }
-//> cannot apply `+` to `i64` and `char`
+//> cannot apply `+` to `int` and `char`
 === two letters without a type
 fn main() {
     print('a' + 'b')
@@ -129,12 +129,12 @@ fn main() {
         _ {}
     }
 }
-//> pattern type `i64` does not match `when` scrutinee `char`
+//> pattern type `int` does not match `when` scrutinee `char`
 === a number for a char
 fn main() {
     let c: char = 97
 }
-//> type mismatch: expected `char`, found `i64`
+//> type mismatch: expected `char`, found `int`
 === an index
 fn main() {
     let xs = [1, 2]

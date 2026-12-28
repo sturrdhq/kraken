@@ -55,11 +55,11 @@ fn d() -> int fails &str { return try text() }
 fn e() -> int fails int { return try text() }
 
 fn main() { print(a() else 0, b() else 0, c() else 0, d() else 0, e() else 0) }
-//> main.kr:9:34 `try` error type `i64` does not match `a`'s `fails str`
+//> main.kr:9:34 `try` error type `int` does not match `a`'s `fails str`
 //> main.kr:11:34 `try` error type `[str]` does not match `b`'s `fails str`
-//> main.kr:13:34 `try` error type `i64?` does not match `c`'s `fails str`
+//> main.kr:13:34 `try` error type `int?` does not match `c`'s `fails str`
 //> main.kr:15:35 `try` error type `str` does not match `d`'s `fails &str`
-//> main.kr:17:34 `try` error type `str` does not match `e`'s `fails i64`
+//> main.kr:17:34 `try` error type `str` does not match `e`'s `fails int`
 
 === wrong_impls
 --- main.kr
@@ -113,13 +113,13 @@ impl From[Missing] for A {
 
 fn main() { print(1) }
 //> main.kr:31:11 a type parameter can't stand in the brackets of `From` yet
-//> main.kr:11:1 there are two `impl From[i64] for A`
+//> main.kr:11:1 there are two `impl From[int] for A`
 //> main.kr:15:1 `str` can't have the trait `From`
-//> main.kr:19:1 `i64` can't have the trait `From`
+//> main.kr:19:1 `int` can't have the trait `From`
 //> main.kr:23:1 `impl From[A] for A` would never be used
 //> main.kr:27:6 the trait `From` needs one type in brackets
 //> main.kr:29:6 the trait `From` needs one type in brackets
-//> main.kr:43:1 `from` of the trait `From[f64]` is missing in this `impl`
+//> main.kr:43:1 `from` of the trait `From[float]` is missing in this `impl`
 //> main.kr:46:20 cannot find type `Missing`
 //> main.kr:45:11 cannot find type `Missing`
 //> main.kr:36:13 `from` doesn't fit the trait `From[bool]`: `error` is `char`, but the trait says `bool`
@@ -178,7 +178,7 @@ fn main() {
 }
 //> main.kr:14:72 `try` error type `E` does not match `limited`'s `fails str`
 //> main.kr:16:69 `try` error type `Own` does not match `into`'s `fails E`
-//> main.kr:19:62 `try` error type `i64` does not match `open`'s `fails str`
+//> main.kr:19:62 `try` error type `int` does not match `open`'s `fails str`
 
 === the_function_of_a_from_has_another_name
 --- main.kr

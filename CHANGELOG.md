@@ -8,6 +8,18 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Faster
+
+- **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
+
+### Repaired
+
+- **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
+
+## 0.6.0
+
+Structs and enums can be keys of maps, an error can be ignored or handled on the spot, letters and bytes are easier to compare, and errors say why and show the line to write. Large values, small tasks, sorting and encryption are faster. A few programs need a small change: the first part says which.
+
 ### Changes that break programs
 
 **A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
@@ -48,6 +60,7 @@ fn two(parser: &mut Parser) -> bool {
 
 ### Easier to write
 
+- **Structs and enums can be keys of maps**: `let mut names: [Point: str] = [:]`, `names[Point(x: 1, y: 2)] = "home"`, and `Set[Point]`. There is nothing to write for it: two keys are the same if all of their fields are the same, as with `==`. The fields can be integers, `bool`, `char`, text, and other structs, enums, optionals and arrays of these. `int?` and `[u8; 4]` can be keys by themselves too, and a `Uuid`. Looking for a key only reads it. If a field can't be part of a key, such as a `float` or a list, the error names it.
 - **Errors out of a closure**: a function can pass on the error of the closure that it gets, whatever its type is: `fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }`. If the closure can't fail, the call can't fail either, so `run(|| 5)` needs no `else`. If it gives nothing, the call gives nothing. Each kind of closure gets its own version of the function, so this costs nothing at run time.
 - **Errors out of a lock and out of `catch_panic`**: `with_lock`, `with_lock_with`, `update`, `update_with` and `sync.catch_panic` pass on the error of their closure too: `let left = m.with_lock(|n| try take(n)) else err { .. }`. An error isn't a panic. So `catch_panic` gives the error, or the value, or `none` after a panic: `(try sync.catch_panic(|| try answer_to(&request))) else { .. }`.
 - **`request.json()`** in `std/http` reads the body of a request into a type of your own: `let question: Question = request.json() else err { .. }`. The error says what is wrong and where, also if the body isn't text.
@@ -59,6 +72,8 @@ fn two(parser: &mut Parser) -> bool {
 - **`is_digit()`, `is_letter()` and `is_space()`** for a `char` and a `u8`. For a `char`, the letters and white space of all languages count, and for a `u8` only the ones of ASCII. If your program has a trait with one of these names for `char` or `u8`, yours is still used.
 - **`bytes.text()`** looks at bytes as text without copying them, and gives `none` if they aren't valid UTF-8: `let name = data[..n].text() else { return }`. It works for a `[u8]`, a `[u8; N]` and parts of them.
 - **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
+- **Clearer messages**: if a type can't be the key of a map, the message says why, and what to write instead: `[str: int]` with `f"{point}"`, or the `id` of a struct. For a `*`, a `&` or a `&mut` that is too much or missing, it says why, and shows your line without the mistake: `greet(&ada)`. A mistake with a type from the library, such as `Set[User]`, shows your own line first.
+- **Messages say `int` and `float`** where the program does. Before, they said `i64` and `f64` in every program.
 - If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
 
 ### Faster
@@ -71,16 +86,19 @@ fn two(parser: &mut Parser) -> bool {
 - **Large values are copied less often**: a struct, an array, an enum or an optional of more than 16 bytes goes straight from a function into its variable. One that comes out of a `T?`, a result or an enum stays where it is, if nothing else needs that place any more, as in `let user = find(id) else { .. }` or `when shape { Circle(c) { .. } }`. On Linux with x86-64, a function also gets such an argument without a copy. There, with an AMD processor and a struct of 72 bytes, `let user = try load()` takes 2.9 ns instead of 12.1 (Rust: 7.9). Programs don't need more memory for it.
 - **Many small tasks are faster**: on Linux, starting 200,000 tasks that only calculate a number and waiting for them needs 126 ms of the processor instead of 200 (Rust with tokio: 141). If each of them sends its result through a channel of its own, it is 138 ms instead of 208 (Rust: 489). Before, each new task was taken alone from a list that all threads share. One case gets a little slower: if a task wakes four others at once, again and again, that needs 126 ms instead of 123 for 5,000 times (Rust: 85).
 - **`std/crypto` is faster**, with the same results: on Linux with an AMD processor, `chacha20_poly1305_seal` takes 0.52 ms for 1 MB instead of 1.52 (Rust: 0.88), and 44 % less time for 200 bytes. `argon2id` takes 57 % less, `pbkdf2_hmac_sha256` with 1,000 rounds 35 % less, and SHA-512 of 1 MB 16 % less. On an ARM server, SHA-512 takes about 40 % less for texts of any length. On x86-64, a program that uses all of `std/crypto` is 11 KB larger.
+- **`sort` for a list of texts is about twice as fast** on x86-64. 200,000 web addresses take 11 ms instead of 24 (Rust: 15), 200,000 words of 2 to 10 letters 11 ms instead of 19 (Rust: 12), and 1,000 texts such as `word-1234567` take 26 µs instead of 63 (Rust: 29). On ARM the same three take 40, 29 and 44% less time. Lists with only a few different short texts got slower on ARM: 1,000 of them take 18 µs instead of 15 (Rust: 10), and 1,000 words that are in order already 4.4 µs instead of 4.0 (Rust: 3.8). It needs no more memory than before, and a program that uses it gets about 85 KB smaller. `list.sort_by` with texts is up to 8% faster, because comparing two texts takes fewer steps.
+- **`sort` for numbers and `char` is faster**, above all if the list has negative numbers, few different values, or `char`. On Linux with x86-64, 1,000 numbers between -200 and 399 take 2.6 µs instead of 7.2 (Rust: 7.3), 300,000 random `char` 0.5 ms instead of 3.8 (Rust: 2.9), and 300,000 random `f64` 1.7 ms instead of 2.4 (Rust: 6.2). Lists with 32 numbers take 0.09 µs instead of 0.33 (Rust: 0.12). Some lists got slower: 20 `int` take 60 ns instead of 44 (Rust: 168), 20 `f64` 69 ns instead of 33 (Rust: 198), 1,000 random `i32` 3.2 µs instead of 2.9 (Rust: 6.9), 300,000 `i128` that are in order already 0.14 ms instead of 0.10 (Rust: 0.10), 5 `int` that are in order already 7 ns instead of 5 (Rust: 2), and on ARM 5 random `i128` 36 ns instead of 30 (Rust: 25). A program that sorts numbers of several types gets up to 320 KB smaller.
 
 ### Repaired
 
-- **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
+- If a mistake is in generic code, and a type there is nothing, the note says so: "`E` is nothing" instead of "`E` is `void`".
 - **A method that puts something into a variant without fields**, called directly on it as in `Light.Red.turn()`, never freed it: memory stayed until the end of the program, and a file or connection in it stayed open. Now it is freed or closed at the end of the statement, as in Rust.
 - **A memory error with a `&mut str` as the key of a map** is refused now: in `m[key].push(change(key))` and `m[key][change(key)]`, the map looked for the key after the call, and read freed memory if the call had changed the text. This was possible since 0.2.0 at least. Now `m[key]` follows the same rule as `m[*key]`: the key can't change in the same statement. So `m[key] += change(key)` is refused too. Write `let n = change(key)` before it.
 - **A loop from a negative number has the type of its end**: with `c: i8`, `x` in `for x in -100..c` is an `i8`, as with a variable at the start. Before, it was an `int`.
 - `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
 - If a computer is short of memory for connections, a server of `std/http` could cut off a large answer although the visitor was reading, and `write_parts` of `std/net` could give up too early. Now it counts what has arrived at the other side. So nobody has to read 2 MB within `write_timeout_ms` any more. 500 KB are enough.
 - After a borrow that doesn't live long enough is stored, as in `r = &c` where `c` ends first, Kraken no longer adds errors that only follow from it, such as `cannot borrow a temporary value` at a later `&r`. The program is still refused, with the one error that says what is wrong, as in Rust. Some safe programs that were refused that way are accepted now, such as a call that may store borrows from a short-lived value into a list that can only hold what that value points to.
+- **`kraken fmt` never breaks a type while the parameters can still break.** If only the result was too long for the line, as in `) -> [[float; 4]] fails [[int; 4]] {`, it cut the line inside of the type. Now each parameter gets a line of its own there too. Without parameters, `()` stays on its line.
 
 ## 0.5.1
 

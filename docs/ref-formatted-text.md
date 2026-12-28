@@ -109,6 +109,6 @@ fn main() {
 ```
 
 ```text
-error: cannot format `i64?` in formatted text
+error: cannot format `int?` in formatted text
   = help: it can be `none`: write `{x else ...}`, or handle the `none` first
 ```

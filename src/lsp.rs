@@ -7289,7 +7289,7 @@ fn main() {
         let problems = sent[0].get("params").get("diagnostics").as_arr();
         assert_eq!(problems.len(), 1);
         let message = problems[0].get("message").as_str().unwrap_or_default();
-        assert!(message.contains("[i64; 2]") && message.contains("[i64; 3]"), "{message}");
+        assert!(message.contains("[int; 2]") && message.contains("[int; 3]"), "{message}");
 
         // A click on the hint must not write a constant that this file may not have.
         let hint = |src: &str| {
@@ -8532,6 +8532,7 @@ fn main() {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9629,6 +9630,7 @@ fn main() {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9651,6 +9653,7 @@ fn main() {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
+            include_str!("../tests/programs/struct_keys_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/moved_refused.txt"),
