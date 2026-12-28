@@ -281,7 +281,7 @@ impl<'a> Place<'a> {
             "interface" | "protocol" if has_name => instead("Kraken has a `trait` for that", "trait"),
             "from" => {
                 let help = "write `import name from \"library\"`, such as `import Set from \"std/collections\"`";
-                let found = slip(help, self.from_import().unwrap_or_default());
+                let found = slip(help, self.change_of_import().unwrap_or_default());
                 Some(Slip { until: line.end, ..found }.at(own, "an import can't start with `from`"))
             }
             "use" | "using" | "include" | "require" | "package" | "module" | "mod" => {
@@ -309,7 +309,7 @@ impl<'a> Place<'a> {
     }
 
     /// `from math import sin, cos`
-    fn from_import(&self) -> Option<Change> {
+    fn change_of_import(&self) -> Option<Change> {
         let library = self.word(1)?;
         let last = self.last();
         let names = self.tokens.get(self.at + 3..=last)?.iter().step_by(2).map_while(|token| match &token.kind {

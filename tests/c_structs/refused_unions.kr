@@ -45,3 +45,7 @@ fn main() {
     let read = json.parse[number]("{}") else { return }
     print(read)
 }
+
+fn by_number(_names: &[number: str]) {}
+
+fn by_own(_names: &[Own: str]) {}

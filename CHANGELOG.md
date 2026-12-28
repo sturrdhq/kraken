@@ -8,6 +8,12 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Messages that say why, and show the line to write**: for a variable without `mut`, a type that doesn't fit, a `return` that is missing, a value that moved, a call that can fail and a value that can be `none`, the message has a reason and your own line with the change made. Words and signs from other languages are known too, such as `var x = 5`, `x++`, `elif`, `for (let i = 0; i < 3; i++)`, `len(xs)` and `text.toUpperCase()`: the message says what they are called in Kraken.
+
+## 0.6.0
+
+Structs and enums can be keys of maps, an error can be ignored or handled on the spot, letters and bytes are easier to compare, and errors say why and show the line to write. Large values, small tasks, sorting and encryption are faster. A few programs need a small change: the first part says which.
+
 ### Changes that break programs
 
 **A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
@@ -48,6 +54,7 @@ fn two(parser: &mut Parser) -> bool {
 
 ### Easier to write
 
+- **Structs and enums can be keys of maps**: `let mut names: [Point: str] = [:]`, `names[Point(x: 1, y: 2)] = "home"`, and `Set[Point]`. There is nothing to write for it: two keys are the same if all of their fields are the same, as with `==`. The fields can be integers, `bool`, `char`, text, and other structs, enums, optionals and arrays of these. `int?` and `[u8; 4]` can be keys by themselves too, and a `Uuid`. Looking for a key only reads it. If a field can't be part of a key, such as a `float` or a list, the error names it.
 - **Errors out of a closure**: a function can pass on the error of the closure that it gets, whatever its type is: `fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }`. If the closure can't fail, the call can't fail either, so `run(|| 5)` needs no `else`. If it gives nothing, the call gives nothing. Each kind of closure gets its own version of the function, so this costs nothing at run time.
 - **Errors out of a lock and out of `catch_panic`**: `with_lock`, `with_lock_with`, `update`, `update_with` and `sync.catch_panic` pass on the error of their closure too: `let left = m.with_lock(|n| try take(n)) else err { .. }`. An error isn't a panic. So `catch_panic` gives the error, or the value, or `none` after a panic: `(try sync.catch_panic(|| try answer_to(&request))) else { .. }`.
 - **`request.json()`** in `std/http` reads the body of a request into a type of your own: `let question: Question = request.json() else err { .. }`. The error says what is wrong and where, also if the body isn't text.
@@ -61,7 +68,6 @@ fn two(parser: &mut Parser) -> bool {
 - **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
 - **Clearer messages**: if a type can't be the key of a map, the message says why, and what to write instead: `[str: int]` with `f"{point}"`, or the `id` of a struct. For a `*`, a `&` or a `&mut` that is too much or missing, it says why, and shows your line without the mistake: `greet(&ada)`. A mistake with a type from the library, such as `Set[User]`, shows your own line first.
 - **Messages say `int` and `float`** where the program does. Before, they said `i64` and `f64` in every program.
-- **Messages that say why, and show the line to write**: for a variable without `mut`, a type that doesn't fit, a `return` that is missing, a value that moved, a call that can fail and a value that can be `none`, the message has a reason and your own line with the change made. Words and signs from other languages are known too, such as `var x = 5`, `x++`, `elif`, `for (let i = 0; i < 3; i++)`, `len(xs)` and `text.toUpperCase()`: the message says what they are called in Kraken.
 - If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
 
 ### Faster

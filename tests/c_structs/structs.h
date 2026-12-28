@@ -60,6 +60,18 @@ typedef struct {
     slow d;
 } parts;
 
+typedef struct lamp {
+    int id;
+    bool on;
+} lamp;
+
+/* The bytes after `on` are whatever `junk` is, and `on` is not 1. */
+static inline void switch_on(lamp *l, int id, int junk) {
+    memset(l, junk, sizeof *l);
+    l->id = id;
+    memset(&l->on, 7, 1);
+}
+
 static inline void fill(mixed *m) {
     memset(m, 0, sizeof *m);
     m->on = true, m->big = UINT64_MAX, m->mood = LOUD, m->side = LEFT, m->small = -5, m->when = 99, m->type = -9;
