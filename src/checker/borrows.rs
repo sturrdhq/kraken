@@ -1394,11 +1394,29 @@ impl<'a> FnChecker<'a> {
         let found = found.with_note(format!("each `{ty}` has one owner at a time, and since then that isn't `{name}` any more"));
         // The whole name moved there, and not something that has it.
         let is_name = !moved_at.is_hidden() && moved_at.end - moved_at.start == name.len();
+        if let Some(new) = self.changing_owner(moved_at).filter(|_| is_name) {
+            let root = name.split('.').next().and_then(|root| self.lookup_var(root)).map(|id| &self.vars[id]);
+            let make = match root.filter(|root| !root.is_mut && !matches!(root.ty, Type::Ref { .. })) {
+                Some(root) => format!(", and make `{}` with `let mut`", root.name),
+                None => String::new(),
+            };
+            let itself = format!("to change `{name}` itself through `{new}`, write `&mut {name}` there{make}");
+            return found.with_help(match self.registry.can_explicit_copy(ty) {
+                true => format!("{itself}. To change only a copy, write `{name}.copy()` there"),
+                false => itself,
+            });
+        }
         if is_name && self.registry.can_explicit_copy(ty) {
             let help = format!("write `&{name}` there if it only has to be read, or give a copy away");
             return found.with_help(help).with_change(Span::new(moved_at.end, moved_at.end), ".copy()");
         }
         found.with_help(format!("borrow it with `&{name}`{copy}"))
+    }
+
+    /// The variable that was made with `let mut` from the value at `moved_at`. It can stand for a copy, or for the value itself.
+    fn changing_owner(&self, moved_at: Span) -> Option<&str> {
+        let (place, _) = self.first_values.iter().find(|(_, value)| value.span == moved_at)?;
+        self.vars.iter().find(|var| var.is_mut && var.decl_span == *place).map(|var| var.name.as_str())
     }
 
     /// What helps if a closure took `name` at `moved_at`, and it is used at `span` after that. This is outside of the

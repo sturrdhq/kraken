@@ -2328,6 +2328,198 @@ fn main() {
 //>   = help: `n` is the `int` itself, and a `&int` points at it, so write a `&` and not a `*`:
 //>               show(&n)
 
+=== a value that moved into something that changes
+struct User { name: str, age: int }
+
+struct Team { lead: User }
+
+fn main() {
+    let mut team = Team(lead: User(name: "ada", age: 1))
+    let mut lead = team.lead
+    lead.age = 5
+    print(team.lead.age)
+    let first = User(name: "ben", age: 2)
+    let mut second = first
+    second.age = 6
+    print(first.age)
+}
+//> error: `team.lead` was already moved
+//>  --> main.kr:9:11
+//>   |
+//> 7 |     let mut lead = team.lead
+//>   |                    --------- moved here
+//> 8 |     lead.age = 5
+//> 9 |     print(team.lead.age)
+//>   |           ^^^^^^^^^^^^^ used here after move
+//>   = note: each `User` has one owner at a time, and since then that isn't `team.lead` any more
+//>   = help: to change `team.lead` itself through `lead`, write `&mut team.lead` there. To change only a copy, write `team.lead.copy()` there
+//>
+//> error: `first` was already moved
+//>   --> main.kr:13:11
+//>    |
+//> 11 |     let mut second = first
+//>    |                      ----- moved here
+//> 12 |     second.age = 6
+//> 13 |     print(first.age)
+//>    |           ^^^^^ used here after move
+//>    = note: each `User` has one owner at a time, and since then that isn't `first` any more
+//>    = help: to change `first` itself through `second`, write `&mut first` there, and make `first` with `let mut`. To change only a copy, write `first.copy()` there
+//=
+struct User { name: str, age: int }
+
+struct Team { lead: User }
+
+fn main() {
+    let mut team = Team(lead: User(name: "ada", age: 1))
+    let mut own = team.lead.copy()
+    own.age = 4
+    let lead = &mut team.lead
+    lead.age = 5
+    print(team.lead.age, own.age)
+    let mut first = User(name: "ben", age: 2)
+    let mut other = first.copy()
+    other.age = 7
+    let second = &mut first
+    second.age = 6
+    print(first.age, other.age)
+}
+
+=== a division of whole numbers
+fn half(x: float) -> float { return x / 2.0 }
+
+fn main() {
+    let sum = 7
+    let count = 2
+    let average: float = sum / count
+    let part: float = 1 / 2
+    let percent: float = sum * 100 / count + 1
+    print(average, part, percent, half(sum / count), 1.5 * (sum / count))
+}
+//> error: type mismatch: expected `float`, found `int`
+//>  --> main.kr:6:26
+//>   |
+//> 6 |     let average: float = sum / count
+//>   |                          ^^^^^^^^^^^
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, write `sum as float / count as float`. If it isn't needed, convert the whole result with `as float`
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>  --> main.kr:7:23
+//>   |
+//> 7 |     let part: float = 1 / 2
+//>   |                       ^^^^^
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, write `1.0 / 2.0`. If it isn't needed, convert the whole result with `as float`
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>  --> main.kr:8:26
+//>   |
+//> 8 |     let percent: float = sum * 100 / count + 1
+//>   |                          ^^^^^^^^^^^^^^^^^^^^^
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, convert the numbers around the `/` first, each with `as float`. If it isn't needed, convert the whole result with `as float`
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>  --> main.kr:9:40
+//>   |
+//> 1 | fn half(x: float) -> float { return x / 2.0 }
+//>   |         -------- parameter takes `float`
+//> ...
+//> 9 |     print(average, part, percent, half(sum / count), 1.5 * (sum / count))
+//>   |                                        ^^^^^^^^^^^ expected `float`, found `int`
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, write `sum as float / count as float`. If it isn't needed, convert the whole result with `as float`
+//>
+//> error: cannot apply `*` to `float` and `int`
+//>  --> main.kr:9:54
+//>   |
+//> 9 |     print(average, part, percent, half(sum / count), 1.5 * (sum / count))
+//>   |                                                      ^^^^^^^^^^^^^^^^^^^
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, write `sum as float / count as float`. If it isn't needed, convert the whole result with `as float`
+//=
+fn half(x: float) -> float { return x / 2.0 }
+
+fn main() {
+    let sum = 7
+    let count = 2
+    let average: float = sum as float / count as float
+    let part: float = 1.0 / 2.0
+    let percent: float = sum as float * 100.0 / count as float + 1.0
+    let whole = (sum / count) as float
+    print(average, part, percent, half(whole), 1.5 * whole)
+}
+
+=== a number with a point where a whole one is needed
+fn show(n: int) { print(n) }
+
+fn main() {
+    let x = 1.5
+    show(x)
+    let n: int = 2.5
+    let area: int = x * 2.0
+    let xs = [1, 2]
+    print(n, area, xs[x])
+}
+//> error: type mismatch: expected `int`, found `float`
+//>  --> main.kr:5:10
+//>   |
+//> 1 | fn show(n: int) { print(n) }
+//>   |         ------ parameter takes `int`
+//> ...
+//> 5 |     show(x)
+//>   |          ^ expected `int`, found `float`
+//>   = help: `int` is for whole numbers, and `x as int` leaves out what is after the point. To keep it, use the type `float` instead
+//>
+//> error: type mismatch: expected `int`, found `float`
+//>  --> main.kr:6:18
+//>   |
+//> 6 |     let n: int = 2.5
+//>   |                  ^^^
+//>   = help: `int` is for whole numbers, and `as int` leaves out what is after the point. To keep it, use the type `float` instead
+//>
+//> error: type mismatch: expected `int`, found `float`
+//>  --> main.kr:7:21
+//>   |
+//> 7 |     let area: int = x * 2.0
+//>   |                     ^^^^^^^
+//>   = help: `int` is for whole numbers, and `as int` leaves out what is after the point. To keep it, use the type `float` instead
+//>
+//> error: list index must be an integer, found `float`
+//>  --> main.kr:9:23
+//>   |
+//> 9 |     print(n, area, xs[x])
+//>   |                       ^
+//>   = help: an index is a whole number, and `as int` leaves out what is after the point:
+//>               print(n, area, xs[x as int])
+//=
+fn show(n: int) { print(n) }
+
+fn main() {
+    let x = 1.5
+    show(x as int)
+    let n: float = 2.5
+    let area: int = (x * 2.0) as int
+    let xs = [1, 2]
+    print(n, area, xs[x as int])
+    print(2.5 as int)
+}
+
+=== a condition that can be none
+fn main() {
+    let ready: bool? = true
+    if ready { print("ready") }
+}
+//> error: `if` condition must be `bool`, found `bool?`
+//>  --> main.kr:3:8
+//>   |
+//> 3 |     if ready { print("ready") }
+//>   |        ^^^^^
+//>   = help: `ready` can be `true`, `false` or `none`. Write `(ready else false)` if `none` counts as `false`, or `ready.is_some()` to ask whether there is a value
+//=
+fn main() {
+    let ready: bool? = true
+    if (ready else false) { print("ready") }
+    if ready.is_some() { print("known") }
+    let other: bool? = none
+    print(other)
+}
+
 === changing variables without mut
 struct User { name: str, age: int }
 
@@ -2578,9 +2770,9 @@ fn main() {
     let x = 1.5
     let small: i32 = 7
     print(half(n), half(2), half(-2), half(n + 1))
-    show(x)
     show(names.len())
     show(names.len() * 2)
+    show(names.len() - (names.len() + 1) / 2)
     let byte: u8 = n
     print(x * n, n / x, names.len() + n, small - n, byte)
     print(n < names.len(), n == x)
@@ -2639,16 +2831,16 @@ fn letter_of(byte: u8) {
 //>    = help: numbers of different types never mix by themselves, so convert it with `as float`:
 //>                print(half(n), half(2), half(-2), half((n + 1) as float))
 //>
-//> error: type mismatch: expected `int`, found `float`
+//> error: type mismatch: expected `int`, found `usize`
 //>   --> main.kr:11:10
 //>    |
 //>  3 | fn show(n: int) { print(n) }
 //>    |         ------ parameter takes `int`
 //> ...
-//> 11 |     show(x)
-//>    |          ^ expected `int`, found `float`
-//>    = help: numbers of different types never mix by themselves, so convert it with `as int`. It leaves out what is after the point:
-//>                show(x as int)
+//> 11 |     show(names.len())
+//>    |          ^^^^^^^^^^^ expected `int`, found `usize`
+//>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
+//>                show(names.len() as int)
 //>
 //> error: type mismatch: expected `int`, found `usize`
 //>   --> main.kr:12:10
@@ -2656,10 +2848,10 @@ fn letter_of(byte: u8) {
 //>  3 | fn show(n: int) { print(n) }
 //>    |         ------ parameter takes `int`
 //> ...
-//> 12 |     show(names.len())
-//>    |          ^^^^^^^^^^^ expected `int`, found `usize`
+//> 12 |     show(names.len() * 2)
+//>    |          ^^^^^^^^^^^^^^^ expected `int`, found `usize`
 //>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
-//>                show(names.len() as int)
+//>                show(names.len() as int * 2)
 //>
 //> error: type mismatch: expected `int`, found `usize`
 //>   --> main.kr:13:10
@@ -2667,10 +2859,10 @@ fn letter_of(byte: u8) {
 //>  3 | fn show(n: int) { print(n) }
 //>    |         ------ parameter takes `int`
 //> ...
-//> 13 |     show(names.len() * 2)
-//>    |          ^^^^^^^^^^^^^^^ expected `int`, found `usize`
+//> 13 |     show(names.len() - (names.len() + 1) / 2)
+//>    |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `int`, found `usize`
 //>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
-//>                show((names.len() * 2) as int)
+//>                show(names.len() as int - ((names.len() + 1) / 2) as int)
 //>
 //> error: type mismatch: expected `u8`, found `int`
 //>   --> main.kr:14:20

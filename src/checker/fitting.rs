@@ -75,12 +75,56 @@ fn name_of(value: &Expr) -> String {
 /// Why a number becomes another type only with an `as`, and what gets lost.
 fn why_as(from: &Type, to: &Type) -> String {
     let loses = match (from, to) {
-        (Type::Float(_), Type::Int(_)) => ". It leaves out what is after the point",
         (Type::Int(a), Type::Int(b)) if a.is_signed() && !b.is_signed() && a.bits() <= b.bits() => ". A number below 0 becomes a very large one",
         (Type::Int(a), Type::Int(b)) if a.bits() > b.bits() => ". A number that doesn't fit becomes another one",
         _ => "",
     };
     format!("numbers of different types never mix by themselves, so convert it with `as {to}`{loses}")
+}
+
+/// Whether what is after the point is lost in a `/` before the value becomes a `float`.
+fn divides(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Binary { op: BinaryOp::Div, .. } => true,
+        ExprKind::Binary { left, right, .. } => divides(left) || divides(right),
+        ExprKind::Unary { op: UnaryOp::Neg, expr } => divides(expr),
+        _ => false,
+    }
+}
+
+/// `sum / count` with whole numbers, where a `float` is needed. The point can be wanted or not.
+fn divided(value: &Expr, to: &Type) -> Fit {
+    let one = |number: &Expr| match &number.kind {
+        ExprKind::Literal(Literal::Int { value, suffix: None }) => Some(format!("{value}.0")),
+        _ => number.text_before_dot().map(|text| format!("{text} as {to}")),
+    };
+    let both = match &value.kind {
+        ExprKind::Binary { left, op: BinaryOp::Div, right } => one(left).zip(one(right)),
+        _ => None,
+    };
+    let first = "a `/` with two whole numbers leaves out what is after the point";
+    let keep = match both {
+        Some((left, right)) => format!("To keep it, write `{left} / {right}`"),
+        None => format!("To keep it, convert the numbers around the `/` first, each with `as {to}`"),
+    };
+    Fit::new(format!("{first}. {keep}. If it isn't needed, convert the whole result with `as {to}`"), Vec::new())
+}
+
+/// ` as int` behind each number of a calculation, so that a smaller type can't be too small for the result.
+fn each_as(value: &Expr, to: &Type) -> Edits {
+    match &value.kind {
+        ExprKind::Binary { left, op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul, right } => [each_as(left, to), each_as(right, to)].concat(),
+        ExprKind::Literal(Literal::Int { suffix: None, .. }) => Vec::new(),
+        _ => behind(value, "", &format!(" as {to}")),
+    }
+}
+
+/// Whether `to` has every number of `from`, except the very large ones of a `usize`.
+fn is_larger(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        (Type::Int(a), Type::Int(b)) => b.bits() > a.bits() && (b.is_signed() || !a.is_signed()) || b.is_signed() && !a.is_signed() && a.bits() == b.bits(),
+        _ => false,
+    }
 }
 
 /// The type for a calculation with both, if it has all numbers of the other one, or nearly all.
@@ -164,7 +208,18 @@ impl FnChecker<'_> {
             if is_written && matches!(expected, Type::Float(_)) {
                 return Some(Fit::new(format!("a number of type `{expected}` has a point"), around(value, "", ".0")));
             }
-            return Some(Fit::new(why_as(actual, expected), behind(value, "", &format!(" as {expected}"))));
+            if matches!((expected, actual), (Type::Int(_), Type::Float(_))) {
+                let cut = value.text_before_dot().map_or(format!("`as {expected}`"), |text| format!("`{text} as {expected}`"));
+                let help = format!("`{expected}` is for whole numbers, and {cut} leaves out what is after the point. To keep it, use the type `{actual}` instead");
+                return Some(Fit::new(help, Vec::new()));
+            }
+            if matches!(expected, Type::Float(_)) && divides(value) {
+                return Some(divided(value, expected));
+            }
+            let change = if is_larger(actual, expected) { each_as(value, expected) } else { Vec::new() };
+            // A calculation with only written numbers has none to convert.
+            let change = if change.is_empty() { behind(value, "", &format!(" as {expected}")) } else { change };
+            return Some(Fit::new(why_as(actual, expected), change));
         }
         match (expected, actual) {
             // A `&str` to something that ends with this statement can only be a parameter.
@@ -223,6 +278,12 @@ impl FnChecker<'_> {
             Type::Str | Type::StrView | Type::List(_) | Type::Map(..) => {
                 Fit::new("ask whether there is something in it", behind(value, "!", ".is_empty()"))
             }
+            Type::Optional(inner) if **inner == Type::Bool => {
+                let text = value.text_before_dot().unwrap_or("...".to_string());
+                let first = format!("{} can be `true`, `false` or `none`", name_of(value));
+                let ways = format!("Write `({text} else false)` if `none` counts as `false`, or `{text}.is_some()` to ask whether there is a value");
+                Fit::new(format!("{first}. {ways}"), Vec::new())
+            }
             Type::Optional(_) => Fit::new("ask whether there is a value", behind(value, "", ".is_some()")),
             _ => return None,
         })
@@ -240,6 +301,10 @@ impl FnChecker<'_> {
     /// The error for an index of the type `ty`. `what` has the items.
     pub(super) fn wrong_index(&self, what: &str, ty: &Type, value: &Expr) -> Diagnostic {
         let found = Diagnostic::error(format!("{what} index must be an integer, found `{ty}`"), value.span).with_code("operand-type");
+        if matches!(ty, Type::Float(_)) && self.env.is_empty() {
+            let help = "an index is a whole number, and `as int` leaves out what is after the point";
+            return Fit::new(help, behind(value, "", " as int")).on(found);
+        }
         match self.to_fit(&Type::Int(IntType::I64), ty, value, Wanted::Here) {
             Some(fit) => fit.on(found),
             // Such as the `usize?` of `index_of`.
