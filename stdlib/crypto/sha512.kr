@@ -57,15 +57,14 @@ pub struct Sha512 {
                 return
             }
             for i in 0..need { self.block[self.buf_len + i] = data[i] }
-            sha512_compress_block(&mut self.state, &self.block)
+            sha512_blocks(&mut self.state, &self.block, 0, 1)
             self.buf_len = 0
             pos = need
         }
 
-        while n - pos >= 128 {
-            sha512_compress(&mut self.state, data[pos..pos + 128])
-            pos += 128
-        }
+        let blocks = (n - pos) / 128
+        if blocks > 0 { sha512_blocks(&mut self.state, data, pos, blocks) }
+        pos += blocks * 128
 
         let rem = n - pos
         for i in 0..rem { self.block[i] = data[pos + i] }
@@ -82,7 +81,7 @@ pub struct Sha512 {
         blen += 1
         if blen > 112 {
             for i in blen..128 { pad[i] = 0u8 }
-            sha512_compress_block(&mut state, &pad)
+            sha512_blocks(&mut state, &pad, 0, 1)
             for i in 0usize..112 { pad[i] = 0u8 }
         } else {
             for i in blen..112 { pad[i] = 0u8 }
@@ -92,7 +91,7 @@ pub struct Sha512 {
         let bits_lo = self.total_lo << 3
         pad.write_u64_be(112, bits_hi)
         pad.write_u64_be(120, bits_lo)
-        sha512_compress_block(&mut state, &pad)
+        sha512_blocks(&mut state, &pad, 0, 1)
 
         let mut out = [0u8; 64]
         for i in 0usize..8 { out.write_u64_be(i * 8, state[i]) }
@@ -128,8 +127,22 @@ const SHA512_K: [u64; 80] = [
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 ]
 
-fn sha512_compress_block(state: &mut [u64; 8], block: &[u8; 128]) {
-    sha512_compress(state, block[..])
+/// Works `count` blocks of 128 bytes into the state, from `from` on.
+fn sha512_blocks(state: &mut [u64; 8], data: &[u8], from: usize, count: usize) {
+    let done = sha512_fast(state, &SHA512_K, data, from, count)
+    for i in done..count { sha512_compress(state, data[from + i * 128..from + i * 128 + 128]) }
+}
+
+/// The same with special instructions of the processor. It gives how many blocks it has done, 0 if the processor has none. The
+/// compiler writes the body, see `SHA512_FAST` in `codegen_c.rs`.
+fn sha512_fast(
+    _state: &mut [u64; 8],
+    _numbers: &[u64; 80],
+    _data: &[u8],
+    _from: usize,
+    _count: usize,
+) -> usize {
+    return 0usize
 }
 
 /// Works on the 128 bytes of `data`.

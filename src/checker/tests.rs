@@ -3752,7 +3752,7 @@ fn suggestions_can_be_compiled() {
             let (code, text): (Vec<&str>, Vec<&str>) = help.lines().partition(|line| line.starts_with("    "));
             let text = text.join("\n");
             let in_text = text.split('`').skip(1).step_by(2);
-            let missing = code.into_iter().map(str::trim).chain(in_text).find(|part| !after.contains(part));
+            let missing = code.into_iter().map(str::trim).chain(in_text).find(|part| part.split("...").any(|part| !after.contains(part.trim())));
             assert_eq!(missing, None, "{name}: this isn't in the program that does what the help says");
         }
     }

@@ -7829,6 +7829,13 @@ impl<'a> FnLowerer<'a> {
                 _ => self.lower_expr_move(object, Some(&self_ty)),
             };
         };
+        // `Light.Red` has nothing to free, but the method can put something into it: `*self = Light.Off(why: ..)`.
+        if let IrPlace::Local(id) = place
+            && mutable
+            && self.is_value_of_type(object)
+        {
+            self.register_temp(id);
+        }
         let mut ptr = match &ty {
             Type::Ref { .. } => {
                 let loaded = self.new_local("_self", ty.clone());
