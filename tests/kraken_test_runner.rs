@@ -403,3 +403,60 @@ test "for over list" {
     assert!(out2.status.success(), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
     assert!(stdout2.contains("1 passed, 0 failed"), "{stdout2}");
 }
+
+/// What the C code needs for a function has to be there as well if only a test uses it. Each of these is its own program.
+#[test]
+fn what_only_a_test_uses_is_there() {
+    let dir = TempDir::new("only_in_a_test");
+    let bodies = [
+        (
+            "lists",
+            "",
+            r#"let mut a: [int] = [3, 1, 2]
+    a.append([4, 5])
+    a.extend(&[6])
+    a.insert(0, 9)
+    assert(a.remove(1).is_some())
+    a.truncate(4)
+    a.reverse()
+    assert(a == [4, 2, 1, 9])
+    a.retain(|x| x != 2)
+    assert(a == [4, 1, 9])
+    a.clear()
+    let mut b = [str("x")]
+    b.clear()
+    assert(a.is_empty() && b.is_empty())"#,
+        ),
+        ("lines", "", "let mut n: usize = 0\n    for line in \"a\\nbc\".lines() { n += line.len() }\n    assert(n == 3)"),
+        ("parts", "", "let mut n: usize = 0\n    for part in \"a,bc\".split(\",\") { n += part.len() }\n    assert(n == 3)"),
+        ("task", "import \"std/sync\"\n", "assert(sync.spawn(|| 5).wait() == 5)"),
+        ("caught", "import \"std/sync\"\n", "assert(sync.catch_panic(|| 5).is_some())"),
+        ("random", "import \"std/random\"\n", "assert(random.int(3, 3) == 3)"),
+        ("sorted", "import \"std/collections\"\n", "let mut a = [2, 1]\n    collections.sort(&mut a)\n    assert(a == [1, 2])"),
+        (
+            "own",
+            r#"struct Log {
+    n: int
+
+    auto fn close(self) { print("closed", self.n) }
+
+    fn equals(&self, other: &Log) -> bool { return self.n % 10 == other.n % 10 }
+}
+
+impl Debug for Log {
+    fn string(&self) -> str { return f"log {self.n}" }
+}
+"#,
+            "let a = Log(n: 1)\n    assert(a == Log(n: 11) && f\"{a}\" == \"log 1\")",
+        ),
+        ("kept", "", "let by = 2\n    let all: [fn(int) -> int] = [|x| x * by, |x| x + by]\n    assert(all[0](5) + all[1](5) == 17)"),
+    ];
+    for (name, before, body) in bodies {
+        dir.write(&format!("{name}.kr"), &format!("{before}\ntest \"{name}\" {{\n    {body}\n}}\n"));
+    }
+    for mode in ["--debug", "--release"] {
+        let out = run_kraken(&dir.path, &["test", mode, "."]);
+        let shown = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && shown.contains(&format!("{} passed, 0 failed", bodies.len())), "{mode}:\n{shown}");
+    }
+}

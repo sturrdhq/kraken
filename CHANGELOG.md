@@ -14,6 +14,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
 - A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it. Its first build takes seconds less, too.
 - The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
+- Changing a list directly in a `test` block works, with `clear`, `append`, `extend`, `insert`, `remove`, `truncate` and `reverse`, and so does a loop over `lines()`. Before, `kraken test` stopped with a message of clang such as `call to undeclared function 'kr_list_i64_truncate'`, if no function of the program did the same.
 
 ## 0.4.0
 
