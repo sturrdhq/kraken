@@ -4,7 +4,7 @@ import "std/net"
 import { WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Mutex, Sender } from "std/sync"
+import { Mutex, Sender, Task } from "std/sync"
 
 /// Both ends of a new connection. Only one of them is a `Connection`.
 struct Ends {
@@ -303,7 +303,7 @@ fn a_server_stops(path: &str) fails str {
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     let port = listener.port()
     let path = str(path)
-    let visiting = sync.spawn(|| visit(port, &mine, &path) else err { return [err] })
+    let visiting: Task[[str]] = sync.spawn(|| visit(port, &mine, &path) else err { return [err] })
     try server.listen_on(listener)
     print(visiting.wait())
 }
