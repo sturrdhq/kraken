@@ -235,34 +235,6 @@ fn main() {
 //> 9
 //> 1 2 2
 
-=== sets_of_structs
-import Set from "std/collections"
-
-struct Point {
-    x: int
-    y: int
-}
-
-struct User {
-    name: str
-    id: u8
-}
-
-fn main() {
-    let mut seen: Set[Point] = Set.new()
-    print(seen.insert(Point(x: 1, y: 1)), seen.insert(Point(x: 1, y: 1)), seen.insert(Point(x: 1, y: 2)), seen.len())
-    print(seen.contains(&Point(x: 1, y: 2)), seen.remove(&Point(x: 1, y: 2)), seen.contains(&Point(x: 1, y: 2)))
-
-    let mut users: Set[User] = Set.new()
-    for i in 0u8..100u8 { users.insert(User(name: i % 2 == 0 ? "Ada" : "Bob", id: i / 4u8)) }
-    let mut ids = 0
-    for user in users.iter() { ids += user.id as int }
-    print(users.len(), ids, users.contains(&User(name: "Ada", id: 24)), users.contains(&User(name: "Eve", id: 24)))
-}
-//> true false true 2
-//> true true false
-//> 50 600 true false
-
 === print_copy_and_compare
 struct Point {
     x: int
@@ -428,35 +400,3 @@ fn main() {
     print(m.len(), m[Gap(a: 1, b: 2, c: 3)], sum > 0)
 }
 //> 1 200 true
-
-=== names_in_json
-import "std/json"
-import Codable from "std/json"
-
-enum Color { Red, Green }
-
-struct Day { month: int, day: int }
-
-impl Codable for Day {
-    fn encode(&self) -> str { return f"{self.month}/{self.day}" }
-
-    fn decode(text: &str) -> Day fails str {
-        let at = text.find("/") else { fail f"`{text}` is no day" }
-        return Day(month: text[..at].parse_int() else 0, day: text[at + 1..].parse_int() else 0)
-    }
-}
-
-struct Plan { colors: [Color: int], days: [Day: [str]] }
-
-fn main() {
-    let plan = Plan(colors: [Color.Green: 2], days: [Day(month: 5, day: 17): ["party"]])
-    let text = json.stringify(&plan)
-    print(text)
-    let again: Plan = json.parse(&text) else err { print(err); return }
-    print(again == plan, again.days[Day(month: 5, day: 17)], again.colors[Color.Green])
-    let wrong: [Day: int] = json.parse("{\"5/17\": 1, \"May\": 2}") else err { print(err); return }
-    print(wrong.len())
-}
-//> {"colors":{"Green":2},"days":{"5/17":["party"]}}
-//> true ["party"] 2
-//> line 1, column 13: `May` is no day

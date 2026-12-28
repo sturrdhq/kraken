@@ -61,9 +61,10 @@ pub(super) fn wrong_map_key(registry: &TypeRegistry, ty: &Type, value: Option<&T
         format!("use {what} instead{form}{code}")
     });
     let mut error = Diagnostic::error(format!("`{ty}` cannot be used {what}"), span).with_code("map-key-type");
-    if let Some((_, at)) = found.fields.last() {
-        let way: Vec<&str> = found.fields.iter().map(|(name, _)| name.as_str()).collect();
-        error = error.with_label(*at, format!("`{}` is a `{}`", way.join("."), found.ty));
+    if let Some(last) = found.fields.last() {
+        let way: Vec<&str> = found.fields.iter().map(|field| field.name.as_str()).collect();
+        let is = if last.is_in_variant { "has" } else { "is" };
+        error = error.with_label(last.at, format!("`{}` {is} a `{}`", way.join("."), last.ty));
     }
     error.with_note(why_no_key(&found)).with_some_help(help)
 }

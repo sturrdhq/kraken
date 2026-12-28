@@ -1,8 +1,8 @@
 Programs with a mistake, after `//>` everything that `kraken check` writes about it, and after `//=` the program that does what
 the help says. That one has to be without mistakes, and has all code in it that the help shows.
 
-=== a struct as a key
-struct Point { x: int, y: int }
+=== a struct with decimal numbers as a key
+struct Point { x: float, y: float }
 
 fn main() {
     let mut names: [Point: str] = [:]
@@ -11,70 +11,84 @@ fn main() {
 //> error: `Point` cannot be used as a map key
 //>  --> main.kr:4:21
 //>   |
+//> 1 | struct Point { x: float, y: float }
+//>   |                - `x` is a `float`
+//> ...
 //> 4 |     let mut names: [Point: str] = [:]
 //>   |                     ^^^^^
-//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>   = help: use the text of each `Point` instead: `[str: str]`, with `f"{point}"` as the key
 //=
-struct Point { x: int, y: int }
+struct Point { x: float, y: float }
 
 fn main() {
-    let point = Point(x: 1, y: 2)
+    let point = Point(x: 1.0, y: 2.5)
     let mut names: [str: str] = [:]
     names[f"{point}"] = "home"
     print(names.len())
 }
 
 === a struct with an id as a key
-struct HttpUser { id: str, name: str }
+struct HttpUser { id: str, rating: float }
 
 fn main() {
-    let mut ages: [HttpUser: str] = [:]
-    print(ages.len())
+    let mut names: [HttpUser: str] = [:]
+    print(names.len())
 }
 //> error: `HttpUser` cannot be used as a map key
-//>  --> main.kr:4:20
+//>  --> main.kr:4:21
 //>   |
-//> 4 |     let mut ages: [HttpUser: str] = [:]
-//>   |                    ^^^^^^^^
-//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//> 1 | struct HttpUser { id: str, rating: float }
+//>   |                            ------ `rating` is a `float`
+//> ...
+//> 4 |     let mut names: [HttpUser: str] = [:]
+//>   |                     ^^^^^^^^
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>   = help: use the `id` of each `HttpUser` instead: `[str: str]`, with `http_user.id` as the key
 //=
-struct HttpUser { id: str, name: str }
+struct HttpUser { id: str, rating: float }
 
 fn main() {
-    let http_user = HttpUser(id: "a", name: "b")
-    let mut ages: [str: str] = [:]
-    ages[http_user.id.copy()] = "old"
-    print(ages.len())
+    let http_user = HttpUser(id: "a", rating: 4.5)
+    let mut names: [str: str] = [:]
+    names[http_user.id.copy()] = "old"
+    print(names.len())
 }
 
-=== a struct with one field as a key
-struct Key { text: str }
+=== a struct with its own equals as a key
+struct Key {
+    text: str
+
+    fn equals(&self, other: &Key) -> bool { return self.text.len() == other.text.len() }
+}
 
 fn main() {
-    let mut ages: [Key: str] = [:]
-    print(ages.len())
+    let mut names: [Key: str] = [:]
+    print(names.len())
 }
 //> error: `Key` cannot be used as a map key
-//>  --> main.kr:4:20
+//>  --> main.kr:8:21
 //>   |
-//> 4 |     let mut ages: [Key: str] = [:]
-//>   |                    ^^^
-//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//> 8 |     let mut names: [Key: str] = [:]
+//>   |                     ^^^
+//>   = note: `Key` has its own `equals`, and a map can't know which fields that looks at
 //>   = help: use the `text` of each `Key` instead: `[str: str]`, with `key.text` as the key
 //=
-struct Key { text: str }
+struct Key {
+    text: str
+
+    fn equals(&self, other: &Key) -> bool { return self.text.len() == other.text.len() }
+}
 
 fn main() {
     let key = Key(text: "a")
-    let mut ages: [str: str] = [:]
-    ages[key.text] = "old"
-    print(ages.len())
+    let mut names: [str: str] = [:]
+    names[key.text] = "old"
+    print(names.len())
 }
 
-=== an enum as a key
-enum Color { Red, Mix(int, int) }
+=== an enum with a decimal number as a key
+enum Color { Red, Mix(int, float) }
 
 fn main() {
     let mut names: [Color: str] = [:]
@@ -83,18 +97,106 @@ fn main() {
 //> error: `Color` cannot be used as a map key
 //>  --> main.kr:4:21
 //>   |
+//> 1 | enum Color { Red, Mix(int, float) }
+//>   |                            ----- `Mix` has a `float`
+//> ...
 //> 4 |     let mut names: [Color: str] = [:]
 //>   |                     ^^^^^
-//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>   = help: use the text of each `Color` instead: `[str: str]`, with `f"{color}"` as the key
 //=
-enum Color { Red, Mix(int, int) }
+enum Color { Red, Mix(int, float) }
 
 fn main() {
-    let color = Color.Mix(1, 2)
+    let color = Color.Mix(1, 0.5)
     let mut names: [str: str] = [:]
     names[f"{color}"] = "a"
     names[f"{Color.Red}"] = "b"
+    print(names.len())
+}
+
+=== an optional decimal number in a key
+struct Mark { points: float?, of: int }
+
+fn main() {
+    let mut names: [Mark: str] = [:]
+    print(names.len())
+}
+//> error: `Mark` cannot be used as a map key
+//>  --> main.kr:4:21
+//>   |
+//> 1 | struct Mark { points: float?, of: int }
+//>   |               ------ `points` is a `float?`
+//> ...
+//> 4 |     let mut names: [Mark: str] = [:]
+//>   |                     ^^^^
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
+//>   = help: use a number for each `Mark` instead: `[int: str]`
+//=
+struct Mark { points: float?, of: int }
+
+fn main() {
+    let mark = Mark(points: none, of: 10)
+    let mut names: [str: str] = [:]
+    names[f"{mark}"] = "new"
+    print(names.len())
+}
+
+=== a list deeper in a key
+struct Tags { all: [str] }
+
+struct Page { path: str, tags: Tags }
+
+fn main() {
+    let mut names: [Page: str] = [:]
+    print(names.len())
+}
+//> error: `Page` cannot be used as a map key
+//>  --> main.kr:6:21
+//>   |
+//> 1 | struct Tags { all: [str] }
+//>   |               --- `tags.all` is a `[str]`
+//> ...
+//> 6 |     let mut names: [Page: str] = [:]
+//>   |                     ^^^^
+//>   = note: a list can't be a key or a part of one, but an array such as `[int; 3]` can
+//>   = help: use the text of each `Page` instead: `[str: str]`, with `f"{page}"` as the key
+//=
+struct Tags { all: [str] }
+
+struct Page { path: str, tags: Tags }
+
+fn main() {
+    let page = Page(path: "/", tags: Tags(all: ["new"]))
+    let mut names: [str: str] = [:]
+    names[f"{page}"] = "home"
+    print(names.len())
+}
+
+=== a type that contains itself as a key
+enum Tree { Leaf(int), Both(Tree, Tree) }
+
+fn main() {
+    let mut names: [Tree: str] = [:]
+    print(names.len())
+}
+//> error: `Tree` cannot be used as a map key
+//>  --> main.kr:4:21
+//>   |
+//> 1 | enum Tree { Leaf(int), Both(Tree, Tree) }
+//>   |                             ---- `Both` has a `Tree`
+//> ...
+//> 4 |     let mut names: [Tree: str] = [:]
+//>   |                     ^^^^
+//>   = note: a `Tree` can have another `Tree` inside, and such a type can't be a key
+//>   = help: use a number for each `Tree` instead: `[int: str]`
+//=
+enum Tree { Leaf(int), Both(Tree, Tree) }
+
+fn main() {
+    let trees = [Tree.Both(Tree.Leaf(1), Tree.Leaf(2))]
+    let mut names: [int: str] = [:]
+    names[trees.len() as int - 1] = "a"
     print(names.len())
 }
 
@@ -108,9 +210,12 @@ fn main() {
 //> error: `Job` cannot be used as a map key
 //>  --> main.kr:4:21
 //>   |
+//> 1 | struct Job { run: fn(), name: str }
+//>   |              --- `run` is a `fn()`
+//> ...
 //> 4 |     let mut names: [Job: str] = [:]
 //>   |                     ^^^
-//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>   = note: there is no way to tell whether two functions do the same
 //>   = help: use a number for each `Job` instead: `[int: str]`
 //=
 struct Job { run: fn(), name: str }
@@ -150,7 +255,7 @@ fn main() {
 //>   |
 //> 2 |     let mut names: [[int]: str] = [:]
 //>   |                     ^^^^^
-//>   = note: a list can't be a key, only whole numbers, `bool`, `char` and text can
+//>   = note: a list can't be a key or a part of one, but an array such as `[int; 3]` can
 //>   = help: use the text of the list instead: `[str: str]`, with `f"{list}"` as the key
 //=
 fn main() {
@@ -196,21 +301,23 @@ fn main() {
     print(names.len())
 }
 
-=== an optional as a key
+=== an optional decimal number as a key
 fn main() {
-    let mut names: [str?: str] = [:]
+    let mut names: [float?: str] = [:]
     print(names.len())
 }
-//> error: `str?` cannot be used as a map key
+//> error: `float?` cannot be used as a map key
 //>  --> main.kr:2:21
 //>   |
-//> 2 |     let mut names: [str?: str] = [:]
-//>   |                     ^^^^
-//>   = note: `none` can't be a key
-//>   = help: use a key that is always there instead: `[str: str]`
+//> 2 |     let mut names: [float?: str] = [:]
+//>   |                     ^^^^^^
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
+//>   = help: use a whole number, such as hundredths, instead: `[int: str]`, with `(x * 100.0).round() as int` as the key
 //=
 fn main() {
-    let mut names: [str: str] = [:]
+    let x = 1.25
+    let mut names: [int: str] = [:]
+    names[(x * 100.0).round() as int] = "a"
     print(names.len())
 }
 
@@ -224,7 +331,7 @@ fn main() {
 //>   |
 //> 2 |     let mut names: [&bool: str] = [:]
 //>   |                     ^^^^^
-//>   = note: the keys of a map can't be pointers, except for `&str`
+//>   = note: a key can't be a pointer or have one inside, except for `&str`
 //>   = help: use the value itself instead: `[bool: str]`
 //=
 fn main() {
@@ -233,24 +340,27 @@ fn main() {
 }
 
 === a key that is written out
-struct Point { x: int, y: int }
+struct Point { x: float, y: float }
 
 fn main() {
-    let names = [Point(x: 1, y: 2): "home"]
+    let names = [Point(x: 1.0, y: 2.5): "home"]
     print(names.len())
 }
 //> error: `Point` cannot be used as a map key
 //>  --> main.kr:4:18
 //>   |
-//> 4 |     let names = [Point(x: 1, y: 2): "home"]
-//>   |                  ^^^^^^^^^^^^^^^^^
-//>   = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//> 1 | struct Point { x: float, y: float }
+//>   |                - `x` is a `float`
+//> ...
+//> 4 |     let names = [Point(x: 1.0, y: 2.5): "home"]
+//>   |                  ^^^^^^^^^^^^^^^^^^^^^
+//>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>   = help: use the text of each `Point` instead, with `f"{point}"` as the key
 //=
-struct Point { x: int, y: int }
+struct Point { x: float, y: float }
 
 fn main() {
-    let point = Point(x: 1, y: 2)
+    let point = Point(x: 1.0, y: 2.5)
     let names = [f"{point}": "home"]
     print(names.len())
 }
@@ -258,7 +368,7 @@ fn main() {
 === a struct in a set
 import "std/collections"
 
-struct User { id: str, name: str }
+struct User { id: str, rating: float }
 
 fn main() {
     let mut seen: collections.Set[User] = collections.Set.new()
@@ -267,23 +377,26 @@ fn main() {
 //> error: `User` cannot be used in a set
 //>   --> main.kr:6:19
 //>    |
+//>  3 | struct User { id: str, rating: float }
+//>    |                        ------ `rating` is a `float`
+//> ...
 //>  6 |     let mut seen: collections.Set[User] = collections.Set.new()
 //>    |                   ^^^^^^^^^^^^^^^^^^^^^ used here
 //>    |
-//>   ::: <std>/collections/set.kr:12:14
+//>   ::: <std>/collections/set.kr:13:14
 //>    |
-//> 12 |     values: [T: Nothing]
+//> 13 |     values: [T: Nothing]
 //>    |              - needed here in the library
-//>    = note: structs and enums can't be keys yet, only whole numbers, `bool`, `char` and text can
+//>    = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>    = note: in `Set[User]` (`T` is `User`)
 //>    = help: use the `id` of each `User` instead: `Set[str]`, with `user.id` as the value
 //=
 import { Set } from "std/collections"
 
-struct User { id: str, name: str }
+struct User { id: str, rating: float }
 
 fn main() {
-    let user = User(id: "a", name: "b")
+    let user = User(id: "a", rating: 4.5)
     let mut seen: Set[str] = Set.new()
     seen.insert(user.id)
     print(seen.len())

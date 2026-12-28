@@ -1499,13 +1499,22 @@ pub struct NoKey {
     /// The type that can't, which is the key itself or the type of a field somewhere in it.
     pub ty: Type,
     pub why: WhyNoKey,
-    /// The way from the key to that field, with the place of each one. In an enum, it is the name of the variant.
-    pub fields: Vec<(String, Span)>,
+    /// The way from the key to that field.
+    pub fields: Vec<FieldOnTheWay>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldOnTheWay {
+    /// The name of the field, or of the variant that it is in.
+    pub name: String,
+    pub is_in_variant: bool,
+    pub ty: Type,
+    pub at: Span,
 }
 
 impl NoKey {
-    fn in_field(mut self, name: &str, at: Span) -> Self {
-        self.fields.insert(0, (name.to_string(), at));
+    fn in_field(mut self, name: &str, is_in_variant: bool, ty: &Type, at: Span) -> Self {
+        self.fields.insert(0, FieldOnTheWay { name: name.to_string(), is_in_variant, ty: ty.clone(), at });
         self
     }
 }
@@ -3396,13 +3405,13 @@ impl TypeRegistry {
                 if let Some(def) = self.structs.get(name) {
                     found = def.fields.iter().find_map(|(field, ty, span)| {
                         let inside = self.find_no_key(ty, around, fine)?;
-                        Some(inside.in_field(field, *span))
+                        Some(inside.in_field(field, false, ty, *span))
                     });
                 } else if let Some(def) = self.enums.get(name) {
                     found = def.variants.iter().find_map(|variant| {
                         variant.fields.iter().find_map(|(_, ty, span)| {
                             let inside = self.find_no_key(ty, around, fine)?;
-                            Some(inside.in_field(&variant.name, *span))
+                            Some(inside.in_field(&variant.name, true, ty, *span))
                         })
                     });
                 }

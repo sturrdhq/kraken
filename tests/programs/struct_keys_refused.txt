@@ -64,7 +64,7 @@ fn main() {
     let a: [float?: int] = [:]
     let b: [[float; 2]: int] = [:]
 }
-//> `f64?` cannot be used as a map key
+//> `float?` cannot be used as a map key
 
 === version_of_a_generic_struct
 struct Pair[A, B] {
@@ -79,7 +79,7 @@ fn main() {
     let bad: Table[Pair[int, float]] = Table(rows: [:])
     print(good.rows.len(), bad.rows.len())
 }
-//> `Pair[i64, f64]` cannot be used as a map key
+//> `Pair[int, float]` cannot be used as a map key
 
 === set_of_a_struct_with_a_float
 import Set from "std/collections"
@@ -87,7 +87,7 @@ import Set from "std/collections"
 struct P { x: float }
 
 fn main() { let s: Set[P] = Set.new() }
-//> `P` cannot be used as a map key
+//> `P` cannot be used in a set
 
 === key_moves_into_the_map
 struct User { name: str }
@@ -157,7 +157,7 @@ fn main() {
     let m: [Point: int] = [:]
     print(m.contains(1))
 }
-//> type mismatch: expected `Point`, found `i64`
+//> type mismatch: expected `Point`, found `int`
 
 === json_has_no_name_for_a_point
 import "std/json"
@@ -168,4 +168,4 @@ fn main() {
     let m: [Point: int] = [Point(x: 1, y: 2): 3]
     print(json.stringify(&m))
 }
-//> names in JSON are text, and `[Point: i64]` has a `Point` as the key, so it can't be written as JSON
+//> names in JSON are text, and `[Point: int]` has a `Point` as the key, so it can't be written as JSON

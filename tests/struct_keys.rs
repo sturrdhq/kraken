@@ -4,7 +4,7 @@ mod common;
 
 use common::{blocks_left, must_be_refused, must_run, programs, wrong_ones};
 
-const RUN: &str = include_str!("programs/struct_keys_run.txt");
+const RUN: &str = concat!(include_str!("programs/struct_keys_run.txt"), "\n", include_str!("programs/struct_keys_library_run.txt"));
 
 #[test]
 fn keys_made_of_others_are_found_again() {

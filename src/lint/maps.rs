@@ -143,7 +143,7 @@ pub fn go(m: &mut [str: int], xs: &mut [int], c: &mut Counter, word: &str, n: in
             ("c.seen[word.copy()] = (c.seen.get(word).copy() else 0) + c.n", "*c.seen.get_or_insert(word, 0) += c.n"),
             // Without the copy, the key would be gone.
             ("taken[seat.copy()] = (taken.get(seat).copy() else 0) + 1", "*taken.get_or_insert(seat.copy(), 0) += 1"),
-            ("taken[mine] = (taken.get(&mine).copy() else 0) + 1", "*taken.get_or_insert(mine, 0) += 1"),
+            ("taken[mine.copy()] = (taken.get(&mine).copy() else 0) + 1", "*taken.get_or_insert(mine.copy(), 0) += 1"),
         ] {
             assert_eq!(fixed(code).as_deref(), Some(want), "{code}");
         }
