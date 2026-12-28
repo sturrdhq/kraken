@@ -17,7 +17,7 @@
  *   tasks_test turns       tasks that take turns do not keep the watcher busy
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test order       tasks that have begun go on before new ones start, but nobody waits forever
- *   tasks_test put_back    the tasks of a worker that has to sleep go before the shared ones
+ *   tasks_test put_back    when a worker has to sleep, its tasks and the shared ones keep their order
  *   tasks_test stolen      whatever a worker takes from another one does not wait beside a free processor
  *   tasks_test news        whoever has got news goes before those that yield, and nobody waits forever
  *   tasks_test reuse       a new task gets the stack of one that has just been woken up
@@ -1688,6 +1688,107 @@ static void* changes_room(void* unused) {
     return unused;
 }
 
+#define PART 8
+
+/* The first eight are ready on this worker, then eight in the shared list, then eight on this worker again. After that,
+ * the worker has to sleep. */
+static void readies_three_parts(void* args) {
+    KrKind kind;
+    memcpy(&kind, args, sizeof(kind));
+    for (int i = 0; i < 3 * PART; i++) {
+        KrWait* w = atomic_load(&back_waits[i]);
+        while (atomic_load(&w->task->state) != KR_TASK_WAITS) sched_yield();
+        CHECK(kr_wait_win(w, 7), "nobody else wakes it");
+        atomic_store(&w->task->state, KR_TASK_RUNS);
+        kr_task_ready_on(i / PART == 1 ? NULL : kr_worker_here(), w->task, kind);
+    }
+    workers_alone(0);
+    atomic_store(&back_step, 1);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void three_parts(KrKind kind) {
+    workers_alone(1);
+    atomic_store(&back_next, 0);
+    atomic_store(&back_step, 0);
+    for (int i = 0; i < 3 * PART; i++) kr_spawn(waits_its_turn, &i, sizeof(i));
+    wait_for(&arrived, 3 * PART);
+    atomic_store(&arrived, 0);
+    kr_spawn(readies_three_parts, &kind, sizeof(kind));
+    while (atomic_load(&back_step) != 1 || atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1);
+    CHECK(atomic_load(&back_next) == 0, "nobody has had a turn yet");
+    workers_alone(1);
+    kr_tasks_look();
+    all_end(3 * PART + 1);
+    int wrong = 0;
+    for (int i = 0; i < 3 * PART; i++) {
+        for (int k = i + 1; k < 3 * PART; k++) wrong += back_order[i] / PART > back_order[k] / PART;
+    }
+    if (getenv("SHOW") != NULL) printf("three parts: %d of %d wrong\n", wrong, 3 * PART * PART);
+    /* Now and then a worker takes from the shared list although it has tasks of its own. */
+    CHECK(wrong < PART * PART / 2, "whoever was ready first goes first, on the worker and in the shared list");
+}
+
+#define EACH_TURNS 20
+
+typedef struct Each {
+    int me;
+    KrKind kind; /* it is always ready again at once, in this queue */
+} Each;
+
+static atomic_int each_turns;
+static atomic_int each_longest;
+
+static void sleeps_each_turn(void* args) {
+    Each e;
+    memcpy(&e, args, sizeof(e));
+    waits_its_turn(&e.me);
+    for (int i = 0, last = 0; i < EACH_TURNS; i++) {
+        int now = atomic_fetch_add(&each_turns, 1);
+        if (i > 0 && now - last > atomic_load(&each_longest)) atomic_store(&each_longest, now - last);
+        last = now;
+        workers_alone(0); /* so its worker has to sleep after this turn */
+        if (i == EACH_TURNS - 1) break;
+        if (e.kind == KR_YIELDED) {
+            kr_task_yield();
+            continue;
+        }
+        KrWait w;
+        kr_wait_start(&w);
+        CHECK(kr_wait_win(&w, 7), "nobody else wakes it");
+        if (e.kind == KR_FIRST) kr_wait_wake(&w);
+        else wake_in_turn(&w);
+        kr_wait(&w, KR_TIME_NEVER);
+    }
+}
+
+/* So many tasks are always ready, and the only worker has to sleep after each turn. */
+static void after_each_turn(int tasks, KrKind kind) {
+    workers_alone(1);
+    atomic_store(&back_next, 0);
+    atomic_store(&each_turns, 0);
+    atomic_store(&each_longest, 0);
+    for (int i = 0; i < tasks; i++) {
+        Each e = {i, kind};
+        kr_spawn(sleeps_each_turn, &e, sizeof(e));
+    }
+    wait_for(&arrived, tasks);
+    atomic_store(&arrived, 0);
+    while (atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1);
+    workers_alone(0);
+    for (int i = 0; i < tasks; i++) wakes_one(i);
+    for (int turn = 0; turn < tasks * EACH_TURNS; turn++) {
+        workers_alone(1);
+        kr_tasks_look();
+        while (atomic_load(&each_turns) == turn || atomic_load(&kr_tasks.awake) > 0) sched_yield();
+    }
+    all_end(tasks);
+    workers_alone(1);
+    int longest = atomic_load(&each_longest);
+    if (getenv("SHOW") != NULL) printf("%d tasks, kind %d: one waited for %d turns\n", tasks, (int)kind, longest);
+    CHECK(longest <= tasks, "everybody has a turn before the first one has another");
+}
+
 /* A worker that has to sleep gives its tasks to the others. They were ready first, so they also go first. */
 static void put_back(void) {
     workers_alone(1);
@@ -1715,6 +1816,11 @@ static void put_back(void) {
         if (getenv("SHOW") != NULL) printf("%d of %d pairs are in the wrong order\n", wrong, BACK * BACK);
         /* Now and then a worker takes from the shared list although it has tasks of its own. */
         CHECK(wrong < BACK * BACK / 2, "those that were ready first go first");
+    }
+    const KrKind kinds[] = {KR_FIRST, KR_IN_TURN, KR_YIELDED};
+    for (int i = 0; i < 3; i++) {
+        for (int round = 0; round < 10; round++) three_parts(kinds[i]);
+        for (int tasks = 2; tasks <= 10; tasks++) after_each_turn(tasks, kinds[i]);
     }
     /* A second worker wakes up and has to sleep again all the time, with tasks that are always ready. Those in
      * the shared list still get their turns. */
