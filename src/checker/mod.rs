@@ -164,6 +164,9 @@ struct BorrowEntry {
     /// True if it is known that no `&` in the value points at this data or goes through it, so only a `&mut` does. For a
     /// lock, only what goes through it counts. See `what_can_move`.
     only_mut: bool,
+    /// The call that this lock is there for, if it is there only because that call could have made a `&` out of a `&mut`, going
+    /// by the types. See `what_can_move`.
+    assumed: Option<Span>,
     mutable: bool,
     span: Span,
 }
@@ -226,6 +229,7 @@ impl BorrowEntry {
         }
         self.held_in = HeldIn::common(self.held_in.as_ref(), other.held_in.as_ref());
         self.only_mut &= other.only_mut;
+        self.assumed = self.assumed.and(other.assumed);
     }
 
     /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
@@ -240,7 +244,7 @@ impl BorrowEntry {
     /// The lock that a `&` needs that goes through this data, or through what this locks.
     fn view(&self) -> Self {
         let lock = if self.is_way_to_other_data() { self.clone() } else { self.clone().lock_only() };
-        Self { mutable: false, several: false, only_mut: false, ..lock }
+        Self { mutable: false, several: false, only_mut: false, assumed: None, ..lock }
     }
 
     /// The same borrow, kept in some other data. Then it is no longer the reborrow of a variable.
@@ -296,6 +300,7 @@ impl BorrowEntry {
             new_value: self.new_value.clone(),
             held_in: None,
             only_mut: false,
+            assumed: None,
             mutable: self.mutable && mutable,
             span,
         }
@@ -341,7 +346,8 @@ fn hops(path: &[String]) -> usize {
     path.iter().filter(|step| *step == HOP).count()
 }
 
-/// Paths stop here, because recursive types would make them endless.
+/// Paths stop here, because recursive types would make them endless. A path with this many stands for everything from there
+/// on, so whoever asks about one has to answer as if all of it were meant, and never "nothing is there".
 const MAX_HOPS: usize = 3;
 
 /// A loop is checked again and again until nothing changes. That always happens, but a program that
@@ -364,7 +370,8 @@ fn same_but_for_deep(a: &BorrowEntry, b: &BorrowEntry) -> bool {
 
 /// For two entries with the same place: true if the same is known about their pointers.
 fn same_pointers(a: &BorrowEntry, b: &BorrowEntry) -> bool {
-    a.several == b.several && a.came_in == b.came_in && a.held_in == b.held_in && a.only_mut == b.only_mut
+    let is_known = |b: &BorrowEntry| (b.several, b.only_mut, b.assumed.is_some());
+    is_known(a) == is_known(b) && a.came_in == b.came_in && a.held_in == b.held_in
 }
 
 /// Adds a borrow, which may be the one that is already there.

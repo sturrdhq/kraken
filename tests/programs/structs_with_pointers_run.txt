@@ -1,0 +1,353 @@
+=== parser calls in a loop
+struct Lexer {
+    text: &str
+    at: int
+    buffer: &mut str
+
+    fn next(&mut self) -> &str {
+        self.at += 1
+        self.buffer.push_str("x")
+        return self.text
+    }
+}
+
+struct Parser {
+    lexer: &mut Lexer
+    word: &str
+    count: int
+
+    fn step(&mut self) {
+        self.word = "next"
+        self.lexer.at += 1
+        self.count += 1
+    }
+}
+
+fn main() {
+    let text = str("one two three")
+    let mut buffer = str("")
+    let mut lexer = Lexer(text: &text, at: 0, buffer: &mut buffer)
+    let mut parser = Parser(lexer: &mut lexer, word: "", count: 0)
+    for i in 0..3 { parser.step() }
+    print(parser.word, parser.count)
+    print(lexer.at)
+    print(buffer)
+}
+//> next 3
+//> 3
+//> 
+
+=== parser keeps words
+struct Lexer {
+    text: &str
+    at: int
+    buffer: &mut str
+
+    fn next(&mut self) -> &str {
+        self.at += 1
+        self.buffer.push_str("x")
+        return self.text
+    }
+}
+
+struct Parser {
+    lexer: &mut Lexer
+    words: [&str]
+
+    fn step(&mut self) { self.words.push("fixed") }
+}
+
+fn main() {
+    let text = str("one two three")
+    let mut buffer = str("")
+    let mut lexer = Lexer(text: &text, at: 0, buffer: &mut buffer)
+    let mut parser = Parser(lexer: &mut lexer, words: [])
+    parser.step()
+    parser.step()
+    print(parser.words.len())
+    lexer.at = 7
+    print(lexer.at)
+}
+//> 2
+//> 7
+
+=== words used after the lexer moved on
+struct Lexer {
+    text: &str
+    at: int
+    buffer: &mut str
+
+    fn next(&mut self) -> &str {
+        self.at += 1
+        self.buffer.push_str("x")
+        return self.text
+    }
+}
+
+struct Parser {
+    lexer: &mut Lexer
+    words: &mut [&str]
+
+    fn step(&mut self) { self.words.push("fixed") }
+}
+
+fn main() {
+    let text = str("one two three")
+    let mut buffer = str("")
+    let mut words: [&str] = []
+    let mut lexer = Lexer(text: &text, at: 0, buffer: &mut buffer)
+    if true {
+        let mut parser = Parser(lexer: &mut lexer, words: &mut words)
+        parser.step()
+    }
+    lexer.next()
+    print(words[0])
+}
+//> fixed
+
+=== names and a short buffer
+struct Work { names: &mut [&str], buffer: &mut str }
+
+fn step(w: &mut Work) {
+    w.buffer.push_str("abc")
+    w.names.push("fixed")
+}
+
+fn main() {
+    let mut names: [&str] = []
+    for i in 0..2 {
+        let mut buffer = str("")
+        let mut work = Work(names: &mut names, buffer: &mut buffer)
+        step(&mut work)
+        step(&mut work)
+    }
+    print(names.len())
+}
+//> 4
+
+=== names and a buffer changed later
+struct Work { names: &mut [&str], buffer: &mut str }
+
+fn step(w: &mut Work) {
+    w.buffer.push_str("abc")
+    w.names.push("fixed")
+}
+
+fn main() {
+    let mut names: [&str] = []
+    let mut buffer = str("")
+    if true {
+        let mut work = Work(names: &mut names, buffer: &mut buffer)
+        step(&mut work)
+    }
+    buffer.push_str("more")
+    print(names.len())
+}
+//> 1
+
+=== two parameters
+fn step(names: &mut [&str], buffer: &mut str) {
+    buffer.push_str("abc")
+    names.push("fixed")
+}
+
+fn main() {
+    let mut names: [&str] = []
+    let mut buffer = str("")
+    step(&mut names, &mut buffer)
+    buffer.push_str("more")
+    print(names.len())
+}
+//> 1
+
+=== handler with a connection
+struct Conn { out: &mut str, open: bool }
+
+struct Request { conn: &mut Conn, path: &str, headers: [&str] }
+
+fn read_headers(r: &mut Request) { r.headers.push("a: b") }
+
+fn answer(r: &mut Request) {
+    r.conn.out.push_str(r.path)
+    r.conn.open = false
+}
+
+fn main() {
+    let mut out = str("")
+    let line = str("/index")
+    let mut conn = Conn(out: &mut out, open: true)
+    for i in 0..2 {
+        let mut request = Request(conn: &mut conn, path: &line, headers: [])
+        read_headers(&mut request)
+        answer(&mut request)
+        print(request.path, request.headers.len())
+        conn.open = true
+    }
+    print(conn.open)
+    print(out)
+}
+//> /index 1
+//> /index 1
+//> true
+//> /index/index
+
+=== list of visitors
+struct Visitor { name: &str, log: &mut [int] }
+
+struct Tour { visitors: [Visitor], first: &str }
+
+fn walk(t: &mut Tour) {
+    for v in &mut t.visitors { v.log.push(1) }
+    t.first = "none"
+}
+
+fn main() {
+    let a = str("ann")
+    let mut one: [int] = []
+    let mut two: [int] = []
+    let mut tour = Tour(
+        visitors: [Visitor(name: &a, log: &mut one), Visitor(name: "bob", log: &mut two)],
+        first: "",
+    )
+    walk(&mut tour)
+    walk(&mut tour)
+    print(tour.first, tour.visitors[0].name)
+    one.push(4)
+    print(one.len() + two.len())
+}
+//> none ann
+//> 5
+
+=== context passed down
+struct Ctx { errors: &mut [&str], pool: &mut [int], file: &str }
+
+fn deep(c: &mut Ctx) {
+    c.pool.push(1)
+    if c.pool.len() > 1 { c.errors.push(c.file) }
+}
+
+fn middle(c: &mut Ctx) {
+    deep(&mut *c)
+    deep(&mut *c)
+}
+
+fn main() {
+    let file = str("main.kr")
+    let mut errors: [&str] = []
+    let mut pool: [int] = []
+    let mut ctx = Ctx(errors: &mut errors, pool: &mut pool, file: &file)
+    middle(&mut ctx)
+    middle(&mut ctx)
+    pool.push(3)
+    print(errors.len(), pool.len())
+}
+//> 3 5
+
+=== context bytes next to text
+struct Ctx { parts: &mut [&[u8]], scratch: &mut [u8] }
+
+fn cut(c: &mut Ctx) {
+    c.scratch.push(1)
+    c.parts.push("ab".bytes())
+}
+
+fn main() {
+    let mut parts: [&[u8]] = []
+    let mut scratch: [u8] = []
+    for i in 0..2 {
+        let mut ctx = Ctx(parts: &mut parts, scratch: &mut scratch)
+        cut(&mut ctx)
+        scratch.clear()
+    }
+    print(parts.len())
+}
+//> 2
+
+=== optional child
+struct Node { name: &str, out: &mut str }
+
+struct Tree { child: (&mut Node)?, best: &str }
+
+fn visit(t: &mut Tree) {
+    if let child = &mut t.child { child.out.push_str("v") }
+    t.best = "b"
+}
+
+fn main() {
+    let mut out = str("")
+    let mut node = Node(name: "n", out: &mut out)
+    let mut tree = Tree(child: &mut node, best: "")
+    visit(&mut tree)
+    visit(&mut tree)
+    print(tree.best)
+    print(node.name)
+    print(out)
+}
+//> b
+//> n
+//> vv
+
+=== name from another argument
+struct Work { names: &mut [&str], buffer: &mut str }
+
+fn add(w: &mut Work from name, name: &str) {
+    w.buffer.push_str(name)
+    w.names.push(name)
+}
+
+fn main() {
+    let first = str("ann")
+    let mut names: [&str] = []
+    let mut buffer = str("")
+    if true {
+        let mut work = Work(names: &mut names, buffer: &mut buffer)
+        add(&mut work, &first)
+        add(&mut work, "bob")
+    }
+    buffer.push_str("more")
+    print(names.len(), names[0])
+}
+//> 2 ann
+
+=== work and another buffer
+struct Work { names: &mut [&str], buffer: &mut str }
+
+fn step(w: &mut Work, out: &mut str) {
+    w.buffer.push_str("abc")
+    out.push_str("def")
+    w.names.push("fixed")
+}
+
+fn main() {
+    let mut names: [&str] = []
+    let mut buffer = str("")
+    let mut out = str("")
+    if true {
+        let mut work = Work(names: &mut names, buffer: &mut buffer)
+        step(&mut work, &mut out)
+    }
+    buffer.push_str("more")
+    out.push_str("more")
+    print(names.len())
+}
+//> 1
+
+=== work and a callback
+struct Work { names: &mut [&str], buffer: &mut str }
+
+fn each(w: &mut Work, f: &fn(int) -> bool) {
+    for i in 0..3 { if f(i) { w.buffer.push_str("x") } }
+    w.names.push("fixed")
+}
+
+fn main() {
+    let mut names: [&str] = []
+    let mut buffer = str("")
+    if true {
+        let mut work = Work(names: &mut names, buffer: &mut buffer)
+        each(&mut work, |i| i > 1)
+    }
+    buffer.push_str("more")
+    print(names.len())
+}
+//> 1

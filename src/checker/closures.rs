@@ -843,6 +843,7 @@ fn whole(target: VarId, mutable: bool, span: Span) -> BorrowEntry {
         new_value: None,
         held_in: None,
         only_mut: false,
+        assumed: None,
         mutable,
         span,
     }

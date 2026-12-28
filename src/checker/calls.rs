@@ -563,6 +563,7 @@ impl<'a> FnChecker<'a> {
                     new_value: None,
                     held_in: None,
                     only_mut: false,
+                    assumed: None,
                     mutable: false,
                     span,
                 });
@@ -710,7 +711,8 @@ impl<'a> FnChecker<'a> {
         {
             if args.iter().all(|a| a.name.is_none()) {
                 self.findings.expr_types.insert(callee.span, ty.clone());
-                let sig = f.to_sig(&name.unwrap_or_else(|| ty.to_string()));
+                let mut sig = f.to_sig(&name.unwrap_or_else(|| ty.to_string()));
+                sig.is_closure = ty.behind_pointers_to_closure().is_some() || !value.borrowed_vars.is_empty();
                 if let Some((mutable, f)) = ty.behind_pointers_to_closure() {
                     let sig = with_closure(sig, Type::make_ref(mutable, Type::Fn(Box::new(f.clone()))));
                     return self.check_user_fn_call(&sig, Some((callee, value.clone())), args, span);
@@ -953,6 +955,7 @@ impl<'a> FnChecker<'a> {
                             new_value: None,
                             held_in: None,
                             only_mut: false,
+                            assumed: None,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -1536,8 +1539,9 @@ impl<'a> FnChecker<'a> {
         if !stores.iter().any(|u| self.registry.contains_borrow(u)) {
             return;
         }
+        let keeps_views = self.can_keep_views(sig, param).then_some(span);
         let mut targets = self.reachable_mut_targets(&infos[param]);
-        self.can_be_moved_in(&targets);
+        self.can_be_moved_in(&targets, keeps_views);
         let only_moves = self.only_moves(sig, param);
         if only_moves {
             // The new value goes into the place itself, and not behind the pointers that are kept there.
@@ -1545,7 +1549,7 @@ impl<'a> FnChecker<'a> {
             targets.retain(|t| self.types_at_borrow(t).iter().any(|ty| self.registry.holds_inline(ty, place)));
         }
         if !only_moves && !self.has_only_own_pointers(&sig.params[param].1, &infos[param], &targets) {
-            self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
+            self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, keeps_views, spans[param]);
         }
 
         let limits = targets.iter().map(|t| self.write_limit(t.target));
@@ -1595,8 +1599,22 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// A call or a `close` can move the pointers in the data at `targets`, but only within that data.
-    pub(super) fn can_be_moved_in(&mut self, targets: &[BorrowEntry]) {
+    /// True if a function could keep a `&` to data that only a `&mut` in this argument leads to, going by the types. See
+    /// `what_can_move`.
+    fn can_keep_views(&self, sig: &FnSig, param: usize) -> bool {
+        let Type::Ref { mutable: true, inner } = &sig.params[param].1 else { return true };
+        // A closure can have a `&mut` from outside, and put it in the place of one here.
+        if sig.is_closure {
+            return true;
+        }
+        // A `&mut` of another argument can take the place of one here.
+        let gets_mut = |source: &FromSource| source.param != param && self.registry.leads_to_mut(&sig.params[source.param].1);
+        !self.registry.keeps_each_mut(inner) || sig.store_sources(param).iter().any(gets_mut)
+    }
+
+    /// A call or a `close` can move the pointers in the data at `targets`, but only within that data. `keeps_views` is the
+    /// call, if it could keep a `&` to everything it got to.
+    pub(super) fn can_be_moved_in(&mut self, targets: &[BorrowEntry], keeps_views: Option<Span>) {
         for to in targets {
             if self.stand_in_param(to.target).is_some() {
                 continue;
@@ -1616,10 +1634,13 @@ impl<'a> FnChecker<'a> {
             for (b, held_in) in self.vars[to.target].holds_borrows.iter_mut().zip(after) {
                 b.held_in = held_in;
             }
-            // A `&` in another field can now be made out of one that was there. Nothing makes a `&` out of a `&mut` there: a
-            // function can't store a pointer to its parameter's own data in that parameter.
+            // A `&` in another field can now be made out of one that was there, or out of a `&mut` that was taken out.
             let mut borrows = std::mem::take(&mut self.vars[to.target].holds_borrows);
-            self.add_views(&self.vars[to.target].ty, &mut borrows);
+            let ty = &self.vars[to.target].ty;
+            match keeps_views {
+                Some(call) => self.add_views_after(ty, &mut borrows, call),
+                None => self.add_views(ty, &mut borrows),
+            }
             self.vars[to.target].holds_borrows = borrows;
         }
     }
@@ -1762,6 +1783,12 @@ impl<'a> FnChecker<'a> {
     /// and what lies behind a `&` loses it (`data_behind`). So no `&` loses the way to its data: a lock that isn't mutable
     /// always goes along, and only a mutable one can stay behind. A debug build checks every variable that a call can reach,
     /// in `content_of`.
+    ///
+    /// A function may not make a `&` out of a `&mut` that its parameter leads to, and keep it there. Its own check refuses that
+    /// (`could_point_back`), but it only knows types and short paths. So the caller doesn't count on it. If `keeps_views` is
+    /// there, each `&` that has a place in `holders` could lead to everything that the call got to: it gets the data and the
+    /// locks on the way (`assumed`). They go along with the `&` like all others. Only the variable itself may still be used
+    /// when it holds one to its own data (`live_holder`), as nearly each type with a `&` and a `&mut` could.
     fn what_can_move(
         &self,
         param_ty: &Type,
@@ -1769,6 +1796,7 @@ impl<'a> FnChecker<'a> {
         are_direct: &[bool],
         holders: &[Type],
         came_in: Option<&Type>,
+        keeps_views: Option<Span>,
     ) -> Rc<[Moved]> {
         let kept = holders.iter().flat_map(|holder| self.registry.direct_pointees(holder));
         let (muts, views): (Vec<_>, Vec<_>) = kept.partition(|(mutable, _)| *mutable);
@@ -1782,28 +1810,32 @@ impl<'a> FnChecker<'a> {
         let can_store = can_store_with(param_ty) && came_in.is_none_or(can_store_with);
         let moved = |(from, (reached, is_direct)): (usize, (&Reached, &bool))| {
             let borrow = &reached.borrow;
+            // A lock on the way to the data holds nothing that has to live long enough: that data has a borrow of its own.
+            let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
+            // A `&` that the check of the function should have refused.
+            let assumed = || {
+                let is_known_here = self.stand_in_param(borrow.target).is_none();
+                let call = keeps_views.filter(|_| is_known_here && can_store && keeps_view)?;
+                let entry = self.borrow_or_lock_in(holders, borrow)?;
+                let entry = BorrowEntry { mutable: false, several: false, only_mut: false, assumed: Some(call), ..entry };
+                Some(Moved { from, entry, is_new: false, only_lock, is_view: true, points_back: OnceCell::new() })
+            };
             // A function can't keep a view of data that its parameter can still change. So a `&mut` behind the parameter
             // can only end up where a `&mut` fits.
             if reached.is_new && !is_direct && !reached.is_view && !keeps_mut {
-                // If the function got a struct by value, only its own check says so. So here, the data has to live long
-                // enough for a `&` that it could store after all.
-                let is_checked_here = are_direct.contains(&true) && can_store && self.stand_in_param(borrow.target).is_none();
-                let entry = self.borrow_or_lock_in(holders, borrow).filter(|_| is_checked_here && keeps_view)?;
-                let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
-                let entry = BorrowEntry { mutable: false, several: false, only_mut: false, ..entry };
-                return Some(Moved { from, entry, is_new: false, only_lock, is_view: true, points_back: OnceCell::new() });
+                return assumed();
             }
             let is_new = reached.is_new && can_store && (borrow.mutable || keeps_view);
             // The same for a lock on the way there. But `mutable` alone doesn't say that a `&mut` is kept: the result of a
             // call that got a `&mut` and gave a `&` back is mutable too. What goes through that `&` only has to keep the
             // way as it is.
             let may_go_through = *is_direct || !borrow.mutable || keeps_mut;
-            let with_lock = may_go_through || reached.has_view;
-            // A lock on the way to the data holds nothing that has to live long enough: that data has a borrow of its own.
-            let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
+            if only_lock && is_new && !may_go_through && !reached.has_view {
+                return assumed();
+            }
             let entry = if only_lock {
                 let mut locks = holders.iter().filter_map(|holder| self.borrow_or_lock(holder, borrow));
-                let lock = locks.next().filter(|_| is_new && with_lock)?;
+                let lock = locks.next().filter(|_| is_new)?;
                 BorrowEntry { mutable: lock.mutable && may_go_through, ..lock }
             } else {
                 borrow.clone()
@@ -1815,9 +1847,11 @@ impl<'a> FnChecker<'a> {
             let entry = &mut moved.entry;
             // What the function gets by value, and not behind a pointer, can still become a `&` there.
             entry.only_mut &= !are_direct[moved.from];
-            match self.view_kept_in(holders, entry).filter(|_| entry.mutable && !entry.only_mut) {
+            let assumed = keeps_views.filter(|_| entry.only_mut);
+            let has_none = entry.only_mut && (assumed.is_none());
+            match self.view_kept_in(holders, entry).filter(|_| entry.mutable && !has_none) {
                 Some(View::Through) => {
-                    let entry = entry.view();
+                    let entry = BorrowEntry { assumed, ..entry.view() };
                     all.push(Moved { entry, only_lock: true, is_view: true, points_back: OnceCell::new(), ..moved });
                 }
                 Some(View::None) => entry.only_mut = true,
@@ -1836,6 +1870,7 @@ impl<'a> FnChecker<'a> {
         param_ty: &Type,
         info: &ExprInfo,
         targets: &[BorrowEntry],
+        keeps_views: Option<Span>,
         span: Span,
     ) {
         let own = self.argument_data(param_ty, &[], info);
@@ -1874,7 +1909,7 @@ impl<'a> FnChecker<'a> {
             let limit = self.write_limit(to.target);
             let same = known.iter().find(|other| other.holders == holders && other.came_in == to.came_in);
             let moved = same.map(|other| Rc::clone(&other.moved)).unwrap_or_else(|| {
-                let moved = self.what_can_move(param_ty, &movable, &are_direct, &holders, to.came_in.as_deref());
+                let moved = self.what_can_move(param_ty, &movable, &are_direct, &holders, to.came_in.as_deref(), keeps_views);
                 known.push(Storable {
                     holders: holders.clone(),
                     came_in: to.came_in.clone(),
@@ -1896,6 +1931,10 @@ impl<'a> FnChecker<'a> {
                 // A value that closes by itself has no call to point at.
                 let span = if self.closing_now.is_some() { b.span } else { span };
                 if b.target == to.target {
+                    if b.assumed.is_some() && self.stand_in_param(b.target).is_none() {
+                        push_borrow_unique(&mut self.vars[to.target].holds_borrows, b.kept());
+                        continue;
+                    }
                     // Two separate parts of one variable look unrelated in the function itself. A pointer
                     // into an item and one that goes through the item have the same path here.
                     let two_ways = || {
