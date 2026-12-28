@@ -770,7 +770,7 @@ fn main() {
 //> - JSON
 //> Question(text: "hi", count: 3)
 //> line 1, column 1: `count` is missing
-//> line 1, column 29: expected the end of the text
+//> line 1, column 28: expected nothing after the value
 //> line 1, column 1: expected a value, but the text ended
 //> line 1, column 2: this isn't valid UTF-8
 //> line 2, column 3: this isn't valid UTF-8
