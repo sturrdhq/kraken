@@ -7,6 +7,7 @@ use crate::ast::{
     BinaryOp, Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, Import, ImportKind,
     Item, Node, Program, StmtKind, TypeExpr, TypeKind, UnaryOp, in_block, in_expr,
 };
+use crate::names::without_modules;
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
 use crate::types::HASHABLE;
@@ -1062,9 +1063,9 @@ fn mut_after(amp: &Token) -> Option<(Span, String)> {
     is_amp.then(|| (Span::new(at, at), "mut ".to_string()))
 }
 
-/// Whether a file writes the trait of the language with this name here.
-fn names_trait(written: &TypeExpr, name: &str) -> bool {
-    matches!(&written.kind, TypeKind::Named(own) if own == name)
+/// Whether a file writes this trait of the language here.
+fn names_trait(written: &TypeExpr, of_language: &str) -> bool {
+    matches!(&written.kind, TypeKind::Named(name) if *name == without_modules(of_language))
 }
 
 /// True for the method that `==` calls. It only does that if both sides are a `&`, and it can't fail.
@@ -1285,7 +1286,7 @@ mod tests {
             .collect()
     }
 
-    const ALL: [&str; 22] = [
+    const ALL: [&str; 20] = [
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/values_run.txt"),
@@ -1295,8 +1296,6 @@ mod tests {
         include_str!("../../tests/programs/lengths_run.txt"),
         include_str!("../../tests/programs/loops_run.txt"),
         include_str!("../../tests/programs/struct_keys_run.txt"),
-        include_str!("../../tests/programs/hashable_run.txt"),
-        include_str!("../../tests/programs/equatable_run.txt"),
         include_str!("../../tests/programs/pointer_equality_run.txt"),
         include_str!("../../tests/programs/equality_run.txt"),
         include_str!("../../tests/programs/lists_run.txt"),

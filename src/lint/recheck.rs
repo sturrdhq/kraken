@@ -803,6 +803,9 @@ pub fn again[T](x: T) -> int { return x.more() }
             include_str!("../../tests/programs/functions_run.txt"),
             include_str!("../../tests/programs/closing_run.txt"),
             include_str!("../../tests/programs/lengths_run.txt"),
+            include_str!("../../tests/programs/hashable_run.txt"),
+            include_str!("../../tests/programs/hashable_refused.txt"),
+            include_str!("../../tests/programs/equatable_run.txt"),
             include_str!("../../tests/programs/methods_refused.txt"),
             include_str!("../../tests/programs/generics_refused.txt"),
         ];

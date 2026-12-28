@@ -78,9 +78,10 @@ fn main() {
 //> true false
 
 === the_rule_of_the_type_counts_behind_a_pointer_too
-struct User { id: int, name: str }
+struct User {
+    id: int
+    name: str
 
-impl Equatable for User {
     fn equals(&self, other: &User) -> bool { return self.id == other.id }
 }
 

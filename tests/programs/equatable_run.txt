@@ -194,3 +194,22 @@ fn main() {
 }
 //> true false false true
 //> true
+
+=== behind_a_pointer_too
+struct User { id: int, name: str }
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return same_place(self, other) || self.id == other.id }
+}
+
+fn is_same[T: Equatable](a: &T, b: &T) -> bool { return a == b && a.equals(b) }
+
+fn main() {
+    let a = User(id: 1, name: "a")
+    let b = User(id: 1, name: "b")
+    let c = User(id: 2, name: "a")
+    print(&a == &b, &a != &c, [&a, &c] == [&b, &c], [&a, &c].contains(&&b))
+    print(is_same(&a, &b), is_same(&a, &c))
+}
+//> true true true true
+//> true false
