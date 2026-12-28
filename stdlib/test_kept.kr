@@ -480,6 +480,12 @@ fn main() {
             print("failed:", err)
             return
         }
+        // The servers still wait for the next call of each connection.
+        net.stop() else err {
+            print("failed:", err)
+            return
+        }
+        print("all have ended there:", sync.wait_all(5000))
         return
     }
     for part in [
@@ -610,6 +616,7 @@ fn main() {
 //> with few files: 0
 //> 40 at once, up to number 40
 //> 40 at once, up to number 48
+//> all have ended there: true
 //> behind others: 200 `connection 1, call 1`
 //> too old there: 200 `connection 2, call 1`
 //> a rest: 200 `connection 1, call 1`
