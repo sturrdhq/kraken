@@ -2860,7 +2860,7 @@ fn main() { save() }
 //>   |                 --- can fail with `str`
 //> 2 | fn main() { save() }
 //>   |             ^^^^^^ error is not handled here
-//>   = help: handle the error with `else err { ... }`, or write `else _ { }` if it doesn't matter
+//>   = help: handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
 
 === an error put in _
 fn save() fails str { fail str("full") }
@@ -2872,7 +2872,7 @@ fn main() { let _ = save() }
 //>   |                 --- can fail with `str`
 //> 2 | fn main() { let _ = save() }
 //>   |                     ^^^^^^ error is not handled here
-//>   = help: handle the error with `else err { ... }`, or write `else _ { }` if it doesn't matter
+//>   = help: handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
 
 === a block after else that hides the error
 fn save() fails str { fail str("full") }

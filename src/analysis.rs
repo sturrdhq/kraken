@@ -4834,7 +4834,7 @@ impl Walker {
         if let Ty::Fails(_, err) = ty {
             let can_pass_on = self.function.can_fail && self.function.error == **err;
             let gives_nothing = matches!(&ty, Ty::Fails(ok, _) if **ok == Ty::Void);
-            let ignore = if gives_nothing { ", or `else _ { }` if it doesn't matter" } else { "" };
+            let ignore = if gives_nothing { ", or `else _ {}` if it doesn't matter" } else { "" };
             let handle = format!("add `else err {{ ... }}` to handle the `{err}`{ignore}");
             self.error(
                 "unhandled-error",

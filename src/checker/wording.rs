@@ -570,9 +570,9 @@ impl<'a> FnChecker<'a> {
             (Some(name), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
             _ => format!("unhandled error on `{ty}`"),
         };
-        // `save() else _ { }` only works if nobody needs a value.
+        // `save() else _ {}` only works if nobody needs a value.
         let gives_nothing = matches!(ty, Type::Fallible { ok, .. } if **ok == Type::Void);
-        let ignore = if gives_nothing { ", or write `else _ { }` if it doesn't matter" } else { "" };
+        let ignore = if gives_nothing { ", or write `else _ {}` if it doesn't matter" } else { "" };
         let handle = format!("handle the error with `else err {{ ... }}`{ignore}");
         let help = match &self.error_type {
             Some(own) if own == err => {

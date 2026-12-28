@@ -955,7 +955,7 @@ Three ways to handle a call that can fail:
 
 - **It is like an `if` with two branches.** The last line is the value, with the same type as the call gives. If nobody needs a value,
   as in `save(&s) else err { .. }` alone on a line, or at the end of a closure, the block doesn't have to give one.
-- **It has to name the error.** `save() else { }` is refused: write `else err { .. }`, or `else _ { }` if the error doesn't matter. So a
+- **It has to name the error.** `save() else { }` is refused: write `else err { .. }`, or `else _ {}` if the error doesn't matter. So a
   program shows each place that drops an error, and nobody has to search for them. This is only for `fails`. After a `T?` there is
   no error to name, and `else 0.0` needs no name either, because the value that comes in its place stands right there.
 - **The error ends with the block.** `else err { err }` moves it out, for a `fails str`. A pointer to it can't get out.
