@@ -5,6 +5,40 @@ pub struct Event {
     pub data: str
     /// The last id that the server has sent, also with an event before this one. It can be empty.
     pub id: str
+
+    pub fn new(data: &str) -> Event {
+        return Event(name: str("message"), data: str(data), id: str(""))
+    }
+
+    /// Returns what a server has to send for this event. Line ends in the name and in the id are left out, because they
+    /// would start something else.
+    pub fn to_text(&self) -> str {
+        let mut out = str("")
+        if !self.name.is_empty() && self.name != "message" {
+            out.push_str(&f"event: {without_line_ends(&self.name)}\n")
+        }
+        if !self.id.is_empty() { out.push_str(&f"id: {without_line_ends(&self.id)}\n") }
+        out.push_str("data: ")
+        let mut is_return = false
+        for c in &self.data {
+            if c == '\r' || c == '\n' && !is_return {
+                out.push_str("\ndata: ")
+            } else if c != '\n' {
+                out.push(c)
+            }
+            is_return = c == '\r'
+        }
+        out.push_str("\n\n")
+        return out
+    }
+}
+
+fn without_line_ends(text: &str) -> str {
+    let mut out = str("")
+    for c in text {
+        if c != '\r' && c != '\n' { out.push(c) }
+    }
+    return out
 }
 
 /// Puts events together from their lines, with the rules that browsers have.
@@ -125,6 +159,30 @@ struct LineReader {
 
     /// How many bytes of an incomplete line have arrived.
     fn size(&self) -> usize { return self.input.len() - self.at }
+
+    /// Adds what has arrived, and empties `bytes`.
+    fn add(&mut self, bytes: &mut [u8]) {
+        if self.at == self.input.len() {
+            self.input.clear()
+            self.at = 0
+        }
+        if self.input.is_empty() {
+            self.input = replace(bytes, [])
+        } else {
+            self.input.extend(bytes)
+        }
+        bytes.clear()
+    }
+
+    /// Moves at most `most` bytes to the end of `into`, and returns how many.
+    fn take(&mut self, into: &mut [u8], most: usize) -> usize {
+        let size = self.size() < most ? self.size() : most
+        into.extend(self.input[self.at..self.at + size])
+        self.at += size
+        self.checked = 0
+        self.skips_newline = false
+        return size
+    }
 
     fn drop_input(&mut self) {
         let left = self.input.len() - self.at

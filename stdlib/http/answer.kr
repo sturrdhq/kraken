@@ -124,6 +124,8 @@ struct AnswerReader {
         return self.stage != AnswerStage.FirstLine && self.stage != AnswerStage.Headers
     }
 
+    fn is_done(&self) -> bool { return self.stage == AnswerStage.Done }
+
     /// How many bytes can go straight to the end of `body`, because nothing else comes before them. `add_body` has to
     /// know how many it were.
     fn straight(&self) -> usize {

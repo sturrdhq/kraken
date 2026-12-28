@@ -1,0 +1,146 @@
+import "std/fs"
+
+/// An answer that is still coming, from `Call.open`:
+///
+/// ```
+/// let mut answer = try Call.post(address).bearer(&key).json(&question).open()
+/// while true {
+///     let event = (try answer.next_event()) else { break }
+///     print(event.data)
+/// }
+/// ```
+///
+/// If the connection ends too early, that is an error, and never looks like the end of the answer.
+pub struct Incoming {
+    pub status: int
+    pub headers: Headers
+    /// Where it comes from, after all redirects.
+    pub address: str
+    // `none` after the end.
+    talk: Talk?
+    place: str
+    has_failed: bool
+    // What has arrived, and nobody has read yet.
+    lines: LineReader
+    events: EventReader
+    limit_ms: int
+    most: usize
+
+    fn new(talk: Talk, call: &Call) -> Incoming {
+        let mut talk = talk
+        let mut lines = LineReader.new(false)
+        lines.input = replace(&mut talk.reader.body, [])
+        let mut incoming = Incoming(
+            status: talk.reader.status,
+            headers: replace(&mut talk.reader.headers, Headers.new()),
+            address: talk.address.full(),
+            talk: none,
+            place: talk.address.place(),
+            has_failed: false,
+            lines: lines,
+            events: EventReader.new(),
+            limit_ms: call.limit_ms,
+            most: call.most,
+        )
+        if talk.reader.is_done() {
+            talk.end(&incoming.headers)
+        } else {
+            incoming.talk = talk
+        }
+        return incoming
+    }
+
+    /// Adds the next bytes of the answer to the end of `into`, at most `most`, and returns how many. It returns `0` only at
+    /// the end of the answer.
+    pub fn read(&mut self, into: &mut [u8], most: usize) -> usize fails CallError {
+        if most == 0 { fail CallError.WrongCall(str("`most` has to be at least 1")) }
+        if self.lines.size() == 0 && !(try self.fill()) { return 0 }
+        return self.lines.take(into, most)
+    }
+
+    /// Returns the next line without its end, or `none` at the end of the answer. Some services send one JSON value in each
+    /// line.
+    pub fn next_line(&mut self) -> str? fails CallError {
+        self.lines.ends_with_return = false
+        while true {
+            if let line = self.lines.next() {
+                try self.check_size(line.len())
+                return line
+            }
+            try self.check_size(self.lines.size())
+            if !(try self.fill()) { return self.lines.rest() }
+        }
+    }
+
+    /// Returns the next event of a stream with the type `text/event-stream`, or `none` at the end of the answer.
+    pub fn next_event(&mut self) -> Event? fails CallError {
+        self.lines.ends_with_return = true
+        while true {
+            while true {
+                let line = self.lines.next() else { break }
+                if let event = self.events.add(&line) { return event }
+                try self.check_size(self.events.size())
+            }
+            try self.check_size(self.lines.size() + self.events.size())
+            if !(try self.fill()) { break }
+        }
+        if let line = self.lines.rest() {
+            if let event = self.events.add(&line) { return event }
+        }
+        return self.events.finish()
+    }
+
+    /// Writes all of it to the file `part`. `path` is the name for messages.
+    fn write_to(&mut self, part: &str, path: &str, most: usize) fails CallError {
+        self.most = most
+        let mut total = 0usize
+        let mut bytes: [u8] = []
+        let mut is_there = true
+        while is_there {
+            is_there = (try self.read(&mut bytes, 65536)) > 0
+            // Opening the file takes time, so this waits for some more.
+            if is_there && bytes.len() < 262144 { continue }
+            total += bytes.len()
+            try self.check_size(total)
+            fs.append_bytes(part, &bytes) else err { fail CallError.NotSaved(str(path), err) }
+            bytes.clear()
+        }
+    }
+
+    fn check_size(&mut self, size: usize) fails CallError {
+        if size <= self.most { return }
+        self.talk = none
+        self.has_failed = true
+        fail CallError.TooLarge(self.place.copy(), self.most)
+    }
+
+    /// Waits until more has arrived. Returns false at the end of the answer.
+    fn fill(&mut self) -> bool fails CallError {
+        if self.has_failed {
+            fail CallError.Broken(self.place.copy(), str("reading it has failed before"))
+        }
+        let ends_at = self.limit_ms < 0 ? -1 : now_ms() + self.limit_ms
+        while true {
+            // It comes back only if nothing goes wrong.
+            let mut talk = self.talk.take() else { return false }
+            talk.wire.receive(&mut talk.reader, ends_at) else err {
+                self.has_failed = true
+                if ends_at >= 0 && left_ms(ends_at) == 0 {
+                    fail CallError.TooSlow(self.place.copy(), self.limit_ms)
+                }
+                when err {
+                    TooLarge { fail CallError.TooLarge(self.place.copy(), self.most) }
+                    Broken(reason) { fail CallError.Broken(self.place.copy(), reason) }
+                }
+            }
+            let has_more = !talk.reader.body.is_empty()
+            self.lines.add(&mut talk.reader.body)
+            if talk.reader.is_done() {
+                talk.end(&self.headers)
+            } else {
+                self.talk = talk
+            }
+            if has_more { return true }
+        }
+    }
+}

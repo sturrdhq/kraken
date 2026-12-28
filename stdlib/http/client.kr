@@ -1,8 +1,18 @@
 import "std/compress"
 import "std/encoding"
+import "std/fs"
 import "std/json"
 import "std/net"
+import "std/random"
 import { TlsStream, Trust } from "std/tls"
+
+/// How much of a redirect is read, so that its connection can be used again.
+const MOST_SKIPPED: usize = 65536
+
+/// How large a file can get, if the call doesn't say something else.
+const MOST_SAVED: usize = 1000000000
+
+const NO_LIMIT: usize = 9223372036854775807
 
 /// Loads an address, such as `http.get("https://example.com")`. See `Call` for everything else.
 pub fn get(address: &str) -> Answer fails CallError { return try Call.get(address).send() }
@@ -30,6 +40,8 @@ pub struct Call {
     has_form: bool
     limit_ms: int
     most: usize
+    // Whether `max_bytes` has set it.
+    has_most: bool
     own_trust: Trust?
     most_redirects: int
     takes_every_status: bool
@@ -54,6 +66,7 @@ pub struct Call {
             has_form: false,
             limit_ms: 60000,
             most: 10000000,
+            has_most: false,
             own_trust: none,
             most_redirects: 10,
             takes_every_status: false,
@@ -162,6 +175,7 @@ pub struct Call {
     pub fn max_bytes(self, count: usize) -> Call {
         let mut call = self
         call.most = count
+        call.has_most = true
         return call
     }
 
@@ -188,21 +202,44 @@ pub struct Call {
 
     /// Sends the call, and waits for the whole answer. The same call can be sent again.
     pub fn send(&self) -> Answer fails CallError {
-        if let wrong = &self.wrong { fail CallError.WrongCall(wrong.copy()) }
-        let ends_at = self.limit_ms < 0 ? -1 : now_ms() + self.limit_ms
-        let mut address = self.address.copy()
-        let mut keeps_headers = true
-        let mut count = 0
-        while true {
-            let answer = try self.ask(&address, keeps_headers, ends_at)
-            let next = (try self.next_address(&answer, &address, count)) else {
-                if self.takes_every_status || answer.status / 100 == 2 { return answer }
-                fail CallError.Status(answer)
-            }
-            // Headers that were left out once don't come back, also not on the way back to the first server.
-            keeps_headers = keeps_headers && next.can_have_headers_of(&address)
-            address = next
-            count += 1
+        let ends_at = self.end_of_time()
+        // Then nobody wants to unpack it themselves, or to get only a part of the packed body.
+        let unpacks = self.headers.get("accept-encoding").is_none() &&
+            self.headers.get("range").is_none()
+        let talk = try self.start(self.most, unpacks, ends_at)
+        return try self.accept(try self.finish(talk, unpacks, ends_at))
+    }
+
+    /// Sends the call, and returns when the answer begins. So you can read a long one while the server still writes it,
+    /// such as the answer of an AI service. `timeout_ms` then counts for the beginning, and again for each time that you
+    /// wait for more. `max_bytes` counts for one line or one event, and not for the whole answer.
+    pub fn open(&self) -> Incoming fails CallError {
+        let ends_at = self.end_of_time()
+        let mut talk = try self.start(NO_LIMIT, false, ends_at)
+        if !self.takes_every_status && talk.reader.status / 100 != 2 {
+            // The whole answer is a part of the error.
+            talk.reader.most = self.most
+            let answer = try self.finish(talk, false, ends_at)
+            fail CallError.Status(answer)
+        }
+        return Incoming.new(talk, self)
+    }
+
+    /// Loads the answer into a file, without holding all of it in memory. Until everything is there, it goes to another
+    /// file next to it. So there is never half a file with this name. It can have 1 GB, and `max_bytes` changes that.
+    pub fn save(&self, path: &str) fails CallError {
+        let most = self.has_most ? self.most : MOST_SAVED
+        let mut incoming = try self.open()
+        let part = f"{path}.{random.int(0, 1000000000)}.part"
+        fs.write_file(&part, "") else err { fail CallError.NotSaved(str(path), err) }
+        incoming.write_to(&part, path, most) else err {
+            fs.remove(&part) else _ { fail err }
+            fail err
+        }
+        fs.rename(&part, path) else err {
+            let reason = CallError.NotSaved(str(path), err)
+            fs.remove(&part) else _ { fail reason }
+            fail reason
         }
     }
 
@@ -213,10 +250,30 @@ pub struct Call {
         if self.wrong.is_none() { self.wrong = reason }
     }
 
+    fn end_of_time(&self) -> int { return self.limit_ms < 0 ? -1 : now_ms() + self.limit_ms }
+
+    /// Sends the call and follows redirects, until the headers of the last answer are there.
+    fn start(&self, most: usize, unpacks: bool, ends_at: int) -> Talk fails CallError {
+        if let wrong = &self.wrong { fail CallError.WrongCall(wrong.copy()) }
+        let mut address = self.address.copy()
+        let mut keeps_headers = true
+        let mut count = 0
+        while true {
+            let talk = try self.ask(&address, keeps_headers, most, unpacks, ends_at)
+            let next = (try self.next_address(&talk.reader, &address, count)) else { return talk }
+            // Only so that the connection can be used again. Nobody gets to see the body of a redirect.
+            talk.skip_rest(ends_at)
+            // Headers that were left out once don't come back, also not on the way back to the first server.
+            keeps_headers = keeps_headers && next.can_have_headers_of(&address)
+            address = next
+            count += 1
+        }
+    }
+
     /// Returns where a redirect goes, or `none` if this isn't one.
     fn next_address(
         &self,
-        answer: &Answer,
+        answer: &AnswerReader,
         from: &Address,
         count: int,
     ) -> Address? fails CallError {
@@ -244,12 +301,22 @@ pub struct Call {
     }
 
     /// Sends it to one address, over a connection that is there already, or over a new one.
-    fn ask(&self, address: &Address, keeps_headers: bool, ends_at: int) -> Answer fails CallError {
-        if let answer = try self.ask_kept(address, keeps_headers, ends_at) { return answer }
+    fn ask(
+        &self,
+        address: &Address,
+        keeps_headers: bool,
+        most: usize,
+        unpacks: bool,
+        ends_at: int,
+    ) -> Talk fails CallError {
+        let head = self.head_for(address, keeps_headers, unpacks)
+        let kept = try self.ask_kept(address, &head, most, ends_at)
+        if let talk = kept { return talk }
         // Starting a TLS connection needs the most of a task's stack, so not much else is on it by then.
-        let wire = try self.connect(address, ends_at)
-        let mut reader = AnswerReader.new(self.method == Method.Head, false, self.most)
-        return try self.exchange(wire, &mut reader, address, keeps_headers, ends_at)
+        let mut wire = try self.connect(address, ends_at)
+        let mut reader = AnswerReader.new(self.method == Method.Head, false, most)
+        try self.begin(&mut wire, &mut reader, address, &head, ends_at)
+        return self.talk(wire, reader, address)
     }
 
     /// Returns `none` if a new connection is needed. The server can close an old one at any moment, also while the call is
@@ -257,12 +324,13 @@ pub struct Call {
     fn ask_kept(
         &self,
         address: &Address,
-        keeps_headers: bool,
+        head: &[u8],
+        most: usize,
         ends_at: int,
-    ) -> Answer? fails CallError {
-        let wire = take_kept(address, &self.own_trust) else { return none }
-        let mut reader = AnswerReader.new(self.method == Method.Head, false, self.most)
-        return self.exchange(wire, &mut reader, address, keeps_headers, ends_at) else err {
+    ) -> Talk? fails CallError {
+        let mut wire = take_kept(address, &self.own_trust) else { return none }
+        let mut reader = AnswerReader.new(self.method == Method.Head, false, most)
+        self.begin(&mut wire, &mut reader, address, head, ends_at) else err {
             if reader.has_started() { fail err }
             when err {
                 Broken(host, reason) {
@@ -276,36 +344,40 @@ pub struct Call {
                 _ { fail err }
             }
         }
+        return self.talk(wire, reader, address)
     }
 
-    /// Sends it over this connection, and reads the answer.
-    fn exchange(
+    fn talk(&self, wire: Wire, reader: AnswerReader, address: &Address) -> Talk {
+        let trust = if let own = &self.own_trust { own.clone_handle() } else { none }
+        return Talk(wire: wire, reader: reader, address: address.copy(), own_trust: trust)
+    }
+
+    /// Sends it over this connection, and reads until the headers of the answer are there.
+    fn begin(
         &self,
-        wire: Wire,
+        wire: &mut Wire,
         reader: &mut AnswerReader,
         address: &Address,
-        keeps_headers: bool,
+        head: &[u8],
         ends_at: int,
-    ) -> Answer fails CallError {
-        let mut wire = wire
-        let unpacks = self.headers.get("accept-encoding").is_none() &&
-            self.headers.get("range").is_none()
-        let head = self.head_for(address, keeps_headers, unpacks)
+    ) fails CallError {
         // If this fails, the server can still have said why, such as that the body is too large.
-        let reason = wire.write(&head, &self.body, ends_at)
-        self.receive(&mut wire, reader, ends_at) else err {
-            if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
-            when err {
-                TooLarge { fail CallError.TooLarge(address.place(), self.most) }
-                Broken(text) { fail CallError.Broken(address.place(), reason else text) }
+        let problem = wire.write(head, &self.body, ends_at)
+        while !reader.has_head() {
+            wire.receive(reader, ends_at) else err {
+                if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
+                when err {
+                    TooLarge { fail self.too_large(address) }
+                    Broken(text) { fail CallError.Broken(address.place(), problem else text) }
+                }
             }
         }
-        let logs_in = logs_in_connection(&self.headers, "authorization") ||
+        if problem.is_some() ||
+            logs_in_connection(&self.headers, "authorization") ||
             logs_in_connection(&reader.headers, "www-authenticate")
-        if reader.can_stay && reason.is_none() && !logs_in {
-            keep_open(wire, address, &self.own_trust, &reader.headers)
+        {
+            reader.can_stay = false
         }
-        return try self.finish(reader, address, unpacks)
     }
 
     fn connect(&self, address: &Address, ends_at: int) -> Wire fails CallError {
@@ -335,6 +407,10 @@ pub struct Call {
 
     fn too_slow(&self, address: &Address) -> CallError {
         return CallError.TooSlow(address.place(), self.limit_ms)
+    }
+
+    fn too_large(&self, address: &Address) -> CallError {
+        return CallError.TooLarge(address.place(), self.most)
     }
 
     /// Returns everything that comes before the body.
@@ -375,49 +451,72 @@ pub struct Call {
         return out
     }
 
-    /// Reads until the answer is complete.
-    fn receive(&self, wire: &mut Wire, reader: &mut AnswerReader, ends_at: int) fails BadAnswer {
-        while true {
-            let straight = reader.straight()
-            let into = straight > 0 ? &mut reader.body : &mut reader.input
-            let size = wire.read(into, straight > 0 ? straight : 65536, left_ms(ends_at)) else err {
-                fail BadAnswer.Broken(err)
+    /// Reads the rest of the answer, and unpacks the body if the server has packed it for us.
+    fn finish(&self, talk: Talk, unpacks: bool, ends_at: int) -> Answer fails CallError {
+        let mut talk = talk
+        while !talk.reader.is_done() {
+            talk.wire.receive(&mut talk.reader, ends_at) else err {
+                if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(&talk.address) }
+                when err {
+                    TooLarge { fail self.too_large(&talk.address) }
+                    Broken(text) { fail CallError.Broken(talk.address.place(), text) }
+                }
             }
-            if straight > 0 { reader.add_body(size) }
-            if size == 0 {
-                try reader.end()
-                return
-            }
-            if try reader.read() { return }
         }
-    }
-
-    /// Unpacks the body, if the server has packed it for us.
-    fn finish(
-        &self,
-        reader: &mut AnswerReader,
-        address: &Address,
-        unpacks: bool,
-    ) -> Answer fails CallError {
+        let reader = &mut talk.reader
         let mut answer = Answer(
             status: reader.status,
             headers: replace(&mut reader.headers, Headers.new()),
             body: replace(&mut reader.body, []),
-            address: address.full(),
+            address: talk.address.full(),
             reason: replace(&mut reader.reason, str("")),
         )
+        let place = talk.address.place()
+        talk.end(&answer.headers)
         if !unpacks || answer.body.is_empty() { return answer }
         let coding = (answer.headers.get("content-encoding") else "").to_lower()
         if coding != "gzip" && coding != "x-gzip" { return answer }
         answer.body = compress.gunzip(&answer.body, self.most) else err {
             // The runtime has only this text for it.
-            if err == "Larger than allowed" { fail CallError.TooLarge(address.place(), self.most) }
-            fail CallError.Broken(address.place(), f"it can't be unpacked: {err}")
+            if err == "Larger than allowed" { fail CallError.TooLarge(place, self.most) }
+            fail CallError.Broken(place, f"it can't be unpacked: {err}")
         }
         // They were about the packed body.
         answer.headers.remove("content-encoding")
         answer.headers.remove("content-length")
         return answer
+    }
+
+    fn accept(&self, answer: Answer) -> Answer fails CallError {
+        if self.takes_every_status || answer.status / 100 == 2 { return answer }
+        fail CallError.Status(answer)
+    }
+}
+
+/// A call whose answer has begun.
+struct Talk {
+    wire: Wire
+    reader: AnswerReader
+    address: Address
+    // The list of the call, or `none` for the one of the system.
+    own_trust: Trust?
+
+    /// Keeps the connection for the next call, if that is possible. `headers` are those of the answer.
+    fn end(self, headers: &Headers) {
+        if !self.reader.is_done() || !self.reader.can_stay { return }
+        keep_open(self.wire, &self.address, &self.own_trust, headers)
+    }
+
+    /// Reads the rest, if it is small, and keeps the connection.
+    fn skip_rest(self, ends_at: int) {
+        let mut talk = self
+        if talk.reader.left > MOST_SKIPPED { return }
+        talk.reader.most = talk.reader.body.len() + MOST_SKIPPED
+        while !talk.reader.is_done() {
+            talk.wire.receive(&mut talk.reader, ends_at) else _ { return }
+        }
+        let headers = replace(&mut talk.reader.headers, Headers.new())
+        talk.end(&headers)
     }
 }
 
@@ -449,6 +548,21 @@ enum Wire {
             Safe(stream) { stream.wait(0) else _ { return true } }
         }
         return false
+    }
+
+    /// Reads what the server sends next. A large body goes straight to its place.
+    fn receive(&mut self, reader: &mut AnswerReader, ends_at: int) fails BadAnswer {
+        let straight = reader.straight()
+        let into = straight > 0 ? &mut reader.body : &mut reader.input
+        let size = self.read(into, straight > 0 ? straight : 65536, left_ms(ends_at)) else err {
+            fail BadAnswer.Broken(err)
+        }
+        if straight > 0 { reader.add_body(size) }
+        if size == 0 {
+            try reader.end()
+            return
+        }
+        try reader.read()
     }
 
     fn read(&mut self, into: &mut [u8], most: usize, timeout_ms: int) -> usize fails str {
@@ -507,6 +621,8 @@ pub enum CallError {
     Status(Answer)
     /// The answer isn't the JSON that was expected.
     NotJson(json.ParseError)
+    /// `save` can't write the file.
+    NotSaved(path: str, reason: str)
 
     /// Whether the server has answered with this status, such as 404.
     pub fn is_status(&self, status: int) -> bool {
@@ -533,6 +649,7 @@ impl Debug for CallError {
             Broken(host, reason) { f"the answer of {host} can't be used: {reason}" }
             Moved(_, reason) { reason.copy() }
             Status(answer) { status_text(answer) }
+            NotSaved(path, reason) { f"can't write `{path}`: {reason}" }
             NotJson(error) { f"the answer isn't the expected JSON: {error}" }
         }
     }
