@@ -6,7 +6,7 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 ## 0.4.2
 
-Repairs, two of them for security, and printing is faster and loses nothing.
+Repairs, two of them for security. A long text prints faster, and `print` loses nothing any more.
 
 ### Also new
 

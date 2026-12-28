@@ -1240,7 +1240,8 @@ KR_CALM extern void* kr_rt_xcalloc(size_t count, size_t size);
 KR_CALM extern void kr_rt_free(void* ptr, size_t size);
 KR_CALM extern void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size);
 
-KR_CALM extern size_t kr_rt_utf8_valid_up_to(const uint8_t* p, size_t len);
+KR_CALM extern bool kr_rt_utf8_is_valid(const uint8_t* p, size_t len);
+KR_CALM extern bool kr_rt_utf8_name_is_valid(const uint8_t* p, size_t len);
 KR_CALM extern KrRes_str_strview kr_rt_read_file(KrStrView path);
 
 KR_CALM extern void kr_rt_random_bytes(uint8_t* out, size_t len);
@@ -1310,7 +1311,8 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #endif
 #endif
 /* Where the runtime has no such lists, see its allocator. */
-#if defined(KR_CHECK_ALLOC_SIZE) || (!defined(KR_FAST_ALLOC) && (defined(KR_PLAIN_MALLOC) || defined(KR_SANITIZER_ACTIVE)))
+#if defined(KR_CHECK_ALLOC_SIZE) || \
+    (!defined(KR_FAST_ALLOC) && (defined(KR_PLAIN_MALLOC) || defined(KR_SANITIZER_ACTIVE) || defined(malloc)))
 #define kr_short_xmalloc kr_xmalloc
 #define kr_short_free kr_free
 #else
@@ -1349,7 +1351,8 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
     kr_free(ptr, size);
 }
 #endif
-#define kr_utf8_valid_up_to kr_rt_utf8_valid_up_to
+#define kr_utf8_is_valid kr_rt_utf8_is_valid
+#define kr_utf8_name_is_valid kr_rt_utf8_name_is_valid
 #define kr_read_file kr_rt_read_file
 #define kr_random_bytes kr_rt_random_bytes
 #define kr_hash_bytes kr_rt_hash_bytes
@@ -1517,7 +1520,7 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     return out;
 }
 KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
-    return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
+    return kr_utf8_is_valid(s.ptr, s.len);
 }
 KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, uint64_t salt) {
     x ^= salt;
@@ -1855,7 +1858,8 @@ void* kr_rt_xcalloc(size_t count, size_t size) { return kr_xcalloc(count, size);
 void kr_rt_free(void* ptr, size_t size) { kr_free(ptr, size); }
 void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size) { return kr_xrealloc(ptr, old_size, new_size); }
 
-size_t kr_rt_utf8_valid_up_to(const uint8_t* p, size_t len) { return kr_utf8_valid_up_to(p, len); }
+bool kr_rt_utf8_is_valid(const uint8_t* p, size_t len) { return kr_utf8_is_valid(p, len); }
+bool kr_rt_utf8_name_is_valid(const uint8_t* p, size_t len) { return kr_utf8_name_is_valid(p, len); }
 KrRes_str_strview kr_rt_read_file(KrStrView path) { return kr_read_file(path); }
 
 void kr_rt_random_bytes(uint8_t* out, size_t len) { kr_random_bytes(out, len); }

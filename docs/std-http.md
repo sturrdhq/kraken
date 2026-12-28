@@ -148,6 +148,67 @@ fn main() fails str {
 
 This works for a WebSocket too.
 
+## Send to all visitors
+
+For live news or a chat, the program keeps a list of who is there. [`conn.writer()`](#connectionwriter) gives a handle for that, which can only write:
+
+```kraken check
+import { Connection, ConnectionWriter, Request, Response, ServerWith, Status } from "std/http"
+import "std/sync"
+import { Mutex } from "std/sync"
+
+struct Room {
+    last: int
+    visitors: [int: ConnectionWriter]
+}
+
+fn events(room: &Mutex[Room], _request: &Request) -> Response {
+    let room = room.share()
+    return Response.stream("text/event-stream", |conn| stay(&room, conn))
+}
+
+fn stay(room: &Mutex[Room], conn: Connection) {
+    let id = room.with_lock_with(conn.writer(), |all, writer| {
+        all.last += 1
+        all.visitors[all.last] = writer
+        return all.last
+    })
+    let mut conn = conn
+    let _ = conn.wait(-1)
+    room.update(|all| all.visitors.remove(id))
+}
+
+fn say(room: &Mutex[Room], request: &Request) -> Response {
+    let text = request.text() else ""
+    let message = f"data: {text.lines().join(" ")}\n\n"
+    let mut writers: [ConnectionWriter] = []
+    room.update(|all| {
+        for _, writer in all.visitors { writers.push(writer.share()) }
+    })
+    for writer in &mut writers {
+        writer.write_str(&message, 1000) else _ {
+            writer.shutdown()
+            continue
+        }
+    }
+    return Response.text(Status.Ok, "sent\n")
+}
+
+fn main() fails str {
+    let mut server = ServerWith.new(Mutex.new(Room(last: 0, visitors: [:])))
+    try server.get("/events", events)
+    try server.post("/say", say)
+    try server.listen("127.0.0.1", 8080)
+}
+```
+
+- **`stay`** runs until the visitor leaves or the server stops. Then it takes the writer out of the list. Without that, the connection would stay open.
+- **`say`** makes its own list of handles first, and sends after that. So a slow visitor doesn't keep others from joining.
+- **`shutdown`** ends the connection of a visitor who was too slow. After an error, nobody can write to it any more, so they would stay in the list and never get news again. Now `wait` in `stay` returns, and an `EventSource` in the browser connects again by itself. It misses what was sent in between.
+- **In a chat,** the function of [`take_over`](#websockets-and-other-protocols) reads what its visitor writes, and the list keeps the writers. If most visitors are silent, use [`park`](#connectionpark) in place of `wait`.
+
+[`conn.share()`](#connectionshare) gives a second handle that can read too. Most programs don't need that.
+
 ## WebSockets and other protocols
 
 [`Response.take_over`](#responsetake_over) leaves HTTP. The server agrees to the other protocol, and the function gets the [`Connection`](#connection):

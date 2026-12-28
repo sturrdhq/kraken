@@ -187,10 +187,7 @@ fn numbers(list: &[u64]) -> Vec<u8> {
 
 fn utf8_cases(cases: &mut Cases, random: &mut Random) {
     let mut add = |bytes: &[u8]| {
-        let valid = match std::str::from_utf8(bytes) {
-            Ok(_) => bytes.len(),
-            Err(e) => e.valid_up_to(),
-        };
+        let valid = std::str::from_utf8(bytes).is_ok();
         cases.add('u', bytes, b"", b"", numbers(&[valid as u64]));
     };
     // The first and last byte of every group that UTF-8 treats differently.
@@ -223,7 +220,7 @@ fn utf8_cases(cases: &mut Cases, random: &mut Random) {
         bytes.extend(vec![b'z'; random.below(20)]);
         add(&bytes);
     }
-    // A longer text is looked at in steps of 8 bytes, then of 32, and its last 8 bytes are looked at twice.
+    // A longer text is looked at in steps of 32 bytes, and in steps of 16 after the first character that isn't ASCII.
     for _ in 0..20_000 {
         let mut bytes = Vec::new();
         for _ in 0..=random.below(3) {
