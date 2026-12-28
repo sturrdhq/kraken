@@ -2247,6 +2247,7 @@ mod tests {
             "kr_out_failed",
             "kr_show_cut",
             "kr_shown_here",
+            "kr_show_is_open",
             "kr_crash",
         ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();

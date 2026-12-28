@@ -21,8 +21,8 @@ It runs these checks side by side:
   small pieces. It also makes responses, finds routes and decodes addresses. The right answers come from
   Python.
   It gets cookies and forms with files as well. Every odd text is tried in every place of a form.
-- fuzz_calls.txt, which tests the parts of HTTP calls that need no network: addresses, and random answers, of
-  which many are damaged, whole and in small pieces. The right answers come from run_calls.py.
+- fuzz_calls.txt, which tests the parts of HTTP calls that need no network: addresses, and random answers and
+  events, of which many are damaged, whole and in small pieces. The right answers come from run_calls.py.
 - fuzz_csv.kr, which gets every short file made of a few characters, and random rows and files. The right
   answers come from a second reader, and from the module `csv` in Python.
 - fuzz_regex.kr, which gets every short pattern made of a few characters, random patterns, and patterns and
@@ -4270,8 +4270,10 @@ def build_checked(kraken, folder, out):
 
 def tidy(kraken, command):
     code, out, err = run([kraken, *command, HERE])
+    # The files here still say `clone_handle`, until all of them change to `share` at once.
+    tips = [tip for tip in (out + err).split("\n\n") if "rule: old-name" not in tip]
     # `kraken lint` also ends with 0 when it only has warnings.
-    return None if code == 0 and "warning" not in out + err else out + err
+    return None if code == 0 and "warning:" not in "\n\n".join(tips) else out + err
 
 
 LIBRARIES = threading.Lock()
@@ -5794,6 +5796,8 @@ def main():
         for make in (run_calls.every_byte_in_an_answer, run_calls.long_answers, run_calls.odd_characters):
             name = make.__name__.replace("_", " ")
             jobs[name] = pool.submit(fuzz, tested["calls"], make, run_calls.write_calls, "calls.txt")
+        # The other builds are slower, and here only the time matters.
+        jobs["long lines"] = pool.submit(fuzz, [programs["calls-fast"]], run_calls.long_lines, run_calls.write_calls, "calls.txt", 1)
         for program in tested["server"]:
             kind = program.rsplit("-")[-1]
             for i in range(args.rounds // 10 + 1):

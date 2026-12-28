@@ -9,13 +9,13 @@ import { Receiver, Sender } from "std/sync"
 
 /// A page that hands over its work, and answers before that is done.
 fn mail(to: &Sender[str], _request: &Request) -> Response {
-    let to = to.clone_handle()
+    let to = to.share()
     sync.spawn(|| in_a_task_of_its_own(&to, "a mail"))
     return Response.text(Status.Ok, "soon")
 }
 
 fn mail_from_a_thread(to: &Sender[str], _request: &Request) -> Response {
-    let to = to.clone_handle()
+    let to = to.share()
     sync.spawn_os(|| in_a_task_of_its_own(&to, "a mail from a thread"))
     return Response.text(Status.Ok, "soon")
 }
@@ -40,8 +40,8 @@ fn talk(conn: Connection, to: Sender[str]) {
 }
 
 fn taken(to: &Sender[str], _request: &Request) -> Response {
-    let to = to.clone_handle()
-    return Response.stream("text/plain", |conn| talk(conn, to.clone_handle()))
+    let to = to.share()
+    return Response.stream("text/plain", |conn| talk(conn, to.share()))
 }
 
 fn woken(conn: Connection, to: Sender[str], reason: WakeReason) {
@@ -51,8 +51,8 @@ fn woken(conn: Connection, to: Sender[str], reason: WakeReason) {
 }
 
 fn parked(to: &Sender[str], _request: &Request) -> Response {
-    let to = to.clone_handle()
-    return Response.stream("text/plain", |conn| conn.park_with(-1, to.clone_handle(), woken))
+    let to = to.share()
+    return Response.stream("text/plain", |conn| conn.park_with(-1, to.share(), woken))
 }
 
 fn endless(_to: &Sender[str], _request: &Request) -> Response {

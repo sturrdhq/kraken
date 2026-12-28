@@ -55,7 +55,7 @@ fn write_two(writer: ConnectionWriter, done: Sender[bool]) {
 fn others_write_while_one_reads() fails str {
     let mut ends = try connect()
     let writer = ends.conn.writer()
-    let second = writer.clone_handle()
+    let second = writer.share()
     print(writer.peer_ip(), writer.peer_port() == ends.conn.peer_port())
     let done = sync.channel[bool](1)
     sync.spawn2(write_two, second, done.sender)
@@ -77,7 +77,7 @@ fn others_write_while_one_reads() fails str {
 fn it_can_outlive_the_reader() fails str {
     let mut ends = try connect()
     let mut writer = ends.conn.writer()
-    let mut second = writer.clone_handle()
+    let mut second = writer.share()
     ends.conn.close_now(0)
     try writer.write_str("nobody reads", 5000)
     print(next(&mut ends.other))
@@ -108,12 +108,12 @@ fn no_reader_is_forgotten() fails str {
     let back = sync.channel[Woken](1)
     for closes_with in 0..3 {
         let mut ends = try connect()
-        let mut second = ends.conn.clone_handle()
+        let mut second = ends.conn.share()
         let mut writers = [ends.conn.writer(), second.writer()]
-        writers.push(writers[1].clone_handle())
+        writers.push(writers[1].share())
         if closes_with == 0 { writers.clear() }
         if closes_with == 1 { for i in 0..3 { writers[i].close_now(0) } }
-        ends.conn.park_with(5000, back.sender.clone_handle(), report)
+        ends.conn.park_with(5000, back.sender.share(), report)
         try ends.other.write_str("hello", 5000)
         let woken = back.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
         // It has read nothing, and goes.
@@ -123,7 +123,7 @@ fn no_reader_is_forgotten() fails str {
         print(reason, next_of(&mut second), second.wait(0))
         // Now only this one can read.
         try ends.other.write_str("again", 5000)
-        second.park_with(5000, back.sender.clone_handle(), report)
+        second.park_with(5000, back.sender.share(), report)
         let mut woken = back.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
         print(woken.reason, next_of(&mut woken.conn), woken.conn.wait(0))
     }
@@ -135,7 +135,7 @@ fn a_writer_does_not_count_as_a_reader() fails str {
     let mut ends = try connect()
     let back = sync.channel[Woken](1)
     let mut writer = ends.conn.writer()
-    ends.conn.park_with(5000, back.sender.clone_handle(), report)
+    ends.conn.park_with(5000, back.sender.share(), report)
     try ends.other.write_str("hello", 5000)
     let mut woken = back.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     writer.close_now(0)
@@ -202,7 +202,7 @@ fn it_can_end_it_for_all() fails str {
     let back = sync.channel[Woken](1)
     let writer = ends.conn.writer()
     let mut other_writer = ends.conn.writer()
-    ends.conn.park_with(-1, back.sender.clone_handle(), report)
+    ends.conn.park_with(-1, back.sender.share(), report)
     writer.shutdown()
     let mut woken = back.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     print(woken.reason, next_of(&mut woken.conn), hears_of_the_end(&mut other_writer))
@@ -237,7 +237,7 @@ fn answer(conn: Connection, reason: WakeReason) {
 }
 
 fn with_a_writer(app: &App, _request: &Request) -> Response {
-    let writers = app.writers.clone_handle()
+    let writers = app.writers.share()
     return Response.take_over("echo", |conn| {
         let conn: Connection = conn
         writers.update_with(conn.writer(), |all, one| all.push(one))
@@ -246,10 +246,10 @@ fn with_a_writer(app: &App, _request: &Request) -> Response {
 }
 
 fn with_a_reader(app: &App, _request: &Request) -> Response {
-    let readers = app.readers.clone_handle()
+    let readers = app.readers.share()
     return Response.take_over("echo", |conn| {
         let conn: Connection = conn
-        readers.update_with(conn.clone_handle(), |all, one| all.push(one))
+        readers.update_with(conn.share(), |all, one| all.push(one))
         conn.park(-1, answer)
     })
 }
@@ -294,7 +294,7 @@ fn visit(port: u16, app: &App, path: &str) -> [str] fails str {
 /// The server stops while somebody else still has a handle. It is the same for both kinds.
 fn a_server_stops(path: &str) fails str {
     let app = App(writers: sync.mutex([]), readers: sync.mutex([]))
-    let mine = App(writers: app.writers.clone_handle(), readers: app.readers.clone_handle())
+    let mine = App(writers: app.writers.share(), readers: app.readers.share())
     let mut config = ServerConfig.standard()
     config.shutdown_timeout_ms = 5000
     let mut server = ServerWith.with_config(app, config)

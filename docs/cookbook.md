@@ -267,7 +267,7 @@ fn main() {
     let out = sync.channel[int](8)
 
     for _ in 0..3 {
-        sync.spawn2(worker, jobs.receiver.clone_handle(), out.sender.clone_handle())
+        sync.spawn2(worker, jobs.receiver.share(), out.sender.share())
     }
 
     for n in 1..6 {

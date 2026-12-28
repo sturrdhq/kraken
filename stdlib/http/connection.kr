@@ -152,9 +152,9 @@ pub struct Connection {
     /// Returns a handle for the same connection that can only write, for all tasks that send something while this one
     /// reads. It is what most programs need, see `ConnectionWriter`.
     pub fn writer(&self) -> ConnectionWriter {
-        let place = if let place = &self.common.place { place.clone_handle() } else { none }
+        let place = if let place = &self.common.place { place.share() } else { none }
         let conn = Connection(
-            stream: self.stream.clone_handle(),
+            stream: self.stream.share(),
             common: Common(early: none, place: place),
             is_closed: self.is_closed,
         )
@@ -169,11 +169,11 @@ pub struct Connection {
     ///
     /// Two that write at once wait for each other. The connection stays open until the last handle is gone. Only one of
     /// them should read, because whoever reads first gets the next bytes, also those that arrived early.
-    pub fn clone_handle(&self) -> Connection {
-        let early = if let early = &self.common.early { early.clone_handle() } else { none }
-        let place = if let place = &self.common.place { place.clone_handle() } else { none }
+    pub fn share(&self) -> Connection {
+        let early = if let early = &self.common.early { early.share() } else { none }
+        let place = if let place = &self.common.place { place.share() } else { none }
         return Connection(
-            stream: self.stream.clone_handle(),
+            stream: self.stream.share(),
             common: Common(early: early, place: place),
             is_closed: self.is_closed,
         )
@@ -313,7 +313,7 @@ pub struct ConnectionWriter {
     }
 
     /// Returns one more handle that can only write.
-    pub fn clone_handle(&self) -> ConnectionWriter { return self.conn.writer() }
+    pub fn share(&self) -> ConnectionWriter { return self.conn.writer() }
 
     /// Ends the connection at once for all handles, also for the one that reads. See `Connection.shutdown`.
     pub fn shutdown(&self) { self.conn.shutdown() }
