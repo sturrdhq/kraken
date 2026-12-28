@@ -70,7 +70,7 @@ fn keeper(app: &App, _request: &Request) -> Response {
     let kept = app.kept.clone_handle()
     return Response.take_over("echo", |conn| {
         let second = conn.clone_handle()
-        kept.update(|all| all.push(second))
+        kept.update_with(second, |all, one| all.push(one))
     })
 }
 
@@ -80,7 +80,7 @@ fn closer(app: &App, _request: &Request) -> Response {
     return Response.take_over("echo", |conn| {
         let mut conn = conn
         conn.close_now(100)
-        kept.update(|all| all.push(conn))
+        kept.update_with(conn, |all, one| all.push(one))
     })
 }
 
@@ -331,7 +331,11 @@ fn both_hear_of_the_end(port: u16) -> str fails str {
     return f"{try visitors[0].take(100)}, {try visitors[1].take(100)}"
 }
 
-fn visit_all(port: u16, app: &App) fails str {
+fn visit_all(port: u16, app: &App, crashes: bool) fails str {
+    if crashes {
+        try crash(port)
+        return
+    }
     try what_comes_next_belongs_to_the_function(port)
     try wrong_requests_get_426(port, app)
     try other_pages_can_ask_for_it(port)
@@ -349,8 +353,12 @@ fn crash(port: u16) fails str {
     try net.stop()
 }
 
-fn visit(port: u16, app: &App, crashes: bool) fails str {
-    if crashes { try crash(port) } else { try visit_all(port, app) }
+fn visit(port: u16, app: App, crashes: bool) {
+    visit_all(port, &app, crashes) else err {
+        print("failed:", err)
+        net.stop() else _ { return }
+        return
+    }
 }
 
 fn small_config() -> ServerConfig {
@@ -392,15 +400,9 @@ fn main() fails str {
         let out = try exec.run(&args[0], &["crash"], 60000)
         print(f"{out.stdout}exit {out.code}, {out.stderr.contains("list index out of bounds")}")
     }
-    let visits = sync.spawn(|| {
-        visit(port, &mine, crashes) else err {
-            print("failed:", err)
-            net.stop() else _ { return }
-            return
-        }
-    })
+    // The server waits for this task when it stops.
+    sync.spawn3(visit, port, mine, crashes)
     try server.listen_on(listener)
-    visits.wait()
     print("the server has ended")
 }
 

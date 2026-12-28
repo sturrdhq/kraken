@@ -204,7 +204,7 @@ struct TakenPlace {
 
 /// Returns `none` if there are `most` already.
 fn take_place(taken: &Mutex[int], most: int) -> Shared[TakenPlace]? {
-    let has_room = taken.with_lock(|count| {
+    let has_room: bool = taken.with_lock(|count| {
         if *count >= most { return false }
         *count += 1
         return true
