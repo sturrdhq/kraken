@@ -119,11 +119,6 @@ struct AnswerReader {
             self.early_answers > 0
     }
 
-    /// Whether the status and the headers are there.
-    fn has_head(&self) -> bool {
-        return self.stage != AnswerStage.FirstLine && self.stage != AnswerStage.Headers
-    }
-
     /// How many bytes can go straight to the end of `body`, because nothing else comes before them. `add_body` has to
     /// know how many it were.
     fn straight(&self) -> usize {

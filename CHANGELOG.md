@@ -12,6 +12,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
 - On a Mac, a program with `std/tls` starts faster and needs less memory: it only loads the part of macOS that checks certificates when it needs it.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
+- Programs can call web services: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
 
 ## 0.4.0
 
