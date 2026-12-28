@@ -156,8 +156,15 @@ KR_UNUSED KR_COLD static _Noreturn void kr_crash(void) {
    `has_place` says that the message has the place of the crash already. */
 KR_COLD static void kr_calls_show(bool has_place);
 #if defined(KR_SHOWS_CALLS)
-extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
-extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
+/* The stack in use ends at `high`, or 0 if that isn't known. While a task does something on the stack of its worker, the
+   functions that led there are on its own stack, from `above_low` to `above_high`. */
+typedef struct KrCallStacks {
+    uintptr_t high;
+    uintptr_t above_low;
+    uintptr_t above_high;
+} KrCallStacks;
+extern void kr_calls_list(bool has_place, KrCallStacks stacks) KR_HIDDEN;
+extern void kr_calls_list_overflow(const void* context, KrCallStacks stacks) KR_HIDDEN;
 #endif
 
 /* KR_C_PRINTED: C code has printed something that the C library still has. */
@@ -330,6 +337,8 @@ KR_UNUSED static void kr_stack_guard_start(void) {}
 KR_UNUSED static void kr_stack_guard_end(void) {}
 #if defined(KR_TASKS)
 KR_UNUSED static void kr_stack_guard_use(uintptr_t low, uintptr_t high) { (void)low; (void)high; }
+KR_UNUSED static void kr_stack_guard_below(uintptr_t low, uintptr_t high) { (void)low; (void)high; }
+KR_UNUSED static void kr_stack_guard_back(void) {}
 KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) { *low = *high = 0; }
 #endif
 
@@ -352,6 +361,8 @@ KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) { *low
 typedef struct KrStackGuard {
     uintptr_t low; /* this thread's stack, or 0 if not known */
     uintptr_t high;
+    uintptr_t above_low; /* that of the task, while it does something on the stack of its worker */
+    uintptr_t above_high;
     void* own;     /* the stack for the handler */
     size_t own_size;
 } KrStackGuard;
@@ -390,7 +401,7 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
 #if defined(KR_SHOWS_CALLS)
-        kr_calls_list_overflow(context, g->high);
+        kr_calls_list_overflow(context, (KrCallStacks){g->high, g->above_low, g->above_high});
 #endif
         abort();
     }
@@ -498,6 +509,18 @@ KR_UNUSED static void kr_stack_guard_use(uintptr_t low, uintptr_t high) {
     atomic_signal_fence(memory_order_seq_cst);
 }
 
+/* The same around something that a task does on the stack of its worker. */
+KR_UNUSED static void kr_stack_guard_below(uintptr_t low, uintptr_t high) {
+    kr_stack_guard.above_low = kr_stack_guard.low;
+    kr_stack_guard.above_high = kr_stack_guard.high;
+    kr_stack_guard_use(low, high);
+}
+
+KR_UNUSED static void kr_stack_guard_back(void) {
+    kr_stack_guard_use(kr_stack_guard.above_low, kr_stack_guard.above_high);
+    kr_stack_guard.above_low = kr_stack_guard.above_high = 0;
+}
+
 KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) {
     *low = kr_stack_guard.low;
     *high = kr_stack_guard.high;
@@ -528,9 +551,10 @@ KR_COLD static void kr_calls_show(bool has_place) {
 #if !defined(KR_SHOWS_CALLS)
     (void)has_place;
 #elif defined(KR_HAS_STACK_GUARD)
-    kr_calls_list(has_place, kr_stack_guard.high);
+    const KrStackGuard* g = &kr_stack_guard;
+    kr_calls_list(has_place, (KrCallStacks){g->high, g->above_low, g->above_high});
 #else
-    kr_calls_list(has_place, 0);
+    kr_calls_list(has_place, (KrCallStacks){0, 0, 0});
 #endif
 }
 
