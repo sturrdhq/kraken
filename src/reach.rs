@@ -100,7 +100,7 @@ fn by_runtime(module: &str, item: &str) -> Option<Kind> {
         // Any open database can attach other files.
         ("fs" | "sqlite", _) => Some(Kind::Files),
         // They only end the servers of this program.
-        ("net", "stop" | "stopping" | "stop_on_signals") => None,
+        ("net", "stop" | "stopping" | "stopping_ms" | "stop_on_signals") => None,
         ("net" | "tls", _) => Some(Kind::Network),
         ("exec", _) => Some(Kind::Programs),
         // They read any place in memory.
@@ -615,6 +615,7 @@ mod tests {
             "import \"std/json\"\nimport \"std/csv\"\nimport \"std/regex\"\nimport \"std/template\"\nfn a(j: &json.Json) {}",
             "import \"std/sqlite\"\nfn a() -> str { return sqlite.fts5_quote(\"x\") }",
             "import \"std/net\"\nfn a() -> bool { return net.stopping() }",
+            "import \"std/net\"\nfn a() -> int? { return net.stopping_ms() }",
             "import \"std/os\"\nfn a() { print(os.args().len(), os.pid(), os.cpu_count()) }",
             "import \"std/c\"\nfn a() -> bool { return c.text(\"x\").is_some() }",
         ];
