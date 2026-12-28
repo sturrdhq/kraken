@@ -8,11 +8,13 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before. The check for UTF-8 is faster too, for texts from about 40 bytes on.
 - `TcpStream.sending()` in `std/net`: `stream.sending().unconfirmed()` is how much of what was sent hasn't arrived yet, also while the stream is parked.
 - **Web server**: when the memory for waiting answers is full, a slow download isn't cut off any more just because others come again and again and read nothing. After 2 seconds without progress, a visitor only loses their answer to a new one of about the same size, or if all silent ones together need at least as much memory as the new ones. In all other cases it takes 10 seconds. Before that, the server asks the system whether more of the answer has arrived, so somebody who reads slowly keeps theirs: in the tests, with 20 KB a second and more on Linux, and 45 KB on a Mac. `DESIGN.md` says what this can't prevent. The old rule was in all versions since 0.2.0.
 - A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
 - On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
+- A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
 
 ## 0.4.1
 

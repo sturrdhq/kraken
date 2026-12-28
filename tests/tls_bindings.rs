@@ -653,3 +653,141 @@ fn main() fails str {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Only functions that can run count for the library and for the frameworks of macOS. All others are left out by clang, so
+/// a library can have a function for HTTPS that this program doesn't use.
+#[test]
+fn functions_that_never_run_bring_no_library() {
+    let dir = temp_dir("runs");
+    let [app, asker] = ["app", "asker"].map(|name| {
+        let folder = dir.join(name);
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join("kraken.toml"), format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nkraken = \"0.4\"\n")).unwrap();
+        folder
+    });
+    let ask = r#"import { TlsCert, TlsServer, TlsStream } from "std/tls"
+
+/// Asks a server.
+pub fn ask() -> str {
+    let _made = TlsStream.connect("127.0.0.1", 1, 1000) else err { return err }
+    return str("made")
+}
+
+/// Starts a server.
+pub fn serve() -> str {
+    let _made = TlsServer.new(&[TlsCert(chain: str("x"), key: str("x"))], "") else err { return err }
+    return str("made")
+}
+
+/// Never uses TLS.
+pub fn hello() -> str { return str("hello") }
+"#;
+    fs::write(asker.join("src/asker.kr"), ask).unwrap();
+    let kraken = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_kraken")).args(args).current_dir(&app).output().expect("run kraken");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    fs::write(app.join("src/main.kr"), "fn main() {}\n").unwrap();
+    kraken(&["add", "../asker"]);
+
+    let (hello, server, client) = ((false, false), (true, false), (true, true));
+    let refused = "Connection refused\n";
+    let programs = [
+        // Nothing calls `ask`, or only functions that never run do.
+        ("fn main() { print(asker.hello()) }", "hello\n", hello),
+        ("fn main() { print(asker.serve()) }", "The text is not a valid certificate\n", server),
+        (
+            "fn a(n: int) -> str {
+    if n == 0 { return asker.ask() }
+    return b(n - 1)
+}
+fn b(n: int) -> str { return a(n) }
+fn c() -> str {
+    let f = || a(1)
+    return f()
+}
+fn main() { print(asker.hello()) }",
+            "hello\n",
+            hello,
+        ),
+        // A function can run without a call that names it.
+        ("fn main() {\n    for f in [asker.hello, asker.ask] { print(f()) }\n}", "hello\nConnection refused\n", client),
+        ("fn run(f: &fn() -> str) -> str { return f() }\nfn main() { print(run(|| asker.ask())) }", refused, client),
+        (
+            "struct Job { run: fn() -> str }
+fn job(n: int) -> Job { return Job(run: || if n == 1 { asker.ask() } else { str(\"\") }) }
+fn main() {
+    let job = job(1)
+    print((job.run)())
+}",
+            refused,
+            client,
+        ),
+        ("fn main() {\n    let task = sync.spawn(|| asker.ask())\n    print(task.wait())\n}", refused, client),
+        // The C code calls these where the program only drops, compares or shows a value.
+        (
+            "struct Goes {
+    n: int
+
+    auto fn close(self) { print(asker.ask()) }
+}
+struct Holder { all: [Goes] }
+fn main() {
+    let mut holder = Holder(all: [Goes(n: 1)])
+    holder.all.clear()
+    print(holder.all.len())
+}",
+            "Connection refused\n0\n",
+            client,
+        ),
+        (
+            "struct Same {
+    n: int
+
+    fn equals(&self, other: &Same) -> bool {
+        print(asker.ask())
+        return self.n == other.n
+    }
+}
+fn main() { print([Same(n: 1)] == [Same(n: 1)]) }",
+            "Connection refused\ntrue\n",
+            client,
+        ),
+        (
+            "struct Shown { n: int }
+impl Debug for Shown {
+    fn string(&self) -> str { return f\"{self.n} {asker.ask()}\" }
+}
+fn main() { print([Shown(n: 1)]) }",
+            "[1 Connection refused]\n",
+            client,
+        ),
+        // C calls it.
+        (
+            "extern \"C\" from \"stdlib.h\" {
+    fn atexit(f: fn()) -> i32
+}
+fn bye() { print(asker.ask()) }
+fn main() { atexit(bye) }",
+            refused,
+            client,
+        ),
+    ];
+    for (i, (code, said, (has_library, can_ask))) in programs.iter().enumerate() {
+        fs::write(app.join("src/main.kr"), format!("import \"asker\"\nimport \"std/sync\"\n\n{code}\n")).unwrap();
+        for mode in ["--debug", "--release"] {
+            let name = format!("program{i}");
+            kraken(&["build", mode, "-o", &name]);
+            let program = fs::read(app.join(&name)).unwrap();
+            let has = |text: &[u8]| program.windows(text.len()).any(|part| part == text);
+            assert_eq!(has(b"AWS-LC "), *has_library, "{mode}: {code}");
+            assert_eq!(has(b"/Security.framework/"), cfg!(target_os = "macos") && *can_ask, "{mode}: {code}");
+            let out = Command::new(app.join(&name)).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), *said, "{mode}: {}\n{code}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    // Tests start by themselves.
+    fs::write(app.join("src/main.kr"), "import \"asker\"\n\nfn main() {}\n\ntest \"it asks\" { assert(asker.ask() == \"Connection refused\") }\n").unwrap();
+    kraken(&["test"]);
+    let _ = fs::remove_dir_all(&dir);
+}
