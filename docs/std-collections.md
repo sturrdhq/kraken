@@ -683,7 +683,8 @@ struct Set[T]
 
 A set: a group of values with no value in it twice.
 
-Values can be of any type that works as a map key: integers, `bool`, `char`, `str` and `&str`.
+Values can be of any type that works as a map key: integers, `bool`, `char`, `str` and `&str`, and structs, enums,
+optionals and arrays made of these.
 Adding, removing and looking up a value take the same time however large the set is.
 
 A loop gives the values in a random order that changes from run to run. `a == b` is true if both
