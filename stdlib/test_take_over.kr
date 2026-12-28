@@ -243,9 +243,10 @@ fn a_wrong_page_gets_500(port: u16) fails str {
 /// Returns how many can come in. It waits, because a place can come back a moment after the visitor sees the end.
 fn free_places(port: u16, wanted: usize) -> usize fails str {
     let mut found = 0usize
-    for _ in 0..200 {
+    for _ in 0..100 {
         let mut inside: [Visitor] = []
-        while true {
+        // One more than there should be is enough to see a mistake.
+        while inside.len() <= wanted {
             let one = enter(port, "/quiet") else _ { break }
             inside.push(one)
         }

@@ -9,6 +9,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
+- **`Response.take_over(protocol, run)`** in `std/http`: a page can leave HTTP, such as for a WebSocket. The server answers with `101 Switching Protocols`, and `run` gets the `Connection`. A request that didn't ask for this protocol gets a 426, and above `ServerConfig.max_taken_connections`, normally 10,000, it is a 503.
+- Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
+- If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
 
 ## 0.4.0

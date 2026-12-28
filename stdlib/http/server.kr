@@ -666,8 +666,8 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
         }
         TakenOver(run, place) {
             let conn = Connection.with_place(stream, rest_of_input(half), place)
-            // After a panic, only this connection is closed.
-            let _ = sync.catch_panic(run, conn)
+            // A panic in it ends only this task, and that closes the connection.
+            run(conn)
         }
         End {
             stream.shutdown_write() else _ { return }

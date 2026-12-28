@@ -122,11 +122,16 @@ pub struct Response {
     ///
     /// If the request didn't ask for this protocol, the visitor gets `426 Upgrade Required` and `run` isn't called. If
     /// too many connections are taken over already, it is `503 Service Unavailable`, see
-    /// `ServerConfig.max_taken_connections`. After a panic in `run`, only this connection is closed.
+    /// `ServerConfig.max_taken_connections`.
+    ///
+    /// A panic in `run` ends only this visitor. If you have made more handles with `Connection.clone_handle`, the
+    /// connection stays open until the last one is gone or calls `shutdown`.
     ///
     /// The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who
-    /// is gone doesn't always say so. When the server stops, `wait` returns `Stopped`, and there are
-    /// `shutdown_timeout_ms` for the rest.
+    /// is gone doesn't always say so.
+    ///
+    /// When the server stops, `wait` returns `Stopped`. What you still do then, such as waiting for the answer to a
+    /// goodbye, has to take less time than `ServerConfig.shutdown_timeout_ms`, or `listen` fails.
     ///
     /// While `run` waits, it keeps its task, which needs 12 to 21 KB. For many connections that are silent most of the
     /// time, use `Connection.park_with`, which needs less than 1 KB for each.
