@@ -64,6 +64,8 @@ struct Parser {
     special: [bool; 256]
     // How many bytes have been read.
     at: usize
+    // How many values the last row had. Nearly always the next one has the same number.
+    width: usize
 
     fn new(text: &str, delimiter: Delimiter) -> Parser {
         let mark = "\u{feff}"
@@ -75,6 +77,7 @@ struct Parser {
             between: between,
             special: special_bytes(between),
             at: 0,
+            width: 0,
         )
     }
 
@@ -83,6 +86,7 @@ struct Parser {
     /// Reads a row and the end of its line.
     fn row(&mut self) -> [str] fails ParseError {
         let mut values: [str] = []
+        values.reserve(self.width)
         while true {
             values.push(self.next() == QUOTE ? try self.quoted() : try self.plain())
             let byte = self.next()
@@ -90,7 +94,10 @@ struct Parser {
                 self.at += 1
                 continue
             }
-            if self.skip_line_end() || self.is_done() { return values }
+            if self.skip_line_end() || self.is_done() {
+                self.width = values.len()
+                return values
+            }
             if byte == RETURN { fail self.error("expected `\\n` after `\\r`") }
             fail self.error(
                 self.delimiter == Delimiter.Tab ?
