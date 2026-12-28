@@ -29,6 +29,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `thread::spawn(move \|\| f(x)).join()` | [`sync.spawn(\|\| f(x)).wait()`](std-sync.md#wait-for-a-result) |
 | `RUST_BACKTRACE=1` | Nothing: a [panic](ref-panics.md#what-it-looks-like) always lists the functions |
 | `Arc<T>`, `Mutex<T>` | `Shared[T]`, `Mutex[T]` |
+| `Arc::clone(&x)`, `tx.clone()` | [`x.share()`](std-sync.md#share), only on things that are made to be shared |
 | `format!("{x}")` | `f"{x}"` |
 
 **No lifetimes.** Where Rust needs `'a`, you name the parameter that a borrow comes from:
