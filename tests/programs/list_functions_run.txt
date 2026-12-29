@@ -685,7 +685,7 @@ fn main() {
     print(xs.map(|x| x as u8).max(), xs.map(|x| x as i8).min(), xs.map(|x| x as i128).max())
     print(xs.map(|x| x as f64 / 0.0).max(), [0.0, 0.0].map(|x| x / 0.0).max(), [1.5, 0.0].map(|x| x / x).min())
     print(["ab", "xyz"].map(|w| w.byte(0) else 0).map(|b| b as char).max())
-    print(oldest(&users, |u| u.age), oldest(&users[..0], |u| u.age))
+    print(oldest(&users, |u| u.age), oldest(users[..0], |u| u.age))
     let mut seen = 0
     let total = xs.map(|x| { seen += 1
         return x * 2 }).sum()
