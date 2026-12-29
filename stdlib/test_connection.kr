@@ -4,7 +4,7 @@ import "std/net"
 import { WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Sender } from "std/sync"
+import { Receiver, Sender } from "std/sync"
 
 /// Both ends of a new connection. Only one of them is a `Connection`.
 struct Ends {
@@ -255,6 +255,8 @@ fn it_keeps_an_error_after_a_full_read() fails str {
     print(plain == f"{next(&mut woken.conn, 100)}, {next(&mut woken.conn, 100)}")
 }
 
+fn first_of(woken: &Receiver[Woken]) -> Woken? { return woken.try_recv() else { return none } }
+
 /// Another handle reads at the same time. Whoever reads first gets the bytes, and the other one can wake up for nothing.
 /// But none get lost.
 fn two_can_read_at_once() fails str {
@@ -269,7 +271,7 @@ fn two_can_read_at_once() fails str {
         let mut data: [u8] = []
         let mut early: Woken? = none
         while data.is_empty() && early.is_none() {
-            early = back.receiver.try_recv()
+            early = first_of(&back.receiver)
             let _ = reader.read(&mut data, 100, 0) else _ { continue }
         }
         if !data.is_empty() { try ends.other.write_str("two", 5000) }

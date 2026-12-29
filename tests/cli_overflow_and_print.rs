@@ -167,6 +167,33 @@ fn cli_run_and_build_overflow_modes() {
     let _ = fs::remove_file(&src);
 }
 
+/// `..=` can end at the largest number of its type. Only what is written in the program can overflow.
+#[test]
+fn a_loop_to_the_largest_number_does_not_overflow() {
+    let types = ["i8", "i16", "i32", "int", "i128", "u8", "u16", "u32", "u64", "usize", "u128"];
+    let loops = types.map(|ty| {
+        format!(
+            "    for a in {ty}.max - 2..={ty}.max {{ n += 1 }}\n    for a in {ty}.max - 2..{ty}.max {{ for _ in 0..=1 {{ n += 10 }} }}\n    \
+             for a in {ty}.max - 1..={ty}.max {{ for b in a..={ty}.max {{ n += b == {ty}.max ? 100 : 0 }} }}\n    print(n)\n"
+        )
+    });
+    let all = "    for c in 0 as u8..=255 { n += c as int }\n    let last = u8.max\n    for c in 'a'..='c' { for d in 0 as u8..=last { n += 1 } }\n    print(n)\n";
+    let good = write_temp_kr("largest", &format!("fn main() {{\n    let mut n = 0\n{}{all}}}\n", loops.concat()));
+    let bad = write_temp_kr("over", "fn main() {\n    for a in 254 as u8..=u8.max { print(a + 1) }\n}\n");
+    let mut want: String = (1..=types.len()).map(|i| format!("{}\n", i * 243)).collect();
+    want += &format!("{}\n", types.len() * 243 + 255 * 128 + 3 * 256);
+    for mode in [&["--debug"][..], &["--release"], &["--release", "--overflow=check"]] {
+        let run = |file: &PathBuf| Command::new(kraken_bin()).arg("run").args(mode).arg(file).output().expect("kraken starts");
+        let out = run(&good);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{mode:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = run(&bad);
+        let is_checked = mode != ["--release"];
+        assert_eq!(String::from_utf8_lossy(&out.stdout), if is_checked { "255\n" } else { "255\n0\n" }, "{mode:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).contains("integer overflow"), is_checked, "{mode:?}");
+    }
+    let _ = (fs::remove_file(&good), fs::remove_file(&bad));
+}
+
 #[test]
 fn cli_run_readable_print_end_to_end() {
     let src = write_temp_kr(
