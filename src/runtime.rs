@@ -777,6 +777,9 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 #define KR_SLAB_MAX ((size_t)(4 * 1024 * 1024))
 #define KR_BATCH_BYTES ((size_t)(16 * 1024))
 #define KR_BATCH_MAX ((size_t)256)
+/* How many lists with a gap a thread looks at before it asks the system for memory: of one size, and of all. */
+#define KR_CUT_TRIES 2u
+#define KR_CUT_GAPS 4u
 
 /* All zero is a valid start: with no blocks and no room, both the first
  * allocation and the first free of a thread take the slow path. */
@@ -793,6 +796,7 @@ typedef struct KrAllocState {
     size_t slab_rem;
     size_t slab_next;
     struct KrPlace* place; /* NULL until the thread needs one */
+    size_t cut_class;      /* where `kr_slab_from_lists` goes on, less 1 */
 } KrAllocState;
 
 /* Lists that a thread doesn't need now. Threads share a place if there are more
@@ -1100,35 +1104,45 @@ KR_UNUSED static size_t kr_list_run(void* list, size_t c, uint8_t** low) {
 /* Values that were made one after the other are often freed in the same order too, for example the old tables of many maps that
  * grow. Then whole lists of freed blocks are one piece of memory. Before a thread asks the system for more, it cuts such a
  * piece into blocks of the size that it needs. Lists that are neighbours are joined first, because the end of each piece is
- * too small for a block and leaves a gap. */
+ * too small for a block and leaves a gap.
+ *
+ * Most of these blocks aren't in the cache. So if the lists have gaps, it only looks at a few of them, and the next time it
+ * goes on with the size where it stopped. */
 KR_UNUSED static bool kr_slab_from_lists(KrAllocState* st) {
     KrPlace* p = st->place;
     size_t own = (size_t)1 << (p - kr_places);
-    for (size_t c = KR_CLASSES - 1u; c > 0; c--) {
-        if ((atomic_load_explicit(&kr_shared[c].ready, memory_order_relaxed) & own) == 0) continue;
-        uint8_t* start = NULL;
-        size_t size = 0;
-        kr_lock(&p->lock);
-        for (size_t gaps = 0; size < KR_SLAB_MIN && p->oldest[c] != NULL;) {
-            uint8_t* low = NULL;
-            size_t more = kr_list_run(p->oldest[c], c, &low);
-            if (more < KR_SMALL_MAX) {
-                /* A list with a gap goes to the other end, so that it isn't in the way of the next ones. */
-                if (size > 0 || ++gaps > 4u) break;
-                kr_place_link(p, c, kr_place_unlink(p, c, false));
-                continue;
+    size_t gaps = 0;
+    for (size_t i = 1; i < KR_CLASSES; i++) {
+        size_t c = st->cut_class + 1u;
+        if ((atomic_load_explicit(&kr_shared[c].ready, memory_order_relaxed) & own) != 0) {
+            uint8_t* start = NULL;
+            size_t size = 0;
+            kr_lock(&p->lock);
+            for (size_t tries = 0; size < KR_SLAB_MIN && p->oldest[c] != NULL;) {
+                uint8_t* low = NULL;
+                size_t more = kr_list_run(p->oldest[c], c, &low);
+                if (more < KR_SMALL_MAX) {
+                    if (size > 0) break;
+                    /* A list with a gap goes to the other end, so that it isn't in the way of the next ones. */
+                    kr_place_link(p, c, kr_place_unlink(p, c, false));
+                    gaps++;
+                    if (++tries == KR_CUT_TRIES || gaps == KR_CUT_GAPS) break;
+                    continue;
+                }
+                if (size > 0 && low + more != start && start + size != low) break;
+                if (size == 0 || low < start) start = low;
+                size += more;
+                kr_place_unlink(p, c, false);
             }
-            if (size > 0 && low + more != start && start + size != low) break;
-            if (size == 0 || low < start) start = low;
-            size += more;
-            kr_place_unlink(p, c, false);
+            kr_unlock(&p->lock);
+            if (size > 0) {
+                st->slab_cur = start;
+                st->slab_rem = size;
+                return true;
+            }
         }
-        kr_unlock(&p->lock);
-        if (size > 0) {
-            st->slab_cur = start;
-            st->slab_rem = size;
-            return true;
-        }
+        st->cut_class = (st->cut_class + 1u) % (KR_CLASSES - 1u);
+        if (gaps == KR_CUT_GAPS) break;
     }
     return false;
 }
