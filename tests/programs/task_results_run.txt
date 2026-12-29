@@ -865,3 +865,69 @@ fn main() {
 //> closes three
 //> 500500
 //> k 7
+
+=== loops_over_receivers_in_other_values
+import "std/sync"
+import { Channel, Receiver } from "std/sync"
+
+struct Work {
+    lines: Receiver[int]
+    name: str
+}
+
+struct Pool {
+    jobs: Receiver[int]
+    done: int
+
+    fn count(&mut self) -> int {
+        for job in self.jobs { self.done += job }
+        return self.done
+    }
+
+    fn add(&mut self, job: int) { self.done += job }
+
+    fn count_by_hand(&mut self) -> int {
+        while true {
+            let job = self.jobs.recv() else { break }
+            self.add(job)
+        }
+        return self.done
+    }
+}
+
+fn start(n: int) -> Channel[int] {
+    let c = sync.channel[int](8)
+    for i in 1..=n { c.sender.send(i) }
+    return c
+}
+
+fn work(n: int) -> Work { return Work(lines: start(n).receiver, name: f"work {n}") }
+
+fn pool_of(pool: &Pool) -> &Pool { return pool }
+
+fn main() {
+    // No variable has these, so the loop keeps the receiver.
+    for x in work(2).lines { print("line", x) }
+    for i, x in work(2).lines { print(i, x) }
+    for x in start(1).receiver { print("got", x) }
+
+    let mut pool = Pool(jobs: start(3).receiver, done: 0)
+    for x in pool_of(&pool).jobs { if x == 1 { break } }
+    print(pool.count())
+    let mut other = Pool(jobs: start(4).receiver, done: 0)
+    print(other.count_by_hand())
+
+    for a in start(2).receiver {
+        for b in start(a).receiver { print(a, b) }
+    }
+}
+//> line 1
+//> line 2
+//> 0 1
+//> 1 2
+//> got 1
+//> 5
+//> 10
+//> 1 1
+//> 2 1
+//> 2 2

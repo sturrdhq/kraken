@@ -28,15 +28,31 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
         exits: Vec::new(),
         over: Vec::new(),
     };
+    let functions = || program.items.iter().flat_map(Item::functions);
     for item in &program.items {
         if let Item::Test(test) = item {
             in_block(&test.body, &mut |node| code.look(node));
         }
-        for function in item.functions() {
-            in_block(&function.body, &mut |node| code.look(node));
-        }
     }
+    functions().for_each(|function| in_block(&function.body, &mut |node| code.look(node)));
+    code.exits = exits(analysis, functions().map(|function| (function.name.span, function.body.span)).collect());
     code.over.iter().filter_map(|(stmt, iter)| code.waits_forever(stmt, iter)).collect()
+}
+
+/// Where something ends the program: calls of `os.exit`, and of functions in this file that could do that. `functions`
+/// has where the name and the body of each one are.
+fn exits(analysis: &Analysis, mut functions: Vec<(Span, Span)>) -> Vec<Span> {
+    let origins = analysis.symbols.iter().filter_map(|s| s.origin.as_ref());
+    let Some(os) = origins.filter(|o| o.path == "std/os").find_map(|o| o.module) else { return Vec::new() };
+    let is_exit = |id: SymbolId| analysis.symbols[id].module == os && analysis.symbols[id].name == "exit";
+    let mut exits: Vec<Span> = analysis.called.iter().filter(|(id, _)| is_exit(*id)).map(|(_, at)| *at).collect();
+    // Each round finds the functions that call one of the last round.
+    while let Some(i) = functions.iter().position(|(_, body)| exits.iter().any(|at| has(*body, *at))) {
+        let (name, _) = functions.swap_remove(i);
+        let is_it = |id: SymbolId| analysis.symbols[id].file == 0 && analysis.symbols[id].span == name;
+        exits.extend(analysis.called.iter().filter(|(id, _)| is_it(*id)).map(|(_, at)| *at));
+    }
+    exits
 }
 
 /// What a line does with a variable that has a sender.
@@ -65,8 +81,9 @@ struct Code<'a> {
     loops: Vec<Span>,
     closures: Vec<Span>,
     breaks: Vec<Span>,
+    /// Each `return` and `fail`.
     returns: Vec<Span>,
-    /// Calls of something with the name `exit`.
+    /// See `exits`.
     exits: Vec<Span>,
     /// Each `for`, and what it goes over.
     over: Vec<(&'a Stmt, &'a Expr)>,
@@ -83,7 +100,6 @@ impl<'a> Code<'a> {
             ExprKind::Field { object, field } if field.name == "receiver" => {
                 self.uses.entry(object.span).or_insert(Use::Receiver);
             }
-            ExprKind::Call { callee, .. } if called(callee) == Some("exit") => self.exits.push(expr.span),
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Field { object, field } => {
                     let does = match field.name.as_str() {
@@ -113,7 +129,7 @@ impl<'a> Code<'a> {
                 self.over.push((stmt, iter));
             }
             StmtKind::Break => self.breaks.push(stmt.span),
-            StmtKind::Return(_) => self.returns.push(stmt.span),
+            StmtKind::Return(_) | StmtKind::Fail(_) => self.returns.push(stmt.span),
             // The result of `fill(&c.sender)` is gone after this line. With a `&mut`, the sender could be in there.
             StmtKind::Expr { expr: Expr { kind: ExprKind::Call { args, .. }, .. }, .. } => {
                 let lent = |arg: &'a Expr, with: UnaryOp| match &arg.kind {
@@ -231,7 +247,8 @@ impl<'a> Code<'a> {
         ty.is_some_and(|ty| ty.name == name && ty.module == self.sync)
     }
 
-    /// Whether the loop can end although a sender is still open. Nobody plans to end one with an error or a crash.
+    /// Whether the loop can end although a sender is still open. A `try` in it is no plan for that, and neither
+    /// is a crash.
     fn ends_early(&self, of: Span) -> bool {
         self.breaks.iter().any(|at| smallest(&self.loops, *at) == Some(of))
             || self.returns.iter().any(|at| has(of, *at) && self.closure(*at) == self.closure(of))
@@ -287,15 +304,6 @@ fn holder(expr: &Expr) -> &Expr {
     }
 }
 
-/// The last name of a function that is called.
-fn called(callee: &Expr) -> Option<&str> {
-    match &callee.kind {
-        ExprKind::Ident(name) => Some(name),
-        ExprKind::Field { field, .. } => Some(&field.name),
-        _ => None,
-    }
-}
-
 fn smallest(all: &[Span], around: Span) -> Option<Span> {
     all.iter().copied().filter(|span| has(*span, around)).min_by_key(|span| span.end - span.start)
 }
@@ -312,6 +320,7 @@ mod tests {
 
     const START: &str = "import \"std/os\"
 import \"std/sync\"
+import { exit as quit } from \"std/os\"
 import { Channel, Receiver, Sender } from \"std/sync\"
 
 fn _send(out: Sender[int]) { out.send(1) }
@@ -321,6 +330,10 @@ fn _fill(out: &Sender[int]) { out.send(1) }
 fn _keep(out: &Sender[int], all: &mut [Sender[int]]) { all.push(out.share()) }
 
 fn _write(x: int) fails str { if x > 9 { fail str(\"too large\") } }
+
+fn _stop() { os.exit(0) }
+
+fn _maybe_stop(x: int) { if x > 9 { _stop() } }
 
 fn _all(c: Channel[int], more: bool) -> int fails str {
     let mut _senders: [Sender[int]] = []
@@ -352,7 +365,7 @@ fn _all(c: Channel[int], more: bool) -> int fails str {
             ("_fill(&c.sender)\nfor x in c.receiver.share() { print(x) }", "`c.sender` is", close),
             ("for i, x in c.receiver { print(i, x) }", "`c.sender` is", close),
             ("let from = c.receiver\nfor x in from { print(x) }", "`c.sender` is", close),
-            // An error or the end of another loop is no way out that anybody plans.
+            // An error of something else or the end of another loop is no way out that anybody plans.
             ("for x in c.receiver { try _write(x) }", "`c.sender` is", close),
             ("for x in c.receiver { for i in 0..x { if i == 3 { break } } }", "`c.sender` is", close),
             ("for x in c.receiver { print([x].map(|y| { return y + 1 })) }", "`c.sender` is", close),
@@ -414,7 +427,11 @@ fn _all(c: Channel[int], more: bool) -> int fails str {
             // The loop ends in another way.
             "for x in c.receiver { if x == 3 { break } }",
             "for x in c.receiver { if x == 3 { return x } }",
+            "for x in c.receiver { if x == 3 { fail str(\"three\") } }",
             "for x in c.receiver { if x == 3 { os.exit(0) } }",
+            "for x in c.receiver { if x == 3 { quit(0) } }",
+            "for x in c.receiver { if x == 3 { _stop() } }",
+            "for x in c.receiver { _maybe_stop(x) }",
             // Another task has this loop, and the sender can close when this function ends.
             "let from = c.receiver\nsync.spawn(|| { for x in from { print(x) } })",
             // The end of another channel.

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn a_task_gives_its_result() {
-    must_run(include_str!("programs/task_results_run.txt"), 13);
+    must_run(include_str!("programs/task_results_run.txt"), 14);
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn an_unhandled_error_in_a_closure_has_one_message() {
 
 #[test]
 fn wrong_uses_of_a_task_are_refused() {
-    must_be_refused(include_str!("programs/task_results_refused.txt"), 39);
+    must_be_refused(include_str!("programs/task_results_refused.txt"), 42);
 }
 
 #[test]

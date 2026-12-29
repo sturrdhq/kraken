@@ -586,7 +586,8 @@ pub(super) enum Hold {
     AsWritten,
     /// `for x in r`, where `r` is a `&mut Walk` that can be used again after the loop.
     Through,
-    /// `for x in c.receiver.share()`: the loop keeps the receiver that is written there, and closes it at the end.
+    /// `for x in c.receiver.share()`, `for x in work().lines`: the loop keeps the receiver that is written there, and
+    /// closes it at the end.
     Receiver,
     /// `for x in c.receiver`: the loop only reads it, and it can be used again after the loop.
     ReceiverAt,
@@ -603,7 +604,7 @@ impl Hold {
 /// The variable that holds the iterator. No name in a program can have spaces in it.
 pub(super) const ITERATOR: &str = "the iterator of this loop";
 /// The variable that holds the receiver of a channel, or a pointer to it.
-const RECEIVER_HELD: &str = "the receiver of this loop";
+pub(super) const RECEIVER_HELD: &str = "the receiver of this loop";
 /// The variable with the number of the next round.
 const COUNT: &str = "the number of the next round";
 
@@ -724,16 +725,44 @@ impl Rewrite for OwnLoops {
     }
 }
 
-/// Mistakes in a loop that calls `next` can be about the variable that `OwnLoops` adds.
+/// The names that the program gives to the number and the item of a loop, if `stmt` is what `OwnLoops` has made of one
+/// over what is at `over`.
+pub(super) fn names_of_loop(stmt: &Stmt, over: Span) -> Option<(Option<&str>, &str)> {
+    let StmtKind::While { cond, body } = &stmt.kind else { return None };
+    if cond.span.end != over.end || cond.span.start >= over.start {
+        return None;
+    }
+    let StmtKind::Let { name: item, .. } = &body.stmts.first()?.kind else { return None };
+    let number = body.stmts.get(1).and_then(|stmt| match &stmt.kind {
+        StmtKind::Let { name, value, .. } => {
+            let is_number = matches!(&value.kind, ExprKind::Ident(of) if of == COUNT);
+            is_number.then_some(name.name.as_str())
+        }
+        _ => None,
+    });
+    Some((number, item.name.as_str()))
+}
+
+/// What the program says that a loop goes over, without the pointer that `OwnLoops` puts around it.
+pub(super) fn as_written(held: &Expr) -> &Expr {
+    match &held.kind {
+        ExprKind::Unary { expr, .. } if expr.span == held.span => as_written(expr),
+        _ => held,
+    }
+}
+
+/// Mistakes in a loop that calls `next` or `recv` can be about the variable that `OwnLoops` adds.
 fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
-    let Some(name) = [ITERATOR, RECEIVER_HELD].into_iter().find(|name| d.mentions(&format!("`{name}`"))) else {
-        return d;
-    };
-    let quoted = format!("`{name}`");
+    let calls_next = d.mentions(&format!("`{ITERATOR}`"));
     let labels = d.labels.iter_mut().map(|label| &mut label.message);
     let texts = std::iter::once(&mut d.message).chain(labels).chain(&mut d.notes).chain(&mut d.help);
-    texts.for_each(|text| *text = text.replace(&quoted, name));
-    if d.notes.is_empty() && name == ITERATOR {
+    // With one loop in another, it can be about both.
+    texts.for_each(|text| {
+        for name in [ITERATOR, RECEIVER_HELD] {
+            *text = text.replace(&format!("`{name}`"), name);
+        }
+    });
+    if d.notes.is_empty() && calls_next {
         d.notes.push(
             "the loop calls `next` for each item. To keep an item longer than one round, `next` has to say with `from` what it borrows"
                 .to_string(),
@@ -3288,13 +3317,15 @@ impl<'a> FnChecker<'a> {
             if let Some(item) = item {
                 self.wants_one_name(names, &item.to_string(), span);
             }
-            let hold = match (iter.place.is_some(), pointer.is_some()) {
+            // Nobody else has the value in `for x in work().lines`, so the loop keeps that part of it.
+            let has_owner = iter.place.as_ref().is_some_and(|place| place.root.is_some() || place.through_ref);
+            let hold = match (has_owner, pointer.is_some()) {
                 (false, _) => Hold::Receiver,
                 (true, false) => Hold::ReceiverAt,
                 (true, true) => Hold::ReceiverThrough,
             };
             if item.is_none() {
-                self.findings.own_loops.insert(span, hold);
+                self.write_out(names, span, hold);
             }
             return true;
         }
@@ -3323,9 +3354,17 @@ impl<'a> FnChecker<'a> {
                 true => Hold::Through,
                 false => Hold::AsWritten,
             };
-            self.findings.own_loops.insert(span, hold);
+            self.write_out(names, span, hold);
         }
         true
+    }
+
+    /// Notes that the loop over what is at `span` has to be written out, see `OwnLoops`.
+    fn write_out(&mut self, names: &[&Ident], span: Span, hold: Hold) {
+        // Written out, the second one would just hide the first.
+        if !self.has_name_twice(names) {
+            self.findings.own_loops.insert(span, hold);
+        }
     }
 
     /// Reports `for a, b in` over values that have a `key` and a `value`.

@@ -928,15 +928,7 @@ impl<'a> FnChecker<'a> {
         if names.len() == 1 {
             self.goes_over_chain(iter.span);
         }
-        if let [a, b] = names
-            && a.name == b.name
-            && a.name != "_"
-        {
-            let found = Diagnostic::error(format!("both variables of this `for` are called `{}`", a.name), b.span)
-                .with_code("loop-names")
-                .with_label(a.span, "first defined here");
-            self.report(found);
-        }
+        self.has_name_twice(names);
         if let Some(found) = self.loop_over_wrong_end(&iter_info, iter) {
             self.report(found);
             iter_info.ty = Type::Error;
@@ -1110,6 +1102,19 @@ impl<'a> FnChecker<'a> {
             Some(of) => found.with_help(format!("write `{of}.receiver`")),
             None => found,
         })
+    }
+
+    /// Reports `for a, a in`. True if it is one.
+    pub(super) fn has_name_twice(&mut self, names: &[&Ident]) -> bool {
+        let [a, b] = names else { return false };
+        let is_twice = a.name == b.name && a.name != "_";
+        if is_twice {
+            let found = Diagnostic::error(format!("both variables of this `for` are called `{}`", a.name), b.span)
+                .with_code("loop-names")
+                .with_label(a.span, "first defined here");
+            self.report(found);
+        }
+        is_twice
     }
 
     /// Works out what each name of a `for` loop holds, and what stays locked while the loop runs.

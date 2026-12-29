@@ -427,3 +427,43 @@ fn main() {
 }
 //> each round gives one `Entry`, with a `key` and a `value`
 //> write `for entry in`, and then `entry.key` and `entry.value`
+
+=== loop_over_a_pointer_to_a_new_receiver
+import "std/sync"
+import { Receiver } from "std/sync"
+
+fn three() -> Receiver[int] { return sync.channel[int](4).receiver }
+
+fn main() { for x in &three() { print(x) } }
+//> this value is gone before the loop starts
+//> keep the value in a variable first:
+
+=== loop_calls_a_method_that_can_change_everything
+import "std/sync"
+import { Receiver } from "std/sync"
+
+struct Pool {
+    jobs: Receiver[int]
+    done: int
+
+    fn add(&mut self, job: int) { self.done += job }
+
+    fn count(&mut self) { for job in self.jobs { self.add(job) } }
+}
+
+fn main() {
+    let mut pool = Pool(jobs: sync.channel[int](4).receiver, done: 0)
+    pool.count()
+    print(pool.done)
+}
+//> cannot mutably borrow `self` while it is borrowed
+//> the loop keeps `self.jobs` borrowed until it ends. To borrow it only for a moment in each round, write:
+
+=== loop_over_a_receiver_with_one_name_twice
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for a, a in c.receiver { print(a) }
+}
+//> both variables of this `for` are called `a`
