@@ -53,7 +53,7 @@ fn assert(condition: bool)
 fn assert(condition: bool, message: &str)
 ```
 
-A [panic](ref-panics.md) if the condition is false. The message is only made in that case. [Tests](ref-tests.md) use it, but it works everywhere and in every build.
+A [panic](ref-panics.md) if the condition is false. Without a message, it shows the condition, as in `assertion failed: xs.len() == 2`. The message is only made if it is needed. [Tests](ref-tests.md) use it, but it works everywhere and in every build.
 
 ```kraken body
 let xs = [1, 2]
