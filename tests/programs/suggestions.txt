@@ -500,17 +500,6 @@ fn main() {
 //>   = help: the `int` itself is needed here, and not a pointer to it, so leave out the `&`:
 //>               show((n + 1))
 //>
-//> error: type mismatch: expected `int`, found `&int`
-//>  --> main.kr:8:10
-//>   |
-//> 1 | fn show(n: int) { print(n) }
-//>   |         ------ parameter takes `int`
-//> ...
-//> 8 |     show(p)
-//>   |          ^ expected `int`, found `&int`
-//>   = help: `p` is a pointer, and a `*` gives the value behind it:
-//>               show(*p)
-//>
 //> error: type mismatch: expected `int`, found `&mut int`
 //>   --> main.kr:10:10
 //>    |
@@ -1275,28 +1264,6 @@ fn main() {
     let ada = User(name: "ada", age: 1)
     work(&ada, &ada, none, &1, &2) else err { print(err) }
 }
-//> error: type mismatch: expected `int`, found `&int`
-//>   --> main.kr:10:10
-//>    |
-//>  5 | fn show(n: int) { print(n) }
-//>    |         ------ parameter takes `int`
-//> ...
-//> 10 |     show(a.age > 1 ? m : n)
-//>    |          ^^^^^^^^^^^^^^^^^ expected `int`, found `&int`
-//>    = help: this is a pointer, and a `*` gives the value behind it:
-//>                show(*(a.age > 1 ? m : n))
-//>
-//> error: type mismatch: expected `int`, found `&int`
-//>   --> main.kr:11:10
-//>    |
-//>  5 | fn show(n: int) { print(n) }
-//>    |         ------ parameter takes `int`
-//> ...
-//> 11 |     show(if a.age > 1 { m } else { n })
-//>    |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `int`, found `&int`
-//>    = help: this is a pointer, and a `*` gives the value behind it:
-//>                show(*(if a.age > 1 { m } else { n }))
-//>
 //> error: type mismatch: expected `User`, found `&User`
 //>   --> main.kr:12:10
 //>    |
@@ -1637,16 +1604,16 @@ fn main() {
 //>    |
 //> 15 | fn same(n: &mut int, other: &int) { n = other }
 //>    |                                         ^^^^^
-//>    = help: to change what `n` points at, write a `*` in front of both:
-//>                fn same(n: &mut int, other: &int) { *n = *other }
+//>    = help: to change what `n` points at, write a `*` in front:
+//>                fn same(n: &mut int, other: &int) { *n = other }
 //>
-//> error: cannot apply `+=` to `&mut int` and `&int`
+//> error: cannot apply `+=` to `&mut int` and `int`
 //>   --> main.kr:17:36
 //>    |
 //> 17 | fn add(n: &mut int, other: &int) { n += other }
 //>    |                                    ^^^^^^^^^^
-//>    = help: to change what `n` points at, write a `*` in front of both:
-//>                fn add(n: &mut int, other: &int) { *n += *other }
+//>    = help: to change what `n` points at, write a `*` in front:
+//>                fn add(n: &mut int, other: &int) { *n += other }
 //>
 //> error: type mismatch: expected `&mut User`, found `User`
 //>   --> main.kr:24:15
@@ -2243,18 +2210,46 @@ fn main() {
     print(names.last())
 }
 
-=== a number for the last item of an empty list
+=== a list for the last item of an empty list
+fn usual() -> [int; 2] { return [0, 0] }
+
 fn main() {
-    let xs = [10, 20]
-    print(xs.last() else 0)
+    let rows = [usual()]
+    print(rows.last() else usual())
 }
-//> error: type mismatch: expected `&int`, found `int`
-//>  --> main.kr:3:26
+//> error: type mismatch: expected `&[int; 2]`, found `[int; 2]`
+//>  --> main.kr:5:28
 //>   |
-//> 3 |     print(xs.last() else 0)
-//>   |                          ^
-//>   = help: before the `else` is a `&int`, which only points at the value, so add `.copy()` to get the `int` itself:
-//>               print(xs.last().copy() else 0)
+//> 5 |     print(rows.last() else usual())
+//>   |                            ^^^^^^^
+//>   = help: before the `else` is a `&[int; 2]`, which only points at the value, so add `.copy()` to get the `[int; 2]` itself:
+//>               print(rows.last().copy() else usual())
+
+=== a decimal number for one that is missing
+fn main() {
+    let sizes = ["a": 1.5]
+    print(sizes.get("b") else 0)
+}
+//> error: type mismatch: expected `&float`, found `int`
+//>  --> main.kr:3:31
+//>   |
+//> 3 |     print(sizes.get("b") else 0)
+//>   |                               ^
+//>   = help: a number of type `float` has a point:
+//>               print(sizes.get("b") else 0.0)
+
+=== a number that can be missing in a calculation
+fn main() {
+    let ages = ["ada": 36]
+    print(ages.get("ada") + 1)
+}
+//> error: cannot apply `+` to `&int?` and `int`
+//>  --> main.kr:3:11
+//>   |
+//> 3 |     print(ages.get("ada") + 1)
+//>   |           ^^^^^^^^^^^^^^^^^^^
+//>   = help: `ages.get("ada")` can be `none`, so say what to use then:
+//>               print((ages.get("ada") else 0) + 1)
 
 === changing something in a loop
 struct User {
@@ -2826,7 +2821,7 @@ fn add(names: [str]) -> [str] {
 
 fn main() {
     for i in 0..3 { i += 1 }
-    let twice = |x: int| { x *= 2; x }
+    let twice = |x: int| { x *= 2; return x }
     print(next(1), add([]), twice(1))
 }
 //> error: cannot change `n`, because it is a parameter
@@ -2859,7 +2854,7 @@ fn main() {
 //> error: cannot change `x`, because it was not made with `let mut`
 //>   --> main.kr:15:28
 //>    |
-//> 15 |     let twice = |x: int| { x *= 2; x }
+//> 15 |     let twice = |x: int| { x *= 2; return x }
 //>    |                  -         ^
 //>    |                  |
 //>    |                  made here
@@ -2892,7 +2887,7 @@ fn main() {
     let twice = |x: int| {
         let mut x = x
         x *= 2
-        x
+        return x
     }
     let mut n = 1
     next_of_caller(&mut n)
@@ -5264,3 +5259,128 @@ fn main() {
 //>   |           ^^^^^ expected `&mut User`, found `User`
 //>   = help: the `*` reads the value, and a pointer to it is needed here, so leave out the `*`:
 //>               older(user)
+
+=== a closure in one line without return
+fn main() {
+    let doubled = [1, 2].map(|x| { x * 2 })
+    print(doubled)
+}
+//> error: this value isn't returned
+//>  --> main.kr:2:36
+//>   |
+//> 2 |     let doubled = [1, 2].map(|x| { x * 2 })
+//>   |                                    ^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`. For one value alone, leave out the `{ }`:
+//>               let doubled = [1, 2].map(|x| x * 2)
+
+=== a closure with two lines without return
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        double + 1
+    })
+    print(sums)
+}
+//> error: this value isn't returned
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         double + 1
+//>   |         ^^^^^^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`, so write it before the value:
+//>               return double + 1
+
+=== a closure that returns in one branch only
+fn main() {
+    let names = [1, 2].map(|x| {
+        print(x)
+        if x > 1 { return "many" } else { "one" }
+    })
+    print(names)
+}
+//> error: this value isn't returned
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         if x > 1 { return "many" } else { "one" }
+//>   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`, so write it before the value:
+//>               if x > 1 { return "many" } else { return "one" }
+
+=== a task that ends with a call
+import "std/sync"
+
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let task = sync.spawn(|| { save(1) })
+    task.wait()
+}
+//> error: this closure doesn't say whether it gives back the value of its last line
+//>  --> main.kr:6:32
+//>   |
+//> 6 |     let task = sync.spawn(|| { save(1) })
+//>   |                                ^^^^^^^
+//>   = help: to give it back, write `return` before it. If nobody needs it, write `let _ =` before it
+//=
+import "std/sync"
+
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let task = sync.spawn(|| { return save(1) })
+    print(task.wait())
+    let quiet = sync.spawn(|| { let _ = save(1) })
+    quiet.wait()
+}
+
+=== a closure with a name that ends with a call
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let twice = |n: int| {
+        print(n)
+        save(n * 2)
+    }
+    print(twice(1))
+}
+//> error: this closure doesn't say whether it gives back the value of its last line
+//>  --> main.kr:6:9
+//>   |
+//> 6 |         save(n * 2)
+//>   |         ^^^^^^^^^^^
+//>   = help: to give it back, write `return` before it. If nobody needs it, write `let _ =` before it
+//=
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let twice = |n: int| {
+        print(n)
+        return save(n * 2)
+    }
+    print(twice(1))
+    let quiet = |n: int| { let _ = save(n) }
+    quiet(1)
+}
+
+=== a closure with a way that gives nothing
+fn main() {
+    let half = |x: int| {
+        if x % 2 == 0 { return x / 2 }
+        print("odd")
+    }
+    print(half(4))
+}
+//> error: this closure has to give a `int`
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         print("odd")
+//>   |         ^^^^^^^^^^^^
+//>   = help: write `return` and the value at the end
+//=
+fn main() {
+    let half = |x: int| {
+        if x % 2 == 0 { return x / 2 }
+        print("odd")
+        return 0
+    }
+    print(half(4))
+}

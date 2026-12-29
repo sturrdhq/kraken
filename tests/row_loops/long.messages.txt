@@ -18,7 +18,7 @@ kraken panic: list index out of bounds: index 25, len 25
      in writes
      called by closure 3 in main at main.kr:82:58
      called by main at main.kr:82:38
-kraken panic: list index out of bounds: index 18446744073709551615, len 70
+kraken panic: list index out of bounds: index -1, len 70
   --> main.kr:66:97
      in below_zero
      called by closure 5 in main at main.kr:94:79

@@ -862,12 +862,12 @@ fn lists(bad: int) -> int {
             last = note("changed")
             step(bad, 2)
         }
-        a < b
+        return a < b
     })
     let made = words.map(|w| {
         let inner = note(f"in {w}")
         if w.starts_with("c") { step(bad, 3) }
-        note(f"{w}!{inner.name.len()}")
+        return note(f"{w}!{inner.name.len()}")
     })
     let long = made.filter(|m| step(bad, 4) == 4 && m.name.len() > 1)
     print(long.len(), made[0].name, words[0], last.name)
@@ -880,7 +880,7 @@ fn caught(bad: int) -> int {
     print(sync.catch_panic(|| {
         MANY_B
         step(bad, 5)
-        f"{b0.name} {given.name}"
+        return f"{b0.name} {given.name}"
     }))
     return step(bad, 6)
 }
@@ -891,7 +891,7 @@ fn task(bad: int) -> int {
     let first = sync.spawn(|| {
         MANY_B
         step(bad, 7)
-        given.name.len() as int + b1.name.len() as int
+        return given.name.len() as int + b1.name.len() as int
     })
     print(sync.catch_panic(|| first.wait()))
     return step(bad, 8)

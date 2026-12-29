@@ -97,7 +97,7 @@ fn main() {
     let n = m.with_lock_with(str("Bo"), |v, other| {
         v.push(other)
         v.push(user)
-        v.len()
+        return v.len()
     })
     print(n)
     let own = str("x")
@@ -141,7 +141,7 @@ fn main() {
     let more = str("caught")
     let ok = sync.catch_panic(|| {
         m.update(|v| v.push(more))
-        1
+        return 1
     })
     print(ok.is_some(), m.with_lock(|v| v.len()))
 }
@@ -259,7 +259,7 @@ struct Box[T] {
     fn put(&self, one: T) -> usize {
         return self.items.with_lock(|v| {
             v.push(one)
-            v.len()
+            return v.len()
         })
     }
 
@@ -267,7 +267,7 @@ struct Box[T] {
         return self.items.with_lock(|v| {
             let last = v.pop()
             v.push(one)
-            last
+            return last
         })
     }
 }
@@ -362,7 +362,7 @@ fn put(m: &sync.Mutex[[Loud]], n: int) -> int {
         }
         let got = two
         print(got.name)
-        9
+        return 9
     })
 }
 
@@ -649,7 +649,7 @@ fn main() {
     let q = Pair(loud: Loud(n: 4), k: 5)
     run(|n| {
         let k = q.k + y.n + n
-        see(&y) + see_pair(&q) + k
+        return see(&y) + see_pair(&q) + k
     })
     print("end")
 }
@@ -689,7 +689,7 @@ fn add(m: &sync.Mutex[[int]], text: &str) -> usize fails str {
         all.push(-1)
         let n = try number(text)
         all.push(n)
-        all.len()
+        return all.len()
     })
 }
 
@@ -704,7 +704,7 @@ fn close_all(m: &sync.Mutex[[Loud]], n: int) -> Loud fails Wrong {
         let got = try checked(n)
         all.push(inside)
         if got == 7 { return mine }
-        Loud(name: f"new {got}")
+        return Loud(name: f"new {got}")
     })
 }
 
@@ -848,7 +848,7 @@ struct Store {
                 *n += 1
             })
             names.push(name)
-            names.len()
+            return names.len()
         })
     }
 
@@ -888,7 +888,7 @@ fn main() {
     print(
         locked(&m, |n| {
             if *n == 25 { fail 25 }
-            *n
+            return *n
         }) else -1,
     )
     let task = sync.spawn(|| try store.add("c"))
@@ -959,7 +959,7 @@ fn all_or_nothing(db: &sync.Mutex[Db], names: &[str]) fails str {
 fn count_many(db: &sync.Mutex[Db]) -> usize {
     return db.with_lock(|db| {
         if db.rows.len() < 100 { fail "too few" }
-        db.rows.len()
+        return db.rows.len()
     }) else err {
         print(err.len(), err)
         return 0
@@ -984,7 +984,7 @@ fn main() {
     // An error that was a pointer to a text gets a text of its own here.
     let one = db.with_lock(|db| {
         try text(db.changes < 0)
-        1
+        return 1
     }) else 0
     print(one)
     print(count_many(&db))
@@ -1046,7 +1046,7 @@ fn main() {
     print(queue.items.with_lock(|items| (*items).copy()))
     let mut find = |items: &mut [int]| {
         if items.len() == 3 { fail 3 }
-        items.len() as int
+        return items.len() as int
     }
     print(queue.items.with_lock(&mut find) else -3)
     print(queue.items.with_lock(find) else -3)

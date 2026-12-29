@@ -12,12 +12,12 @@ use std::fmt::Write;
 
 use super::generics::{Substitute, walk_type};
 use super::resolve_type_with_registry;
-use crate::ast::{Block, Item, TypeExpr};
+use crate::ast::{Block, Expr, ExprKind, Item, Node, Param, TypeExpr, in_expr};
 use crate::lexer;
 use crate::names::module_of;
 use crate::parser;
 use crate::span::{Diagnostic, Span};
-use crate::token::TokenKind;
+use crate::token::{Token, TokenKind};
 use crate::types::{
     CODABLE, DECODABLE, ENCODABLE, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, OwnJson, Type, TypeRegistry,
     VariantDef,
@@ -53,6 +53,10 @@ const OF_LIBRARY: [&str; 24] = [
 ];
 /// What the name of an `encode` or `decode` starts with in the code. See `Code::own`.
 const OWN: &str = "own_";
+/// The start of the names that stand for default values.
+const DEFAULT: &str = "default_";
+/// Before the name of a variant in an arm, as in `arm_Circle(f0) { .. }`. Without it, nobody could tell it from a variable.
+const ARM: &str = "arm_";
 /// The bits of one `seen`.
 const MARKS: usize = 64;
 /// An array with more items than this can only be read if the items are numbers, characters or `bool`.
@@ -149,6 +153,8 @@ struct Member<'r> {
     name: &'r str,
     is_omitted: bool,
     leave_out: LeaveOut,
+    /// What it is if a text doesn't have it. If `fields()` leaves out some values, a missing one is one of those instead.
+    default: Option<&'r Expr>,
     /// The module of `fields()`.
     module: &'r str,
 }
@@ -164,7 +170,7 @@ enum LeaveOut {
 impl Member<'_> {
     /// True if a text without this field is wrong.
     fn is_needed(&self) -> bool {
-        self.leave_out != LeaveOut::IfEmpty && (self.is_list() || !matches!(self.ty, Type::Optional(_)))
+        self.leave_out != LeaveOut::IfEmpty && self.default.is_none() && (self.is_list() || !matches!(self.ty, Type::Optional(_)))
     }
 
     /// True for several values without a name.
@@ -211,7 +217,7 @@ fn variants<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Variant<'r>> {
             let name = field.as_deref().unwrap_or(VALUE);
             places.push((members.len(), 0));
             let leave_out = LeaveOut::Never;
-            members.push(Member { field: name, ty, others: Vec::new(), at: *at, name, is_omitted: false, leave_out, module: "" });
+            members.push(Member { field: name, ty, others: Vec::new(), at: *at, name, is_omitted: false, leave_out, default: None, module: "" });
         }
         let one = said.and_then(|said| said.fields.get(&def.name));
         let name = one.and_then(|one| one.name.as_deref()).unwrap_or(&def.name);
@@ -243,7 +249,8 @@ fn members<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Member<'r>> {
             _ => LeaveOut::Never,
         };
         let name = one.and_then(|one| one.name.as_deref()).unwrap_or(field);
-        Member { field, ty, others: Vec::new(), at: *at, name, is_omitted: one.is_some_and(|one| one.omit), leave_out, module }
+        let default = registry.defaults.get(at).and_then(Option::as_ref).filter(|_| leave_out == LeaveOut::Never);
+        Member { field, ty, others: Vec::new(), at: *at, name, is_omitted: one.is_some_and(|one| one.omit), leave_out, default, module }
     };
     fields.map(member).collect()
 }
@@ -874,15 +881,59 @@ fn has_decode(registry: &TypeRegistry, ty: &Type) -> bool {
     found
 }
 
-/// The body that `made` has for the type `ty` or for one variant of it, and what the names of types in it stand for. Its
-/// places start at `start`. None if there is no JSON for `ty`, which is reported where the user calls it.
-pub(super) fn body(
-    registry: &TypeRegistry,
+/// The code of a body, what the names of types in it stand for, the default values for its names `default_0`, `default_1`
+/// and so on, and how many places it needs.
+pub(super) type Body<'r> = (Block, HashMap<String, Type>, Vec<&'r Expr>, usize);
+
+/// The number of the default value that this name in the made code stands for.
+pub(super) fn default_number(name: &str) -> Option<usize> {
+    name.strip_prefix(DEFAULT)?.parse().ok()
+}
+
+/// True for `own_0` with `own_` as `before`.
+fn is_numbered(name: &str, before: &str) -> bool {
+    name.strip_prefix(before).is_some_and(|number| number.parse::<usize>().is_ok())
+}
+
+/// Gives the variables of the made code and its `params` another name if a type in that code has the same one. Otherwise the
+/// code would find the variable `parser` where it makes a struct `parser`.
+fn make_room_for(types: &HashSet<&str>, params: &mut [Param], tokens: &mut [Token]) {
+    let rename = |name: &mut String| {
+        while types.contains(name.as_str()) {
+            name.push('_');
+        }
+    };
+    for i in 0..tokens.len() {
+        // `parser` in `given.parser`, and in `T0(parser: 1)`.
+        let is_of_type = match i.checked_sub(1).map(|before| &tokens[before].kind) {
+            Some(TokenKind::Dot) => true,
+            Some(TokenKind::LParen | TokenKind::Comma) => matches!(tokens.get(i + 1), Some(Token { kind: TokenKind::Colon, .. })),
+            _ => false,
+        };
+        let TokenKind::Ident(name) = &mut tokens[i].kind else { continue };
+        if is_of_type {
+            continue;
+        }
+        // All other names are variables, except `T0`, `own_0`, `default_0` and the functions of the library.
+        if let Some(variant) = name.strip_prefix(ARM) {
+            *name = variant.to_string();
+        } else if of_library(name).is_none() && !["T", OWN, DEFAULT].iter().any(|before| is_numbered(name, before)) {
+            rename(name);
+        }
+    }
+    params.iter_mut().for_each(|param| rename(&mut param.name.name));
+}
+
+/// The body that `made` has for the type `ty` or for one variant of it. Its places start at `start`. None if there is no
+/// JSON for `ty`, which is reported where the user calls it.
+pub(super) fn body<'r>(
+    registry: &'r TypeRegistry,
     made: Made,
     ty: &Type,
     variant: Option<usize>,
+    params: &mut [Param],
     start: usize,
-) -> Option<(Block, HashMap<String, Type>, usize)> {
+) -> Option<Body<'r>> {
     // For one variant, the whole enum was looked at already. And a type that is only a name can have no JSON by itself.
     if variant.is_none() && (made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() || has_mistake(registry, ty, made.way())) {
         return None;
@@ -927,6 +978,15 @@ pub(super) fn body(
     }
     let text = format!("fn made() {{\n{}}}\n", code.out);
     let (mut tokens, errors) = lexer::lex_with_recovery(&text);
+    let mut names: HashSet<&str> = code.types.iter().filter_map(name_in).filter_map(|name| name.split('[').next()).collect();
+    for value in &code.defaults {
+        in_expr(value, &mut |node| {
+            if let Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) = node {
+                names.insert(name);
+            }
+        });
+    }
+    make_room_for(&names, params, &mut tokens);
     for token in &mut tokens {
         token.span = token.span.moved(start);
         // The name of a function in an `impl` is no name in a program.
@@ -943,7 +1003,7 @@ pub(super) fn body(
         unreachable!("it is one function");
     };
     let types = code.types.into_iter().enumerate().map(|(i, ty)| (format!("T{i}"), ty)).collect();
-    Some((f.body, types, text.len()))
+    Some((f.body, types, code.defaults, text.len()))
 }
 
 /// The full name of something in the library that the made code uses.
@@ -1049,6 +1109,8 @@ struct Code<'r> {
     names: usize,
     /// The names of the functions `own_0`, `own_1` and so on, which are an `encode` or a `decode`.
     own: Vec<String>,
+    /// The default values `default_0`, `default_1` and so on.
+    defaults: Vec<&'r Expr>,
     /// JSON that is written before the next value, and numbers in it as `{value.id}`. Several pieces become one call.
     text: String,
     /// True if there is such a number in `text`.
@@ -1063,7 +1125,7 @@ struct Code<'r> {
 
 impl<'r> Code<'r> {
     fn new(registry: &'r TypeRegistry) -> Self {
-        Self { registry, out: String::new(), types: Vec::new(), names: 0, own: Vec::new(), text: String::new(), has_values: false, fail: "", is_pretty: false, is_deep: false }
+        Self { registry, out: String::new(), types: Vec::new(), names: 0, own: Vec::new(), defaults: Vec::new(), text: String::new(), has_values: false, fail: "", is_pretty: false, is_deep: false }
     }
 
     fn line(&mut self, line: &str) {
@@ -1359,7 +1421,7 @@ impl<'r> Code<'r> {
     }
 
     /// Reads the values of a variant of the enum `ty`.
-    fn read_variant(&mut self, ty: &Type, variant: &Variant) {
+    fn read_variant(&mut self, ty: &Type, variant: &Variant<'r>) {
         let values = self.read_members(&variant.members, true);
         let parts: Vec<_> = variant.places.iter().map(|&(member, i)| values[member][i].as_str()).collect();
         let of = self.ty(ty);
@@ -1399,7 +1461,7 @@ impl<'r> Code<'r> {
     ///
     /// Each way out of the function closes every field again, so there are only a few: after a mistake, the loop
     /// ends, and `parser` knows what it was.
-    fn read_members(&mut self, fields: &[Member], is_variant: bool) -> Vec<Vec<String>> {
+    fn read_members(&mut self, fields: &[Member<'r>], is_variant: bool) -> Vec<Vec<String>> {
         for (i, member) in fields.iter().enumerate() {
             for (j, ty) in member.types().enumerate() {
                 let (ty, value) = match empty(ty) {
@@ -1481,6 +1543,13 @@ impl<'r> Code<'r> {
             }
         }
         self.line("if parser.err_code != 0u8 { return none }");
+        for (i, member) in fields.iter().enumerate() {
+            if let Some(default) = member.default {
+                self.defaults.push(default);
+                let (group, mark, last) = (i / MARKS, 1u64 << (i % MARKS), self.defaults.len() - 1);
+                self.line(&format!("if seen{group} & {mark}u64 == 0u64 {{ {} = {DEFAULT}{last} }}", place(i, 0)));
+            }
+        }
         let mut all = Vec::new();
         for (i, member) in fields.iter().enumerate() {
             let mut values = Vec::new();
@@ -1779,7 +1848,7 @@ impl<'r> Code<'r> {
         if is_only_names(self.registry, name) {
             self.line("out.push_str(when value {");
             for Variant { declared, name, .. } in &all {
-                self.line(&format!("{declared} {{ {} }}", literal(&format!("\"{}\"", escaped(name)))));
+                self.line(&format!("{ARM}{declared} {{ {} }}", literal(&format!("\"{}\"", escaped(name)))));
             }
             return self.line("})");
         }
@@ -1799,7 +1868,7 @@ impl<'r> Code<'r> {
             let (of, number) = (self.ty(&Type::Enum(name.to_string())), self.number(i));
             let function = if self.is_pretty { "pretty_variant" } else { "write_variant" };
             let values = vec!["_"; variant.places.len()].join(", ");
-            self.line(&format!("{}({values}) {{ {function}[{of}, {number}](out, value, level) }}", variant.declared));
+            self.line(&format!("{ARM}{}({values}) {{ {function}[{of}, {number}](out, value, level) }}", variant.declared));
         }
         self.line("}");
     }
@@ -1808,7 +1877,7 @@ impl<'r> Code<'r> {
     fn write_variant(&mut self, variant: &Variant) {
         let names: Vec<String> = variant.places.iter().map(|&(member, i)| place(member, i)).collect();
         let values = if names.is_empty() { String::new() } else { format!("({})", names.join(", ")) };
-        self.line(&format!("{}{values} {{", variant.declared));
+        self.line(&format!("{ARM}{}{values} {{", variant.declared));
         self.add("{");
         self.between("first");
         let colon = if self.is_pretty { ": " } else { ":" };

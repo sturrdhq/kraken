@@ -720,6 +720,8 @@ pub enum IrInst {
         dst: LocalId,
         key_ty: Type,
         val_ty: Type,
+        /// How many entries the literal has. The map gets a table for all of them at once.
+        entries: usize,
     },
     MapSet {
         map: IrPlace,
@@ -864,6 +866,8 @@ pub enum IrInst {
         is_ref: bool,
         start: LocalId,
         end: LocalId,
+        /// The type of the last position, for a part with `..=`. Then `end` is the position after it.
+        last: Option<IntType>,
         /// If true, returns `&str?` (`none` on out-of-bounds); if false, panics on out-of-bounds.
         checked_opt: bool,
         at: Span,
@@ -874,6 +878,8 @@ pub enum IrInst {
         list: LocalId,
         start: LocalId,
         end: Option<LocalId>,
+        /// The same as in `StrSlice`.
+        last: Option<IntType>,
         /// If true, gives a `&[T]?` (`none` if it is out of range); if false, stops the program then.
         checked_opt: bool,
         at: Span,
@@ -1946,7 +1952,8 @@ fn fmt_inst(inst: &IrInst) -> String {
             dst,
             key_ty,
             val_ty,
-        } => format!("%{dst} = map_new<{key_ty}: {val_ty}>()"),
+            entries,
+        } => format!("%{dst} = map_new<{key_ty}: {val_ty}>({entries})"),
         IrInst::MapSet { map, key, val, .. } => {
             format!("map_set({}, %{key}, %{val})", fmt_place(map))
         }
@@ -4997,7 +5004,7 @@ impl<'a> FnLowerer<'a> {
                         | ConstVal::ArrayRepeat { .. } => {
                             self.emit(IrInst::LoadPlace {
                                 dst,
-                                place: IrPlace::Const(name.clone()),
+                                place: IrPlace::Const(cdef.name.clone()),
                             });
                         }
                     }
@@ -5186,7 +5193,10 @@ impl<'a> FnLowerer<'a> {
             }
 
             ExprKind::ElseValue { expr: inner, fallback } => {
-                self.lower_else_value(inner, fallback, expected)
+                // The checker notes the type if the value is a pointer to a number, and the fallback a number.
+                let types = self.registry.expr_types.get(&self.key);
+                let number = types.and_then(|types| types.get(&expr.span)).cloned();
+                self.lower_else_value(inner, fallback, number.as_ref().or(expected))
             }
 
             ExprKind::ElseBlock {
@@ -5702,6 +5712,7 @@ impl<'a> FnLowerer<'a> {
             dst,
             key_ty: kt.clone(),
             val_ty: vt.clone(),
+            entries: lowered.len(),
         });
         // Adding an entry can crash in a `key`. Then the map and the entries that aren't in it yet still have to be closed.
         self.register_temp(dst);
@@ -8846,6 +8857,7 @@ impl<'a> FnLowerer<'a> {
                             is_ref,
                             start: a,
                             end: b,
+                            last: None,
                             checked_opt: true,
                             at: Span::default(),
                         });
@@ -9322,12 +9334,12 @@ impl<'a> FnLowerer<'a> {
             if matches!(unwrap_ref_type(&ty).0, Type::List(_) | Type::Array(..)) {
                 let list = self.view_of_list(place, ty);
                 let start = self.lower_range_start(start.as_deref())?;
-                let end = match end {
-                    Some(end) => Some(self.lower_range_end(end, *with_last)?),
-                    None => None,
+                let (end, last) = match end {
+                    Some(end) => self.lower_range_end(end, *with_last).map(|(end, last)| (Some(end), last))?,
+                    None => (None, None),
                 };
                 let dst = self.new_local("_part", self.locals[list].ty.clone());
-                self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: false, at: index.span });
+                self.emit(IrInst::ListSlice { dst, list, start, end, last, checked_opt: false, at: index.span });
                 return Some(dst);
             }
             let s = self.new_local("_text", ty.clone());
@@ -9335,12 +9347,12 @@ impl<'a> FnLowerer<'a> {
             let (base, is_ref) = unwrap_ref_type(&ty);
             let is_owned = base == Type::Str;
             let a = self.lower_range_start(start.as_deref())?;
-            let b = match end {
+            let (b, last) = match end {
                 Some(end) => self.lower_range_end(end, *with_last)?,
                 None => {
                     let len = self.new_local("_slen", Type::Int(IntType::Usize));
                     self.emit(IrInst::StrLen { dst: len, s, is_owned, is_ref });
-                    len
+                    (len, None)
                 }
             };
             let dst = self.new_local("_sslice", Type::StrView);
@@ -9351,6 +9363,7 @@ impl<'a> FnLowerer<'a> {
                 is_ref,
                 start: a,
                 end: b,
+                last,
                 checked_opt: false,
                 at: index.span,
             });
@@ -9376,26 +9389,27 @@ impl<'a> FnLowerer<'a> {
         let start = self.lower_index_value(&args[0].value)?;
         let end = Some(self.lower_index_value(&args[1].value)?);
         let dst = self.new_local("_slice", Type::Optional(Box::new(self.locals[list].ty.clone())));
-        self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: true, at: Span::default() });
+        self.emit(IrInst::ListSlice { dst, list, start, end, last: None, checked_opt: true, at: Span::default() });
         Some(dst)
     }
 
-    /// The position after a range in an index. If that is too large for a `usize`, it is the largest one, which no list
-    /// and no text can have.
-    fn lower_range_end(&mut self, end: &Expr, with_last: bool) -> Option<LocalId> {
+    /// The position after a range in an index, and with `..=` the type of the last position in it. One that is negative, or
+    /// far larger than any list or text, stays as it is. So the message can still show it: see `kr_written_end`.
+    fn lower_range_end(&mut self, end: &Expr, with_last: bool) -> Option<(LocalId, Option<IntType>)> {
         let usize_ty = Type::Int(IntType::Usize);
         if with_last
             && let ExprKind::Literal(Literal::Int { value, .. }) = end.kind
-            && value < u128::from(u64::MAX)
+            && value < 1 << 62
         {
             let after = self.new_local("_end", usize_ty);
             self.emit(IrInst::Const { dst: after, value: IrConst::Int(value + 1, false, IntType::Usize) });
-            return Some(after);
+            return Some((after, Some(IntType::Usize)));
         }
         let mut end = self.lower_index_value(end)?;
         if !with_last {
-            return Some(end);
+            return Some((end, None));
         }
+        let last_ty = if let Type::Int(ty) = self.locals[end].ty { ty } else { IntType::Usize };
         // A number with 128 bits that doesn't fit becomes the largest `usize`. The cast alone would only leave out its upper half.
         if let Type::Int(IntType::I128 | IntType::U128) = self.locals[end].ty {
             let ty = IntType::U128;
@@ -9406,18 +9420,18 @@ impl<'a> FnLowerer<'a> {
             end = self.new_local("_end", Type::Int(ty));
             self.emit(IrInst::IntMath { dst: end, left: wide, right: largest, op: IntMathOp::Min, ty });
         }
-        // Nothing is left of a negative one: it is as large as the numbers that don't fit.
+        // One more, but only below 2^62. A negative one is far above that, and no list and no text has so many items.
         let last = self.new_local("_last", usize_ty.clone());
         self.emit(IrInst::Cast { dst: last, val: end, to: usize_ty.clone() });
-        let largest = self.new_local("_largest", usize_ty.clone());
-        self.emit(IrInst::Const { dst: largest, value: IrConst::Int(u128::from(u64::MAX), false, IntType::Usize) });
+        let most = self.new_local("_most", usize_ty.clone());
+        self.emit(IrInst::Const { dst: most, value: IrConst::Int(1 << 62, false, IntType::Usize) });
         let fits = self.new_local("_fits", Type::Bool);
-        self.emit(IrInst::Binary { dst: fits, op: BinaryOp::NotEq, left: last, right: largest, at: Span::default() });
+        self.emit(IrInst::Binary { dst: fits, op: BinaryOp::Lt, left: last, right: most, at: Span::default() });
         let one = self.new_local("_one", usize_ty.clone());
         self.emit(IrInst::Cast { dst: one, val: fits, to: usize_ty.clone() });
         let after = self.new_local("_end", usize_ty);
         self.emit(IrInst::Binary { dst: after, op: BinaryOp::Add, left: last, right: one, at: Span::default() });
-        Some(after)
+        Some((after, Some(last_ty)))
     }
 
     /// The first position of a range in an index: `xs[..3]` starts at 0.
@@ -9470,7 +9484,7 @@ impl<'a> FnLowerer<'a> {
                     let ty = self.locals[id].ty.clone();
                     Some((IrPlace::Local(id), ty, false))
                 } else if let Some(cdef) = self.registry.consts.get(name) {
-                    Some((IrPlace::Const(name.clone()), cdef.ty.clone(), false))
+                    Some((IrPlace::Const(cdef.name.clone()), cdef.ty.clone(), false))
                 } else {
                     let id = self.lower_function(name)?;
                     let ty = self.locals[id].ty.clone();
@@ -10328,6 +10342,15 @@ impl<'a> FnLowerer<'a> {
                 let _ = self.coerce_if_needed(sub_id, &sub_ty);
             }
             return val;
+        }
+        // `m.get("b") else 0` is a number. See `follow_fallback` in the checker.
+        if let Type::Ref { inner, .. } = &actual
+            && actual.behind_pointers() == expected.in_sum()
+            && matches!(expected.in_sum(), Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char)
+        {
+            let dst = self.new_local("_deref", (**inner).clone());
+            self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(val) });
+            return self.coerce_if_needed(dst, expected);
         }
         let is_new = actual != *expected.in_sum() && actual.as_fn().is_some();
         if let Some((_, wanted)) = expected.in_sum().as_closure().filter(|_| is_new) {

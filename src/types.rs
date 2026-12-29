@@ -235,6 +235,10 @@ pub enum Type {
 
 /// The type of a started task. It is the only one that can stand for `void`, and for something that fails.
 pub const TASK: &str = "std/sync::Task";
+/// A channel, and its two ends.
+pub const CHANNEL: &str = "std/sync::Channel";
+pub const SENDER: &str = "std/sync::Sender";
+pub const RECEIVER: &str = "std/sync::Receiver";
 
 /// True for `&[T]`: in C it is a pointer to the first item and the length, so that it can also be a part
 /// of a list. A `&mut [T]` is a pointer to the list, because the list can grow.
@@ -1675,6 +1679,9 @@ pub struct TypeRegistry {
     pub late_copies: HashMap<String, HashSet<Span>>,
     /// Every `p.a` that moves the field out of `p`, by function and place.
     pub moved_fields: HashMap<String, HashSet<Span>>,
+    /// The default value of each parameter and field that has one, by its place: the one in the `params` of a function or in
+    /// the `fields` of a struct. None if it is wrong, which is reported there.
+    pub defaults: HashMap<Span, Option<Expr>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.

@@ -79,7 +79,7 @@ fn main() {
 
 When in doubt, start with `&`. Neither `&` nor `&mut` copies anything.
 
-For a number behind a `&mut`, write `*` to change the number itself:
+A pointer to a number can be [used like the number](ref-borrowing.md#a-pointer-to-a-number): with `n: &int`, `n + 1` works. To change a number behind a `&mut`, write a `*`:
 
 ```kraken
 fn add_one(n: &mut int) { *n += 1 }

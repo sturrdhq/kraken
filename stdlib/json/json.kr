@@ -176,7 +176,7 @@ pub enum Field {
     Name(name: &str)
     /// Never written. It is still read.
     Omit
-    /// Not written if it is `none`.
+    /// Not written if it is `none`. If it is missing in the text, it is read as `none`.
     OmitNone
     /// Not written if it is `none`, or an empty text, list or map. If it is missing in the text, it is read as empty. It is
     /// also for a struct with `fn new()` and `fn is_empty(&self) -> bool`, such as a `Set`.

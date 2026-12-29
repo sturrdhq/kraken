@@ -333,7 +333,7 @@ fn main() { print(apply(|_| "a")) }
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
 
 fn main() { print(apply(|a| { print(a) })) }
-//> `print` does not return a value
+//> this closure has to give a `int`
 
 === it_gives_something_on_one_way_only
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
@@ -445,7 +445,7 @@ fn main() {
     let mut l = [str("a")]
     use(|| {
         l.push(str("b"))
-        &l[0]
+        return &l[0]
     })
 }
 //> cannot use `f` while it is mutably borrowed
