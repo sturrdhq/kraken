@@ -554,14 +554,30 @@ fn main() { print(add(1)) }
 ```
 
 ```text
-error: `add` takes 2 arguments, found 1
+error: `add` needs `b`
 ```
 
-**Fix:** Compare it with the signature.
+**Fix:** Compare it with the signature. Only a parameter with a [default value](ref-functions.md#default-values) can be left out.
+
+### default-value
+
+This can't be a default value, or it can't stand here.
+
+```kraken error
+fn read(size: int, limit: int = size * 2) { print(size, limit) }
+
+fn main() { read(1) }
+```
+
+```text
+error: a default value can't use another parameter, here `size`
+```
+
+**Fix:** Use an optional, as in the help: `limit: int? = none`, and `let limit = limit else size * 2` in the function. See [Default values](ref-functions.md#default-values).
 
 ### missing-field
 
-A struct needs a value for every field.
+A struct needs a value for every field without a [default value](ref-structs.md#default-values).
 
 ```kraken error
 struct User { name: str, age: int }
@@ -570,7 +586,7 @@ fn main() { print(User(name: "Ada")) }
 ```
 
 ```text
-error: missing field `age` in `User` constructor
+error: `User` needs `age`
 ```
 
 **Fix:** Add it.

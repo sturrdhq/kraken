@@ -560,7 +560,7 @@ impl Shape for Circle {
 
 ## The signature has to fit
 
-A function in an `impl` has the same `self`, types and `fails` as in the trait. The parameters have the same names too, because a call can use them, as in `circle.grow(by: 2.0)`. If the code doesn't use one, put a `_` before it. The call still says `by`:
+A function in an `impl` has the same `self`, types and `fails` as in the trait. A [default value](ref-functions.md#default-values) stands only in the trait, and counts for every type. The parameters have the same names too, because a call can use them, as in `circle.grow(by: 2.0)`. If the code doesn't use one, put a `_` before it. The call still says `by`:
 
 ```kraken
 trait Counter {
