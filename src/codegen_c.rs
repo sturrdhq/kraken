@@ -7204,8 +7204,7 @@ impl<'a> CGenerator<'a> {
     ///
     /// `static 1` tells clang that everything a `&` points to can be read as long as the function runs, as rustc does with
     /// `dereferenceable`. So it may read a neighbour in an array before it knows whether the program needs it, and an `if`
-    /// becomes a calculation without a guess: a search on a board of 7 x 6 takes 164 instead of 392 M cycles (Rust: 205),
-    /// together with the settings for loops in `parallel_build::FAST`.
+    /// becomes a calculation without a guess: a search on a board of 7 x 6 takes 367 instead of 396 M cycles (Rust: 210).
     ///
     /// This is true for every `&` of Kraken, because a borrow lasts until the call is over, and nothing else can free or
     /// change the value until then. A task can't have a `&` from outside, and what a `Mutex` or `Shared` holds isn't in the
