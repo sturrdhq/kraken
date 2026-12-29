@@ -139,12 +139,19 @@ fn copy_of(expr: &Expr) -> Edits {
 }
 
 /// The mistake of an `actual` where a `wanted` is needed, which has a text of its own.
-pub(super) fn needs_copy(wanted: &Type, actual: &Type, expr: &Expr) -> Diagnostic {
+fn needs_copy(wanted: &Type, actual: &Type, expr: &Expr) -> Diagnostic {
     let found = Diagnostic::error(format!("type mismatch: expected `{wanted}`, found `{actual}`"), expr.span)
         .with_code("missing-copy")
         .with_note(format!("a `str` has a text of its own, and a `{actual}` only points to one"))
         .with_help("copy the text");
     Diagnostic { change: copy_of(expr), ..found }
+}
+
+/// Shows `name.copy()` for the `name` at `key`, which is the key of a map.
+fn with_copied_key(found: Diagnostic, key: Span) -> Diagnostic {
+    let change = vec![(Span::new(key.end, key.end), ".copy()".to_string())];
+    let help = "give the map a copy, which it only makes for a new key";
+    Diagnostic { change, ..found.with_code("missing-copy").with_help(help) }
 }
 
 /// Whether `expr` is a text in quotes, or a list or map with nothing else in it.
@@ -160,6 +167,12 @@ pub(crate) fn has_only_quoted(expr: &Expr) -> bool {
 /// Whether every value that `expr` can have is a text in quotes: `"a"`, or `yes ? "a" : "b"`.
 pub(super) fn gives_only_quoted(expr: &Expr) -> bool {
     Values::of([expr]).others.is_empty()
+}
+
+/// Whether a map with `str` keys only reads `key` in `m.get_or_insert(key, 0)`, and copies its text if it is new. That goes
+/// for a text in quotes, and for `word.copy()` where the map can make the copy itself. Any other key is given away.
+pub(crate) fn is_key_to_read(key: &Expr, is_late: impl Fn(&Span) -> bool) -> bool {
+    Values::of([key]).others.iter().all(|other| copied_by(other).is_some() && is_late(&other.span))
 }
 
 /// Each `word.copy()` that can be the value of `expr`. Empty if anything else can be, apart from a text in quotes.
@@ -205,7 +218,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Reports the text in `info`, the value of `expr`, if a `str` of its own is `expected`, and goes on as if it was one.
-    pub(super) fn copy_text_if_needed(&mut self, info: &mut ExprInfo, expected: Option<&Type>, expr: &Expr) {
+    pub(super) fn copy_text_if_needed(&mut self, info: &mut ExprInfo, expected: Option<&Type>, expr: &'a Expr) {
         if !points_to_text(&info.ty) || is_open(expr) {
             return;
         }
@@ -219,16 +232,25 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The text of `expr` needs a copy. That is fine for `word.copy()`, which is still a pointer if `word` is a `&&str`.
-    fn copy_text(&mut self, wanted: &Type, actual: &Type, expr: &Expr) {
-        match copied_by(expr) {
-            Some(_) => _ = self.findings.text_copies.insert(expr.span),
-            None => self.report(needs_copy(wanted, actual, expr)),
+    fn copy_text(&mut self, wanted: &Type, actual: &Type, expr: &'a Expr) {
+        if copied_by(expr).is_some() {
+            self.findings.text_copies.insert(expr.span);
+            return;
         }
+        let mut found = needs_copy(wanted, actual, expr);
+        // In `names.get(0) else "none"`, only what is found needs the copy: `names.get(0).copy() else "none"`.
+        if let ExprKind::ElseValue { expr: before, fallback } = &expr.kind
+            && gives_only_quoted(fallback)
+            && matches!(self.type_of(before).0, Type::Optional(text) if *text == Type::StrView)
+        {
+            found.change = copied(before);
+        }
+        self.report(found);
     }
 
-    /// Checks a call of `get_or_insert` for a map with `str` keys. The map can make the copy in
-    /// `m.get_or_insert(word.copy(), 0)` itself, and only for a new key, if nothing changes the text of `word` before that:
-    /// if the call is right without the copy too.
+    /// Checks a call of `get_or_insert` for a map with `str` keys. The key is given away like every other `str`. But the
+    /// map can make the copy in `m.get_or_insert(word.copy(), 0)` itself, and only for a new key, if nothing changes the text
+    /// of `word` before that: if the call is right without the copy too. `sig` is the one for a key that is only read.
     pub(super) fn check_get_or_insert(
         &mut self,
         sig: &FnSig,
@@ -247,13 +269,27 @@ impl<'a> FnChecker<'a> {
             }
             self.findings.late_copies.extend(copies.iter().map(|copy| (*copy, false)));
         }
-        self.check_user_fn_call(sig, Some((object, map)), args, span)
+        let mut sig = sig.clone();
+        if !args.first().is_some_and(|key| is_key_to_read(&key.value, |copy| self.is_late_copy(copy))) {
+            sig.params[1].1 = Type::Str;
+        }
+        self.check_user_fn_call(&sig, Some((object, map)), args, span)
     }
 
-    /// Whether the map makes every copy in this key itself.
-    pub(super) fn copies_late(&self, key: &Expr) -> bool {
-        let copies = only_copies(key);
-        !copies.is_empty() && copies.iter().all(|copy| self.is_late_copy(copy))
+    /// Gives the value in `info` away as the key of a map. If that is wrong, `name.copy()` is right: until 0.6.0, a map only
+    /// read the `name` in `m.get_or_insert(name, 0)`, and copied it.
+    pub(super) fn give_key_away(&mut self, info: &ExprInfo, key: &Expr) {
+        self.findings.given_keys.extend(Values::of([key]).others.iter().map(|given| given.span));
+        let before = self.diagnostics.len();
+        self.consume_value(info, key.span);
+        for found in &mut self.diagnostics[before..] {
+            *found = with_copied_key(found.clone(), key.span);
+        }
+    }
+
+    /// The error for something that is gone since `moved_at`. If that was the key of a map, a copy of the key helps.
+    pub(super) fn unless_copied(&self, found: Diagnostic, moved_at: Span) -> Diagnostic {
+        if self.findings.given_keys.contains(&moved_at) { with_copied_key(found, moved_at) } else { found }
     }
 
     pub(super) fn is_late_copy(&self, copy: &Span) -> bool {
@@ -262,7 +298,7 @@ impl<'a> FnChecker<'a> {
 
     /// Makes the values from `before` a `str` if the one after them is a `str`, as in `known ? "none" : name` and
     /// `["none", name]`. `ty` is their type so far. True if they did.
-    pub(super) fn follow_str<'e>(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values<'e>) -> bool {
+    pub(super) fn follow_str(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values<'a>) -> bool {
         if *ty != Type::StrView || *next.in_sum() != Type::Str {
             return false;
         }
@@ -275,7 +311,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The same for a value: a `str` of its own doesn't point to anything.
-    pub(super) fn follow_as_str<'e>(&mut self, info: &mut ExprInfo, next: &Type, before: impl FnOnce() -> Values<'e>) {
+    pub(super) fn follow_as_str(&mut self, info: &mut ExprInfo, next: &Type, before: impl FnOnce() -> Values<'a>) {
         if self.follow_str(&mut info.ty, next, before) {
             *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(Type::Str) };
         }

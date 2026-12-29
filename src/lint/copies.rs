@@ -460,6 +460,7 @@ mod tests {
             "let ages: [str: int] = [\"x\": 1]; let found = ages.get(&name); print(ages[&name], keep(name.copy()).name, found)",
             "let all: [str] = [\"x\"]; print(all.index_of(&name), name == &user.name, keep(name.copy()).name)",
             "let mut all: [str] = [\"x\"]; all[0] = name.copy()",
+            "let mut ages: [str: int] = [:]; print(ages.get_or_insert(name.copy(), 0))",
             "let mut all: [str] = []; all.push(name.copy())",
             "each(|x| print(x == name)); print(keep(name.copy()).name)",
             "let all = [str(\"x\")]; let some = all.filter(|x| x == name); print(keep(name.copy()).name, some.len())",
@@ -497,8 +498,7 @@ mod tests {
             "with(|x| each(|y| print(x, y, name)), keep(name.copy()))",
             "with(|x| print(x, keep(name.copy()).name), keep(name.copy()))",
             "each(|x| { if x == \"0\" { print(keep(name.copy()).name) } })",
-            // Here the text is only looked up. A map makes this copy itself, and only for a new key.
-            "let mut ages: [str: int] = [:]; print(ages.get_or_insert(name.copy(), 0))",
+            // Here the text is only looked up.
             "let ages: [str: int] = [\"x\": 1]; print(ages.contains(&name), ages.get(&name))",
             "let mut ages: [str: int] = [name.copy(): 1]; ages[&name] += 1; print(ages[&name])",
             "let mut ages = [name.copy(): 1]; print(ages.remove(&name))",

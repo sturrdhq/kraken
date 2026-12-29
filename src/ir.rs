@@ -5,7 +5,7 @@ use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
 use crate::joined::join;
-use crate::checker::{BUILTIN_ASSERT, block_reads, copied_by, index_has_parts, only_reads, reads, stmts_read, wants_view};
+use crate::checker::{BUILTIN_ASSERT, block_reads, copied_by, index_has_parts, is_key_to_read, only_reads, reads, stmts_read, wants_view};
 use crate::handed_on::hand_on;
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
@@ -8910,20 +8910,17 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    /// Lowers the key of `m.get_or_insert(key, value)`. A `str` that nothing else owns, like in
-    /// `m.get_or_insert(f"{a} {b}", 0)`, stays a `str`, so a new key doesn't have to be copied. Any other one is a
-    /// `&str`.
+    /// Lowers the key of `m.get_or_insert(key, value)`. The map gets it, so a new key doesn't have to be copied. But a text in
+    /// quotes, and the `word` in `word.copy()`, is a `&str` that the map only copies if the key is new.
     fn lower_key_to_insert(&mut self, expr: &Expr, k_ty: &Type) -> Option<LocalId> {
-        if *k_ty != Type::Str {
+        let late = self.registry.late_copies.get(&self.key);
+        if *k_ty != Type::Str || !is_key_to_read(expr, |copy| late.is_some_and(|late| late.contains(copy))) {
             let key = self.lower_expr_move(expr, Some(k_ty))?;
             return Some(self.coerce_if_needed(key, k_ty));
         }
         let key = self.lower_expr(expr, None)?;
         if self.locals[key].ty != Type::Str {
             return Some(self.coerce_if_needed(key, &Type::StrView));
-        }
-        if self.temp_flags.contains_key(&key) {
-            return Some(key);
         }
         let view = self.new_local("_kview", Type::StrView);
         self.emit(IrInst::StrAsView { dst: view, str_val: key, is_ref: false });

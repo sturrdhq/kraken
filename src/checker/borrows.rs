@@ -1385,7 +1385,7 @@ impl<'a> FnChecker<'a> {
             return found.with_help("a task gives its result once: keep it in a variable");
         }
         let help = self.help_after_closure(name, ty, moved_at, span);
-        found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
+        self.unless_copied(found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}"))), moved_at)
     }
 
     /// What helps if a closure took `name` at `moved_at`, and it is used at `span` after that. This is outside of the
@@ -1463,7 +1463,7 @@ impl<'a> FnChecker<'a> {
             .with_label(moved_at, format!("`{moved}` {label}"));
         let help = self.help_after_closure(&moved, &ty, moved_at, span);
         let found = found.with_help(help.unwrap_or_else(|| format!("borrow `{moved}` with `&`{copy}")));
-        self.report(found);
+        self.report(self.unless_copied(found, moved_at));
     }
 
     /// Checks that a value can be stored at `path` in the variable `root`. The value there may be gone, but

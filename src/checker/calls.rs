@@ -878,17 +878,15 @@ impl<'a> FnChecker<'a> {
                 );
             }
             let errors = self.diagnostics.len();
-            // A map that owns its keys only reads this one, like in `m.get(key)`, so it can be a `str` too. A new one is
-            // copied then, but a `&str` needs its `.copy()` in the program.
-            let owns_keys = |map: &Type| matches!(map.behind_pointers(), Type::Map(key, _) if **key == Type::Str);
-            let is_own_key = sig.name == GET_OR_INSERT && pname == "key" && owns_keys(&sig.params[0].1);
-            let is_only_read = !is_own_key || gives_only_quoted(&arg.value) || self.copies_late(&arg.value);
-            let mut info = self.check_expr(&arg.value, Some(if is_only_read { pty } else { &Type::Str }));
+            let mut info = self.check_expr(&arg.value, Some(pty));
             if can_edit && self.diagnostics.len() > errors {
                 self.or_take_the_value(sig, arg_infos.len(), &arg.value);
             }
             self.needs_value(&mut info, &arg.value);
-            if is_own_key && info.ty == Type::Str {
+            // The key of a map with `str` keys. If the map only reads it, like in `m.get(key)`, it can be a `str` too.
+            let owns_keys = |map: &Type| matches!(map.behind_pointers(), Type::Map(key, _) if **key == Type::Str);
+            let is_own_key = sig.name == GET_OR_INSERT && pname == "key" && owns_keys(&sig.params[0].1);
+            if is_own_key && *pty == Type::StrView && info.ty == Type::Str {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
@@ -966,7 +964,7 @@ impl<'a> FnChecker<'a> {
                 }
             } else if !(self.registry.is_c_value(&info.ty) && self.registry.c_functions.contains(&sig.name)) {
                 // C gets a copy of a struct, as in every call in C, so that one stays here.
-                self.consume_value(&info, arg.value.span);
+                if is_own_key { self.give_key_away(&info, &arg.value) } else { self.consume_value(&info, arg.value.span) }
             }
 
             // Lock all borrows held by this argument for the evaluation of all subsequent arguments!
