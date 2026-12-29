@@ -86,8 +86,11 @@ resource limits. If one of them is missing, the sandbox does not run the job.
 
 - It starts first and as root, because only root can switch to the job's user. It keeps only
   the rights that it and the sandbox need.
-- It starts the website as the user 10001, without groups, rights or open files. If the website
-  ends, it ends too.
+- It starts the website as a user from 10001 to 19000, a random one at each start, without
+  groups, rights or open files. This user can have 320 processes and threads. If the website
+  ends, the launcher ends too.
+- It has a process of its own for each connection, 8 at the same time. The first process never
+  touches what the website sends, so the website can't make it wait.
 - It gives each running job its own user number from 20000 to 29999, starting from a random
   one. Linux counts processes for each number on the whole machine, so a preview and
   production should not use the same numbers. The sandbox uses the job's number plus 10000 to
@@ -97,8 +100,8 @@ resource limits. If one of them is missing, the sandbox does not run the job.
   this.
 - It takes programs of up to 64 KB. 1 MB of simple functions took almost 10 s to compile.
 - It lets the sandbox end by itself, which it does soon after its time limit. If the sandbox or
-  a worker of the launcher is killed, the launcher ends what the job started and deletes its
-  folder.
+  the launcher's process for a job is killed, the launcher ends what the job started and
+  deletes its folder.
 - At the start, it deletes the folders of jobs that were running when the container stopped.
 
 One thing is left to do: a compile job can write files of up to 32 MB each, and nothing limits

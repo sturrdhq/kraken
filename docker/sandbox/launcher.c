@@ -7,16 +7,21 @@
  * program is small, and all that the website can ask for is "compile and run this text" and "format this text", see
  * launcher.h. If somebody takes over the website, these two requests are what they get.
  *
- * One process waits for requests. It reads a whole request before the job gets one of the places, so requests that
- * never end can't take them. For each job it starts a worker, which makes one job:
+ * The first process only starts others, says who gets a place, and ends what takes too long. It never touches what the
+ * website sends. That matters: somebody can send an open file along with a request, and Linux closes it in the process
+ * that reads the request. With some files, that takes as long as the sender wants. In Linux 6.8, this can also happen
+ * to a process that closes any other Unix socket. So the first process closes none, and talks to the others with pipes.
  *
- *   1. The folder JOBS/UID belongs to root, and has only main.kr.
+ * So for each connection, there is a process of its own, called a door. It waits for one visitor and does one job:
+ *
+ *   1. It reads the whole request. Only then, it asks the first process for a place, so requests that never end can't
+ *      take one. With the place, it gets a user for the job, and the folder JOBS/UID, which belongs to root.
  *   2. `sandbox` runs each stage, with fixed arguments. See sandbox.c.
  *   3. Everything of the job's user ends, and the folder is deleted.
- *   4. The website gets the answer.
+ *   4. The website gets the answer, and the door ends. The first process starts a new one.
  *
- * The place and the user are free again when the worker has ended, so nothing is left of a job when the next one
- * starts. If a worker is killed, the first process starts another one that only cleans up.
+ * The place and the user are free again when the door has ended, so nothing is left of a job when the next one starts.
+ * If a door is killed in the middle, another process cleans up, and only then they are free.
  *
  * Root never looks into a folder that the user of a job could write to. A helper with this user empties it, and root
  * deletes the empty folder.
@@ -50,8 +55,10 @@
 
 #include "launcher.h"
 
-/* The user of the website. The sandbox uses 20000 to 39999. */
-#define SITE 10001
+/* The website and each job have a user of their own, starting from a random one. A preview and the public website are
+ * on the same computer, and Linux counts the processes of a user on all of it. So they should have different users. */
+#define FIRST_SITE 10001
+#define SITES 9000
 #define FIRST_USER 20000
 #define USERS 10000
 /* The sandbox also ends a job as this user: it can stop the job, and the job can't stop it. */
@@ -63,8 +70,10 @@
 
 /* As many as MAX_JOBS in server/runner.kr. With the memory limits of the sandbox, two fit into the container. */
 #define PLACES 2
-/* Requests that are being read or wait for a place. */
-#define MOST_ASKING 8
+/* Connections at the same time, also those that have a place. */
+#define DOORS 8
+/* The website has up to 256 threads. Pier gives the container 512 processes, and the jobs need up to 140 of them. */
+#define SITE_PROCESSES 320
 
 #define READ_MS 2000  /* for a whole request */
 #define WAIT_MS 5000  /* for a place */
@@ -72,6 +81,10 @@
 /* The sandbox has shorter limits and ends by itself. This is only for one that doesn't. */
 #define COMPILE_MS 13000
 #define RUN_MS 8000
+/* A door ends by itself after these times. If it doesn't, the first process kills it, this much later. */
+#define SLACK_MS 1000
+#define JOB_MS 60000   /* both stages, cleaning up and the answer */
+#define CLEAN_MS 60000 /* only cleaning up */
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -300,7 +313,7 @@ static bool clean_up(uid_t uid) {
     return false;
 }
 
-/* ---- a worker: one job --------------------------------------------------------- */
+/* ---- a door: one connection and its job ------------------------------------------ */
 
 typedef struct Text {
     unsigned char* bytes;
@@ -462,20 +475,101 @@ static void answer(int fd, const Ended* e) {
     }
 }
 
-static _Noreturn void work(int asked, char kind, Text source, uid_t uid) {
-    /* The answer goes to 3. The requests of others and everything else are closed. */
-    if (asked != 3 && dup2(asked, 3) < 0) give_up("dup2");
-    close_from(4);
+/* What the open files of a door are: two pipes to talk to the first process, and the socket. */
+enum { TO_FIRST = 3, FROM_FIRST, LISTENING, NEXT_FILE };
+
+/* What a door says to the first process. The answer to WHOLE is the user of the job. */
+#define COME 'c'
+#define WHOLE 'w'
+
+static void tell(char what) {
+    if (write(TO_FIRST, &what, 1) != 1) _exit(1);
+}
+
+/* Says why there is no job, and ends. It isn't 0, so if there is a folder already, somebody deletes it. */
+static _Noreturn void refuse(int fd, const char* why) {
+    Ended e = problem(NOTHING, why);
+    answer(fd, &e);
+    _exit(1);
+}
+
+/* Reads a whole request into `to`, and returns the length of its text. */
+static size_t read_request(int fd, unsigned char* to, size_t size) {
+    int64_t until = now_ms() + READ_MS;
+    size_t got = 0;
+    for (;;) {
+        struct pollfd p = {fd, POLLIN, 0};
+        int wait = left_ms(until);
+        if (wait == 0 || poll(&p, 1, wait) == 0) refuse(fd, "the request took too long");
+        /* Files that somebody sends along are closed by Linux, because `read` doesn't take them. */
+        ssize_t n = read(fd, to + got, size - got);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n < 0) _exit(1);
+        got += (size_t)n;
+        if (memcmp(to, ASK, got < 4 ? got : 4) != 0) refuse(fd, "this is no request");
+        if (got > 4 && to[4] != TO_RUN && to[4] != TO_FORMAT) refuse(fd, "there is no such job");
+        if (got >= ASK_HEAD) {
+            uint32_t len = get_length(to + 5);
+            if (len > MOST_TEXT || got > ASK_HEAD + (size_t)len) refuse(fd, "the program is too long");
+            /* It is whole when the other side has closed its direction. */
+            if (n == 0 && got == ASK_HEAD + (size_t)len) return len;
+        }
+        if (n == 0) refuse(fd, "the request is not complete");
+    }
+}
+
+/* Asks for a place, and returns the user for the job. */
+static uid_t wait_for_place(int fd) {
+    tell(WHOLE);
+    int64_t until = now_ms() + WAIT_MS;
+    for (;;) {
+        /* Without POLLIN, Linux still says when the other side is gone. */
+        struct pollfd p[2] = {{FROM_FIRST, POLLIN, 0}, {fd, 0, 0}};
+        int wait = left_ms(until);
+        int ready = wait == 0 ? 0 : poll(p, 2, wait);
+        if (ready == 0) refuse(fd, "there was no place in time");
+        if (ready < 0) continue;
+        if (p[1].revents != 0) _exit(1);
+        uid_t uid;
+        if (read(FROM_FIRST, &uid, sizeof(uid)) != (ssize_t)sizeof(uid)) _exit(1);
+        if (uid == 0) refuse(fd, "there is no folder for the job");
+        return uid;
+    }
+}
+
+/* Waits for one connection, and does its job. */
+static _Noreturn void be_door(int to_first, int from_first, int listening, uid_t site) {
+    /* First to numbers that are free, because these can already be the ones of another. */
+    int files[] = {to_first, from_first, listening};
+    for (int i = 0; i < 3; i++) files[i] = fcntl(files[i], F_DUPFD, NEXT_FILE);
+    for (int i = 0; i < 3; i++) {
+        if (dup3(files[i], TO_FIRST + i, O_CLOEXEC) < 0) give_up("dup3");
+    }
+    close_from(NEXT_FILE);
     signal(SIGPIPE, SIG_IGN);
     /* If the sandbox is killed, its processes belong to this one. */
     if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) give_up("PR_SET_CHILD_SUBREAPER");
-    fcntl(3, F_SETFD, FD_CLOEXEC);
+
+    int fd;
+    while ((fd = accept4(LISTENING, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK)) < 0) {
+        /* For example too little memory. Not again at once, and not with full load. */
+        if (errno != EINTR) poll(NULL, 0, 100);
+    }
+    tell(COME);
+    /* Only the website may ask. */
+    struct ucred who;
+    socklen_t len = sizeof(who);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &len) != 0 || who.uid != site) _exit(1);
+
+    static unsigned char request[ASK_HEAD + MOST_TEXT + 1]; /* one more than allowed, to see if there is more */
+    size_t text = read_request(fd, request, sizeof(request));
+    uid_t uid = wait_for_place(fd);
 
     char folder[64];
     name_folder(folder, uid);
     Ended e;
-    if (!write_source(folder, source)) e = problem_now(NOTHING, "main.kr");
-    else if (kind == TO_FORMAT) e = run_stage(FORMATTED, "format", folder, uid, RUN_MS);
+    if (!write_source(folder, (Text){request + ASK_HEAD, text})) e = problem_now(NOTHING, "main.kr");
+    else if (request[4] == TO_FORMAT) e = run_stage(FORMATTED, "format", folder, uid, RUN_MS);
     else {
         e = run_stage(COMPILED, "compile", folder, uid, COMPILE_MS);
         if (e.code == 0) {
@@ -485,82 +579,25 @@ static _Noreturn void work(int asked, char kind, Text source, uid_t uid) {
         }
     }
     bool clean = clean_up(uid);
-    answer(3, &e);
+    answer(fd, &e);
+    /* 0 says that nothing is left of the job. */
     _exit(clean ? 0 : 1);
 }
 
 /* ---- the first process ----------------------------------------------------------- */
 
-typedef struct Asking {
-    int fd; /* -1 if this one is free */
-    bool whole;
-    int64_t until;
-    size_t got;
-    unsigned char bytes[ASK_HEAD + MOST_TEXT + 1]; /* one more than allowed, to see if there is more */
-} Asking;
+typedef struct Door {
+    pid_t pid;     /* 0 if there is none */
+    int from, to;  /* pipes to talk to it, or -1 */
+    uid_t uid;     /* the user of its job. 0 as long as it has no place */
+    bool waiting;  /* for a place, since `since` */
+    bool cleaning; /* it isn't a door, but cleans up after one that was killed */
+    int64_t since;
+    int64_t until; /* then it is killed. 0 for a door that nobody has come to */
+} Door;
 
-typedef struct Place {
-    pid_t pid; /* 0 if this one is free */
-    uid_t uid;
-    bool cleaning;
-} Place;
-
-static Asking asking[MOST_ASKING];
-static Place places[PLACES];
-static uid_t next_user;
-
-static void leave(Asking* a) {
-    close(a->fd);
-    a->fd = -1;
-}
-
-/* Says why there is no job. The website can't make this wait: a short answer always has room, or it is lost. */
-static void refuse(Asking* a, const char* why) {
-    Ended e = problem(NOTHING, why);
-    unsigned char all[ANSWER_HEAD + 256];
-    memcpy(all, ANSWER, 4);
-    all[4] = NOTHING;
-    all[5] = 125;
-    put_length(all + 6, 0);
-    put_length(all + 10, (uint32_t)e.err.len);
-    if (e.err.len > 0) memcpy(all + ANSWER_HEAD, e.err.bytes, e.err.len);
-    (void)!send(a->fd, all, ANSWER_HEAD + e.err.len, MSG_NOSIGNAL | MSG_DONTWAIT);
-    free(e.err.bytes);
-    leave(a);
-}
-
-/* Reads what is there of a request. It is whole when the other side has closed its direction. */
-static void read_more(Asking* a) {
-    ssize_t n = read(a->fd, a->bytes + a->got, sizeof(a->bytes) - a->got);
-    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
-    if (n < 0) {
-        leave(a);
-        return;
-    }
-    a->got += (size_t)n;
-    size_t letters = a->got < 4 ? a->got : 4;
-    if (memcmp(a->bytes, ASK, letters) != 0) {
-        refuse(a, "this is no request");
-        return;
-    }
-    if (a->got > 4 && a->bytes[4] != TO_RUN && a->bytes[4] != TO_FORMAT) {
-        refuse(a, "there is no such job");
-        return;
-    }
-    if (a->got >= ASK_HEAD) {
-        uint32_t len = get_length(a->bytes + 5);
-        if (len > MOST_TEXT || a->got > ASK_HEAD + (size_t)len) {
-            refuse(a, "the program is too long");
-            return;
-        }
-        if (n == 0 && a->got == ASK_HEAD + (size_t)len) {
-            a->whole = true;
-            a->until = now_ms() + WAIT_MS;
-            return;
-        }
-    }
-    if (n == 0) refuse(a, "the request is not complete");
-}
+static Door doors[DOORS];
+static uid_t site_user, next_user;
 
 /* Makes the folder of a job with a user that no other job has. If a folder could not be deleted, it is still there,
  * and its user isn't used again. */
@@ -576,48 +613,101 @@ static uid_t new_folder(void) {
     return 0;
 }
 
-static void start_job(Asking* a, Place* place) {
-    uid_t uid = new_folder();
-    if (uid == 0) {
-        say("could not make a folder for a job: %s", strerror(errno));
-        refuse(a, "there is no folder for the job");
-        return;
-    }
-    Text source = {a->bytes + ASK_HEAD, a->got - ASK_HEAD};
-    pid_t pid = start();
-    if (pid == 0) work(a->fd, (char)a->bytes[4], source, uid);
-    if (pid < 0) {
-        say("could not start a job: %s", strerror(errno));
-        char folder[64];
-        name_folder(folder, uid);
-        rmdir(folder);
-        refuse(a, "the job could not start");
-        return;
-    }
-    *place = (Place){.pid = pid, .uid = uid};
-    leave(a);
+/* The end of a pipe that the first process keeps. It never waits for it. */
+static int keep(int end) { return fcntl(end, F_SETFL, O_NONBLOCK) == 0 ? end : -1; }
+
+static void close_pipes(Door* d) {
+    if (d->from >= 0) close(d->from);
+    if (d->to >= 0) close(d->to);
+    d->from = d->to = -1;
 }
 
-/* A worker has ended. If it didn't end well, somebody else has to clean up. */
-static void worker_ended(Place* place, int code) {
+/* Starts what is missing. Says if there are enough. */
+static bool open_doors(int listening) {
+    for (int i = 0; i < DOORS; i++) {
+        if (doors[i].pid != 0) continue;
+        int from[2], to[2];
+        if (pipe2(from, O_CLOEXEC) != 0) return false;
+        if (pipe2(to, O_CLOEXEC) != 0) {
+            close(from[0]);
+            close(from[1]);
+            return false;
+        }
+        Door door = {.from = keep(from[0]), .to = keep(to[1])};
+        door.pid = start();
+        if (door.pid == 0) be_door(from[1], to[0], listening, site_user);
+        int code = errno;
+        close(from[1]);
+        close(to[0]);
+        if (door.pid < 0) {
+            close_pipes(&door);
+            errno = code;
+            return false;
+        }
+        doors[i] = door;
+    }
+    return true;
+}
+
+/* Gives each free place to the door that has waited longest. */
+static void give_places(void) {
+    for (;;) {
+        int used = 0;
+        Door* first = NULL;
+        for (int i = 0; i < DOORS; i++) {
+            Door* d = &doors[i];
+            if (d->uid != 0) used++;
+            if (d->waiting && (first == NULL || d->since < first->since)) first = d;
+        }
+        if (first == NULL || used >= PLACES) return;
+        first->waiting = false;
+        first->uid = new_folder();
+        if (first->uid == 0) say("could not make a folder for a job: %s", strerror(errno));
+        else first->until = now_ms() + JOB_MS;
+        /* If the door has just ended, there is a folder, and `door_ended` sees to it. */
+        (void)!write(first->to, &first->uid, sizeof(first->uid));
+    }
+}
+
+static void listen_to(Door* d) {
+    char what;
+    ssize_t n = read(d->from, &what, 1);
+    if (n < 0) return;
+    if (n == 0) {
+        close_pipes(d);
+        d->waiting = false;
+    } else if (what == COME) {
+        d->until = now_ms() + READ_MS + SLACK_MS;
+    } else if (what == WHOLE) {
+        d->waiting = true;
+        d->since = now_ms();
+        d->until = d->since + WAIT_MS + SLACK_MS;
+    }
+}
+
+/* If a door with a job didn't end well, somebody else has to clean up. */
+static void door_ended(Door* d, int code) {
     bool well = WIFEXITED(code) && WEXITSTATUS(code) == 0;
-    if (!well && !place->cleaning) {
-        say("the worker of job %u did not end well, cleaning up", (unsigned)place->uid);
+    close_pipes(d);
+    if (d->uid != 0 && !well && !d->cleaning) {
+        say("job %u did not end well, cleaning up", (unsigned)d->uid);
         pid_t pid = start();
         if (pid == 0) {
             close_from(3);
             if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) give_up("PR_SET_CHILD_SUBREAPER");
-            _exit(clean_up(place->uid) ? 0 : 1);
+            _exit(clean_up(d->uid) ? 0 : 1);
         }
         if (pid > 0) {
-            place->pid = pid;
-            place->cleaning = true;
+            *d = (Door){.pid = pid, .from = -1, .to = -1, .uid = d->uid, .cleaning = true};
+            d->until = now_ms() + CLEAN_MS;
             return;
         }
         say("could not clean up: %s", strerror(errno));
     }
-    if (!well) say("the folder of job %u is still there, and its user isn't used again", (unsigned)place->uid);
-    *place = (Place){0};
+    if (d->uid != 0 && !well) {
+        say("the folder of job %u is still there, and its user isn't used again", (unsigned)d->uid);
+    }
+    *d = (Door){.from = -1, .to = -1};
 }
 
 /* Jobs that were running when the container was stopped. */
@@ -638,23 +728,25 @@ static void clean_old_jobs(void) {
     closedir(all);
 }
 
-/* Gives the folder of the database to the website, and its files if they belong to root, as they did when the website
- * was root itself. Nothing else runs yet, but the files can come from a website that somebody had taken over. So a
- * name that is a link isn't followed. */
+/* Whether a file belongs to root, or to the user that the website had at an earlier start. */
+static bool was_of_site(uid_t uid) { return uid == 0 || (uid >= FIRST_SITE && uid < FIRST_SITE + SITES); }
+
+/* Gives the folder of the database and its files to the user of the website. Nothing else runs yet, but the files can
+ * come from a website that somebody had taken over. So a name that is a link isn't followed. */
 static void give_data(void) {
     if (mkdir(DATA, 0700) != 0 && errno != EEXIST) give_up(DATA);
     int in = open(DATA, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
     if (in < 0 || fstat(in, &st) != 0) give_up(DATA);
-    if (st.st_uid != SITE && fchown(in, SITE, SITE) != 0) give_up(DATA);
+    if (!was_of_site(st.st_uid) || fchown(in, site_user, site_user) != 0) give_up(DATA);
     static const char* const FILES[] = {"site.db", "site.db-wal", "site.db-shm", "site.db-journal"};
     for (size_t i = 0; i < COUNT(FILES); i++) {
-        if (fstatat(in, FILES[i], &st, AT_SYMLINK_NOFOLLOW) != 0 || st.st_uid == SITE) continue;
-        if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != 0) {
+        if (fstatat(in, FILES[i], &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || !was_of_site(st.st_uid)) {
             say(DATA "/%s is a link, no file, or somebody else's, so it keeps its owner", FILES[i]);
             continue;
         }
-        if (fchownat(in, FILES[i], SITE, SITE, AT_SYMLINK_NOFOLLOW) != 0) give_up(FILES[i]);
+        if (fchownat(in, FILES[i], site_user, site_user, AT_SYMLINK_NOFOLLOW) != 0) give_up(FILES[i]);
     }
     close(in);
 }
@@ -664,11 +756,11 @@ static int listen_for_site(void) {
     if (mkdir(SOCKET_FOLDER, 0750) != 0 && errno != EEXIST) give_up(SOCKET_FOLDER);
     struct stat st;
     if (lstat(SOCKET_FOLDER, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0) give_up(SOCKET_FOLDER);
-    if (chown(SOCKET_FOLDER, 0, SITE) != 0 || chmod(SOCKET_FOLDER, 0750) != 0) give_up(SOCKET_FOLDER);
+    if (chown(SOCKET_FOLDER, 0, site_user) != 0 || chmod(SOCKET_FOLDER, 0750) != 0) give_up(SOCKET_FOLDER);
     if (unlink(SOCKET_PATH) != 0 && errno != ENOENT) give_up(SOCKET_PATH);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_un at = {.sun_family = AF_UNIX, .sun_path = SOCKET_PATH};
-    if (fd < 0 || bind(fd, (struct sockaddr*)&at, sizeof(at)) != 0 || chown(SOCKET_PATH, 0, SITE) != 0 ||
+    if (fd < 0 || bind(fd, (struct sockaddr*)&at, sizeof(at)) != 0 || chown(SOCKET_PATH, 0, site_user) != 0 ||
         chmod(SOCKET_PATH, 0660) != 0 || listen(fd, 16) != 0) {
         give_up(SOCKET_PATH);
     }
@@ -682,40 +774,24 @@ static pid_t start_site(char** args) {
     if (pid > 0) return pid;
     close_from(3);
     struct rlimit no = {0, 0};
-    if (setrlimit(RLIMIT_CORE, &no) != 0) give_up("setrlimit");
-    become(SITE);
+    struct rlimit most = {SITE_PROCESSES, SITE_PROCESSES};
+    /* Without the second one, it could use up all processes of the container, and nobody could clean up a job. */
+    if (setrlimit(RLIMIT_CORE, &no) != 0 || setrlimit(RLIMIT_NPROC, &most) != 0) give_up("setrlimit");
+    become(site_user);
     end_with(parent);
     execv(args[0], args);
     give_up(args[0]);
 }
 
-/* Only the website may ask. Files that somebody sends along are closed by Linux, because `read` doesn't take them. */
-static void take_visitor(int listening) {
-    int fd = accept4(listening, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (fd < 0) return;
-    struct ucred who;
-    socklen_t len = sizeof(who);
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &len) == 0 && who.uid == SITE) {
-        for (int i = 0; i < MOST_ASKING; i++) {
-            if (asking[i].fd >= 0) continue;
-            asking[i].fd = fd;
-            asking[i].whole = false;
-            asking[i].got = 0;
-            asking[i].until = now_ms() + READ_MS;
-            return;
-        }
-    }
-    close(fd);
-}
-
-/* The request that has waited longest for a place. */
-static Asking* longest_waiting(void) {
-    Asking* first = NULL;
-    for (int i = 0; i < MOST_ASKING; i++) {
-        Asking* a = &asking[i];
-        if (a->fd >= 0 && a->whole && (first == NULL || a->until < first->until)) first = a;
-    }
-    return first;
+/* The website prints to the same pipe, and could fill it. Opened again, only this process doesn't wait for it: then a
+ * line of the log can be missing. */
+static void own_log(void) {
+    struct stat st;
+    if (fstat(2, &st) != 0 || !S_ISFIFO(st.st_mode)) return;
+    int own = open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (own < 0) return;
+    if (dup2(own, 2) < 0) give_up("dup2");
+    close(own);
 }
 
 int main(int argc, char** argv) {
@@ -736,15 +812,14 @@ int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     drop_rights();
     if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) give_up("PR_SET_CHILD_SUBREAPER");
-    /* A preview and the public website are on the same computer, and Linux counts the processes of a user on all of
-     * it. So they should not use the same users at the same time. */
-    uint32_t random;
-    if (getrandom(&random, sizeof(random), 0) != (ssize_t)sizeof(random)) give_up("getrandom");
-    next_user = FIRST_USER + random % USERS;
+    uint32_t random[2];
+    if (getrandom(random, sizeof(random), 0) != (ssize_t)sizeof(random)) give_up("getrandom");
+    site_user = FIRST_SITE + random[0] % SITES;
+    next_user = FIRST_USER + random[1] % USERS;
 
     clean_old_jobs();
     give_data();
-    for (int i = 0; i < MOST_ASKING; i++) asking[i].fd = -1;
+    for (int i = 0; i < DOORS; i++) doors[i].from = doors[i].to = -1;
 
     sigset_t signals;
     sigemptyset(&signals);
@@ -756,33 +831,38 @@ int main(int argc, char** argv) {
     if (signalled < 0) give_up("signalfd");
     int listening = listen_for_site();
     pid_t site = start_site(argv + 1);
+    own_log();
 
+    bool enough = true;
     for (;;) {
-        /* Places for the requests that are whole. */
-        for (int i = 0; i < PLACES; i++) {
-            Asking* a = places[i].pid == 0 ? longest_waiting() : NULL;
-            if (a != NULL) start_job(a, &places[i]);
-        }
+        bool now_enough = open_doors(listening);
+        if (enough && !now_enough) say("could not start a process for requests: %s", strerror(errno));
+        enough = now_enough;
+        give_places();
 
-        struct pollfd all[2 + MOST_ASKING];
+        struct pollfd all[1 + DOORS];
         all[0] = (struct pollfd){signalled, POLLIN, 0};
-        int64_t until = now_ms() + 60000;
-        bool room = false;
-        for (int i = 0; i < MOST_ASKING; i++) {
-            Asking* a = &asking[i];
-            /* Without POLLIN, Linux still says when the other side is gone. */
-            all[2 + i] = (struct pollfd){a->fd, a->whole ? 0 : POLLIN, 0};
-            if (a->fd < 0) room = true;
-            else if (a->until < until) until = a->until;
+        int64_t until = now_ms() + (enough ? 60000 : 1000);
+        for (int i = 0; i < DOORS; i++) {
+            all[1 + i] = (struct pollfd){doors[i].from, POLLIN, 0};
+            if (doors[i].until != 0 && doors[i].until < until) until = doors[i].until;
         }
-        /* If there is no room, others wait in the queue of the socket. */
-        all[1] = (struct pollfd){room ? listening : -1, POLLIN, 0};
-        if (poll(all, COUNT(all), left_ms(until)) < 0 && errno != EINTR) give_up("poll");
+        int ready = poll(all, COUNT(all), left_ms(until));
+        if (ready < 0 && errno != EINTR) give_up("poll");
 
         struct signalfd_siginfo info;
         while (read(signalled, &info, sizeof(info)) == (ssize_t)sizeof(info)) {
             /* The website lets its visitors finish, and then ends. */
             if (info.ssi_signo != SIGCHLD) kill(site, SIGTERM);
+        }
+        for (int i = 0; i < DOORS && ready > 0; i++) {
+            if (all[1 + i].revents != 0) listen_to(&doors[i]);
+        }
+        for (int i = 0; i < DOORS; i++) {
+            if (doors[i].until == 0 || now_ms() < doors[i].until) continue;
+            /* `door_ended` does the rest. */
+            kill(doors[i].pid, SIGKILL);
+            doors[i].until = 0;
         }
         int code;
         for (pid_t pid; (pid = waitpid(-1, &code, WNOHANG)) > 0;) {
@@ -791,20 +871,9 @@ int main(int argc, char** argv) {
                 /* Everything that is still running ends with this process. */
                 return WIFEXITED(code) ? WEXITSTATUS(code) : 128 + WTERMSIG(code);
             }
-            for (int i = 0; i < PLACES; i++) {
-                if (places[i].pid == pid) worker_ended(&places[i], code);
+            for (int i = 0; i < DOORS; i++) {
+                if (doors[i].pid == pid) door_ended(&doors[i], code);
             }
         }
-        for (int i = 0; i < MOST_ASKING; i++) {
-            Asking* a = &asking[i];
-            if (a->fd < 0) continue;
-            short what = all[2 + i].fd == a->fd ? all[2 + i].revents : 0;
-            if (!a->whole && what != 0) read_more(a);
-            else if (a->whole && (what & (POLLHUP | POLLERR)) != 0) leave(a);
-            if (a->fd >= 0 && now_ms() >= a->until) {
-                refuse(a, a->whole ? "there was no place in time" : "the request took too long");
-            }
-        }
-        if ((all[1].revents & POLLIN) != 0) take_visitor(listening);
     }
 }

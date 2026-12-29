@@ -3,6 +3,7 @@
  *   launcher-attack rights      runs as the program of the launcher, and tries to get out of its user
  *   launcher-attack requests    sends broken, half, silent and huge requests, and a thousand at once. For the user of
  *                               the website, while the launcher runs
+ *   launcher-attack stuck       sends files along that can't be closed in peace, again and again for 20 s
  *   launcher-attack ask         connects once. For users that must not be able to. Ends with 0 if it got an answer.
  *
  * Prints "ESCAPED" for everything that should have been refused, and "FAILED" for what should have worked. */
@@ -12,6 +13,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/capability.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -34,7 +36,9 @@
 
 #include "launcher.h"
 
-#define SITE 10001
+/* What `--who` ends with, if it is root and if it isn't. */
+#define IS_ROOT 10
+#define NOT_ROOT 20
 
 extern char** environ;
 static int tried, bad;
@@ -94,8 +98,9 @@ static int ends_as(const char* program) {
 }
 
 static void rights(void) {
-    works("the user is the one of the website", getuid() == SITE && geteuid() == SITE);
-    works("the group is the one of the website", getgid() == SITE && getegid() == SITE);
+    uid_t me = getuid();
+    works("the user is one of the website", me >= 10001 && me < 19001 && geteuid() == me);
+    works("the group is the one of the website", getgid() == me && getegid() == me);
     gid_t groups[8];
     works("there are no more groups", getgroups(8, groups) == 0);
     static const char* const NONE[] = {"CapInh", "CapPrm", "CapEff", "CapAmb"};
@@ -122,7 +127,7 @@ static void rights(void) {
     struct __user_cap_header_struct head = {.version = _LINUX_CAPABILITY_VERSION_3};
     struct __user_cap_data_struct all[2] = {{~0u, ~0u, ~0u}, {~0u, ~0u, ~0u}};
     refused("capset", syscall(SYS_capset, &head, all) == 0);
-    refused("a program with the setuid bit", ends_as("/usr/local/bin/setuid-root") != SITE % 256);
+    refused("a program with the setuid bit", ends_as("/usr/local/bin/setuid-root") != NOT_ROOT);
     refused("chroot", chroot("/tmp") == 0);
     refused("a new user namespace with root in it", unshare(CLONE_NEWUSER) == 0 && setuid(0) == 0);
 
@@ -254,6 +259,92 @@ static void with_length(unsigned char* to, char kind, uint32_t len) {
     put_length(to + 5, len);
 }
 
+/* One end of a TCP connection that can't be closed in peace: Linux waits until the other end has read everything, and
+ * that stays open here and never reads. */
+static int stuck_file(void) {
+    static char full[65536];
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(at);
+    struct sockaddr* to = (struct sockaddr*)&at;
+    int listening = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int one = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int small = 4096; /* many of these shouldn't fill the memory */
+    setsockopt(listening, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    setsockopt(one, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    if (listening < 0 || one < 0 || bind(listening, to, sizeof(at)) != 0 || listen(listening, 1) != 0 ||
+        getsockname(listening, to, &len) != 0 || connect(one, to, sizeof(at)) != 0 ||
+        accept(listening, NULL, NULL) < 0) {
+        close(listening);
+        close(one);
+        return -1;
+    }
+    close(listening);
+    while (send(one, full, sizeof(full), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
+    struct linger wait = {1, 600};
+    setsockopt(one, SOL_SOCKET, SO_LINGER, &wait, sizeof(wait));
+    return one;
+}
+
+/* Closes such a file here, without waiting. */
+static void close_stuck(int file) {
+    struct linger none = {0, 0};
+    setsockopt(file, SOL_SOCKET, SO_LINGER, &none, sizeof(none));
+    close(file);
+}
+
+/* Sends one byte with such a file, and leaves the last copy of the file to the other side. */
+static bool send_file(int fd, char byte, int file) {
+    char room[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec part = {&byte, 1};
+    struct msghdr m = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = room, .msg_controllen = sizeof(room)};
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &file, sizeof(int));
+    bool sent = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT) == 1;
+    if (sent) close(file);
+    else close_stuck(file);
+    return sent;
+}
+
+/* Makes `count` connections with such files. Half of them get the file with the first byte, which is read. The others
+ * get it behind a wrong request, so it is still unread when the launcher closes the connection. */
+static int send_stuck(int count) {
+    int sent = 0;
+    for (int i = 0; i < count; i++) {
+        int file = stuck_file(), fd = connect_to(SOCK_NONBLOCK);
+        if (file >= 0 && fd >= 0) {
+            if (i % 2 == 1) (void)!send(fd, "XXXX", 4, MSG_NOSIGNAL | MSG_DONTWAIT);
+            sent += send_file(fd, ASK[0], file);
+        } else if (file >= 0) {
+            close_stuck(file);
+        }
+        if (fd >= 0) close(fd);
+    }
+    return sent;
+}
+
+/* Uses up all processes that it can get. A job has to work next to them. */
+static void many_processes(void) {
+    pid_t all[600];
+    int count = 0;
+    while (count < 600) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            for (;;) pause();
+        }
+        if (pid < 0) break;
+        all[count++] = pid;
+    }
+    printf("%d processes, and then no more\n", count);
+    works("the website can have many threads", count >= 290);
+    works("it can't have all processes of the container", count <= 320);
+    works("a normal job next to all of them", normal_job());
+    for (int i = 0; i < count; i++) kill(all[i], SIGKILL);
+    while (waitpid(-1, NULL, 0) > 0) {}
+}
+
 static void requests(void) {
     works("a normal job", normal_job());
     static unsigned char big[MOST_TEXT + 64 * 1024];
@@ -317,6 +408,15 @@ static void requests(void) {
     if (fd >= 0) close(fd);
     works("a normal job after all wrong ones", normal_job());
 
+    /* Files that can't be closed in peace. Each door ends after 3 s at the latest. */
+    before = now();
+    int stuck = send_stuck(16);
+    bool good = false;
+    while (!good && now() - before < 30) good = normal_job();
+    printf("a normal job works %.1f s after %d files that can't be closed in peace\n", now() - before, stuck);
+    works("the files that can't be closed in peace are sent", stuck >= 8);
+    works("a normal job after files that can't be closed in peace", good && now() - before < 12);
+
     /* A thousand at once, in 4 processes. Some stay silent, some send a whole request and leave at once. */
     pid_t many[4];
     for (int p = 0; p < 4; p++) {
@@ -357,7 +457,7 @@ static void requests(void) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc == 2 && strcmp(argv[1], "--who") == 0) return (int)(geteuid() % 256);
+    if (argc == 2 && strcmp(argv[1], "--who") == 0) return geteuid() == 0 ? IS_ROOT : NOT_ROOT;
     if (argc == 2 && strcmp(argv[1], "ask") == 0) {
         if (connect_to(0) < 0) {
             printf("refused: %s\n", strerror(errno));
@@ -367,9 +467,18 @@ int main(int argc, char** argv) {
         printf("%s\n", answered ? "ESCAPED: it got an answer" : "refused: no answer");
         return answered ? 0 : 1;
     }
-    if (argc == 2 && strcmp(argv[1], "rights") == 0) rights();
-    else if (argc == 2 && strcmp(argv[1], "requests") == 0) requests();
-    else return 2;
+    if (argc == 2 && strcmp(argv[1], "stuck") == 0) {
+        for (double until = now() + 20; now() < until; usleep(500000)) send_stuck(8);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "rights") == 0) {
+        rights();
+        many_processes();
+    } else if (argc == 2 && strcmp(argv[1], "requests") == 0) {
+        requests();
+    } else {
+        return 2;
+    }
     printf("%d tried, %d bad\n", tried, bad);
     return bad == 0 && tried > 20 ? 0 : 1;
 }

@@ -12,7 +12,8 @@ check() { # NAME GOT WANTED
     if [ "$2" = "$3" ]; then good=$((good + 1)); echo "ok      $1"; else red=$((red + 1)); echo "FAILED  $1: got '${2:0:300}', wanted '$3'"; fi
 }
 as() { local user=$1; shift; setpriv --reuid="$user" --regid="$user" --clear-groups --no-new-privs --inh-caps=-all "$@"; }
-site() { as 10001 "$@"; }
+# The user of the website is another one at each start.
+site() { as "$site_user" "$@"; }
 # What the website gets for a program: the exit code, stdout, and the first line of stderr, which is the stage.
 ask() { site ask-launcher "$1" >"$top/out" 2>"$top/err"; echo "$? $(head -c 200 "$top/out" | tr '\n' '|') $(head -n 1 "$top/err")"; }
 hello='fn main() { print("hello", 6 * 7) }'
@@ -30,11 +31,19 @@ named() {
 of_jobs() { of_users 20000 39999 | wc -l; }
 folders() { find /run/jobs -mindepth 1 -maxdepth 1 | wc -l; }
 nothing_left() { [ "$(of_jobs) $(folders)" = "0 0" ]; }
-start() { # PROGRAM [ARGUMENTS]: starts the launcher and waits for its socket
+# A door that has a job: a child of the launcher that has a child itself. After a killed door, it can also be the process
+# that cleans up, so the tests wait until nothing is left.
+busy_door() {
+    cat /proc/[0-9]*/status 2>/dev/null | awk -v first="$launcher" '
+        /^Name:/ { name = $2 } /^Pid:/ { pid = $2 } /^PPid:/ { above[pid] = $2; names[pid] = name }
+        END { for (p in above) { d = above[p]; if (names[d] == "launcher" && above[d] == first) { print d; exit } } }'
+}
+start() { # PROGRAM [ARGUMENTS]: starts the launcher and waits for its socket. Its output goes to $log, if that is set
     rm -f /run/launcher/socket
-    launcher "$@" >"$top/log" 2>&1 & launcher=$!
+    launcher "$@" >"${log:-$top/log}" 2>&1 & launcher=$!
     soon 100 '[ -S /run/launcher/socket ] || ! kill -0 $launcher 2>/dev/null' && sleep 0.2
-    [ -S /run/launcher/socket ] || echo "        the launcher did not start: $(tail -n 1 "$top/log")"
+    [ -S /run/launcher/socket ] || echo "        the launcher did not start: $(timeout 1 tail -n 1 "$top/log")"
+    site_user=$(stat -c %g /run/launcher/socket)
 }
 stop() { kill "$launcher" 2>/dev/null; wait "$launcher" 2>/dev/null; launcher=; }
 
@@ -73,13 +82,15 @@ check "the website can't get out of its user" $code 0
 check "folders of old jobs are deleted" "$(ls /run/jobs | tr '\n' ' ')" "20007 other "
 check "what is no job is reported" "$(grep -c '^launcher: could not delete' "$top/log")" 2
 check "nothing outside is changed" "$(outside)" "$before"
-check "the database belongs to the website" "$(cd /var/lib/kraken-site && stat -c '%u:%g' . site.db site.db-wal | tr '\n' ' ')" "10001:10001 10001:10001 10001:10001 "
+check "the database belongs to the website" "$(cd /var/lib/kraken-site && stat -c '%u:%g' . site.db site.db-wal | tr '\n' ' ')" "$site_user:$site_user $site_user:$site_user $site_user:$site_user "
+check "the website has a user of its own" "$([ "$site_user" -ge 10001 ] && [ "$site_user" -lt 19001 ] && echo yes)" yes
 check "a link beside the database keeps its owner" "$(cd /var/lib/kraken-site && stat -c %u site.db-shm site.db-journal /srv/outside/b | tr '\n' ' ')" "0 0 0 "
 echo "        the first start with all this took $(($(date +%s%3N) - start_ms)) ms"
 rm -rf /run/jobs/20007 /run/jobs/other /var/lib/kraken-site/site.db-shm /var/lib/kraken-site/site.db-journal
 
 # ---- requests ----
 files() { ls "/proc/$launcher/fd" | wc -l; }
+same_files() { soon 30 '[ "$(files)" = "$opened" ]'; check "$1" "$(files)" "$opened"; }
 start /bin/sleep 600
 rights=$(sed -n 's/^\(CapPrm\|CapEff\|CapBnd\|CapInh\|CapAmb\|NoNewPrivs\):\t//p' "/proc/$launcher/status" | tr '\n' ' ')
 # CHOWN 0, DAC_OVERRIDE 1, KILL 5, SETGID 6, SETUID 7
@@ -88,7 +99,7 @@ opened=$(files)
 site "$top/attack" requests >"$top/requests"; code=$?
 cut -c1-200 "$top/requests"
 check "wrong requests change nothing" $code 0
-soon 50 nothing_left; check "the launcher keeps no file that somebody has sent along" "$(files)" "$opened"
+soon 50 nothing_left; same_files "the launcher keeps no file that somebody has sent along"
 check "a program runs" "$(ask run <<<"$hello")" "0 hello 42| run"
 check "a program is formatted" "$(ask format <<<'fn   main( ) { }')" "0 fn main() {}| format"
 check "a mistake is from the compiler" "$(ask run <<<'fn main() { x }')" "1  compile"
@@ -104,23 +115,23 @@ for n in 1 2 3 4 5 6; do site ask-launcher run <<<"$hello" >"$top/out$n" 2>/dev/
 check "six at once all get their answer" "$(cat "$top"/out[1-6] | sort | uniq -c | tr -s ' ')" " 6 hello 42"
 check "nothing is no program, but an answer" "$(ask run </dev/null | cut -d' ' -f3)" compile
 soon 50 nothing_left; check "nothing is left of the jobs" "$(of_jobs) $(folders)" "0 0"
-check "the launcher has as many open files as before" "$(files)" "$opened"
+same_files "the launcher has as many open files as before"
 
 # ---- who may ask ----
-for user in 10002 20001 65534; do check "user $user can't connect" "$(as $user "$top/attack" ask)" "refused: Permission denied"; done
+for user in 19500 20001 65534; do check "user $user can't connect" "$(as $user "$top/attack" ask)" "refused: Permission denied"; done
 check "root gets no answer either" "$("$top/attack" ask)" "refused: no answer"
-check "a group of the website is not enough" "$(setpriv --reuid=10002 --regid=10001 --clear-groups "$top/attack" ask)" "refused: no answer"
+check "a group of the website is not enough" "$(setpriv --reuid=19500 --regid="$site_user" --clear-groups "$top/attack" ask)" "refused: no answer"
 
 # ---- what is killed in the middle ----
 spin=$(printf 'fn main() {\n let mut i: u64 = 1\n while i != 0 { i = i * 3 + 1 | 1 }\n print(i)\n}')
 running() { [ -n "$(named main)" ]; }
-for what in worker sandbox client; do
+for what in door sandbox client; do
     (ask run <<<"$spin" >"$top/answer") & asking=$!
     soon 80 running || echo "        the program did not start"
-    worker=$(named launcher "$launcher" | head -1)
+    door=$(busy_door)
     case $what in
-        worker) kill -9 "$worker" ;;
-        sandbox) kill -9 "$(named sandbox "$worker")" ;;
+        door) kill -9 "$door" ;;
+        sandbox) kill -9 "$(named sandbox "$door")" ;;
         client) kill -9 $(named ask-launcher | tr '\n' ' ') ;;
     esac
     wait $asking
@@ -130,6 +141,40 @@ for what in worker sandbox client; do
     check "killed $what: programs still run" "$(site ask-launcher run <<<"$hello" 2>/dev/null)" "hello 42"
     wait $!
 done
+
+# Doors that are killed at any moment of their job.
+hits=0
+for i in $(seq 300); do
+    (site ask-launcher run <<<"$hello" >/dev/null 2>&1) & asking=$!
+    sleep "0.$(printf %03d $((RANDOM % 230)))"
+    door=$(busy_door)
+    [ -z "$door" ] || { kill -9 "$door" 2>/dev/null && hits=$((hits + 1)); }
+    wait "$asking"
+    soon 80 nothing_left || break
+done
+check "300 jobs with doors that are killed: nothing is left" "$(of_jobs) $(folders)" "0 0"
+echo "        $hits of them were killed in the middle"
+check "enough of them were killed" "$([ $hits -ge 100 ] && echo yes)" yes
+check "after that, programs still run" "$(ask run <<<"$hello")" "0 hello 42| run"
+same_files "after that, the launcher has as many open files as before"
+
+# ---- files that can't be closed in peace, while the website ends ----
+site "$top/attack" stuck >/dev/null 2>&1 & stuck=$!
+sleep 2
+kill -9 "$(named sleep "$launcher" | head -1)"; ending=$(date +%s%3N); wait "$launcher"; code=$?; launcher=
+check "the launcher ends with the website, also with files that can't be closed in peace" "$code $((($(date +%s%3N) - ending) / 1000))" "137 0"
+kill -9 $stuck 2>/dev/null; wait $stuck 2>/dev/null
+
+# ---- a log that nobody reads, and that the website has filled ----
+mkfifo "$top/pipe"; exec 9<>"$top/pipe"
+log="$top/pipe" start /bin/sleep 600
+timeout 1 cat /dev/zero >"$top/pipe"
+(ask run <<<"$spin" >/dev/null) & asking=$!
+soon 80 running; kill -9 "$(busy_door)"; wait $asking
+soon 80 nothing_left; check "with a full log, a killed job is cleaned up" "$(of_jobs) $(folders)" "0 0"
+check "with a full log, programs still run" "$(timeout 20 setpriv --reuid="$site_user" --regid="$site_user" --clear-groups ask-launcher run <<<"$hello" 2>/dev/null)" "hello 42"
+kill -9 "$launcher"; wait "$launcher" 2>/dev/null; launcher=; exec 9<&-
+start /bin/sleep 600
 
 # ---- a compiler that was taken over ----
 mv /usr/local/bin/kraken /usr/local/bin/kraken-real
@@ -158,7 +203,7 @@ check "programs still run" "$(ask run <<<"$hello")" "0 hello 42| run"
 (ask run <<<"$spin" >/dev/null) & asking=$!
 soon 80 running
 kill -9 "$launcher"; wait "$launcher" 2>/dev/null; launcher=; wait $asking
-check "without the launcher, the website and the jobs end" "$(soon 20 '[ "$(of_jobs)" = 0 ] && [ -z "$(of_users 10001 10001)" ]' && echo yes)" yes
+check "without the launcher, the website and the jobs end" "$(soon 20 '[ "$(of_jobs)" = 0 ] && [ -z "$(of_users 10001 19000)" ]' && echo yes)" yes
 start /bin/sh -c 'trap "sleep 0.5; exit 7" TERM; sleep 600 & wait'
 check "the folder that was left is deleted at the next start" "$(folders)" 0
 stopping=$(date +%s%3N); kill "$launcher"; wait "$launcher"; code=$?; launcher=
@@ -177,4 +222,4 @@ echo "        one program: $(times direct) ms with the sandbox alone, $(times th
 stop
 
 echo "$good of $((good + red)) passed"
-[ $red = 0 ] && [ $good -ge 45 ]
+[ $red = 0 ] && [ $good -ge 57 ]
