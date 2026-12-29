@@ -478,10 +478,16 @@ fn compile_c_once(
     let pieces;
     let mut table = None;
     // Without a cache folder, the program still works.
-    let calls_object = known.and_then(|_| cache::folder().ok());
-    let calls_object = match calls_object.map(|root| parallel_build::cached_calls_object(&root, c_source.contains(CLEANS_UP), needed)) {
+    let mut no_list = None;
+    let cleans_up = c_source.contains(CLEANS_UP);
+    let make_object = |root: PathBuf| parallel_build::cached_calls_object(&root, cleans_up, needed);
+    let calls_object = match known.map(|_| cache::folder().and_then(make_object)) {
         // Somebody has just emptied the folder, so the next run can make it.
         Some(Err(problem)) if needed.is_one_gone() => return Err(problem),
+        Some(Err(problem)) => {
+            no_list = Some(problem);
+            None
+        }
         made => made.and_then(Result::ok),
     };
     if let (Some(known), Some(calls_object)) = (known, &calls_object) {
@@ -497,7 +503,10 @@ fn compile_c_once(
         pieces = Pieces::read(&object, c_source);
         if let Some(pieces) = &pieces {
             let file = folder.0.join("calls");
-            table = Table::new(std::slice::from_ref(pieces), known).link(&file, &mut cmd);
+            let linked = Table::new(std::slice::from_ref(pieces), known).link(&file, &mut cmd);
+            table = linked.map_err(|problem| no_list = Some(problem)).ok();
+        } else {
+            no_list = Some(calls::NOT_READ.to_string());
         }
         cmd.arg(&object).arg(calls_object);
     } else {
@@ -535,8 +544,11 @@ fn compile_c_once(
     }
 
     clang::run(&mut cmd)?;
-    if let Some(table) = table {
-        table.finish(out_bin);
+    if table.is_some_and(|table| table.finish(out_bin).is_none()) {
+        no_list = Some(calls::NOT_FINISHED.to_string());
+    }
+    if let Some(why) = no_list {
+        calls::say_no_list(&why);
     }
     // clang does this itself if it makes the program from the C code in one step.
     if cfg!(target_os = "macos") && !release && calls_object.is_some() {

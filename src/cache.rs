@@ -57,6 +57,10 @@ const AT_LEAST: Duration = Duration::from_millis(50);
 /// Whoever cleans has this file locked. So does a build that must not lose a file.
 const LOCK: &str = "cleaning.lock";
 
+/// The time of every header and source that stays here. Clang refuses a compiled header if its source has another time
+/// than before. With this one, a header that somebody deleted can be written again.
+pub const HEADER_TIME: Duration = Duration::from_secs(1_000_000_000);
+
 /// How the name of a file starts while it is being deleted.
 const GOING: &str = "tmp_going_";
 
@@ -410,10 +414,12 @@ fn all_kept(root: &Path) -> Vec<Kept> {
             };
             let is_left_over = ["tmp_", "sqlite3_"].iter().any(|start| name.starts_with(start)) || name.contains("-tmp_c_");
             // Headers and sources that stay all have the same time, so for one that is alone this is about when it was made.
+            // A build gives it that time before the file gets its name, so also one with another name can have it.
             let made = UNIX_EPOCH + Duration::from_secs(about.ctime().max(0) as u64);
+            let has_no_time = time == UNIX_EPOCH + HEADER_TIME || end == "h" || end == "c" && !is_left_over;
             kept.push(Kept {
                 size: abouts.iter().flatten().map(fs::Metadata::len).sum(),
-                used: if end == "h" || end == "c" && !is_left_over { made } else { time },
+                used: if has_no_time { made } else { time },
                 time,
                 is_header: end == "pch",
                 is_left_over,
@@ -732,8 +738,13 @@ mod tests {
         // One without its compiled header was made just now, although it always has the same old time. So does a source.
         cache.file("pch/header-6.h", 2, DAY * 4000);
         cache.file("calls-6.c", 2, DAY * 4000);
+        // A build is about to give these two their names.
+        for name in ["tmp_calls_9_0", "pch/tmp_pch_h_9_0"] {
+            fs::File::open(cache.file(name, 2, DAY)).unwrap().set_modified(UNIX_EPOCH + HEADER_TIME).unwrap();
+        }
         assert!(make_room(&cache.0.0, cache.1, &limits(1000, 25), &GO_ON));
-        assert!(["calls-6.c", "header-6.h"].iter().all(|name| cache.left().contains(&name.to_string())));
+        let new = ["calls-6.c", "header-6.h", "tmp_calls_9_0", "tmp_pch_h_9_0"];
+        assert!(new.iter().all(|name| cache.left().contains(&name.to_string())), "{:?}", cache.left());
         assert!(make_room(&cache.0.0, cache.1 + DAY * 6, &LIMITS, &GO_ON));
         assert!(cache.left().is_empty());
     }

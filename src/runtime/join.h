@@ -7,8 +7,8 @@
  *   KR_JOIN_RUNS     the task has not ended, and nobody waits yet. The address of the KrTask plus 1 says the same
  *   a KrWait         the task has not ended, and this one waits
  *   KR_JOIN_DONE     the result is in the block
- *   KR_JOIN_CRASHED  there is no result
  *   KR_JOIN_ALONE    nobody will ask for the result
+ *   KR_JOIN_CRASHED  there is no result. If other crashes led to the one of the task, their number is added
  *
  * The task changes it once, when it ends, and the other side once, when it waits or goes
  * away. Whoever comes second gets the block: it drops the result and frees the memory. This
@@ -17,14 +17,19 @@
 #ifndef KR_STD_JOIN
 #define KR_STD_JOIN
 
+/* If each task waits for the next one, and the last one crashes, all of them do. Only so many of them say so, or the
+ * message of the first one would be lost among them. Nobody has to count further than this. */
+#define KR_JOIN_PANICS 8u
+
 /* A KrWait is never at one of these addresses. */
 #define KR_JOIN_RUNS ((uintptr_t)0)
 #define KR_JOIN_DONE ((uintptr_t)1)
-#define KR_JOIN_CRASHED ((uintptr_t)2)
-#define KR_JOIN_ALONE ((uintptr_t)3)
+#define KR_JOIN_ALONE ((uintptr_t)2)
+#define KR_JOIN_CRASHED ((uintptr_t)3)
+#define KR_JOIN_LAST (KR_JOIN_CRASHED + KR_JOIN_PANICS)
 
 KR_UNUSED static inline bool kr_join_runs(uintptr_t state) {
-    return state == KR_JOIN_RUNS || (state > KR_JOIN_ALONE && state % 2u == 1u);
+    return state == KR_JOIN_RUNS || (state > KR_JOIN_LAST && state % 2u == 1u);
 }
 
 /* The start of the block. The result comes after it. */
@@ -36,7 +41,6 @@ typedef struct KrJoin {
 typedef struct KrJoinWait {
     KrWait wait;
     bool counted; /* see `kr_tasks_in_join` */
-    uint16_t after; /* if the task has crashed: so many crashes came before the one of the task that waits */
 } KrJoinWait;
 
 KR_UNUSED static KrJoin* kr_join_new(size_t size) {
@@ -45,7 +49,7 @@ KR_UNUSED static KrJoin* kr_join_new(size_t size) {
     return j;
 }
 
-/* The task has ended, with KR_JOIN_DONE or KR_JOIN_CRASHED. Returns true if the block
+/* The task has ended, with KR_JOIN_DONE or from KR_JOIN_CRASHED on. Returns true if the block
  * belongs to the task now. If not, it may be gone already. */
 KR_UNUSED static bool kr_join_end(KrJoin* j, uintptr_t how) {
     uintptr_t before = atomic_exchange_explicit(&j->state, how, memory_order_acq_rel);
@@ -53,12 +57,6 @@ KR_UNUSED static bool kr_join_end(KrJoin* j, uintptr_t how) {
     if (!kr_join_runs(before)) {
         KrJoinWait* w = (KrJoinWait*)before;
         if (w->counted) kr_task_was_joined();
-#if defined(KR_CLEANS_UP)
-        if (KR_UNLIKELY(how == KR_JOIN_CRASHED)) {
-            const uint16_t after = kr_crashes_here()->after;
-            w->after = after < UINT16_MAX ? after + 1u : after;
-        }
-#endif
         kr_wait_win(&w->wait, 1); /* nobody else can */
         kr_wait_wake(&w->wait);
     }
@@ -69,35 +67,26 @@ KR_UNUSED static bool kr_join_end(KrJoin* j, uintptr_t how) {
  * the task has crashed, so there is no result. */
 KR_UNUSED static bool kr_join_wait(KrJoin* j) {
     uintptr_t now = atomic_load_explicit(&j->state, memory_order_acquire);
-    uint16_t after = 1;
     if (kr_join_runs(now)) {
         KrJoinWait w;
         const uintptr_t task = now - now % 2u;
         kr_wait_start(&w.wait);
         const bool counted = w.wait.task != NULL && task != 0;
         w.counted = counted;
-        w.after = 1;
         if (atomic_compare_exchange_strong_explicit(&j->state, &now, (uintptr_t)&w, memory_order_acq_rel,
                                                     memory_order_acquire)) {
             if (counted) kr_task_awaits((KrTask*)task);
             kr_wait(&w.wait, KR_TIME_NEVER);
             now = atomic_load_explicit(&j->state, memory_order_acquire);
-            after = w.after;
         } else {
             kr_wait_end(&w.wait);
         }
     }
 #if defined(KR_CLEANS_UP)
-    if (KR_UNLIKELY(now != KR_JOIN_DONE)) kr_crashes_here()->awaited = after;
-#else
-    (void)after;
+    if (KR_UNLIKELY(now != KR_JOIN_DONE)) kr_crashes_here()->awaited = (uint16_t)(now - KR_JOIN_CRASHED + 1u);
 #endif
     return now == KR_JOIN_DONE;
 }
-
-/* If each task waits for the next one, and the last one crashes, all of them do. Only so many of them say so, or the
- * message of the first one would be lost among them. */
-#define KR_JOIN_PANICS 8u
 
 /* The task that this one has waited for has crashed, so this one does too. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_join_panic(void) {
@@ -128,7 +117,13 @@ typedef struct KrJoinTask {
 } KrJoinTask;
 
 KR_UNUSED static void kr_join_crash(KrJoinTask* t) {
-    if (t->join != NULL && kr_join_end(t->join, KR_JOIN_CRASHED)) kr_free(t->join, t->size);
+    if (t->join == NULL) return;
+    uintptr_t how = KR_JOIN_CRASHED;
+#if defined(KR_CLEANS_UP)
+    const uintptr_t after = kr_crashes_here()->after;
+    how += after < KR_JOIN_PANICS ? after : KR_JOIN_PANICS;
+#endif
+    if (kr_join_end(t->join, how)) kr_free(t->join, t->size);
 }
 
 #endif
