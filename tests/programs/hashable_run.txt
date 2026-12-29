@@ -299,25 +299,25 @@ fn main() {
     let filled = sync.catch_panic(|| {
         let mut mine: [Bad: str] = [:]
         for i in 5..20 { mine[bad(i)] = value(i) }
-        mine.len()
+        return mine.len()
     }) else 0
     let added = sync.catch_panic(|| {
         let mut mine: [Bad: str] = [bad(1): value(1)]
         *mine.get_or_insert(bad(13), value(13)) = "never"
-        mine.len()
+        return mine.len()
     }) else 0
     let looked = sync.catch_panic(|| {
         let mine: [Bad: str] = [bad(1): value(1)]
-        mine[bad(13)].len()
+        return mine[bad(13)].len()
     }) else 0
     let written = sync.catch_panic(|| {
         let mine: [Bad: str] = [bad(1): value(1), bad(13): value(13), bad(2): value(2)]
-        mine.len()
+        return mine.len()
     }) else 0
     let removed = sync.catch_panic(|| {
         let mut mine: [Two: str] = [Two(a: bad(1), b: bad(2)): value(1)]
         let _ = mine.remove(Two(a: bad(1), b: bad(13)))
-        mine.len()
+        return mine.len()
     }) else 0
     print(filled, added, looked, written, removed)
 }
@@ -358,7 +358,7 @@ fn main() {
                     str("a new one"),
                 ) = "changed"
             }
-            m.len()
+            return m.len()
         }) else 0
         if len == 20 { done += 1 } else { stopped += 1 }
     }
@@ -417,7 +417,7 @@ fn main() {
                     *kept.all.get_or_insert(bad(size, true), str("never")) = str("never")
                 }
                 if way == 2 { let _ = kept.all.remove(bad(size, true)) }
-                1
+                return 1
             }) else 0
             // An empty map has no key to compare with.
             if done != 0 && size > 0 { print("NO CRASH", size, way) }

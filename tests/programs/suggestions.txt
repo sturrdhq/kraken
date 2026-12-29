@@ -2826,7 +2826,7 @@ fn add(names: [str]) -> [str] {
 
 fn main() {
     for i in 0..3 { i += 1 }
-    let twice = |x: int| { x *= 2; x }
+    let twice = |x: int| { x *= 2; return x }
     print(next(1), add([]), twice(1))
 }
 //> error: cannot change `n`, because it is a parameter
@@ -2859,7 +2859,7 @@ fn main() {
 //> error: cannot change `x`, because it was not made with `let mut`
 //>   --> main.kr:15:28
 //>    |
-//> 15 |     let twice = |x: int| { x *= 2; x }
+//> 15 |     let twice = |x: int| { x *= 2; return x }
 //>    |                  -         ^
 //>    |                  |
 //>    |                  made here
@@ -2892,7 +2892,7 @@ fn main() {
     let twice = |x: int| {
         let mut x = x
         x *= 2
-        x
+        return x
     }
     let mut n = 1
     next_of_caller(&mut n)

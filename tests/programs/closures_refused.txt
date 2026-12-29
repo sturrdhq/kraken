@@ -445,7 +445,7 @@ fn main() {
     let mut l = [str("a")]
     use(|| {
         l.push(str("b"))
-        &l[0]
+        return &l[0]
     })
 }
 //> cannot use `f` while it is mutably borrowed

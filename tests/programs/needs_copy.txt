@@ -238,7 +238,7 @@ fn main() {
     }))
     print(conv(&xs, |_| {
         own = own[1..]
-        own[2..]
+        return own[2..]
     }))
     let mut user = User(
         name: "a name that is long enough",
@@ -257,7 +257,7 @@ fn main() {
         twice(
             |t| {
                 let u: &str = t.trim()
-                u
+                return u
             },
             "  y ",
         ),

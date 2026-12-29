@@ -27,7 +27,7 @@ fn numbers() {
     // It reads what is outside, and gives one thing away.
     print(sync.catch_panic(|| {
         print(text, n)
-        eat(file, n)
+        return eat(file, n)
     }))
     print(text, n)
 }
@@ -37,7 +37,7 @@ fn left_early() {
     let file = open(2)
     print(sync.catch_panic(|| {
         if n == 5 { return 7 }
-        eat(file, 1)
+        return eat(file, 1)
     }))
     print("left")
 }
@@ -60,7 +60,7 @@ fn parts() {
         let mut name = user.name
         name.push_str(&user.tag)
         if user.age > 30 { name.push('!') }
-        name
+        return name
     })
     print(got, user.tag, user.file.n, user.age)
 }
@@ -72,7 +72,7 @@ fn makes_and_loses() {
         let all = list
         let i = all.len()
         print(all[i].n)
-        own
+        return own
     })
     print(got == none)
 }
@@ -81,9 +81,9 @@ fn inside() {
     let file = open(7)
     let text = str("inner")
     let got = sync.catch_panic(|| {
-        let inner = sync.catch_panic(|| { eat(file, 9) }) else -1
+        let inner = sync.catch_panic(|| { return eat(file, 9) }) else -1
         let task = sync.spawn(|| text)
-        task.wait().len() as int + inner
+        return task.wait().len() as int + inner
     })
     print(got)
 }
@@ -93,7 +93,7 @@ fn in_a_task() {
     let task = sync.spawn(|| {
         let n = sync.catch_panic(|| eat(file, 3)) else -5
         print("goes on")
-        n
+        return n
     })
     print(task.wait())
 }
@@ -199,7 +199,7 @@ fn main() {
     for k in 0..5 {
         total += sync.catch_panic(|| {
             if k == 2 { return 100 }
-            10 / (k - 3)
+            return 10 / (k - 3)
         }) else 1000
         if k == 4 { break }
     }
@@ -229,7 +229,7 @@ import "std/sync"
 fn first_or(list: &[int], other: int) -> int {
     return sync.catch_panic(|| {
         let i = list.len() as int - 1
-        list[i]
+        return list[i]
     }) else other
 }
 
@@ -239,7 +239,7 @@ fn sum(rows: &[[int]], at: int) -> int {
     for row in rows {
         total += sync.catch_panic(|| {
             let more = sync.catch_panic(|| row[at]) else -100
-            more + row[0]
+            return more + row[0]
         }) else -1000
     }
     return total
@@ -277,7 +277,7 @@ fn caught(give: bool) {
     let sum = sync.catch_panic(|| {
         let own = Door(n: 66)
         if give { return eat(b) + eat(a) + eat_house(house) + eat(c) }
-        own.n
+        return own.n
     })
     print(sum else -1)
 }
@@ -288,7 +288,7 @@ fn caught_crash() {
     let sum = sync.catch_panic(|| {
         let own = Door(n: 73)
         let there = pick(&[1, 2], own.n)
-        there + eat(a) + eat(b)
+        return there + eat(a) + eat(b)
     })
     print(sum else -1)
 }
@@ -512,7 +512,7 @@ fn inside(n: int) -> int fails str {
     let outer = try sync.catch_panic(|| {
         let inner = (try sync.catch_panic(|| try maybe(n))) else { return -1 }
         if n == 1 { print(at(5)) }
-        inner.is_none() ? 0 : 1
+        return inner.is_none() ? 0 : 1
     })
     return outer else -2
 }

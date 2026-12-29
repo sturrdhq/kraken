@@ -339,7 +339,7 @@ fn main() {
     let gone = xs.copy()
     print(@given@sync.catch_panic(|| {
         let mine = gone
-        @in_given@half(&mine, n + 4)
+        return @in_given@half(&mine, n + 4)
     }).is_some())
     print(@nested@sync.catch_panic(|| {
         @each@each(&xs, |x| {
@@ -348,7 +348,7 @@ fn main() {
     }))
     print(@waits@sync.catch_panic(|| {
         let mine = [1, 2]
-        sync.spawn(|| @waited@half(&mine, 10)).@wait@wait()
+        return sync.spawn(|| @waited@half(&mine, 10)).@wait@wait()
     }).is_some())
     // A crash in a `close` that runs by itself ends the program.
     let note = Note(items: [n])

@@ -639,12 +639,32 @@ fn aimed(src: &str, tokens: &[Token], mut fix: Fix) -> Option<Fix> {
     }
     let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
     let is_long = fix.edits.iter().any(has_lines);
+    let pairs = pairs_of_braces(tokens, &fix.edits);
     let edits = fix.edits.into_iter();
-    let edits = edits.flat_map(|(span, text)| aim(src, tokens, span, text));
+    let edits = edits.flat_map(|(span, text)| aim(src, tokens, span, text, &pairs));
     fix.edits = edits.collect();
     // A comment stays where it is, and what is left of these lines may not work with it there.
     let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
     (!is_long || parses(&apply(src, fix.edits.clone()))).then_some(fix)
+}
+
+/// Where the `{` and `}` start that belong together and are both taken away, each by an edit of its own: in the change from
+/// `|x| { x * 2 }` to `|x| x * 2`.
+fn pairs_of_braces(tokens: &[Token], edits: &[(Span, String)]) -> Vec<usize> {
+    let is_gone = |t: &Token| edits.iter().any(|(span, text)| text.is_empty() && span.start <= t.span.start && t.span.end <= span.end);
+    let (mut open, mut pairs) = (Vec::new(), Vec::new());
+    for token in tokens {
+        match token.kind {
+            TokenKind::LBrace => open.push(token),
+            TokenKind::RBrace => {
+                if let Some(start) = open.pop().filter(|start| is_gone(start) && is_gone(token)) {
+                    pairs.extend([start.span.start, token.span.start]);
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
 }
 
 /// Whether an edit starts or ends in the middle of a word or a text. For `"a" + "b"`, that is the edit from the end of the `a`
@@ -671,7 +691,7 @@ fn has_only_spaces(src: &str, tokens: &[Token], edit: Span) -> bool {
 
 /// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
 /// can be a comment between any two words. Both have to stay.
-fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, String)> {
+fn aim(src: &str, tokens: &[Token], span: Span, mut text: String, pairs: &[usize]) -> Vec<(Span, String)> {
     let is_name = |t: &&Token| matches!(t.kind, TokenKind::Ident(_));
     let is_paren = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::RParen);
     let from = tokens.partition_point(|t| t.span.start < span.start);
@@ -724,7 +744,7 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         }
     }
 
-    // A bracket whose partner is outside the span belongs to the code around it.
+    // A bracket whose partner is outside the span belongs to the code around it, unless the same fix takes both away.
     let mut open = Vec::new();
     let mut keep = Vec::new();
     for (i, token) in inside.iter().enumerate() {
@@ -739,6 +759,7 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         }
     }
     keep.extend(open);
+    keep.retain(|i| !pairs.contains(&inside[*i].span.start));
 
     // Join the words that have only spaces between them, then take one side's spaces along.
     let mut gone: Vec<Span> = Vec::new();

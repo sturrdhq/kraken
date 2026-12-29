@@ -4082,7 +4082,7 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
     let found: Vec<String> = errors(src).into_iter().map(|e| e.0).collect();
     assert_eq!(found, ["nothing uses this name", "nothing uses this field"]);
     // In a closure, the last line is the value already.
-    check_ok("fn main() {\n    let f = |x: int| {\n        let y = x * 2\n        y + 1\n    }\n    print(f(1))\n}\n");
+    check_ok("fn main() {\n    let f = |x: int| {\n        let y = x * 2\n        return y + 1\n    }\n    print(f(1))\n}\n");
     // A call does something, also with `try`, `else` or `? :` around it, and so does the value that a block gives.
     check_ok(
         "fn note(x: int) -> int {\n    print(x)\n    return x\n}\nfn ready(x: int) -> bool { return note(x) > 0 }\n\
