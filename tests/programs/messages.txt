@@ -246,6 +246,45 @@ fn main() {
 //>           let list = os.args()
 //>           let args = list.get(1) else { .. }
 
+=== the marked value is the one it points into, and only once
+struct Name { text: str }
+struct View { text: &str }
+struct Pair { own: str, view: &str }
+
+fn made() -> Name { return Name(text: "a") }
+
+fn main() {
+    let text = str("b")
+    let v = View(text: &text)
+    let a = Pair(own: made().text.copy(), view: &made().text)
+    let b = Pair(own: (*v.text).copy(), view: { &made().text })
+    let c = if text == "b" { &made().text } else { &*v.text }
+    let d = Pair(own: (*v.text).copy(), view: v.text)
+    print(a, b, c, d)
+}
+//> error: this value is gone after this statement, but `a` still needs it
+//>   --> main.kr:10:50
+//>    |
+//> 10 |     let a = Pair(own: made().text.copy(), view: &made().text)
+//>    |         -                                        ^^^^^^ no variable keeps it
+//>    |         |
+//>    |         points into it
+//>    = help: keep the value in a variable first:
+//>            let value = made()
+//>            let a = Pair(own: made().text.copy(), view: &value.text)
+//>
+//> error: block result borrows data that is dropped at the end of this block
+//>   --> main.kr:11:47
+//>    |
+//> 11 |     let b = Pair(own: (*v.text).copy(), view: { &made().text })
+//>    |                                               ^^^^^^^^^^^^^^^^
+//>
+//> error: block result borrows data that is dropped at the end of this block
+//>   --> main.kr:12:28
+//>    |
+//> 12 |     let c = if text == "b" { &made().text } else { &*v.text }
+//>    |                            ^^^^^^^^^^^^^^^^
+
 === pointer into a temporary value that a method changes
 struct Names {
     all: [str]

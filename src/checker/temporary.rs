@@ -129,9 +129,18 @@ impl<'a> FnChecker<'a> {
                     ExprKind::Field { object, .. } => self.temporary_behind(object),
                     _ => None,
                 };
+                if object.is_some() {
+                    return object;
+                }
                 let is_lent = |i: usize| lent.as_ref().is_none_or(|lent| lent.contains(&i));
-                let mut args = args.iter().enumerate().filter(|(i, _)| is_lent(*i));
-                object.or_else(|| args.find_map(|(_, arg)| self.temporary_in(&arg.value)))
+                let args = args.iter().enumerate().filter(|(i, _)| is_lent(*i)).map(|(_, arg)| &arg.value);
+                // A value without a pointer leads nowhere, such as the first one in `Pair(a: made().name.copy(), b: &made())`.
+                // Formatted text only becomes a pointer where one is wanted, so the others come last and not never.
+                let (pointers, others): (Vec<_>, Vec<_>) = args.partition(|value| {
+                    let ty = self.type_of(value).0;
+                    self.contains_borrow(&ty)
+                });
+                pointers.into_iter().chain(others).find_map(|value| self.temporary_in(value))
             }
             _ => None,
         }
@@ -141,7 +150,10 @@ impl<'a> FnChecker<'a> {
     fn temporary_behind(&mut self, expr: &'a Expr) -> Option<&'a Expr> {
         match &expr.kind {
             ExprKind::Ident(_) | ExprKind::Literal(_) => return None,
-            ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => return self.temporary_behind(object),
+            // What a pointer leads to isn't new either: `*v.name` stays as long as `v` does.
+            ExprKind::Field { object, .. }
+            | ExprKind::Index { object, .. }
+            | ExprKind::Unary { op: UnaryOp::Deref, expr: object } => return self.temporary_behind(object),
             _ => {}
         }
         let (ty, _) = self.type_of(expr);

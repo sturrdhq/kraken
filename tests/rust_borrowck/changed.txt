@@ -1570,7 +1570,7 @@ fn main() {
 struct S { r: &str }
 
 fn block() {
-    let _y = { let tmp0 = str("3"); S(r: &tmp0) }       //! E0597 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
+    let _y = { let tmp0 = str("3"); S(r: &tmp0) }       //! E0597 block result borrows data that is dropped at the end of this block
     let tmp0 = str("3")                                 //+
     let _y = { S(r: &tmp0) }                            //+
 }
