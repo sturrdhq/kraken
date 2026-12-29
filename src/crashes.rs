@@ -264,6 +264,7 @@ fn can_be_seen(inst: &IrInst) -> bool {
         | IrInst::Unary { .. }
         | IrInst::Binary { .. }
         | IrInst::EqBehind { .. }
+        | IrInst::SamePlace { .. }
         | IrInst::Cast { .. }
         | IrInst::AddrOf { .. }
         | IrInst::LoadPlace { .. }
@@ -292,6 +293,7 @@ fn can_be_seen(inst: &IrInst) -> bool {
         | IrInst::Reserve { .. }
         | IrInst::ListLen { .. }
         | IrInst::ListGet { .. }
+        | IrInst::ListEnd { .. }
         | IrInst::ListContains { .. }
         | IrInst::ListJoin { .. }
         | IrInst::ListSwap { .. }
@@ -567,6 +569,7 @@ impl<'a> Crashes<'a> {
             IrInst::Const { .. }
             | IrInst::CopyLocal { .. }
             | IrInst::SetFlag { .. }
+            | IrInst::SamePlace { .. }
             | IrInst::Cast { .. }
             | IrInst::MakeStruct { .. }
             | IrInst::MakeEnum { .. }
@@ -588,6 +591,7 @@ impl<'a> Crashes<'a> {
             | IrInst::ListInit { .. }
             | IrInst::ListLen { .. }
             | IrInst::ListGet { .. }
+            | IrInst::ListEnd { .. }
             | IrInst::ListJoin { .. }
             | IrInst::ArrayInit { .. }
             | IrInst::ArrayConst { .. }

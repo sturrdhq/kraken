@@ -354,10 +354,15 @@ impl FnChecker<'_> {
         if let Some(help) = letters_or_parts(l.0, l.1, r.0, r.1) {
             return found.with_help(help);
         }
-        match self.both_fit(op, l, r) {
-            Some(fit) => fit.on(found),
-            None => found.with_some_help(how_to_fit(l.0, r.0)),
+        if let Some(fit) = self.both_fit(op, l, r) {
+            return fit.on(found);
         }
+        if let Some(help) = how_to_fit(l.0, r.0) {
+            return found.with_help(help);
+        }
+        // Only `==` and `!=` compare what two pointers lead to.
+        let is_equality = matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
+        found.with_some_help(is_equality.then(|| how_to_meet(l.0, l.1, op.as_str(), r.0, r.1)).flatten())
     }
 
     /// What to write for `left op right` with two types that don't go together.

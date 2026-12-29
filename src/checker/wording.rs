@@ -7,7 +7,7 @@ use super::lending::pointed_at;
 use super::stmts::is_assignable;
 use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
 use super::*;
-use crate::analysis::{METHODS, On};
+use crate::analysis::{METHODS, Method, On, name_of_end};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
@@ -150,6 +150,50 @@ pub(super) fn letters_or_parts(a_ty: &Type, a: &Expr, b_ty: &Type, b: &Expr) -> 
     letter.or_else(text).or_else(whole)
 }
 
+/// The help for `a == b`, if one side is a pointer to what the other side is, or if only one of the pointers can change its value.
+/// Mostly there is a `*` or a `&` too many.
+pub(super) fn how_to_meet(a_ty: &Type, a: &Expr, op: &str, b_ty: &Type, b: &Expr) -> Option<String> {
+    let behind = |mut ty: &Type| {
+        let mut pointers = 0_u32;
+        while let Type::Ref { inner, .. } = ty
+            && !is_view(ty)
+        {
+            (ty, pointers) = (&**inner, pointers + 1);
+        }
+        (pointers, ty.clone())
+    };
+    // The sign in front of a side, and the rest of it.
+    let parts = |side: &Expr| match &side.kind {
+        ExprKind::Unary { op: UnaryOp::Ref, expr } => Some(("&", expr.text_before_dot()?)),
+        ExprKind::Unary { op: UnaryOp::RefMut, expr } => Some(("&mut", expr.text_before_dot()?)),
+        ExprKind::Unary { op: UnaryOp::Deref, expr } => Some(("*", expr.text_before_dot()?)),
+        _ => Some(("", side.text_before_dot()?)),
+    };
+    let whole = |(sign, rest): &(&str, String)| if *sign == "&mut" { format!("&mut {rest}") } else { format!("{sign}{rest}") };
+    let ((a_pointers, a_value), (b_pointers, b_value)) = (behind(a_ty), behind(b_ty));
+    if a_value != b_value {
+        return None;
+    }
+    let (left, right) = (parts(a)?, parts(b)?);
+    // The value behind the pointer that a side is.
+    let value = |side: &(&str, String)| if side.0.starts_with('&') { side.1.clone() } else { format!("*{}", whole(side)) };
+    if a_pointers == b_pointers {
+        return Some(format!("compare the values: `{} {op} {}`", value(&left), value(&right)));
+    }
+    let left_is_deeper = a_pointers > b_pointers;
+    let (deep, other) = if left_is_deeper { (&left, &right) } else { (&right, &left) };
+    let in_order = |deep: String, other: String| match left_is_deeper {
+        true => format!("`{deep} {op} {other}`"),
+        false => format!("`{other} {op} {deep}`"),
+    };
+    Some(match (deep.0, other.0) {
+        _ if a_pointers.abs_diff(b_pointers) > 1 => return None,
+        (_, "*") => format!("leave out the `*`: {}", in_order(whole(deep), other.1.clone())),
+        (sign @ ("&" | "&mut"), _) => format!("leave out the `{sign}`: {}", in_order(deep.1.clone(), whole(other))),
+        _ => format!("write {}", in_order(value(deep), whole(other))),
+    })
+}
+
 /// The help for a text where its bytes are needed.
 fn text_as_bytes(needed: &Type, actual: &Type, value: &Expr) -> Option<String> {
     let is_list = matches!(needed, Type::List(_)) && is_bytes(needed);
@@ -208,6 +252,15 @@ pub(super) fn takes_no_self(name: &str, owner: &str, span: Span) -> Diagnostic {
 
 /// The names of the built-in methods of a type.
 pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> {
+    methods_on(ty).map(|m| m.name)
+}
+
+/// True if `name` is a built-in method of this type that doesn't change the value.
+pub(crate) fn only_reads(ty: &Type, name: &str) -> bool {
+    methods_on(ty).any(|m| m.name == name && !m.changes)
+}
+
+fn methods_on(ty: &Type) -> impl Iterator<Item = &'static Method> {
     let on: &[On] = match ty.behind_pointers() {
         Type::Str | Type::StrView => &[On::Text],
         Type::List(item) if item.is_text() => &[On::List, On::TextList],
@@ -225,7 +278,7 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
         _ => &[],
     };
     let on_all: &[On] = if on == [On::Optional] { &[On::Any] } else { &[On::Any, On::Value] };
-    METHODS.iter().filter(move |m| on_all.contains(&m.on) || on.contains(&m.on)).map(|m| m.name)
+    METHODS.iter().filter(move |m| on_all.contains(&m.on) || on.contains(&m.on))
 }
 
 /// True if the language gives the built-in type `owner` something with this name: a constant such as `int.max`, a
@@ -295,10 +348,22 @@ pub(super) enum Wanted {
     Here,
     Param(Span),
     Return(Span),
+    /// Behind `else`, with the end of what stands before it.
+    Else(usize),
+}
+
+/// The help for somebody who compares two pointers, but only needs to know if they are the same.
+pub(super) fn same_place_instead(left: &Expr, right: &Expr) -> Option<String> {
+    let side = |expr: &Expr| match &expr.kind {
+        ExprKind::Unary { op: UnaryOp::Ref, expr } => Some(format!("&{}", simple_place(expr)?)),
+        _ => simple_place(expr),
+    };
+    let (left, right) = (side(left)?, side(right)?);
+    Some(format!("to ask whether both are the same value in memory, write `same_place({left}, {right})`"))
 }
 
 /// `c` or `self.jobs`, as it is written in the program.
-fn simple_place(expr: &Expr) -> Option<String> {
+pub(super) fn simple_place(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Ident(name) => Some(name.clone()),
         ExprKind::Field { object, field } => Some(format!("{}.{}", simple_place(object)?, field.name)),
@@ -396,6 +461,15 @@ impl<'a> FnChecker<'a> {
             return found.with_help(format!(
                 "`{list}.remove(i)` takes out the item with the number `i`. To take out a value, look for it first: `if let i = {list}.index_of(&value) {{ {list}.remove(i) }}`"
             ));
+        }
+        let is_known = |other: &str| built_in_methods(ty).any(|known| known == other) || own.iter().any(|(known, _)| *known == other);
+        if let Some(end) = name_of_end(name, is_known) {
+            // Elsewhere, `begin` and `end` are places, and the `peek` of a queue is its first item.
+            if !own.is_empty() || matches!(name.as_str(), "begin" | "end" | "peek") {
+                return found.with_help(format!("did you mean `{end}`?"));
+            }
+            let help = format!("this is `.{end}()` in Kraken, and it gives `none` for an empty list");
+            return found.with_help(help).with_change(method.span, end);
         }
         if let Some(here) = own_method(ty, name).filter(|_| own.is_empty()) {
             return found.with_help(format!("this is `.{here}()` in Kraken")).with_change(method.span, here);
@@ -694,7 +768,7 @@ impl<'a> FnChecker<'a> {
         let types = self.registry.type_places.iter().map(|(key, span)| (key.as_str(), *span));
         let structs = types.filter(|(key, _)| is_struct(key));
         let own = in_module_of(name, ordinary.chain(generic).filter(is_plain).chain(structs));
-        let built_in = ["print", "str", "read_file", "assert", "replace"].map(|name| (name, Span::default()));
+        let built_in = ["print", "str", "read_file", "assert", "replace", "same_place"].map(|name| (name, Span::default()));
         or_in_library(or_in_docs(or_similar(found, name, built_in.into_iter().chain(own), "defined here"), name), name)
     }
 
@@ -1227,7 +1301,7 @@ impl<'a> FnChecker<'a> {
         let types = format!("expected `{expected}`, found `{}`", actual.ty);
         let mut found = Diagnostic::error(format!("type mismatch: {types}"), span).with_code("type-mismatch");
         let (place, label) = match wanted {
-            Wanted::Here => (Span::default(), String::new()),
+            Wanted::Here | Wanted::Else(_) => (Span::default(), String::new()),
             Wanted::Param(span) => (span, format!("parameter takes `{expected}`")),
             Wanted::Return(span) => (span, format!("return type is `{expected}`")),
         };
@@ -1374,7 +1448,7 @@ impl<'a> FnChecker<'a> {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
             return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
         }
-        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here)) {
+        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here | Wanted::Else(_))) {
             return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {

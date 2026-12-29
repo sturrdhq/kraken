@@ -54,7 +54,11 @@ fn an_unhandled_error_in_a_closure_has_one_message() {
         );
         let found = text(&Source::new("unhandled", &code).kraken(&["check"]).stderr);
         let said: Vec<&str> = found.lines().map(str::trim).filter(|l| l.starts_with("error: ") || l.starts_with("= ")).collect();
-        assert_eq!(said, ["error: unhandled error from `check`", "= help: handle the error with `else err { ... }`"], "{one}: {found}");
+        assert_eq!(said, ["error: unhandled error from `check`", "= help: say what happens if it fails:"], "{one}: {found}");
+        // The line below the help is the whole line to copy, and the program compiles with it.
+        let line = found.lines().skip_while(|l| !l.contains("= help")).nth(1).unwrap_or_default().trim();
+        let repaired = Source::new("handled", &code.replace(one, line)).kraken(&["check"]);
+        assert!(line.contains(" else false") && repaired.status.success(), "{one}: {line}\n{}", text(&repaired.stderr));
     }
 }
 
@@ -254,4 +258,289 @@ fn main() {
     };
     let (few, many) = (blocks(20), blocks(420));
     assert!(many < few + 200, "{few} blocks are left after 20 rounds, and {many} after 420");
+}
+
+/// Tasks that start others and wait for them, so that all places are taken.
+const CHAINS: &str = r#"import "std/sync"
+import "std/exec"
+import { TcpListener } from "std/net"
+
+fn waits(how: int, gate: &sync.Shared[sync.Mutex[int]], values: sync.Receiver[int]) {
+    when how {
+        0 { sync.sleep_ms(150) }
+        1 { gate.get().with_lock(|n| { return *n }) }
+        2 { for _ in 0..20000 { sync.yield_now() } }
+        3 { values.recv() else 0 }
+        4 { sync.spawn_os(|| { sync.sleep_ms(150) }).wait() }
+        5 { exec.run("sleep", &["0.15"], 5000) else { return } }
+        6 {
+            let listener = TcpListener.bind("127.0.0.1", 0) else { return }
+            let nobody = listener.accept(150) else { return }
+        }
+        _ {}
+    }
+}
+
+/// The last one of these waits for something, but not for another task. So it can go on.
+fn goes_on(left: int, how: int, gate: sync.Shared[sync.Mutex[int]], values: sync.Receiver[int]) -> int {
+    if left == 0 {
+        waits(how, &gate, values)
+        return 0
+    }
+    return sync.spawn(|| goes_on(left - 1, how, gate, values)).wait() + 1
+}
+
+/// The last one of these starts one more.
+fn starts(left: int) -> int {
+    if left == 0 {
+        sync.sleep_ms(30)
+        return sync.spawn(|| 0).wait()
+    }
+    return sync.spawn(|| starts(left - 1)).wait() + 1
+}
+
+fn deep(left: int) -> int {
+    if left == 0 { return 0 }
+    return sync.spawn(|| deep(left - 1)).wait() + 1
+}
+
+fn waits_later(left: int) -> int {
+    let task = sync.spawn(|| deep(left))
+    sync.sleep_ms(100)
+    return task.wait() + 1
+}
+"#;
+
+/// A program with more than 65,536 tasks that wait for each other did not end, and said nothing.
+#[test]
+fn tasks_that_all_wait_for_each_other_are_reported() {
+    let main = "
+fn main() {
+    sync.set_task_limit(8)
+    for tasks in [7, 8, 13, 6] {
+        let first = sync.spawn(|| sync.catch_panic(|| deep(tasks)))
+        print(tasks, first.wait() else -1, sync.wait_all(20000))
+    }
+    // Here the last one to wait does not want a place.
+    let first = sync.spawn(|| sync.catch_panic(|| waits_later(13)))
+    print(first.wait() else -1, sync.wait_all(20000))
+    let one = sync.spawn(|| starts(3))
+    let two = sync.spawn(|| starts(3))
+    print(one.wait() + two.wait())
+}
+";
+    let ran = Source::new("all_wait", &format!("{CHAINS}{main}")).kraken(&["run"]);
+    let (printed, wrong) = (text(&ran.stdout), text(&ran.stderr));
+    // `catch_panic` is a task that has a place as well.
+    assert_eq!(printed, "7 7 true\n8 -1 true\n13 -1 true\n6 6 true\n-1 true\n", "{wrong}");
+    assert!(!ran.status.success());
+    let messages: Vec<&str> = wrong.lines().filter(|line| line.contains("too many tasks")).collect();
+    let wanted = "kraken panic: too many tasks: 8 are open, and each of them waits for another one to end. Start fewer at the \
+                  same time, or allow more with `sync.set_task_limit`";
+    assert!(messages.len() >= 4 && messages.iter().all(|line| *line == wanted), "{wrong}");
+    assert!(wrong.contains("main.kr") && wrong.contains("in deep") && wrong.contains("in starts"), "{wrong}");
+}
+
+/// As long as one task waits for something else, all of them can still end.
+#[test]
+fn a_task_that_waits_for_something_else_can_go_on() {
+    let main = "
+fn round(how: int, limit: int) -> int {
+    sync.set_task_limit(limit as usize)
+    let gate = sync.shared(sync.mutex(0))
+    let mine = gate.share()
+    let ends = sync.channel[int](1)
+    let half = limit / 2
+    let one = sync.spawn(|| goes_on(half - 1, how, mine, ends.receiver))
+    let two = sync.spawn(|| starts(limit - half - 1))
+    if how == 1 {
+        gate.get().with_lock(|n| {
+            sync.sleep_ms(150)
+            return *n
+        })
+    }
+    if how == 3 {
+        sync.sleep_ms(150)
+        ends.sender.send(1)
+    }
+    return one.wait() + two.wait() + 2
+}
+
+fn main() {
+    for how in 0..8 { print(how, round(how, 6), round(how, 300)) }
+}
+";
+    let ran = Source::new("one_goes_on", &format!("{CHAINS}{main}")).kraken(&["run"]);
+    let wanted: String = (0..8).map(|how| format!("{how} 6 300\n")).collect();
+    assert_eq!((text(&ran.stdout), text(&ran.stderr)), (wanted, String::new()));
+}
+
+/// What was meant for a task that could not start is closed. Otherwise the receiver would wait forever for a sender that
+/// nobody has any more, and blocks of memory would stay.
+#[test]
+fn a_task_that_cannot_start_leaves_nothing_behind() {
+    let code = r#"import "std/sync"
+
+fn send_end(left: int, to: sync.Sender[int], name: str) -> int {
+    if left == 0 {
+        to.send(name.len() as int)
+        return 0
+    }
+    return sync.spawn(|| send_end(left - 1, to, f"{name}, and some more letters")).wait() + 1
+}
+
+/// The same with function values, and without a result.
+fn hand_on(left: int, to: sync.Sender[int], name: str) {
+    let next = || hand_on(left - 1, to.share(), f"{name}, and some more letters")
+    if left % 2 == 0 { sync.spawn(next).wait() } else { sync.spawn(|| next()).wait() }
+}
+
+fn starts_only(left: int, to: sync.Sender[int], name: str) -> int {
+    if left == 0 {
+        // All places are taken, and the others wait for this one.
+        sync.spawn(|| { to.send(name.len() as int) })
+        return 0
+    }
+    return sync.spawn(|| starts_only(left - 1, to, name)).wait() + 1
+}
+
+fn main() {
+    sync.set_task_limit(4)
+    for round in 0..ROUNDS {
+        for how in 0..3 {
+            let ends = sync.channel[int](1)
+            let to = ends.sender
+            let name = f"round {round}, a text that needs a block"
+            let ok = when how {
+                0 { sync.catch_panic(|| sync.spawn(|| send_end(10, to, name)).wait() == 0) else false }
+                1 { sync.catch_panic(|| { sync.spawn(|| hand_on(10, to, name)).wait(); return true }) else false }
+                _ { sync.catch_panic(|| sync.spawn(|| starts_only(3, to, name)).wait() == 0) else false }
+            }
+            let got = ends.receiver.recv() else -2
+            if round == 0 { print(how, ok, got) }
+            if ok || got != -2 { print("wrong", round, how) }
+        }
+    }
+    print(sync.wait_all(5000))
+}
+"#;
+    let blocks = |rounds: usize| {
+        let (printed, blocks) = blocks_left(&code.replace("ROUNDS", &rounds.to_string()));
+        assert_eq!(printed, "0 false -2\n1 false -2\n2 false -2\ntrue\n");
+        blocks
+    };
+    let (few, many) = (blocks(10), blocks(110));
+    assert!(many < few + 50, "{few} blocks are left after 10 rounds, and {many} after 110");
+}
+
+/// One chain has 4 tasks, the other one 5, and there are 8 places. So two of them often want the last place, but the end of
+/// one of the chains can always go on.
+#[test]
+fn two_chains_at_the_edge_of_the_limit_always_end() {
+    let program = r#"import "std/sync"
+
+fn chain(left: int) -> int {
+    if left == 0 { return 1 }
+    return sync.spawn(|| chain(left - 1)).wait() + 1
+}
+
+fn rounds(tasks: int) -> int {
+    let mut sum = 0
+    for _ in 0..5000 { sum += sync.spawn(|| chain(tasks - 1)).wait() }
+    return sum
+}
+
+fn main() {
+    sync.set_task_limit(8)
+    // These two are threads, so they take no place.
+    let four = sync.spawn_os(|| rounds(4))
+    let five = sync.spawn_os(|| rounds(5))
+    print(four.wait(), five.wait())
+}
+"#;
+    let ran = Source::new("edge", program).kraken(&["run"]);
+    assert_eq!((text(&ran.stdout), text(&ran.stderr)), ("20000 25000\n".to_string(), String::new()));
+}
+
+/// The messages if the last task crashes, and so many others after it because each one waits for the next.
+fn messages_of_chains(chains: &[usize]) -> Vec<&'static str> {
+    let mut messages = Vec::new();
+    for crashes in chains {
+        messages.push("kraken panic: list index out of bounds: index 7, len 2");
+        messages.extend(vec!["kraken panic: the task that this waits for has crashed"; *crashes.min(&7)]);
+        if *crashes > 7 {
+            messages.push(
+                "kraken panic: the task that this waits for has crashed. If others wait for this one, they crash as \
+                 well, without a message",
+            );
+        }
+    }
+    messages
+}
+
+/// If each task waits for the next one, all of them crash after the last one. The first message says why, so it must not
+/// be lost among thousands of others.
+#[test]
+fn a_long_chain_of_crashes_says_so_only_a_few_times() {
+    let program = r#"import "std/sync"
+
+fn chain(left: int) -> int {
+    let xs = [1, 2]
+    if left == 0 { return xs[xs.len() + 5] }
+    return sync.spawn(|| chain(left - 1)).wait() + 1
+}
+
+fn main() {
+    for left in [7, 9, 3000, 1] { print(left, sync.catch_panic(|| chain(left)) else -1) }
+    print("the end")
+    print(chain(20))
+}
+"#;
+    let wanted = messages_of_chains(&[7, 9, 3000, 1, 20]);
+    // A large program is built in parts, and then the function that crashes without a message is in another one.
+    let mut large = program.replace("print(\"the end\")", "print(\"the end\")\n    fine()");
+    let mut calls = String::new();
+    for i in 0..60 {
+        large += &format!("fn fine{i}(k: int) -> int {{\n    let xs = [k, k + {i}]\n    return sync.spawn(|| xs[1] + xs[0]).wait()\n}}\n");
+        calls += &format!("    assert(fine{i}(2) == {})\n", i + 4);
+    }
+    large += &format!("fn fine() {{\n{calls}}}\n");
+    for program in [program, &large] {
+        let ran = Source::new("long_chain", program).kraken(&["run"]);
+        assert_eq!(text(&ran.stdout), "7 -1\n9 -1\n3000 -1\n1 -1\nthe end\n");
+        assert!(!ran.status.success());
+        let wrong = text(&ran.stderr);
+        let messages: Vec<&str> = wrong.lines().filter(|line| line.starts_with("kraken panic: ")).collect();
+        assert_eq!(messages, wanted, "{wrong}");
+    }
+}
+
+/// The same if a task begins to wait only when the next one has crashed already, as on a busy computer.
+#[test]
+fn a_late_wait_in_a_chain_of_crashes_does_not_count_from_the_start() {
+    let program = r#"import "std/clock"
+import "std/sync"
+
+fn chain(left: int, late: int) -> int {
+    let xs = [1, 2]
+    if left == 0 { return xs[xs.len() + 5] }
+    let next = sync.spawn(|| chain(left - 1, late))
+    if left == late { clock.sleep_ms(30) }
+    return next.wait() + 1
+}
+
+fn show(left: int, late: int) { print(left, late, sync.catch_panic(|| chain(left, late)) else -1) }
+
+fn main() {
+    show(7, 2)
+    show(9, 2)
+    for late in [1, 7, 8, 9, 10, 40] { show(50, late) }
+}
+"#;
+    let ran = Source::new("late_wait", program).kraken(&["run"]);
+    let late = "50 1 -1\n50 7 -1\n50 8 -1\n50 9 -1\n50 10 -1\n50 40 -1\n";
+    assert_eq!(text(&ran.stdout), format!("7 2 -1\n9 2 -1\n{late}"));
+    let wrong = text(&ran.stderr);
+    let messages: Vec<&str> = wrong.lines().filter(|line| line.starts_with("kraken panic: ")).collect();
+    assert_eq!(messages, messages_of_chains(&[7, 9, 50, 50, 50, 50, 50, 50]), "{wrong}");
 }

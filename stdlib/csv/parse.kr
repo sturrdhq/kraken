@@ -56,7 +56,7 @@ const LINE_END: u8 = 10u8
 const RETURN: u8 = 13u8
 const QUOTE: u8 = 34u8
 
-// A value with more bytes than this is long enough for `next_of`.
+// After this many bytes, `next_of` looks for the end of a value.
 const SHORT: usize = 12
 
 const QUOTE_PLACE: [u8; 16] = [255, 0, QUOTE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

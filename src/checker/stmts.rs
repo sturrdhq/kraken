@@ -20,9 +20,12 @@ impl<'a> FnChecker<'a> {
         if !diverges {
             self.leave(0, &[], Way::Out, body.span);
         }
+        let kept = std::mem::take(&mut self.kept_values);
         if self.return_type != Type::Void && !self.return_type.is_error() && !diverges {
             let found = self.missing_return(body);
             self.report(found);
+        } else {
+            kept.into_iter().for_each(|found| self.report(found));
         }
     }
 
@@ -59,6 +62,10 @@ impl<'a> FnChecker<'a> {
             {
                 let open = self.temp_count;
                 let mut info = self.check_expr(expr, expected_tail);
+                // After a line that leaves, nobody gets the value of the last line either.
+                if diverges {
+                    self.reject_unused_value(expr, &info, unused_lines::Line::at(&block.stmts, i, true));
+                }
                 self.reject_unhandled_fallible(&info.ty, expr);
                 self.consume_value(&info, expr.span);
                 self.close_temps(open);
@@ -72,6 +79,7 @@ impl<'a> FnChecker<'a> {
                 continue;
             }
 
+            self.line = unused_lines::Line::at(&block.stmts, i, diverges);
             self.last_type = Type::Void;
             let stmt_div = self.check_stmt(stmt);
             if stmt_div {
@@ -269,7 +277,8 @@ impl<'a> FnChecker<'a> {
                 true
             }
 
-            StmtKind::Expr { expr, has_semi: false } if self.is_result_of_closure(stmt) => {
+            // After a line that leaves, the last line of a closure is no value of it, but a line that nobody uses.
+            StmtKind::Expr { expr, has_semi: false } if self.is_result_of_closure(stmt) && !self.line.has_left() => {
                 self.check_return(Some(expr), stmt.span);
                 true
             }
@@ -363,9 +372,13 @@ impl<'a> FnChecker<'a> {
             }
 
             StmtKind::Expr { expr, .. } => {
+                let line = std::mem::take(&mut self.line);
                 let around = self.statement.replace(expr.span);
                 let info = self.check_expr_with_mode(expr, None, false);
                 self.statement = around;
+                if self.reject_unused_value(expr, &info, line) {
+                    return info.diverges;
+                }
                 self.reject_unhandled_fallible(&info.ty, expr);
                 self.reject_lost_task(&info.ty, expr.span);
                 let gives_optional = match &self.return_type {
@@ -1021,6 +1034,7 @@ impl<'a> FnChecker<'a> {
                     loop_cond: None,
                     is_closure: false,
                 });
+                self.line = unused_lines::Line::at(&body.stmts, i, body_div);
                 if self.check_stmt(s) {
                     body_div = true;
                 }

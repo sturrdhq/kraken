@@ -1,5 +1,6 @@
-use super::written::{name_of, with_sign};
 use super::generics::is_known;
+use super::wording::same_place_instead;
+use super::written::{is_one_with_dot, name_of, with_sign};
 use super::*;
 use crate::arm_numbers::{self, Seen};
 use crate::names::{module_of, without_modules};
@@ -1006,14 +1007,15 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// True for `*self == *other` inside `equals(&self, other)`.
+    /// True for `self == other` and `*self == *other` inside `equals(&self, other)`.
     fn compares_itself(&self, left: &Expr, right: &Expr) -> bool {
-        let is_param = |e: &Expr| match &e.kind {
-            ExprKind::Unary { op: UnaryOp::Deref, expr } => match &expr.kind {
-                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some()),
-                _ => false,
-            },
-            _ => false,
+        let is_param = |e: &Expr| {
+            let pointer = match &e.kind {
+                ExprKind::Unary { op: UnaryOp::Deref, expr } => expr,
+                _ => e,
+            };
+            let ExprKind::Ident(name) = &pointer.kind else { return false };
+            self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some())
         };
         let owner = self.fn_name.strip_suffix(".equals");
         owner.is_some_and(|owner| self.registry.has_equals(owner)) && is_param(left) && is_param(right)
@@ -1156,14 +1158,20 @@ impl<'a> FnChecker<'a> {
                     if compared.has_function {
                         let message =
                             format!("cannot compare `{}` with `{}`: functions cannot be compared", l.ty, op.as_str());
-                        self.report(Diagnostic::error(message, span).with_code("cannot-compare"));
+                        let is_pointer = matches!(l.ty, Type::Ref { .. }) && !is_view(&l.ty);
+                        let help = same_place_instead(left, right).filter(|_| is_pointer);
+                        self.report(Diagnostic::error(message, span).with_code("cannot-compare").with_some_help(help));
                         return ExprInfo::error();
                     }
                     if self.compares_itself(left, right) {
                         let message = "`equals` calls itself directly, which would loop forever";
                         let found = Diagnostic::error(message, span)
                             .with_code("endless-equals")
-                            .with_help("compare the fields directly instead");
+                            .with_note("`==` between two pointers compares the values that they point at")
+                            .with_help(
+                                "compare the fields instead. To ask whether both are the same value in memory, write \
+                                 `same_place(self, other)`",
+                            );
                         self.report(found);
                         return ExprInfo::error();
                     }
@@ -2502,7 +2510,8 @@ impl<'a> FnChecker<'a> {
                 self.part_of(&obj, &place, (**item).clone(), span)
             }
             Type::List(elem_ty) => {
-                let mut idx = self.check_index_value(index);
+                let is_refused = self.refuse_negative_position(object, index);
+                let mut idx = if is_refused { ExprInfo::error() } else { self.check_index_value(index) };
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
                     self.wrong_index("list", &idx.ty, index);
@@ -2544,7 +2553,8 @@ impl<'a> FnChecker<'a> {
                 }
             }
             Type::Array(elem_ty, len) => {
-                let mut idx = self.check_index_value(index);
+                let is_refused = self.refuse_negative_position(object, index);
+                let mut idx = if is_refused { ExprInfo::error() } else { self.check_index_value(index) };
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
                     self.wrong_index("array", &idx.ty, index);
@@ -2799,7 +2809,8 @@ impl<'a> FnChecker<'a> {
             }
             let mut fb = me.check_expr(fallback, fb_expected);
             me.reject_unhandled_fallible(&fb.ty, fallback);
-            me.check_value_type(&unwrapped.ty, &mut fb, fallback);
+            let wanted = if is_one_with_dot(inner) { Wanted::Else(inner.span.end) } else { Wanted::Here };
+            me.check_type_for(&unwrapped.ty, &mut fb, fallback, wanted);
             me.consume_value(&fb, fallback.span);
             fb
         });
@@ -2867,7 +2878,15 @@ impl<'a> FnChecker<'a> {
             self.define_var(b, em.ty, false, em.depth, self.block_depth, em.borrows);
         }
         let wanted = Some(&unwrapped.ty).filter(|_| expect_value);
+        // A last line with `;` in a block that has to give a value gets the error of the block, and not one that nobody
+        // uses the line.
+        let last = match block.stmts.last() {
+            Some(Stmt { kind: StmtKind::Expr { expr, .. }, .. }) if expect_value => Some(expr.span),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.else_value_end, last);
         let (other, leaves) = self.check_block(block, wanted, expect_value);
+        self.else_value_end = outer;
         if !leaves {
             // The value can't point into the error either, which ends here.
             if expect_value && other.value_depth >= self.block_depth {

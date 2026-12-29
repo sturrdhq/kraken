@@ -431,6 +431,34 @@ fn when_clang_is_stopped() {
             assert_eq!(build("", &["build", file], "-o", how), refused(&format!("error: {want}")), "{how} {file}");
         }
     }
+
+    // With a limit, as in the playground of the website, other programs have nothing to do with it. But a limit that
+    // clang hasn't reached is not the reason.
+    let limit = "most likely because it reached the limit for";
+    let smaller = "help: make the program smaller, or build it where there is no such limit, such as on your own computer";
+    let too_long = if cfg!(target_os = "macos") { "24 (SIGXCPU)" } else { "9 (SIGKILL)" };
+    let no_memory = format!("`clang` was stopped by signal 6 (SIGABRT), {memory}:\nLLVM ERROR: out of memory\nhelp: close other programs, then build again");
+    let mut limits = vec![
+        ("-t 600", kill, killed.clone()),
+        ("-t 600", linker, format!("`clang` failed, {memory}:\nclang: error: unable to execute command: Killed\nhelp: close other programs, then build again")),
+        ("-t 600", full, no_memory.clone()),
+        ("-t 600", "exit 1", "`clang` failed without a message (exit status: 1)".to_string()),
+        ("-t 1", "while :; do :; done", format!("`clang` was stopped by signal {too_long}, {limit} processor time\n{smaller}")),
+        ("-t 600", "kill -24 $$", format!("`clang` was stopped by signal 24 (SIGXCPU), {limit} processor time\n{smaller}")),
+        ("-f 2000000", "kill -25 $$", format!("`clang` was stopped by signal 25 (SIGXFSZ), {limit} the size of a file\n{smaller}")),
+    ];
+    // A Mac doesn't keep to a limit for memory.
+    if cfg!(target_os = "linux") {
+        limits.push(("-v 16000000", full, no_memory.replace(memory, &format!("{limit} memory")).replace("help: close other programs, then build again", smaller)));
+        limits.push(("-v 16000000", kill, killed.clone()));
+    }
+    for (most, how, want) in limits {
+        let mut limited = Command::new("sh");
+        let start = format!("ulimit {most} && exec \"$0\" build app.kr");
+        limited.args(["-c", &start, env!("CARGO_BIN_EXE_kraken")]).current_dir(&folder.0);
+        limited.env("NO_COLOR", "1").env("PATH", &path).env("XDG_CACHE_HOME", folder.0.join("limited")).env("ONLY", "-o").env("HOW", how);
+        assert_eq!(said(limited), refused(&format!("error: {want}")), "{most} {how}");
+    }
 }
 
 /// Without this, `kraken run` ended without a word, and a shell can't say it either.

@@ -432,6 +432,167 @@ fn main() {
 //> true true 1 new
 //> new 3
 
+=== a_set_keeps_the_first_of_two_values_that_can_be_told_apart
+import { Set } from "std/collections"
+
+// Keys without an own rule on the outside. Which of two equal ones is in the set afterwards? "first" is right everywhere.
+struct Tag { text: &str }
+
+struct Mixed { name: str, from_line: &str }
+
+struct User { id: int, note: str }
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+struct Team { lead: User, city: str }
+
+enum Seat { Of(User), Named(str, &str), Free }
+
+struct Box[T] { value: T, more: str }
+
+fn user(note: &str) -> User { return User(id: 1, note: note.copy()) }
+
+fn add[T: Hashable](s: &mut Set[T] from v, v: T) -> bool { return s.insert(v) }
+
+fn which(note: &str) -> &str { return note == "first" ? "first" : "SECOND" }
+
+fn place(k: &str, first: &str) -> &str { return same_place(k, first) ? "first" : "SECOND" }
+
+fn main() {
+    let one = f"te{"xt"}"
+    let two = f"tex{"t"}"
+    let mut views: Set[&str] = Set.new()
+    print(views.insert(&one), views.insert(&two), views.len())
+    for k in views.iter() { print("&str:", place(k, &one)) }
+    let mut tags: Set[Tag] = Set.new()
+    print(tags.insert(Tag(text: &one)), add(&mut tags, Tag(text: &two)))
+    for k in tags.iter() { print("&str in a struct:", place(k.text, &one)) }
+    let mut mixed: Set[Mixed] = Set.new()
+    print(
+        mixed.insert(Mixed(name: "n", from_line: &one)),
+        add(&mut mixed, Mixed(name: "n", from_line: &two)),
+    )
+    for k in mixed.iter() { print("&str next to a text:", place(k.from_line, &one)) }
+    let mut teams: Set[Team] = Set.new()
+    print(
+        teams.insert(Team(lead: user("first"), city: "c")),
+        add(&mut teams, Team(lead: user("second"), city: "c")),
+    )
+    for k in teams.iter() { print("own rule in a field:", which(&k.lead.note)) }
+    let mut maybe: Set[User?] = Set.new()
+    print(
+        maybe.insert(user("first")),
+        add(&mut maybe, user("second")),
+        maybe.insert(none),
+        maybe.insert(none),
+    )
+    for k in maybe.iter() { if let u = k { print("own rule in an optional:", which(&u.note)) } }
+    let mut pairs: Set[[User; 2]] = Set.new()
+    print(
+        pairs.insert([user("first"), user("first")]),
+        add(&mut pairs, [user("second"), user("second")]),
+    )
+    for k in pairs.iter() { print("own rule in an array:", which(&k[0].note), which(&k[1].note)) }
+    let mut seats: Set[Seat] = Set.new()
+    print(seats.insert(Seat.Of(user("first"))), add(&mut seats, Seat.Of(user("second"))))
+    let mut named: Set[Seat] = Set.new()
+    print(named.insert(Seat.Named("x", &one)), named.insert(Seat.Named("x", &two)))
+    for k in [&seats, &named] {
+        for seat in k.iter() {
+            when seat {
+                Of(u) { print("own rule in an enum:", which(&u.note)) }
+                Named(_, at) { print("&str in an enum:", place(at, &one)) }
+                Free {}
+            }
+        }
+    }
+    let mut boxes: Set[Box[User]] = Set.new()
+    print(
+        boxes.insert(Box(value: user("first"), more: "m")),
+        add(&mut boxes, Box(value: user("second"), more: "m")),
+    )
+    for k in boxes.iter() { print("own rule in a generic struct:", which(&k.value.note)) }
+    let mut deep: Set[Box[Box[&str]]] = Set.new()
+    print(
+        deep.insert(Box(value: Box(value: &one, more: "a"), more: "b")),
+        add(&mut deep, Box(value: Box(value: &two, more: "a"), more: "b")),
+    )
+    for k in deep.iter() { print("&str two levels down:", place(k.value.value, &one)) }
+}
+//> true false 1
+//> &str: first
+//> true false
+//> &str in a struct: first
+//> true false
+//> &str next to a text: first
+//> true false
+//> own rule in a field: first
+//> true false true false
+//> own rule in an optional: first
+//> true false
+//> own rule in an array: first first
+//> true false
+//> true false
+//> own rule in an enum: first
+//> &str in an enum: first
+//> true false
+//> own rule in a generic struct: first
+//> true false
+//> &str two levels down: first
+
+=== a_set_frees_one_of_two_equal_values
+import { Set } from "std/collections"
+
+// A `Set` can keep the new one of two such values, because nobody can tell them apart. Each one is freed once.
+struct Plain { name: str, more: str?, two: [str; 2] }
+
+enum Fruit { Named(str, int), None }
+
+fn plain(i: int) -> Plain {
+    return Plain(
+        name: f"n{i % 2}",
+        more: i % 2 == 0 ? f"more{i % 2}" : none,
+        two: [f"a{i % 2}", "b"],
+    )
+}
+
+fn add[T: Hashable](s: &mut Set[T] from v, v: T) -> bool { return s.insert(v) }
+
+fn main() {
+    let mut words: Set[str] = Set.new()
+    let mut plains: Set[Plain] = Set.new()
+    let mut maybe: Set[str?] = Set.new()
+    let mut fruits: Set[Fruit] = Set.new()
+    let mut new = 0
+    for i in 0..60 {
+        if words.insert(f"word {i % 20}") { new += 1 }
+        if add(&mut plains, plain(i)) { new += 1 }
+        if maybe.insert(i % 3 == 0 ? none : f"maybe {i % 3}") { new += 1 }
+        if add(&mut fruits, i % 4 == 0 ? Fruit.None : Fruit.Named(f"fruit {i % 4}", i % 4)) {
+            new += 1
+        }
+    }
+    print(new, words.len(), plains.len(), maybe.len(), fruits.len())
+    for i in 0..3 {
+        let one: str? = f"maybe {i}"
+        print(words.contains(&f"word {i * 10}"), plains.contains(&plain(i)), maybe.contains(&one))
+    }
+    let more = Set.of(&[f"word 1", f"word 1", f"word 30"])
+    print(
+        words.union(&more).len(),
+        more.union(&words).len(),
+        words.intersection(&more).len(),
+        more == Set.of(&[f"word 30", f"word 1"]),
+    )
+}
+//> 29 20 2 3 4
+//> true true false
+//> true true true
+//> false true true
+//> 21 21 1 true
+
 === a_text_that_nothing_reads_later_goes_into_the_map
 struct Row { name: str, n: int }
 

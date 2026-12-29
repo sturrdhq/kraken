@@ -647,6 +647,7 @@ fn each_local(inst: &mut IrInst, on: &mut impl FnMut(&mut LocalId)) {
         | IrInst::UnwrapOk { dst, res: val, .. }
         | IrInst::UnwrapErr { dst, res: val, .. }
         | IrInst::ListLen { dst, list: val, .. }
+        | IrInst::ListEnd { dst, list: val, .. }
         | IrInst::MapLen { dst, map: val, .. }
         | IrInst::StrFromView { dst, view: val }
         | IrInst::ViewAsStr { dst, view: val }
@@ -657,6 +658,7 @@ fn each_local(inst: &mut IrInst, on: &mut impl FnMut(&mut LocalId)) {
         | IrInst::ReadFile { dst, path: val } => [dst, val].into_iter().for_each(on),
         IrInst::Binary { dst: a, left: b, right: c, .. }
         | IrInst::EqBehind { dst: a, left: b, right: c, .. }
+        | IrInst::SamePlace { dst: a, left: b, right: c }
         | IrInst::FloatMathBinary { dst: a, left: b, right: c, .. }
         | IrInst::IntMath { dst: a, left: b, right: c, .. }
         | IrInst::ListGet { dst: a, list: b, index: c, .. }

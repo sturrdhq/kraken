@@ -1290,6 +1290,7 @@ fn wait_each_only_or_fail[E](tasks: [Task[void fails E]]) fails E {
 }
 
 /// Sets how many tasks can be open at the same time, at least 1. One more `spawn` waits until one of them has ended.
+/// If each of them waits for another one to end, that `spawn` is a panic.
 ///
 /// Without this, it is 65,536 on macOS. On Linux it is a quarter of `vm.max_map_count`, but at least 16,384 and at
 /// most 65,536.
@@ -1968,7 +1969,7 @@ static STD_COMPRESS_KR: &str = r#"/// Whole-buffer compression and decompression
 /// the compressed size can leak the secret even over TLS.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
-/// Default compression level (6), balancing speed and compressed size (about 7 ms per MB).
+/// Default compression level (6), balancing speed and compressed size.
 pub const DEFAULT_LEVEL: int = 6
 
 /// Fastest compression level (1).
