@@ -303,7 +303,7 @@ fn main() {
     let values = [2, 1]
     sort(&mut values)
 }
-//> cannot borrow `values` as `&mut` because it is not mutable
+//> cannot use `&mut` on `values`, because it was made without `mut`
 
 === map_changed_in_its_loop
 import BTreeMap from "collections"
@@ -410,7 +410,7 @@ fn main() {
     a.insert(1, 1)
     for e in a.entries() { *e.value = 2 }
 }
-//> cannot assign through a read-only `&` borrow
+//> cannot change this, because it is behind a `&`
 
 === map_keys_need_an_order
 import BTreeMap from "collections"
@@ -930,3 +930,23 @@ fn main() {
     server.listen("127.0.0.1", 0u16) else _ { return }
 }
 //> contains a borrow that may not outlive the task
+
+=== deque_has_front_and_not_first
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[int].new()
+    a.push_back(1)
+    print(a.first())
+}
+//> `collections.Deque[int]` has no method `first`
+
+=== deque_has_back_and_not_last
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[int].new()
+    a.push_back(1)
+    print(a.last())
+}
+//> `collections.Deque[int]` has no method `last`

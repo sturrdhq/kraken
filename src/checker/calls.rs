@@ -275,6 +275,9 @@ impl<'a> FnChecker<'a> {
         if fname == REPLACE || fname == "replace" && !is_declared {
             return self.check_replace(args, span);
         }
+        if fname == SAME_PLACE || fname == "same_place" && !is_declared {
+            return self.check_same_place(args, span);
+        }
 
         // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
@@ -380,7 +383,7 @@ impl<'a> FnChecker<'a> {
             return self.check_assert_call(args, span);
         }
 
-        let found = self.unknown_function(fname, callee.span);
+        let found = self.unknown_call(fname, args, callee.span, span);
         self.report(found);
         self.check_args(args);
         ExprInfo::error()
@@ -430,11 +433,9 @@ impl<'a> FnChecker<'a> {
     /// Short-circuits `msg` so it is only evaluated when `cond` is false.
     fn check_assert_call(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
         if args.is_empty() || args.len() > 2 {
-            self.mistake(
-                "argument-form",
-                "`assert(...)` expects 1 or 2 positional arguments: `(cond: bool)` or `(cond: bool, msg: &str)`",
-                span,
-            );
+            let found = Diagnostic::error(format!("`assert` takes 1 or 2 arguments, found {}", args.len()), span);
+            let help = "write what has to be true, and if you like a text for when it isn't: `assert(n > 0, \"n is too small\")`";
+            self.report(found.with_code("argument-form").with_help(help));
             self.check_args(args);
             return ExprInfo::void();
         }
@@ -446,11 +447,7 @@ impl<'a> FnChecker<'a> {
         let mut cond_info = self.check_expr(&args[0].value, Some(&Type::Bool));
         self.needs_value(&mut cond_info, &args[0].value);
         if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
-            self.mistake(
-                "operand-type",
-                format!("`assert` condition must be `bool`, found `{}`", cond_info.ty),
-                args[0].span,
-            );
+            self.report(self.wrong_condition("`assert` condition", &cond_info.ty, &args[0].value).with_code("operand-type"));
         }
         if let Some(msg_arg) = args.get(1) {
             let base_len = self.vars.len();
@@ -480,11 +477,7 @@ impl<'a> FnChecker<'a> {
     /// Checks the built-in `replace(&mut place, value)`, which gives back what was in the place before.
     fn check_replace(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
         if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-            let message = match args.len() {
-                2 => "`replace(place, value)` expects 2 positional arguments".to_string(),
-                n => format!("`replace(place, value)` takes 2 positional arguments, found {n}"),
-            };
-            self.mistake("argument-form", message, span);
+            self.wrong_arguments("replace(place, value)", args, span);
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -499,6 +492,31 @@ impl<'a> FnChecker<'a> {
                         format!("first argument to `replace` must be a `&mut` borrow, found `{ty}`"),
                         place.span,
                     );
+                }
+                ExprInfo::error()
+            }
+        }
+    }
+
+    /// `same_place(a, b)`: whether two pointers lead to the same place in memory.
+    fn check_same_place(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
+        if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+            self.mistake("argument-form", "`same_place(a, b)` takes two pointers", span);
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        let first = &args[0].value;
+        match self.type_of(first).0 {
+            Type::Ref { inner, .. } => self.check_user_fn_call(&FnSig::same_place(*inner), None, args, span),
+            Type::StrView => self.check_user_fn_call(&FnSig::same_place(Type::Str), None, args, span),
+            ty => {
+                let is_wrong = self.check_args(args);
+                if !is_wrong && !ty.is_error() {
+                    let found = Diagnostic::error(format!("`same_place` takes two pointers, found `{ty}`"), first.span)
+                        .with_code("operand-type")
+                        .with_note("a copy of a value has a place of its own, so only a pointer can say where a value is")
+                        .with_help("write `&` in front of both");
+                    self.report(found);
                 }
                 ExprInfo::error()
             }
@@ -668,8 +686,7 @@ impl<'a> FnChecker<'a> {
                 if !is_builtin_function(name)
                     && name != "assert"
                     && name != BUILTIN_ASSERT
-                    && name != "replace"
-                    && name != REPLACE
+                    && !["replace", REPLACE, "same_place", SAME_PLACE].contains(&&**name)
                     && !self.registry.functions.contains_key(name) =>
             {
                 let found = self.unknown_function(name, inner.span);
@@ -836,7 +853,9 @@ impl<'a> FnChecker<'a> {
             let start = receiver.as_ref().map_or(span.start, |(object, _)| object.span.end);
             let name = self.as_called(sig, start..args.first().map_or(span.end, |arg| arg.span.start));
             let message = format!("`{name}` takes {takes}, found {}", args.len());
-            self.report(Diagnostic::error(message, span).with_code("argument-count"));
+            let found = Diagnostic::error(message, span).with_code("argument-count");
+            let place = sig.places.name;
+            self.report(if place == Span::default() { found } else { found.with_label(place, "defined here") });
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -884,9 +903,10 @@ impl<'a> FnChecker<'a> {
                 self.or_take_the_value(sig, arg_infos.len(), &arg.value);
             }
             self.needs_value(&mut info, &arg.value);
-            // A map that owns its keys only reads this one, like in `m.get(key)`, so it can be a `str` too.
+            // The key of a map with `str` keys. If the map only reads it, like in `m.get(key)`, it can be a `str` too.
             let owns_keys = |map: &Type| matches!(map.behind_pointers(), Type::Map(key, _) if **key == Type::Str);
-            if sig.name == GET_OR_INSERT && pname == "key" && info.ty == Type::Str && owns_keys(&sig.params[0].1) {
+            let is_own_key = sig.name == GET_OR_INSERT && pname == "key" && owns_keys(&sig.params[0].1);
+            if is_own_key && *pty == Type::StrView && info.ty == Type::Str {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
@@ -964,7 +984,7 @@ impl<'a> FnChecker<'a> {
                 }
             } else if !(self.registry.is_c_value(&info.ty) && self.registry.c_functions.contains(&sig.name)) {
                 // C gets a copy of a struct, as in every call in C, so that one stays here.
-                self.consume_value(&info, arg.value.span);
+                if is_own_key { self.give_key_away(&info, &arg.value) } else { self.consume_value(&info, arg.value.span) }
             }
 
             // Lock all borrows held by this argument for the evaluation of all subsequent arguments!
@@ -2167,7 +2187,7 @@ impl<'a> FnChecker<'a> {
             for arg in args {
                 let fname = &arg.name.as_ref().unwrap().name;
                 if let Some(first) = provided.insert(fname, arg.span) {
-                    let found = Diagnostic::error(format!("duplicate field `{fname}` in `{name}` constructor"), arg.span)
+                    let found = Diagnostic::error(format!("`{fname}` gets a value twice in this `{name}`"), arg.span)
                         .with_code("duplicate")
                         .with_label(first, "first listed here");
                     self.report(found);
@@ -2540,6 +2560,12 @@ impl<'a> FnChecker<'a> {
             return self.check_value_call(callee, &value, args, span);
         }
         self.check_parts_available(&recv, object.span);
+        // Before the functions of the type: with `T` as a `&User`, this compares two pointers, and not two users.
+        if types.is_none()
+            && let Some(result) = self.check_equals_by_limit(object, &recv, args, span, method)
+        {
+            return result;
+        }
         let by_trait = match self.method_by_trait(&recv.ty, method) {
             Ok(found) => found,
             Err(problem) => {
@@ -2554,12 +2580,6 @@ impl<'a> FnChecker<'a> {
             && let Some(text) = self.check_string(object, &recv, args, span, method)
         {
             return text;
-        }
-        if by_trait.is_none()
-            && types.is_none()
-            && let Some(result) = self.check_equals_by_limit(object, &recv, args, span, method)
-        {
-            return result;
         }
         if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
             self.use_function(owner, method, &by_trait);
@@ -2668,6 +2688,7 @@ impl<'a> FnChecker<'a> {
                     };
                 }
                 "is_some" | "is_none" => {
+                    self.asks_for_none(object);
                     if !args.is_empty() {
                         self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
                     }
@@ -2695,7 +2716,8 @@ impl<'a> FnChecker<'a> {
             self.copies_item(&recv.ty, object.span);
             let is_whole = self.findings.open_sites.contains(&object.span);
             let out_ty = if is_whole { recv.ty.clone() } else { recv.ty.copied() };
-            if !self.registry.can_explicit_copy(&out_ty) {
+            let gives_str = is_behind_mut(&recv.ty) && points_to_text(&recv.ty) && expected.is_some_and(|ty| *ty.in_sum() == Type::Str);
+            if !gives_str && !self.registry.can_explicit_copy(&out_ty) {
                 let found = self.cannot_copy(&out_ty, &recv.ty, span);
                 let behind = object.short_text().filter(|_| matches!(&recv.ty, Type::Ref { mutable: true, inner }
                     if self.registry.can_explicit_copy(inner)));
@@ -2707,6 +2729,10 @@ impl<'a> FnChecker<'a> {
 
             if let Some(p) = &recv.place {
                 self.check_place_not_locked(p, false, "copy", object.span);
+            }
+            if gives_str {
+                // `copy_text_if_needed` makes a `str` of it.
+                return ExprInfo::primitive(Type::StrView);
             }
 
             if out_ty != recv.ty || matches!(recv.ty, Type::Ref { .. }) && !is_whole {
@@ -2920,11 +2946,7 @@ impl<'a> FnChecker<'a> {
                         let mut ai = self.check_index_value(&a.value);
                         self.needs_value(&mut ai, &a.value);
                         if !ai.ty.is_error() && !ai.ty.is_int() {
-                            self.mistake(
-                                "operand-type",
-                                format!("`.{}` index must be an integer, found `{}`", method.name, ai.ty),
-                                a.span,
-                            );
+                            self.report(self.wrong_index(&format!("`.{}`", method.name), &ai.ty, &a.value));
                         }
                     }
                     self.unlock_to(lock_start);
@@ -2986,7 +3008,7 @@ impl<'a> FnChecker<'a> {
                         return ExprInfo::error();
                     }
                     if args.len() != 1 || args[0].name.is_some() {
-                        self.mistake("argument-form", "`.join(separator)` expects 1 positional argument", span);
+                        self.wrong_arguments(".join(separator)", args, span);
                         self.check_args(args);
                         return ExprInfo::error();
                     }
@@ -3019,7 +3041,7 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, true, "push into", span);
                     }
                     if args.len() != 1 || args[0].name.is_some() {
-                        self.mistake("argument-form", "`.push(item)` expects 1 positional argument", span);
+                        self.wrong_arguments(".push(item)", args, span);
                         return ExprInfo::void();
                     }
                     // Two-phase read-only lock during argument evaluation:
@@ -3059,7 +3081,7 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, true, "swap elements of", span);
                     }
                     if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-                        self.mistake("argument-form", "`.swap(i, j)` expects 2 positional arguments", span);
+                        self.wrong_arguments(".swap(i, j)", args, span);
                         return ExprInfo::void();
                     }
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
@@ -3075,7 +3097,7 @@ impl<'a> FnChecker<'a> {
                 "slice" => self.check_slice(&recv, &deref_place, *elem_ty, args, object.span, span),
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
-                        self.mistake("argument-form", "`.get(index)` expects 1 positional argument", span);
+                        self.wrong_arguments(".get(index)", args, span);
                         return ExprInfo::error();
                     }
                     if let Some(p) = &deref_place {
@@ -3084,17 +3106,16 @@ impl<'a> FnChecker<'a> {
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_position(&args[0], "list");
                     self.unlock_to(lock_start);
-                    let elem_flat = !self.contains_borrow(&elem_ty);
-                    let (recv_borrow_depth, recv_borrows) =
-                        self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
-                    let ref_ty = Type::make_ref(false, *elem_ty);
-                    ExprInfo {
-                        ty: Type::Optional(Box::new(ref_ty)),
-                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
-                        value_depth: recv_borrow_depth,
-                        borrowed_vars: recv_borrows,
-                        ..ExprInfo::error()
+                    self.item_or_none(&recv, &deref_place, *elem_ty, span)
+                }
+                "first" | "last" => {
+                    if !args.is_empty() {
+                        self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    self.item_or_none(&recv, &deref_place, *elem_ty, span)
                 }
                 _ => {
                     let found = self.no_method(&recv, object, method);
@@ -3140,7 +3161,7 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, true, "swap elements of", span);
                     }
                     if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-                        self.mistake("argument-form", "`.swap(i, j)` expects 2 positional arguments", span);
+                        self.wrong_arguments(".swap(i, j)", args, span);
                         return ExprInfo::void();
                     }
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
@@ -3158,7 +3179,7 @@ impl<'a> FnChecker<'a> {
                 "slice" => self.check_slice(&recv, &deref_place, *elem_ty, args, object.span, span),
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
-                        self.mistake("argument-form", "`.get(index)` expects 1 positional argument", span);
+                        self.wrong_arguments(".get(index)", args, span);
                         return ExprInfo::error();
                     }
                     if let Some(p) = &deref_place {
@@ -3167,17 +3188,16 @@ impl<'a> FnChecker<'a> {
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_position(&args[0], "array");
                     self.unlock_to(lock_start);
-                    let elem_flat = !self.contains_borrow(&elem_ty);
-                    let (recv_borrow_depth, recv_borrows) =
-                        self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
-                    let ref_ty = Type::make_ref(false, *elem_ty);
-                    ExprInfo {
-                        ty: Type::Optional(Box::new(ref_ty)),
-                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
-                        value_depth: recv_borrow_depth,
-                        borrowed_vars: recv_borrows,
-                        ..ExprInfo::error()
+                    self.item_or_none(&recv, &deref_place, *elem_ty, span)
+                }
+                "first" | "last" => {
+                    if !args.is_empty() {
+                        self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    self.item_or_none(&recv, &deref_place, *elem_ty, span)
                 }
                 _ => {
                     let resizes = ListOp::method(&method.name).is_some_and(|op| op != ListOp::Reverse);
@@ -3196,13 +3216,11 @@ impl<'a> FnChecker<'a> {
                 "get_or_insert" => {
                     self.check_key(&k_ty, args.first().map_or(span, |key| key.span));
                     let keeps = [&k_ty, &v_ty].map(|ty| self.contains_borrow(ty));
-                    let has_texts = *k_ty == Type::Str;
-                    let sig = FnSig::get_or_insert(*k_ty, *v_ty, keeps);
-                    let found = self.check_user_fn_call(&sig, Some((object, recv)), args, span);
-                    if has_texts && let Some(key) = args.first() {
-                        self.give_last_text(&key.value);
+                    let sig = FnSig::get_or_insert((*k_ty).clone(), *v_ty, keeps);
+                    match *k_ty {
+                        Type::Str => self.check_get_or_insert(&sig, (object, recv), args, span),
+                        _ => self.check_user_fn_call(&sig, Some((object, recv)), args, span),
                     }
-                    found
                 }
                 "len" => {
                     if !args.is_empty() {
@@ -3246,17 +3264,7 @@ impl<'a> FnChecker<'a> {
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.unlock_to(lock_start);
-                    let val_flat = !self.contains_borrow(&v_ty);
-                    let (recv_borrow_depth, recv_borrows) =
-                        self.receiver_borrow_info(&recv, &deref_place, val_flat, span);
-                    let ref_ty = Type::make_ref(false, *v_ty);
-                    ExprInfo {
-                        ty: Type::Optional(Box::new(ref_ty)),
-                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
-                        value_depth: recv_borrow_depth,
-                        borrowed_vars: recv_borrows,
-                        ..ExprInfo::error()
-                    }
+                    self.item_or_none(&recv, &deref_place, *v_ty, span)
                 }
                 "remove" => {
                     if !can_take_out {
@@ -3363,7 +3371,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         if args.len() != 1 || args[0].name.is_some() {
-            self.mistake("argument-form", format!("`.{name}(value)` expects 1 positional argument"), span);
+            self.wrong_arguments(&format!(".{name}(value)"), args, span);
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -3453,6 +3461,11 @@ impl<'a> FnChecker<'a> {
         }
         ExprInfo { ty, value_depth: found.0, borrowed_vars: found.1, ..ExprInfo::error() }
     }
+}
+
+/// Whether a `&mut` is on the way to what `ty` points to, as in `&mut str` and `&&mut str`.
+fn is_behind_mut(ty: &Type) -> bool {
+    matches!(ty, Type::Ref { mutable, inner } if *mutable || is_behind_mut(inner))
 }
 
 /// Where the arguments of a call are written.

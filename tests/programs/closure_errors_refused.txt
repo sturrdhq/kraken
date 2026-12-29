@@ -8,13 +8,13 @@ fn maybe[E](f: (&fn(int) fails E)?) fails E {
 }
 
 fn main() { maybe(none) }
-//> cannot infer type parameter `E` for `maybe`
+//> nothing says what `E` is in this call of `maybe`
 
 === nothing_in_the_call
 fn made[E]() -> int fails E { return 5 }
 
 fn main() { print(made()) }
-//> cannot infer type parameter `E` for `made`
+//> nothing says what `E` is in this call of `made`
 
 === an_error_without_a_type
 fn run[R, E](f: &fn() -> R fails E) -> R from f fails E from f { return try f() }

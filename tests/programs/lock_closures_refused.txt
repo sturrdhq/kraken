@@ -186,7 +186,7 @@ fn main() {
     })
 }
 //> `user` was already moved
-//> borrow it with `&user`, or copy it with `user.copy()`
+//> write `&user` there if it only has to be read, or give a copy away:
 
 === given_in_a_loop_outside
 import "std/sync"
@@ -210,7 +210,7 @@ fn main() {
     m.update(|v| { for i in 0..3 { v.push(user) } })
 }
 //> `user` may have already been moved
-//> borrow it with `&user`, or copy it with `user.copy()`
+//> write `&user` there if it only has to be read, or give a copy away:
 
 === a_pointer_to_it_goes_out_in_the_other_branch
 import "std/sync"
@@ -641,7 +641,7 @@ fn main() {
     m.update(|n| { if *n == 1 { fail "one" } })
 }
 //> unhandled error from `update`
-//> handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+//> say what happens if it fails:
 
 === no_error_to_handle
 import "std/sync"

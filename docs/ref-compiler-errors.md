@@ -82,7 +82,7 @@ fn main() { save() }
 ```
 
 ```text
-error: duplicate function `save`
+error: there are two functions called `save`
 ```
 
 **Fix:** Rename one.
@@ -101,7 +101,7 @@ when n {
 ```
 
 ```text
-error: duplicate `when` arm for `1`
+error: there are two arms for `1`
 ```
 
 **Fix:** Remove one.
@@ -194,6 +194,29 @@ error: type mismatch: expected `int`, found `&str`
 
 **Fix:** Change one of the two, or [convert](ref-conversions.md) the value.
 
+### missing-copy
+
+A `str` is needed, but the text is a `&str`, which only points at a text. Only [text in quotes](ref-text.md#where-a-str-is-needed) becomes a `str` by itself.
+
+```kraken error
+struct User { name: str }
+
+fn main() {
+    let line = "Ada admin"
+    let user = User(name: line[0..3])
+    print(user.name)
+}
+```
+
+```text
+error: type mismatch: expected `str`, found `&str`
+  = note: a `str` has a text of its own, and a `&str` only points to one
+  = help: copy the text:
+              let user = User(name: line[0..3].copy())
+```
+
+**Fix:** Copy the text, as the message shows. `kraken lint --fix` does it in the whole program. If the function or the struct only reads the text, it can also take a `&str`.
+
 ### cannot-apply
 
 The operator doesn't work for these types. Two number types never mix by themselves.
@@ -206,7 +229,8 @@ print(a + b)
 
 ```text
 error: cannot apply `+` to `u8` and `int`
-  = help: convert one side explicitly with `as`
+  = help: numbers of different types never mix by themselves, so convert it with `as int`:
+              print(a as int + b)
 ```
 
 **Fix:** Convert one side with [`as`](ref-conversions.md).
@@ -270,8 +294,9 @@ print(xs.len())
 ```
 
 ```text
-error: cannot infer element type of `[]`
-  = help: add a type annotation, such as `let xs: [int] = []`
+error: nothing says what this `[]` will hold
+  = help: say it with a type, such as:
+              let xs: [int] = []
 ```
 
 **Fix:** Write the type.
@@ -321,6 +346,23 @@ error: `log` does not return a value
 ```
 
 **Fix:** Call it on a line of its own.
+
+### unused-value
+
+A line is only a value, and [nothing uses it](ref-syntax.md#lines-that-do-nothing).
+
+```kraken body error
+let mut count = 0
+count == 1
+print(count)
+```
+
+```text
+error: nothing uses this comparison
+  = help: to give `count` a new value, write `=` instead of `==`
+```
+
+**Fix:** Do what the message says for this line. Often an operator such as `||` or `-` has to go to the end of the line before.
 
 ### range-value
 
@@ -634,7 +676,21 @@ error: `.finish()` takes `self` by value, not a borrow
 
 ### missing-return
 
-A path through the function has no `return`.
+A path through the function has no `return`. That is also so if the last line is only the value, because a function never gives it back [by itself](ref-functions.md#return).
+
+```kraken error
+fn next(n: int) -> int { n + 1 }
+
+fn main() { print(next(1)) }
+```
+
+```text
+error: `next` can finish without returning a value
+  = help: a function only gives back a value with `return`, so write it before the value:
+              fn next(n: int) -> int { return n + 1 }
+```
+
+Or it returns only in some cases:
 
 ```kraken error
 fn sign(n: int) -> int {
@@ -645,10 +701,11 @@ fn main() { print(sign(1)) }
 ```
 
 ```text
-error: `sign` does not return a value on every path
+error: `sign` can finish without returning a value
+  = help: add a `return` with a value of type `int` after the `if`
 ```
 
-**Fix:** Add one at the end.
+**Fix:** Write `return` before the value, or add a `return` at the end.
 
 ### missing-return-value
 
@@ -858,7 +915,7 @@ fn main() {
 
 ```text
 error: cannot access `.name` on optional value `user`
-  = help: handle `none` with `else`, such as `let user = ... else { return }`
+  = help: say what happens if it is `none`, such as `let user = ... else { return }`
 ```
 
 **Fix:** Get the value with `else` or `if let` first.
@@ -937,7 +994,8 @@ fn main() { save() }
 
 ```text
 error: unhandled error from `save`
-  = help: handle the error with `else err { ... }`
+  = help: say what happens if it fails:
+              fn main() { save() else err { print(err) } }
 ```
 
 **Fix:** Use [`try`](ref-errors.md#try) or [`else`](ref-errors.md#else).
@@ -1041,7 +1099,9 @@ n = 2
 ```
 
 ```text
-error: cannot assign to `n` because it is not mutable
+error: cannot change `n`, because it was made without `mut`
+  = help: write `let mut`:
+              let mut n = 1
 ```
 
 **Fix:** Write `let mut`.
@@ -1057,7 +1117,8 @@ fn main() { add(&[1]) }
 ```
 
 ```text
-error: cannot call `.push()` through a read-only `&` borrow
+error: cannot change what `xs` points at with `.push()`, because `xs` is a `&`
+  = help: take `xs: &mut [int]`, and pass it with `&mut`
 ```
 
 **Fix:** Take a `&mut`, or write `let mut`.
@@ -1126,7 +1187,9 @@ print(name.take())
 ```
 
 ```text
-error: cannot call `.take()` on `name` because it is not mutable
+error: cannot change `name` with `.take()`, because `name` was made without `mut`
+  = help: write `let mut`:
+              let mut name: str? = "Ada"
 ```
 
 **Fix:** Write `let mut`.
@@ -1228,7 +1291,9 @@ fn main() {
 
 ```text
 error: `name` was already moved
-  = help: borrow it with `&name`, or copy it with `name.copy()`
+  = note: each `str` has one owner at a time, and since then that isn't `name` any more
+  = help: write `&name` there if it only has to be read, or give a copy away:
+              save(name.copy())
 ```
 
 **Fix:** Pass `&name`, or a copy. See [Ownership](ref-ownership.md#moves).
@@ -1249,7 +1314,9 @@ fn main() {
 
 ```text
 error: `name` may have already been moved
-  = help: borrow it with `&name`, or copy it with `name.copy()`
+  = note: each `str` has one owner at a time, and since then that isn't `name` any more
+  = help: write `&name` there if it only has to be read, or give a copy away:
+              if name.len() > 2 { save(name.copy()) }
 ```
 
 **Fix:** Pass `&name` or a copy, or give the variable a new value.
@@ -1452,7 +1519,10 @@ fn main() { print(name()) }
 
 ```text
 error: cannot return a borrow of local variable `name`
-  = help: return an owned `str` instead: change the return type to `-> str` and write `return name`
+  = help: give back the `str` itself, and not a pointer to it:
+              fn name() -> str {
+                  let name = str("Ada")
+                  return name
 ```
 
 **Fix:** Return the value itself.
@@ -1859,7 +1929,7 @@ error: `equals` has the wrong signature for `==`
 struct Point {
     x: int
 
-    fn equals(&self, other: &Point) -> bool { return *self == *other }
+    fn equals(&self, other: &Point) -> bool { return self == other }
 }
 
 fn main() { print(Point(x: 1) == Point(x: 1)) }
@@ -1867,10 +1937,10 @@ fn main() { print(Point(x: 1) == Point(x: 1)) }
 
 ```text
 error: `equals` calls itself directly, which would loop forever
-  = help: compare the fields directly instead
+  = help: compare the fields instead. To ask whether both are the same value in memory, write `same_place(self, other)`
 ```
 
-**Fix:** Compare the fields.
+**Fix:** Compare the fields: `return self.x == other.x`.
 
 ### next-signature
 
@@ -2393,7 +2463,7 @@ fn main() { let xs = make() }
 ```
 
 ```text
-error: cannot infer type parameter `T` for `make`
+error: nothing says what `T` is in this call of `make`
   = help: specify it in brackets: `make[...]`
 ```
 
@@ -2842,7 +2912,7 @@ fn main() {
 error: `show` only works with a function that gives a value
 ```
 
-**Fix:** Give a value in the last line of the closure, or use another function.
+**Fix:** Give a result with `return`, or use another function.
 
 ## Modules
 

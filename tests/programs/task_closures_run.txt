@@ -1224,16 +1224,18 @@ fn main() {
 //> a
 //> close shared
 
-=== a &str that becomes a str in list functions and tasks
+=== a copy of a text in list functions and tasks
 import "std/sync"
 
 struct User { name: str, tags: [str] }
 
 fn conv(users: &[User], word: &str) -> [str] {
-    return users.map(|u| u.tags.len() > 1 ? &u.name : word)
+    return users.map(|u| u.tags.len() > 1 ? u.name.copy() : word.copy())
 }
 
-fn give(name: &str) -> User { return User(name: name, tags: [name, name[2..]]) }
+fn give(name: &str) -> User {
+    return User(name: name.copy(), tags: [name.copy(), name[2..].copy()])
+}
 
 fn main() {
     let mut names = [
@@ -1243,20 +1245,20 @@ fn main() {
     ]
     let word: &str = "outside"
     let own = str("own text that is long enough for the heap")
-    let same: [str] = names.map(|n| n)
-    let parts: [str] = names.map(|n| n[1..])
-    let picked: [str] = names.map(|n| n.len() > 5 ? n : word)
-    let branch: [str] = names.map(|n| if n.len() > 5 { n } else { &own })
+    let same: [str] = names.map(|n| n.copy())
+    let parts: [str] = names.map(|n| n[1..].copy())
+    let picked: [str] = names.map(|n| n.len() > 5 ? n.copy() : word.copy())
+    let branch: [str] = names.map(|n| if n.len() > 5 { n.copy() } else { own.copy() })
     let early: [str] = names.map(|n| {
-        if n == "three" { return word }
-        return n
+        if n == "three" { return word.copy() }
+        return n.copy()
     })
     let users = names.map(|n| give(n))
-    let made = names.map(|n| User(name: n, tags: []))
-    let trimmed: [str] = names.filter(|n| n.len() > 5).map(|n| n.trim())
-    let one: str = names.find(|n| n.starts_with("two")) else word
-    let caught: str = sync.catch_panic(|| own[4..]) else word
-    let told: str = sync.catch_panic(|| if own.len() > 5 { &own } else { word }) else "x"
+    let made = names.map(|n| User(name: n.copy(), tags: []))
+    let trimmed: [str] = names.filter(|n| n.len() > 5).map(|n| n.trim().copy())
+    let one: str = (names.find(|n| n.starts_with("two")) else word).copy()
+    let caught: str = (sync.catch_panic(|| own[4..]) else word).copy()
+    let told: str = (sync.catch_panic(|| if own.len() > 5 { &own } else { word }) else "x").copy()
     // The list closes, and what came from it stays.
     names.retain(|n| n != own)
     names.sort_by(|a, b| a.len() < b.len())
@@ -1265,16 +1267,16 @@ fn main() {
     print(picked, branch, early)
     print(users.map(|u| &u.name), users.map(|u| u.tags.len()), made.len(), trimmed)
     print(one, caught, told, conv(&users, word))
-    let fixed: str = sync.spawn(|| "fixed").wait()
+    let fixed: str = sync.spawn(|| "fixed").wait().copy()
     let moved = own.copy()
-    let from_task: sync.Task[str] = sync.spawn(|| moved[4..])
+    let from_task: sync.Task[str] = sync.spawn(|| moved[4..].copy())
     let again = own.copy()
     let count = 3
-    let half = sync.spawn_os[str](|| count > 2 ? &again : "x").wait()
+    let half = sync.spawn_os[str](|| count > 2 ? again.copy() : "x").wait()
     let user = give(&own)
     let name = sync.spawn[str](|| {
         if user.tags.len() > 5 { return "many" }
-        return &user.name
+        return user.name.copy()
     })
     print(fixed, from_task.wait(), half, name.wait(), names)
 }

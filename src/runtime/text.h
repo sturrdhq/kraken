@@ -1179,4 +1179,10 @@ KR_UNUSED static KrParse kr_parse_float(KrStrView s, double* out) {
     return KR_PARSE_OK;
 }
 
+/* The nearest float to the number that `digits` make, with the last `behind` of them behind the point. For std/json, which has
+ * already read the digits. */
+KR_UNUSED KR_NOINLINE static double kr_float_of_digits(uint64_t digits, size_t behind) {
+    return kr_nearest_float(digits, -(int64_t)behind);
+}
+
 #endif

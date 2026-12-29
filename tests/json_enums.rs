@@ -43,16 +43,16 @@ enum Deep { One(Plan) }";
 #[test]
 fn enums_with_a_mistake() {
     let empty = |name: &str| format!("recursive enum `{name}` has no base case");
-    let twice = |what: &str| format!("duplicate {what} | ^");
+    let twice = |what: &str| format!("{what} | ^");
     for (types, wanted) in [
         ("enum Shape {}", vec![empty("Shape")]),
         ("enum Inner {}\nstruct Shape { a: Inner? }", vec![empty("Inner")]),
         ("enum Inner {}\nstruct Shape { a: [Inner: int] }", vec![empty("Inner")]),
         ("enum Inner {}\nstruct Shape { a: [[str: [Inner: int]?]] }", vec![empty("Inner")]),
-        ("enum Inner { B, B }\nstruct Shape { a: [Inner: int] }", vec![twice("variant `B` in `Inner`")]),
-        ("enum Shape { A(x: int, x: int), B }", vec![twice("field `x` in `Shape.A`")]),
-        ("enum Shape { A(int), B, B }", vec![twice("variant `B` in `Shape`")]),
-        ("enum Shape { A, B, B }", vec![twice("variant `B` in `Shape`")]),
+        ("enum Inner { B, B }\nstruct Shape { a: [Inner: int] }", vec![twice("`Inner` has two variants called `B`")]),
+        ("enum Shape { A(x: int, x: int), B }", vec![twice("`Shape.A` has two fields called `x`")]),
+        ("enum Shape { A(int), B, B }", vec![twice("`Shape` has two variants called `B`")]),
+        ("enum Shape { A, B, B }", vec![twice("`Shape` has two variants called `B`")]),
     ] {
         let read = "let s: Shape = json.parse(\"\") else { return }\nlook(&s)";
         for (types, main) in [

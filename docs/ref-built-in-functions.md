@@ -1,6 +1,6 @@
 # Built-in Functions
 
-These functions are always there, without an import. If you write or import an `assert` or a `replace` of your own, that one is used.
+These functions are always there, without an import. If you write or import an `assert`, a `replace` or a `same_place` of your own, that one is used.
 
 ## print
 
@@ -44,7 +44,7 @@ fn main() {
 fn str(text: &str) -> str
 ```
 
-Makes a `str` with a copy of the text. [Where a `str` is needed](ref-text.md#where-a-str-is-needed), a `&str` becomes one without it.
+Makes a `str` with a copy of the text, as `text.copy()` does. [Where a `str` is needed](ref-text.md#where-a-str-is-needed), text in quotes becomes one by itself.
 
 ## assert
 
@@ -88,6 +88,27 @@ fn main() {
 
 For an optional, [`take`](ref-optionals.md#take) is shorter.
 
+## same_place
+
+```api
+fn same_place[T](a: &T, b: &T) -> bool
+```
+
+Whether two pointers lead to the same place in memory. `==` compares the values instead, so two values in two places can be equal:
+
+```kraken
+struct User { name: str }
+
+fn main() {
+    let ada = User(name: "Ada")
+    let other = User(name: "Ada")
+    print(&ada == &other, same_place(&ada, &other), same_place(&ada, &ada))
+}
+//> true false true
+```
+
+It needs pointers, because a copy of a value has a place of its own. For parts of a list or a text, both have to be equally long too: `same_place(&xs[..2], &xs)` is false for a list of three.
+
 ## read_file
 
 ```api
@@ -102,4 +123,4 @@ The text in a file. It does the same as [`fs.read_file`](std-fs.md#read_file).
 
 ## Your own function with the same name
 
-A function `assert` or `replace` that you declare or import is used instead of the built-in one.
+A function `assert`, `replace` or `same_place` that you declare or import is used instead of the built-in one.

@@ -4,6 +4,39 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.6.1
+
+This version changes one rule from 0.6.0 and repairs two mistakes. The rule breaks programs that copy texts without showing it, and `kraken lint --fix` puts the `.copy()` in.
+
+### Changes that break programs
+
+**Only text in quotes becomes a `str` by itself.** Any other `&str` needs a `.copy()` where a `str` is needed: a variable, a parameter, a field, a constant, a part such as `line[0..3]`, and the result of a call. So you can see in the code where text is copied. The error shows your line with the `.copy()` in it, and `kraken lint --fix` changes old programs. `m.get_or_insert(name, 0)` now takes a `str` of your own, as `m[name] = 0` does. If you still need `name`, write `m.get_or_insert(name.copy(), 0)`, which only makes a copy if the key is new.
+Before:
+```kraken old
+struct User { name: str, tags: [str] }
+fn main() {
+    let line = "Ada admin"
+    let mut user = User(name: line[0..3], tags: ["new"])
+    for word in line[4..].split(" ") { user.tags.push(word) }
+    print(user)
+}
+```
+Now:
+```kraken
+struct User { name: str, tags: [str] }
+fn main() {
+    let line = "Ada admin"
+    let mut user = User(name: line[0..3].copy(), tags: ["new"])
+    for word in line[4..].split(" ") { user.tags.push(word.copy()) }
+    print(user)
+}
+```
+
+### Repaired
+
+- **In a rare kind of loop, a program could read or write outside of a list**: when a method of your own changes a number that the loop uses as a position. 0.5.1 and 0.6.0 have this mistake.
+- **With a new cache on a busy computer**, a program could be built without the list of functions that a crash shows, and a large program could fail to build with `could not write`.
+
 ## 0.6.0
 
 Structs and enums can be keys of maps, an error can be ignored or handled on the spot, letters and bytes are easier to compare, and errors say why and show the line to write. Large values, small tasks, sorting and encryption are faster. A few programs need a small change: the first part says which.
@@ -301,7 +334,7 @@ Repairs, two of them for security. A long text prints faster, and `print` loses 
 - `update` and `with_lock` of a `Mutex` take a closure, too, and it can use, change and give away what is around it: `users.update(|all| all.push(user))`. `update_with` and `with_lock_with` still work, but are hardly needed any more.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
 - A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. `get_or_insert` and `replace` take one too. Before, many safe programs got `cannot store a borrow of x into x itself`.
-- A `&str` works wherever a `str` is needed: `User(name: word)`, `names.push(word)`, `return line[1..]`. It is copied there, as with `str(word)`, which still works.
+- A `&str` works wherever a `str` is needed: `User(name: word)`, `names.push(word)`, `return line[1..]`. It is copied there, as with `str(word)`, which still works. Since 0.6.1, only text in quotes does this.
 - `kraken lint` says where a text is copied for nothing: if the function only reads it, or if nothing uses the text afterwards. `--fix` repairs both.
 - The folder with compiled parts, `~/.cache/kraken`, stays at about 1 GB. Before, it could grow to many times that. What no build has used for 5 days goes, then the oldest files. `kraken doctor` shows its size and where it is.
 - If the disk is full, a build says so.

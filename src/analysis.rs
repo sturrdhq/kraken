@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
+use crate::checker::{bracket_types, copied_by, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::names::{name_before, without_modules};
@@ -27,7 +27,7 @@ pub const PRIMITIVES: [&str; 19] = [
     "float", "f32", "f64", "char", "bool", "str",
 ];
 
-pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
+pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 6] = [
     (
         "assert",
         "assert(cond: bool, msg?: &str)",
@@ -43,6 +43,11 @@ pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
         "replace",
         "replace(place: &mut T, value: T) -> T",
         "Puts a new value in a place, like a variable or a field, and returns the old one.",
+    ),
+    (
+        "same_place",
+        "same_place(a: &T, b: &T) -> bool",
+        "Whether two pointers lead to the same place in memory. `==` compares the values there.",
     ),
     (
         "str",
@@ -86,6 +91,17 @@ pub struct Method {
     pub doc: &'static str,
     /// True when the method changes the value it's called on.
     pub changes: bool,
+}
+
+/// What the first or the last item is called here, for a `name` from another language or from another type: a list has
+/// `first` and `last`, and a `Deque` has `front` and `back`.
+pub fn name_of_end(name: &str, is_known: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let names = match name {
+        "first" | "front" | "head" | "begin" => ["first", "front"],
+        "last" | "back" | "end" | "peek" => ["last", "back"],
+        _ => return None,
+    };
+    names.into_iter().find(|other| *other != name && is_known(other))
 }
 
 const fn method(
@@ -390,6 +406,20 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::List,
+        "first",
+        "first() -> &T?",
+        false,
+        "Borrows the first item, or `none` if the list is empty.",
+    ),
+    method(
+        On::List,
+        "last",
+        "last() -> &T?",
+        false,
+        "Borrows the last item, or `none` if the list is empty.",
+    ),
+    method(
+        On::List,
         "slice",
         "slice(start: usize, end: usize) -> &[T]?",
         false,
@@ -497,6 +527,20 @@ pub const METHODS: &[Method] = &[
         "get(index: usize) -> &T?",
         false,
         "Borrows an item, or `none` if it's out of range.",
+    ),
+    method(
+        On::Array,
+        "first",
+        "first() -> &T?",
+        false,
+        "Borrows the first item, or `none` if the array is empty.",
+    ),
+    method(
+        On::Array,
+        "last",
+        "last() -> &T?",
+        false,
+        "Borrows the last item, or `none` if the array is empty.",
     ),
     method(
         On::Array,
@@ -671,7 +715,7 @@ pub const METHODS: &[Method] = &[
         "get_or_insert",
         "get_or_insert(key: K, value: V) -> &mut V",
         true,
-        "Borrows the value for a key. If the map doesn't have the key, it gets `value` first. If the keys are `str`, a `&str` works too, and only a new key is copied.",
+        "Borrows the value for a key. If the map doesn't have the key, it gets `value` first. With `str` keys, the copy in `word.copy()` is only made for a new key.",
     ),
     method(
         On::Map,
@@ -1815,10 +1859,12 @@ pub enum GivenText {
     Quoted,
     /// A `str` that the caller gives away.
     Own,
-    /// A `&str` or a `&mut str`, so the text is copied.
-    View,
-    /// A pointer to one of these. The text is copied too.
-    Pointer,
+    /// A `name.copy()`, where `name` is a `str`.
+    Copy,
+    /// A `name.copy()`, where `name` is a `&str` or a `&mut str`.
+    CopyOfView,
+    /// A `name.copy()`, where `name` is a pointer to one of these.
+    CopyOfPointer,
     Unknown,
 }
 
@@ -1863,12 +1909,14 @@ pub struct Analysis {
     pub lists: Vec<(Span, &'static str)>,
     /// What the calls in the open file give to each parameter with the type `str`.
     pub text_args: Vec<TextArg>,
-    /// Each `&name` in the open file where a `str` is needed, so the text is copied.
+    /// Each `==`, `!=`, `contains` and `index_of` in the open file, without those that only meet numbers and text.
+    pub comparisons: Vec<Comparison>,
+    /// Each `name.copy()` in the open file where a `str` is needed.
     pub text_copies: Vec<Span>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
     pub text_reads: Vec<Span>,
-    /// Each closure in the open file that a new task gets. It owns what it uses.
-    pub task_closures: Vec<Span>,
+    /// Each closure in the open file for a `&fn` or `&mut fn`. Every other one can be kept, so it owns the texts that it uses.
+    pub lent_closures: Vec<Span>,
     /// The `i` in each `for i, x in list`, and what has to go so that only `x` is left.
     pub numbers: HashMap<SymbolId, Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
@@ -1960,8 +2008,9 @@ impl Analysis {
             lists: walker.lists,
             text_args: walker.text_args,
             text_copies: walker.text_copies,
+            comparisons: walker.comparisons,
             text_reads: walker.text_reads,
-            task_closures: walker.task_closures,
+            lent_closures: walker.lent_closures,
             numbers: walker.numbers,
             values: walker.values,
             globals: walker.globals,
@@ -2248,6 +2297,17 @@ impl Analysis {
             None
         });
         is_open.get()
+    }
+
+    /// True if comparing two values of this type meets a pointer, where only the place in memory counted before Kraken 0.7.
+    /// A type with an `equals` decides by itself what counts.
+    pub fn compares_a_pointer(&self, ty: &Ty) -> bool {
+        let mut found = false;
+        self.each_part(ty, &mut Vec::new(), &mut |part| {
+            found |= is_place(part);
+            !found && self.method_of(part, "equals").is_none()
+        });
+        found
     }
 
     /// Calls `look` for this type and for everything that a value of it leads to: its items, its
@@ -2590,17 +2650,31 @@ struct GenericCall {
     result: Ty,
 }
 
-/// The type whose `equals` decides whether two of these are the same. Two pointers are the same if
-/// their addresses are, but a `&[T]` compares its items.
+/// Something that compares two values.
+#[derive(Debug, Clone)]
+pub struct Comparison {
+    /// `==`, `!=`, `contains` or `index_of`.
+    pub op: &'static str,
+    pub span: Span,
+    /// The two sides, if both are pointers themselves. Not for text and parts of lists.
+    pub sides: Option<[Span; 2]>,
+    /// The type of the values.
+    pub ty: Ty,
+}
+
+/// The type whose `equals` decides whether two of these are the same.
 fn compared(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::List(item) | Ty::Array(item, _) | Ty::Opt(item) => compared(item),
-        Ty::Ref { mutable, inner } => match &**inner {
-            list @ Ty::List(_) if !mutable => compared(list),
-            _ => None,
-        },
+        Ty::Ref { inner, .. } => compared(inner),
         _ => Some(ty),
     }
+}
+
+/// True for a pointer where `==` compared the places before Kraken 0.7: not for a `&str` and a `&[T]`.
+fn is_place(ty: &Ty) -> bool {
+    let Ty::Ref { mutable, inner } = ty else { return false };
+    *mutable || **inner != Ty::named("str") && !matches!(**inner, Ty::List(_))
 }
 
 /// What a call stands before, as in the checker.
@@ -2838,8 +2912,9 @@ struct Walker {
     lists: Vec<(Span, &'static str)>,
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
+    comparisons: Vec<Comparison>,
     text_reads: Vec<Span>,
-    task_closures: Vec<Span>,
+    lent_closures: Vec<Span>,
     /// True in `expect_to_read`.
     is_reading: bool,
     /// Inside the argument of a parameter `x: T`, where the argument can be what decides the `T`.
@@ -3733,16 +3808,6 @@ impl Walker {
     fn is_exit(&self, value: &Expr) -> bool {
         let item = self.item_named(value);
         item.is_some_and(|id| self.is_from(id, "std/os", "exit"))
-    }
-
-    /// True for `sync.spawn` and `sync.spawn_os`, also with a type in brackets.
-    fn starts_task(&self, callee: &Expr) -> bool {
-        let name = match &callee.kind {
-            ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } => object,
-            _ => callee,
-        };
-        self.item_named(name)
-            .is_some_and(|id| ["spawn", "spawn_os"].iter().any(|name| self.is_from(id, "std/sync", name)))
     }
 
     fn is_from(&self, id: SymbolId, module: &str, name: &str) -> bool {
@@ -5453,10 +5518,6 @@ impl Walker {
             ExprKind::Call { callee, args } => {
                 let ty = self.call(expr, callee, args);
                 self.remember_call(callee, args, &ty);
-                if self.file == 0 && self.starts_task(callee) {
-                    let closures = args.iter().filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_)));
-                    self.task_closures.extend(closures.map(|arg| arg.value.span));
-                }
                 if self.is_exit(callee) {
                     self.function.ends.push(expr.span);
                 }
@@ -5847,6 +5908,10 @@ impl Walker {
                 }
             }
             ExprKind::Call { .. } => {
+                let is_copy = copied_by(expr).is_some_and(|text| matches!(text.kind, ExprKind::Ident(_)));
+                if self.file == 0 && is_copy && !self.is_reading && ty.is_own_text() {
+                    self.text_copies.push(expr.span);
+                }
                 self.expect_call(expr, ty, Before::Nothing);
             }
             ExprKind::Ident(_) | ExprKind::Field { .. } => {
@@ -5869,9 +5934,9 @@ impl Walker {
                 }
             }
             ExprKind::Unary { op: UnaryOp::Ref, expr: text } => {
-                if self.file == 0 && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text() {
-                    let found = if self.is_reading { &mut self.text_reads } else { &mut self.text_copies };
-                    found.push(expr.span);
+                let is_read = self.is_reading && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text();
+                if self.file == 0 && is_read {
+                    self.text_reads.push(expr.span);
                 }
                 self.expect_behind(text, ty);
             }
@@ -6071,6 +6136,14 @@ impl Walker {
         }
     }
 
+    /// Notes that `op` at `span` compares two values of the type `ty`.
+    fn compare(&mut self, op: &'static str, span: Span, sides: Option<[Span; 2]>, ty: &Ty) {
+        let is_simple = |ty: &Ty| matches!(ty, Ty::Named(name) if PRIMITIVES.contains(&name.as_str())) || *ty == Ty::view();
+        if self.file == 0 && !is_simple(ty) {
+            self.comparisons.push(Comparison { op, span, sides, ty: ty.clone() });
+        }
+    }
+
     fn binary(&mut self, whole: &Expr, left: &Expr, op: BinaryOp, right: &Expr) -> Ty {
         let a = self.expr(left);
         let b = if matches!(op, BinaryOp::And | BinaryOp::Or) {
@@ -6109,6 +6182,8 @@ impl Walker {
             // `a == none` only looks at whether there is a value.
             let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
             if !is_none(left) && !is_none(right) {
+                let sides = [&a, &b].into_iter().all(is_place).then_some([left.span, right.span]);
+                self.compare(op.as_str(), whole.span, sides, if a.decides() { &a } else { &b });
                 let mut types = [&a, &b].into_iter().filter_map(compared);
                 let equals = types.find_map(|ty| self.method_of(ty, "equals"));
                 self.called.extend(equals.map(|id| (id, whole.span)));
@@ -6418,12 +6493,16 @@ impl Walker {
             }
             let given = if has_only_quoted(&value.value) {
                 GivenText::Quoted
+            } else if let Some(text) = copied_by(&value.value) {
+                let known = self.values.iter().rev().find(|(at, _)| *at == text.span).map(|(_, ty)| ty);
+                match known {
+                    Some(ty) if *ty == own => GivenText::Copy,
+                    Some(ty) if *ty == Ty::view() || *ty == Ty::reference(true, own.clone()) => GivenText::CopyOfView,
+                    Some(ty) if *ty.target() == own => GivenText::CopyOfPointer,
+                    _ => GivenText::Unknown,
+                }
             } else if *ty == own {
                 GivenText::Own
-            } else if *ty == Ty::view() || *ty == Ty::reference(true, own.clone()) {
-                GivenText::View
-            } else if *ty.target() == own {
-                GivenText::Pointer
             } else {
                 GivenText::Unknown
             };
@@ -6730,6 +6809,7 @@ impl Walker {
                         "read_file" => Ty::Fails(Box::new(Ty::named("str")), Box::new(Ty::view())),
                         "print" => Ty::Void,
                         "replace" => self.replaced(args, &actual),
+                        "same_place" => Ty::named("bool"),
                         "assert" => {
                             if let Some(msg) = args.get(1) {
                                 self.expect(&msg.value, &Ty::view());
@@ -7108,6 +7188,11 @@ impl Walker {
         if written.is_empty() || !args.iter().any(|arg| has_closure(&arg.value)) {
             return self.args(args);
         }
+        for (ty, arg) in written.iter().zip(args) {
+            if matches!(ty, Ty::Ref { inner, .. } if matches!(**inner, Ty::Fn(_))) {
+                self.lends(arg);
+            }
+        }
         let mut actual = Vec::new();
         for arg in args {
             actual.push(if has_closure(&arg.value) {
@@ -7149,6 +7234,13 @@ impl Walker {
         actual
     }
 
+    /// The call only uses the closure in `arg` while it runs.
+    fn lends(&mut self, arg: &CallArg) {
+        if self.file == 0 && matches!(arg.value.kind, ExprKind::Closure(_)) {
+            self.lent_closures.push(arg.value.span);
+        }
+    }
+
     /// The arguments of a call to the function or variant `id`.
     fn args_of(
         &mut self,
@@ -7157,6 +7249,10 @@ impl Walker {
         given: &Option<Vec<Ty>>,
         args: &[CallArg],
     ) -> Vec<(Ty, bool)> {
+        // The compiler knows that this one runs its closure right away, although it takes a `fn`.
+        if self.is_from(id, "std/sync", "catch_panic") {
+            args.iter().take(1).for_each(|arg| self.lends(arg));
+        }
         let written = self.symbols[id]
             .params
             .iter()
@@ -7478,9 +7574,11 @@ impl Walker {
         }
         if matches!(&method.name[..], "contains" | "index_of")
             && let Ty::List(item) | Ty::Array(item, _) = &target
-            && let Some(id) = compared(item).and_then(|ty| self.method_of(ty, "equals"))
         {
-            self.called.push((id, method.span));
+            let name = if method.name == "contains" { "contains" } else { "index_of" };
+            self.compare(name, method.span, None, &target);
+            let equals = compared(item).and_then(|ty| self.method_of(ty, "equals"));
+            self.called.extend(equals.map(|id| (id, method.span)));
         }
         if let Some(item) = of_item {
             return self.result_of_item_fn(item, (whole.span, object.span), &method.name, args, &actual);
@@ -7498,7 +7596,8 @@ impl Walker {
             }
             ("pop" | "remove", Ty::List(item)) => Ty::opt(*item),
             ("next_key", Ty::Map(key, _)) => Ty::opt(Ty::reference(false, *key)),
-            ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
+            ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item))
+            | ("first" | "last", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, *item))
             }
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
@@ -7550,6 +7649,7 @@ impl Walker {
             .iter()
             .filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_)))
         {
+            self.lends(arg);
             let told = self
                 .closures
                 .remove(&arg.value.span)
@@ -7649,7 +7749,10 @@ impl Walker {
         {
             known.extend(self.function_names(parent, true));
         }
-        self.suggest(&method.name, &known);
+        match name_of_end(&method.name, |other| known.iter().any(|known| known == other)) {
+            Some(end) => self.help(format!("did you mean `{end}`?")),
+            None => self.suggest(&method.name, &known),
+        }
     }
 
     // --- when ---
@@ -9330,7 +9433,7 @@ pub(crate) mod tests {
             let Some(op) = ListOp::method(m.name) else {
                 // The checker handles these by itself.
                 let own = [
-                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
+                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "first", "last", "slice",
                     "swap", "reserve", "retain",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
@@ -9355,6 +9458,8 @@ pub(crate) mod tests {
         };
         let replace = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == "replace").unwrap();
         assert_eq!(replace.1, written("replace", FnSig::replace(item())));
+        let same_place = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == "same_place").unwrap();
+        assert_eq!(same_place.1, written("same_place", FnSig::same_place(item())));
         let key = Type::Struct("K".to_string());
         let next = METHODS.iter().find(|m| m.name == "next_key").unwrap();
         assert_eq!(
@@ -9423,6 +9528,7 @@ pub(crate) mod tests {
         let files = [
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9724,6 +9830,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10155,14 +10262,15 @@ fn up() -> Up { return Up(n: 1) }
                 "up1 == up2 -> equals, up1 != up2 -> equals",
             ),
             ("print(*(&up1) == up2)", "*(&up1) == up2 -> equals"),
-            ("print(&up1 == &up2, up1.n == up2.n)", ""),
+            ("print(&up1 == &up2, up1.n == up2.n)", "&up1 == &up2 -> equals"),
+            ("print(same_place(&up1, &up2))", ""),
             (
                 "let xs = [up1]\nprint(xs[..1] != xs[1..], &xs == &xs, xs == xs)",
                 "xs[..1] != xs[1..] -> equals, &xs == &xs -> equals, xs == xs -> equals",
             ),
             (
                 "let xs = [[up1]]\nprint(xs.contains(&xs[0]), xs[0].contains(up2), [&up1].contains(&up2))",
-                "contains -> equals, contains -> equals",
+                "contains -> equals, contains -> equals, contains -> equals",
             ),
             (
                 "let a: Up? = up1\nlet b: [Up]? = none\nprint(a == none, none != a, b == none, (none) == b)",
@@ -10174,7 +10282,7 @@ fn up() -> Up { return Up(n: 1) }
             ),
             (
                 "let xs = [&up1]\nlet a = [1]\nprint(xs == xs, a[..] == a[1..])",
-                "",
+                "xs == xs -> equals",
             ),
         ] {
             assert_eq!(of(body), want, "{body}");
@@ -10526,6 +10634,7 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10617,6 +10726,18 @@ fn main() {
         let message = errors[0].message.trim_end_matches('`');
         assert!(message.starts_with("type mismatch"), "{message}");
         message.rsplit('`').next().map(String::from)
+    }
+
+    /// The program with each `.copy()` that the compiler asks for. One that the parser refuses stays as it is.
+    fn with_copies(mut src: String) -> String {
+        for _ in 0..10 {
+            let Ok(program) = lexer::lex(&src).and_then(|t| parser::parse(&t)) else { return src };
+            let errors = checker::check(&program).err().unwrap_or_default();
+            let missing = errors.into_iter().find(|error| error.code == Some("missing-copy"));
+            let Some(missing) = missing else { return src };
+            src = crate::lint::apply(&src, missing.change);
+        }
+        panic!("still needs a copy: {src}")
     }
 
     /// Every mix of three branches has the type that the compiler gives it, and so do the generic
@@ -10712,7 +10833,7 @@ fn main() {
                 ]);
             }
             for value in ways {
-                let src = format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n");
+                let src = with_copies(format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n"));
                 let Some(vars) = compare(&src) else { continue };
                 let Some(real) = type_in_checker(&src, "x") else {
                     continue;
@@ -10732,7 +10853,9 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 1546);
+        // 6 of them are like `when n { 0 { view() } 1 { f"a{n}" } _ { own() } }`. 0.6.0 refused them without saying what to
+        // write, and now the compiler asks for the `.copy()` that makes them right.
+        assert_eq!(checked, 1552);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
@@ -10938,6 +11061,7 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

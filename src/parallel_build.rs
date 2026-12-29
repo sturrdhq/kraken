@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use crate::cache::{self, Needed};
 use crate::clang::{self, clang};
@@ -343,23 +343,13 @@ pub(crate) const APART: &[&str] =
 /// at once. Without that, a change anywhere in a program moves all functions behind it, and the same loop can then take
 /// up to 10% longer. The program gets 1 to 6% bigger, most of all one with many short functions. With 32, a program that
 /// calls itself all the time (`trees`) still depends on it: 7.5% between the best and the worst order, and 2.2% with 64.
-/// `-unroll-threshold` and `-unroll-full-max-count`: a loop with at most 16 rounds is written out as single steps if that
-/// gives up to 600 instructions instead of 300, but none with more rounds. Then each step works with fixed places, and what
-/// two steps have in common is done once: 5 bodies that attract each other take 415 instead of 682 M cycles (Rust: 435),
-/// and 71 programs together get 5% smaller. Every clang from 14 on has both settings.
+/// Not here: `-unroll-threshold` and `-unroll-full-max-count`. With 600 instead of 300 instructions, loops with few rounds and
+/// a large body can take half the time. But in exchange, others with 60 to 130 rounds take up to 1.7 times as long, and right
+/// above a limit for the number of rounds, some even take 7 times as long. Clang can't tell the two kinds apart.
 pub(crate) const FAST: &[&str] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-    &[
-        "-O3",
-        "-fno-math-errno",
-        "-mno-outline",
-        "-falign-functions=64",
-        "-mllvm",
-        "-unroll-threshold=600",
-        "-mllvm",
-        "-unroll-full-max-count=16",
-    ]
+    &["-O3", "-fno-math-errno", "-mno-outline", "-falign-functions=64"]
 } else {
-    &["-O3", "-fno-math-errno", "-mno-outline", "-mllvm", "-unroll-threshold=600", "-mllvm", "-unroll-full-max-count=16"]
+    &["-O3", "-fno-math-errno", "-mno-outline"]
 };
 
 /// For a debugger, in a debug build. `calls.rs` reads version 4 too.
@@ -540,10 +530,6 @@ fn all_at_once(work: &[Box<dyn Fn() -> Result<(), String> + Sync + '_>]) -> Resu
     first_err.into_inner().map_or(Ok(()), Err)
 }
 
-/// The time of every shared header. Clang refuses a compiled header if its source has another time than before. With
-/// this one, a header that somebody deleted can be written again.
-const HEADER_TIME: Duration = Duration::from_secs(1_000_000_000);
-
 /// Atomically writes `contents` to `dest` only if `dest` does not already exist.
 fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), String> {
     if dest.is_file() {
@@ -554,7 +540,8 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
     let seq = ONCE_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!("tmp_{label}_{pid}_{seq}"));
-    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(UNIX_EPOCH + HEADER_TIME));
+    let time = UNIX_EPOCH + cache::HEADER_TIME;
+    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(time));
     fs::File::create(&tmp).and_then(write).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         not_written(&tmp, &e)
@@ -965,10 +952,11 @@ fn compile_sharded_once(
     // If one of them can't be read, there is no list at all, because it would look complete.
     let pieces: Option<Vec<Pieces>> =
         shard_obj_paths.iter().zip(&shard_sources).map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    let mut no_list = pieces.is_none().then(|| calls::NOT_READ.to_string());
     let pieces = pieces.unwrap_or_default();
     let known = Known { callers: &sharded.callers, sources };
     let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let calls = Table::new(&pieces, known).link(&table, &mut link);
+    let calls = Table::new(&pieces, known).link(&table, &mut link).map_err(|problem| no_list = Some(problem)).ok();
     link.arg(cached_calls_object(&cache_root, sharded.cleans_up, needed)?);
     if release {
         link.args(release_link_flags(c_parts));
@@ -1005,8 +993,11 @@ fn compile_sharded_once(
     let done = clang::run(&mut link);
     let _ = fs::remove_file(&table);
     done?;
-    if let Some(calls) = calls {
-        calls.finish(out_bin);
+    if calls.is_some_and(|calls| calls.finish(out_bin).is_none()) {
+        no_list = Some(calls::NOT_FINISHED.to_string());
+    }
+    if let Some(why) = no_list {
+        calls::say_no_list(&why);
     }
 
     Ok(BuildStats {
@@ -1083,6 +1074,13 @@ typedef unsigned __int128 kr_u128;
 #endif
 #if !defined(KR_ITS_OWN)
 #define KR_ITS_OWN * restrict
+#endif
+#if !defined(KR_READABLE)
+#if defined(__x86_64__)
+#define KR_READABLE static 1
+#else
+#define KR_READABLE
+#endif
 #endif
 #if defined(__has_attribute)
 #if __has_attribute(not_tail_called)
@@ -1285,6 +1283,7 @@ KR_CALM extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView t
 KR_CALM extern KrStr kr_rt_text_to_lower(KrStrView s);
 KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
 KR_CALM extern KrParse kr_rt_parse_float(KrStrView s, double* out);
+KR_CALM extern double kr_rt_float_of_digits(uint64_t digits, size_t behind);
 KR_CALM extern KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out);
 
 KR_CALM extern void kr_rt_stack_guard_start(void);
@@ -1413,6 +1412,7 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #define kr_text_to_lower kr_rt_text_to_lower
 #define kr_text_to_upper kr_rt_text_to_upper
 #define kr_parse_float kr_rt_parse_float
+#define kr_float_of_digits kr_rt_float_of_digits
 #define kr_parse_digits kr_rt_parse_digits
 #define kr_stack_guard_start kr_rt_stack_guard_start
 #define kr_stack_guard_end kr_rt_stack_guard_end
@@ -1658,16 +1658,6 @@ KR_UNUSED static inline ptrdiff_t kr_rem_isize(ptrdiff_t a, ptrdiff_t b, const K
     if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic_at("integer overflow in remainder", at);
     return a % b;
 }
-KR_UNUSED static inline kr_i128 kr_div_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in division", at);
-    return a / b;
-}
-KR_UNUSED static inline kr_i128 kr_rem_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in remainder", at);
-    return a % b;
-}
 KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
     return a / b;
@@ -1675,29 +1665,6 @@ KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* 
 KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
     return a % b;
-}
-KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    return a / b;
-}
-KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    return a % b;
-}
-KR_UNUSED static inline bool kr_mul_ovf_u128(kr_u128 a, kr_u128 b, kr_u128* out) {
-    *out = a * b;
-    return a != 0 && b > KR_U128_MAX / a;
-}
-KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out) {
-    *out = (kr_i128)((kr_u128)a * (kr_u128)b);
-    if (a == 0 || b == 0) return false;
-    if (a == -1) return b == KR_I128_MIN;
-    if (b == -1) return a == KR_I128_MIN;
-    kr_u128 ua = a < 0 ? ((kr_u128)0 - (kr_u128)a) : (kr_u128)a;
-    kr_u128 ub = b < 0 ? ((kr_u128)0 - (kr_u128)b) : (kr_u128)b;
-    bool neg = (a < 0) != (b < 0);
-    kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
-    return ub > limit / ua;
 }
 #if defined(KR_CASTS_FIT) && __clang_major__ >= (defined(__apple_build_version__) ? 15 : 14)
 #define KR_FLOAT_TO(name, type, v) ((type)(v))
@@ -2006,6 +1973,7 @@ KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_
 KrStr kr_rt_text_to_lower(KrStrView s) { return kr_text_to_lower(s); }
 KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
 KrParse kr_rt_parse_float(KrStrView s, double* out) { return kr_parse_float(s, out); }
+double kr_rt_float_of_digits(uint64_t digits, size_t behind) { return kr_float_of_digits(digits, behind); }
 KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out) { return kr_parse_digits(at, n, negative, out); }
 
 void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }
@@ -2023,6 +1991,7 @@ void kr_rt_stack_guard_back(void) { kr_stack_guard_back(); }
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
 
     use crate::limit::InTime;
     use crate::placement::generated_names;

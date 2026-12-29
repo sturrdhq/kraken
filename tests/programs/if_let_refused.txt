@@ -26,12 +26,12 @@ fn main() {
     let k = if let x = 3; x < 50 { x }
     print(k)
 }
-//> `if` expression used as a value must have an `else` branch
+//> this `if` has to give a value, so it needs an `else`
 === cannot_change
 fn main() {
     if let x = 3; x < 50 { x = 4 }
 }
-//> cannot assign to `x` because it is not mutable
+//> cannot change `x`, because it was made without `mut`
 === a_pointer_that_lives_longer
 fn main() {
     let mut p = ""
@@ -143,13 +143,13 @@ fn main() {
     let k = if let x = o { x }
     print(k)
 }
-//> `if` expression used as a value must have an `else` branch
+//> this `if` has to give a value, so it needs an `else`
 === cannot_change_what_is_inside
 fn main() {
     let o: int? = 5
     if let x = o { x += 1 }
 }
-//> cannot assign to `x` because it is not mutable
+//> cannot change `x`, because it was made without `mut`
 === moved_into_the_block
 fn main() {
     let o: str? = str("abc")

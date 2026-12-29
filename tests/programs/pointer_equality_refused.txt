@@ -1,0 +1,170 @@
+=== equals_must_not_compare_itself
+struct User {
+    id: int
+
+    fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
+}
+
+fn main() {
+    print(User(id: 1) == User(id: 2))
+}
+//> `equals` calls itself directly, which would loop forever
+//> compare the fields instead. To ask whether both are the same value in memory, write `same_place(self, other)`
+
+=== pointers_to_functions_are_not_compared
+struct Button { press: fn() }
+
+fn go() {}
+
+fn main() {
+    let a = Button(press: go)
+    let b = Button(press: go)
+    print(&a == &b)
+}
+//> cannot compare `&Button` with `==`: functions cannot be compared
+//> to ask whether both are the same value in memory, write `same_place(&a, &b)`
+
+=== the_same_place_needs_pointers
+struct Point { x: int }
+
+fn main() {
+    let a = Point(x: 1)
+    let b = Point(x: 1)
+    print(same_place(a, b))
+}
+//> `same_place` takes two pointers, found `Point`
+//> write `&` in front of both
+
+=== the_same_place_needs_two
+struct Point { x: int }
+
+fn main() {
+    let a = Point(x: 1)
+    print(same_place(&a))
+}
+//> `same_place(a, b)` takes two pointers
+
+=== the_same_place_is_only_called
+fn main() {
+    let f = same_place
+    print(1)
+}
+//> `same_place` is built in, so it can only be called
+
+=== a_star_too_many_on_the_left
+struct Job { id: int }
+
+fn is_in(jobs: &[&Job], what: &Job) -> bool {
+    for job in jobs {
+        if *job == what { return true }
+    }
+    return false
+}
+
+fn main() {
+    let job = Job(id: 1)
+    print(is_in(&[&job], &job))
+}
+//> cannot compare `Job` and `&Job` with `==`
+//> leave out the `*`: `job == what`
+
+=== a_star_too_many_on_the_right
+struct Job { id: int }
+
+fn is_in(jobs: &[&Job], what: &Job) -> bool {
+    for job in jobs {
+        if what != *job { return true }
+    }
+    return false
+}
+
+fn main() {
+    let job = Job(id: 1)
+    print(is_in(&[&job], &job))
+}
+//> cannot compare `&Job` and `Job` with `!=`
+//> leave out the `*`: `what != job`
+
+=== a_sign_too_many
+struct Job { id: int }
+
+fn is_in(jobs: &[&Job], what: &Job) -> bool {
+    for job in jobs {
+        if job == &what { return true }
+    }
+    return false
+}
+
+fn main() {
+    let job = Job(id: 1)
+    print(is_in(&[&job], &job))
+}
+//> cannot compare `&Job` and `&&Job` with `==`
+//> leave out the `&`: `job == what`
+
+=== a_sign_too_many_after_an_item
+struct Job { id: int }
+
+fn is_in(jobs: &[&Job], what: &Job) -> bool {
+    for job in jobs {
+        if jobs[0] == &what { return true }
+    }
+    return false
+}
+
+fn main() {
+    let job = Job(id: 1)
+    print(is_in(&[&job], &job))
+}
+//> cannot compare `&Job` and `&&Job` with `==`
+//> leave out the `&`: `jobs[0] == what`
+
+=== a_value_and_a_pointer_to_it
+struct Point { x: int }
+
+fn main() {
+    let a = Point(x: 1)
+    let mut b = Point(x: 1)
+    let p = &a
+    print(a == p)
+    b.x += 1
+}
+//> cannot compare `Point` and `&Point` with `==`
+//> write `a == *p`
+
+=== a_pointer_that_can_change_it
+struct Point { x: int }
+
+fn main() {
+    let a = Point(x: 1)
+    let mut b = Point(x: 1)
+    let p = &a
+    print(p == &mut b)
+    b.x += 1
+}
+//> cannot compare `&Point` and `&mut Point` with `==`
+//> compare the values: `*p == b`
+
+=== a_pointer_to_a_function_in_code_for_many_types
+struct Job { run: fn() }
+
+fn same[T: Equatable](a: T, b: T) -> bool { return a == b }
+
+fn go() {}
+
+fn main() {
+    let a = Job(run: go)
+    print(same(&a, &a))
+}
+//> `&Job` doesn't have the trait `Equatable`
+
+=== a_pointer_to_a_type_without_this_limit
+trait Shape { fn area(&self) -> int }
+
+fn same[T: Equatable](a: T, b: T) -> bool { return a == b }
+
+fn go[T: Shape](a: &T, b: &T) -> bool { return same(a, b) }
+
+fn main() {}
+//> `&T` doesn't have the trait `Equatable`
+//> add it to the limits: `T: Shape + Equatable`

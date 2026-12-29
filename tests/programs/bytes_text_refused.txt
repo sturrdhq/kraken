@@ -140,7 +140,7 @@ fn f(b: &[u8], name: &str) {
         },
     )
 }
-//> duplicate `when` arm for `"a"`
+//> there are two arms for `"a"`
 === a when with a text for a list of numbers
 fn f(b: &[u8], name: &str) {
     print(

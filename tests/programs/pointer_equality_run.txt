@@ -1,0 +1,176 @@
+=== two_pointers_are_equal_if_the_values_are
+struct Point { x: int, y: int }
+
+enum Shape { Circle(r: int), Empty }
+
+fn main() {
+    let a = Point(x: 1, y: 2)
+    let b = Point(x: 1, y: 2)
+    let c = Point(x: 1, y: 3)
+    let pa = &a
+    let pb = &b
+    let pc = &c
+    print(pa == pb, pa == pc, pa != pb, pa != pc, pa == pa)
+    let m = 5
+    let n = 5
+    let to_m = &m
+    let to_n = &n
+    print(to_m == to_n, to_m != to_n, &to_m == &to_n)
+    let s = Shape.Circle(r: 1)
+    let t = Shape.Circle(r: 1)
+    print(&s == &t, &s == &Shape.Empty)
+    let f = 0.0 / 0.0
+    let g = -0.0
+    print(&f == &f, &g == &0.0)
+    let x = [1, 2]
+    let y = [1, 2]
+    print(&x == &y, &x[0] == &y[0], &x[0] == &y[1])
+    let k = ["a": 1]
+    let l = ["a": 1]
+    print(&k == &l)
+}
+//> true false false true true
+//> true false true
+//> true false
+//> false true
+//> true true false
+//> true
+
+=== pointers_that_can_change_the_value
+struct Point { x: int, y: int }
+
+fn same(a: &mut Point, b: &mut Point) -> bool {
+    a.x += 1
+    let before = a == b
+    b.x += 1
+    return a == b && !before
+}
+
+fn main() {
+    let mut a = Point(x: 1, y: 2)
+    let mut b = Point(x: 1, y: 2)
+    print(same(&mut a, &mut b))
+    let mut n = [1, 2]
+    let mut m = [1, 2]
+    print(&mut n == &mut m)
+}
+//> true
+//> true
+
+=== inside_other_values
+struct User { id: int, name: str }
+
+struct Pair { first: &User, second: &User? }
+
+enum Seen { One(user: &User), Nobody }
+
+fn main() {
+    let a = User(id: 1, name: "a")
+    let b = User(id: 1, name: "a")
+    let c = User(id: 2, name: "a")
+    print(
+        Pair(first: &a, second: &c) == Pair(first: &b, second: &c),
+        Pair(first: &a, second: none) == Pair(first: &b, second: &c),
+    )
+    print(
+        Seen.One(user: &a) == Seen.One(user: &b),
+        Seen.One(user: &a) == Seen.One(user: &c),
+        Seen.One(user: &a) == Seen.Nobody,
+    )
+    let all = [&a, &c]
+    print(all == [&b, &c], all == [&c, &a], [&a; 2] == [&b; 2])
+    print(all.contains(&(&b)), all.index_of(&(&c)), all[..1].contains(&(&c)))
+    let one: &User? = &a
+    let other: &User? = &b
+    let nothing: &User? = none
+    print(one == other, one == nothing, nothing == nothing, one != none)
+    print(["x": &a] == ["x": &b], ["x": &a] == ["x": &c])
+}
+//> true false
+//> true false false
+//> true false true
+//> true 1 false
+//> true false true true
+//> true false
+
+=== the_rule_of_the_type_counts_behind_a_pointer_too
+struct User {
+    id: int
+    name: str
+
+    fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+struct Old {
+    n: int
+    note: str
+
+    fn equals(&self, other: &Old) -> bool { return same_place(self, other) || self.n == other.n }
+}
+
+fn first_same[T](xs: [T], x: T) -> int? {
+    for i, y in &xs {
+        if *y == x { return i as int }
+    }
+    return none
+}
+
+fn main() {
+    let a = User(id: 1, name: "a")
+    let b = User(id: 1, name: "b")
+    let c = User(id: 2, name: "a")
+    print(&a == &b, &a == &c, [&a, &c] == [&b, &c], [&a, &c].contains(&(&b)))
+    let o = Old(n: 1, note: "o")
+    let p = Old(n: 1, note: "p")
+    print(&o == &p, o == p, &o != &p)
+    let one: &User? = &a
+    let same: &User? = &b
+    let other: &User? = &c
+    print(one == same, one == other)
+    print(first_same([&c, &a], &b), first_same([&c], &b))
+}
+//> true false true true
+//> true true false
+//> true false
+//> 1 none
+
+=== the_same_place
+struct Point { x: int, y: int }
+
+fn at_same_place[T](a: &T, b: &T) -> bool { return same_place(a, b) }
+
+fn main() {
+    let a = Point(x: 1, y: 1)
+    let b = Point(x: 1, y: 1)
+    let p = &a
+    print(same_place(&a, &a), same_place(&a, &b), same_place(p, &a), same_place(&a.x, &a.y))
+    print(at_same_place(&a, p), at_same_place(&a, &b))
+    let xs = [1, 2, 3]
+    let ys = [1, 2, 3]
+    print(
+        same_place(&xs, &xs),
+        same_place(&xs, &ys),
+        same_place(xs[..2], &xs),
+        same_place(xs[0..3], &xs),
+        same_place(&xs[0], &xs[0]),
+    )
+    let s = str("ab")
+    let t = str("ab")
+    print(same_place(&s, &s), same_place(&s, &t), same_place(s[..1], &s), same_place(s[..2], &s))
+    let mut n = 1
+    let q = &mut n
+    print(same_place(q, q))
+}
+//> true false true false
+//> true false
+//> true false false true true
+//> true false false true
+//> true
+
+=== an_own_function_with_that_name
+fn same_place(a: int, b: int) -> str { return a == b ? "own yes" : "own no" }
+
+fn main() {
+    print(same_place(1, 1), same_place(1, 2))
+}
+//> own yes own no
