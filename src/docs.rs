@@ -1035,6 +1035,7 @@ fn parse_int(&self) -> int?
                 On::List => &["list", "bytes"],
                 On::Array | On::Items => &["list", "bytes", "[int; 4]", "[u8; 4]"],
                 On::TextList => &["list"],
+                On::Numbers | On::Ordered | On::Texts => &["list", "[int; 4]"],
                 On::Bytes => &["bytes", "[u8; 4]"],
                 On::Map => &["map"],
                 On::Optional => &["optional"],
