@@ -1995,7 +1995,10 @@ impl<'a> FnChecker<'a> {
         let mut known: Vec<Storable> = Vec::new();
         // Nothing is stored at a lock itself. The data behind it is in `targets` too. And with `b: &mut [int]` from a
         // `&mut &mut [int]`, the function gets to the numbers, but not to the pointer on the way there.
-        for to in targets.iter().filter(|to| !to.through && self.can_store_at(param_ty, to)) {
+        for to in targets.iter().filter(|to| !to.through) {
+            if !self.can_store_at(param_ty, to) {
+                continue;
+            }
             // The same goes for a pointer in a field of a struct, if the function can only change `to` through that field:
             // storing `&items.parser.text` in `items.parser` is refused. Two fields can lead to each other's data.
             let is_part = |t: &BorrowEntry| t.target == to.target && paths_overlap(&t.fields, &to.fields);
