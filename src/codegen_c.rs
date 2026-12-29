@@ -9832,8 +9832,9 @@ impl<'a> CGenerator<'a> {
                     .unwrap();
                 }
             }
-            // Written at its place, and `clang` is told that a list with items has memory. Otherwise it also compares the
-            // pointer with NULL, and a loop that reads both ends takes 20% longer. Inside of `_get`, telling it doesn't help.
+            // Written at its place, and `clang` is told that the address of an item isn't NULL. Otherwise it compares the pointer
+            // with NULL too, and a loop that reads both ends takes 20% longer. It isn't enough to tell it about the memory of
+            // the list: with `-fwrapv`, it thinks that `&data[len - 1]` could still be NULL.
             // It is true for items without fields too: in C, every type has a byte (`_dummy`, `_empty`), and a struct of C with
             // nothing in it is an error. So a list with items never asks for 0 bytes, the only time `kr_xmalloc` gives NULL.
             IrInst::ListEnd { dst, list, last, elem_ty, is_ref } => {
@@ -9847,7 +9848,7 @@ impl<'a> CGenerator<'a> {
                 let item = if *last { format!("{data}[{len} - 1]") } else { format!("{data}[0]") };
                 let opt = self.local_type(*dst).clone();
                 let (some, none) = if is_nullable_pointer(&opt) {
-                    (format!("v{dst} = &{item};"), format!("v{dst} = NULL;"))
+                    (format!("v{dst} = &{item}; KR_ALWAYS(v{dst} != NULL);"), format!("v{dst} = NULL;"))
                 } else if *elem_ty == Type::Str {
                     let none = self.put_none(&opt, &format!("v{dst}"));
                     let some = self.put_some(&opt, &format!("v{dst}"), &format!("kr_str_as_view(&{item})"));
@@ -9856,7 +9857,7 @@ impl<'a> CGenerator<'a> {
                     let some = self.put_some(&opt, &format!("v{dst}"), &self.ref_to(elem_ty, &item));
                     (some, self.put_none(&opt, &format!("v{dst}")))
                 };
-                writeln!(self.out, "    if ({len} > 0) {{ KR_ALWAYS({data} != NULL); {some} }} else {{ {none} }}").unwrap();
+                writeln!(self.out, "    if ({len} > 0) {{ {some} }} else {{ {none} }}").unwrap();
             }
             IrInst::ListContains {
                 dst,
