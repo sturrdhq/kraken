@@ -1233,7 +1233,9 @@ fn conv(users: &[User], word: &str) -> [str] {
     return users.map(|u| u.tags.len() > 1 ? u.name.copy() : word.copy())
 }
 
-fn give(name: &str) -> User { return User(name: name.copy(), tags: [name.copy(), name[2..].copy()]) }
+fn give(name: &str) -> User {
+    return User(name: name.copy(), tags: [name.copy(), name[2..].copy()])
+}
 
 fn main() {
     let mut names = [
