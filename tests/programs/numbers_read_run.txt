@@ -277,6 +277,49 @@ fn main() {
 //> on
 //> [1, 1]
 //> 1
+=== if_let_with_the_type_of_the_number
+fn made() -> [int] { return [7, 8] }
+
+fn largest(xs: &[int]) -> int {
+    if let mut best: int = xs.get(0) {
+        for x in xs { if x > best { best = x } }
+        return best
+    }
+    return -1
+}
+
+fn main() {
+    let mut xs = [4, 9, 2]
+    let prices = ["a": 1.5]
+    print(largest(&xs), largest(&[]))
+    if let mut price: float = prices.get("a") {
+        price += 1.0
+        print(price, prices)
+    }
+    // The number stays the same, whatever happens to the list.
+    if let first: int = xs.get(0) {
+        xs.clear()
+        xs.push(first + 1)
+        print(first, xs)
+    }
+    if let first: int = xs.get_mut(0) { print(first * 2) }
+    let next = if let n: int = xs.get(5) {
+        n
+    } else if let n: int = made().get(1) {
+        n + 1
+    } else {
+        0
+    }
+    let none_there: &int? = none
+    if let n: int = none_there { print(n) } else { print(next) }
+    if let maybe: int? = xs.get(0) { print(maybe) }
+}
+//> 9 -1
+//> 2.5 {"a": 1.5}
+//> 4 [5]
+//> 10
+//> 9
+//> 5
 === a_number_out_of_a_pattern
 enum Step { Go(n: int, by: &int), Done }
 
