@@ -2677,8 +2677,7 @@ impl<'a> FnChecker<'a> {
             self.copies_item(&recv.ty, object.span);
             let is_whole = self.findings.open_sites.contains(&object.span);
             let out_ty = if is_whole { recv.ty.clone() } else { recv.ty.copied() };
-            let is_mut = matches!(recv.ty, Type::Ref { mutable: true, .. });
-            let gives_str = is_mut && points_to_text(&recv.ty) && expected.is_some_and(|ty| *ty.in_sum() == Type::Str);
+            let gives_str = is_behind_mut(&recv.ty) && points_to_text(&recv.ty) && expected.is_some_and(|ty| *ty.in_sum() == Type::Str);
             if !gives_str && !self.registry.can_explicit_copy(&out_ty) {
                 let found = self.cannot_copy(&out_ty, &recv.ty, span);
                 let behind = object.short_text().filter(|_| matches!(&recv.ty, Type::Ref { mutable: true, inner }
@@ -3441,6 +3440,11 @@ impl<'a> FnChecker<'a> {
         }
         ExprInfo { ty, value_depth: found.0, borrowed_vars: found.1, ..ExprInfo::error() }
     }
+}
+
+/// Whether a `&mut` is on the way to what `ty` points to, as in `&mut str` and `&&mut str`.
+fn is_behind_mut(ty: &Type) -> bool {
+    matches!(ty, Type::Ref { mutable, inner } if *mutable || is_behind_mut(inner))
 }
 
 /// Where the arguments of a call are written.

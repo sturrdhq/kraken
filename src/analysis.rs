@@ -1867,8 +1867,8 @@ pub struct Analysis {
     pub text_copies: Vec<Span>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
     pub text_reads: Vec<Span>,
-    /// Each closure in the open file that a new task gets. It owns what it uses.
-    pub task_closures: Vec<Span>,
+    /// Each closure in the open file for a `&fn` or `&mut fn`. Every other one can be kept, so it owns the texts that it uses.
+    pub lent_closures: Vec<Span>,
     /// The `i` in each `for i, x in list`, and what has to go so that only `x` is left.
     pub numbers: HashMap<SymbolId, Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
@@ -1961,7 +1961,7 @@ impl Analysis {
             text_args: walker.text_args,
             text_copies: walker.text_copies,
             text_reads: walker.text_reads,
-            task_closures: walker.task_closures,
+            lent_closures: walker.lent_closures,
             numbers: walker.numbers,
             values: walker.values,
             globals: walker.globals,
@@ -2829,7 +2829,7 @@ struct Walker {
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
     text_reads: Vec<Span>,
-    task_closures: Vec<Span>,
+    lent_closures: Vec<Span>,
     /// True in `expect_to_read`.
     is_reading: bool,
     /// Inside the argument of a parameter `x: T`, where the argument can be what decides the `T`.
@@ -3720,16 +3720,6 @@ impl Walker {
     fn is_exit(&self, value: &Expr) -> bool {
         let item = self.item_named(value);
         item.is_some_and(|id| self.is_from(id, "std/os", "exit"))
-    }
-
-    /// True for `sync.spawn` and `sync.spawn_os`, also with a type in brackets.
-    fn starts_task(&self, callee: &Expr) -> bool {
-        let name = match &callee.kind {
-            ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } => object,
-            _ => callee,
-        };
-        self.item_named(name)
-            .is_some_and(|id| ["spawn", "spawn_os"].iter().any(|name| self.is_from(id, "std/sync", name)))
     }
 
     fn is_from(&self, id: SymbolId, module: &str, name: &str) -> bool {
@@ -5440,10 +5430,6 @@ impl Walker {
             ExprKind::Call { callee, args } => {
                 let ty = self.call(expr, callee, args);
                 self.remember_call(callee, args, &ty);
-                if self.file == 0 && self.starts_task(callee) {
-                    let closures = args.iter().filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_)));
-                    self.task_closures.extend(closures.map(|arg| arg.value.span));
-                }
                 if self.is_exit(callee) {
                     self.function.ends.push(expr.span);
                 }
@@ -7101,6 +7087,11 @@ impl Walker {
         if written.is_empty() || !args.iter().any(|arg| has_closure(&arg.value)) {
             return self.args(args);
         }
+        for (ty, arg) in written.iter().zip(args) {
+            if matches!(ty, Ty::Ref { inner, .. } if matches!(**inner, Ty::Fn(_))) {
+                self.lends(arg);
+            }
+        }
         let mut actual = Vec::new();
         for arg in args {
             actual.push(if has_closure(&arg.value) {
@@ -7140,6 +7131,13 @@ impl Walker {
             actual[next] = self.arg(&args[next]);
         }
         actual
+    }
+
+    /// The call only uses the closure in `arg` while it runs.
+    fn lends(&mut self, arg: &CallArg) {
+        if self.file == 0 && matches!(arg.value.kind, ExprKind::Closure(_)) {
+            self.lent_closures.push(arg.value.span);
+        }
     }
 
     /// The arguments of a call to the function or variant `id`.
@@ -7543,6 +7541,7 @@ impl Walker {
             .iter()
             .filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_)))
         {
+            self.lends(arg);
             let told = self
                 .closures
                 .remove(&arg.value.span)

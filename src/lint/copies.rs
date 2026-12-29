@@ -181,8 +181,9 @@ impl<'a> Code<'a> {
     /// Whether this use of a parameter only reads it, also as a `&str`. If so, there can be a `&` in front of it
     /// that has to go then.
     fn reads(&self, at: Span, function: &FnDecl) -> Option<Option<Span>> {
-        // A task owns what it uses, so it can't have a `&str` from outside.
-        if self.analysis.task_closures.iter().any(|closure| has(*closure, at)) {
+        // A closure that can be kept owns what it uses, like the one of a task, so it can't have a `&str` from outside.
+        let lent = &self.analysis.lent_closures;
+        if self.closures.iter().any(|closure| has(*closure, at) && !lent.contains(closure)) {
             return None;
         }
         if let Some(borrow) = self.borrows.get(&at) {
@@ -232,7 +233,7 @@ impl<'a> Code<'a> {
         let is_text = |other: &&Expr| other.span == arg.value;
         let is_borrowed = |other: &&Expr| match &other.kind {
             ExprKind::Unary { op: UnaryOp::Ref, expr } => root_of(expr).is_some(),
-            _ => false,
+            _ => copied_by(other).is_some_and(|text| root_of(text).is_some()),
         };
         let names: Vec<&str> = args.iter().map(|other| &other.value).filter(is_text).flat_map(names_in).collect();
         let is_read = self.analysis.symbols[arg.function].receiver == Some("&self") && root_of(callee).is_some();
@@ -435,6 +436,12 @@ mod tests {
             "fn greet(text: str) { let _task = sync.spawn(|| print(text)) }",
             "fn greet(text: str) -> usize { return sync.spawn_os[usize](|| text.len()).wait() }",
             "fn greet(text: str) -> usize { return start(|| [\"x\"].map(|x| x.len() + text.len()).len()).wait() }",
+            // So does every closure that can be kept.
+            "fn greet(text: str) -> (fn() -> usize) { return || text.len() }",
+            "fn greet(text: str) -> (fn() -> usize) {\n    let kept = || text.len()\n    return kept\n}",
+            "fn greet(text: str) -> (fn() -> bool)? { return text.is_empty() ? none : || text.contains(\"x\") }",
+            "struct Run { go: fn() -> usize }\n\nfn greet(text: str) -> Run { return Run(go: || text.len()) }",
+            "fn greet(text: str) { let mut all: [fn() -> usize] = []; all.push(|| text.len()); print(all.len()) }",
         ];
         functions.iter().for_each(|f| {
             let is_view = f.contains("(text: &str)");
@@ -461,6 +468,7 @@ mod tests {
             "let all: [str] = [\"x\"]; print(all.index_of(&name), name == &user.name, keep(name.copy()).name)",
             "let mut all: [str] = [\"x\"]; all[0] = name.copy()",
             "let mut ages: [str: int] = [:]; print(ages.get_or_insert(name.copy(), 0))",
+            "let mut ages: [str: usize] = [:]; print(ages.get_or_insert(name.copy(), keep(name.copy()).name.len()))",
             "let mut all: [str] = []; all.push(name.copy())",
             "each(|x| print(x == name)); print(keep(name.copy()).name)",
             "let all = [str(\"x\")]; let some = all.filter(|x| x == name); print(keep(name.copy()).name, some.len())",
@@ -490,7 +498,6 @@ mod tests {
             "print(name == keep(name.copy()).name)",
             "print(name.contains(keep(name.copy()).name[..1]))",
             "let mut ages: [str: usize] = [name.copy(): 1]; ages[&name] += keep(name.copy()).name.len()",
-            "let mut ages: [str: usize] = [:]; print(ages.get_or_insert(name.copy(), keep(name.copy()).name.len()))",
             // A closure can run more than once, and a closure can't give away what is outside of it.
             "each(|x| print(keep(name.copy()).name, x))",
             // The closure points at the text until the call around it has ended.
@@ -521,7 +528,7 @@ mod tests {
             "trait Show {\n    fn show(&self, text: str)\n}\n\nstruct User {\n    name: str\n}\n\nimpl Show for User {\n    fn show(&self, text: str) { print(text) }\n}\n",
         ];
         // A `&&str` doesn't fit a `&str`.
-        let pointer = "fn show(text: str) { print(text) }\n\nfn main() {\n    let name = &\"a\"\n    show(name.copy())\n}\n";
+        let pointer = "fn show(text: str) { print(text) }\n\nfn main() {\n    let word = \"a\"\n    let name = &word\n    show(name.copy())\n}\n";
         let (after, others) = fixed(pointer);
         assert_eq!((&after[..], others.len()), (pointer, 1), "{others:?}");
         for (i, program) in programs.iter().enumerate() {

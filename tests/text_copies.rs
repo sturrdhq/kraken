@@ -8,7 +8,7 @@ const RUN: &str = include_str!("programs/text_copies_run.txt");
 
 #[test]
 fn copies_of_texts_give_the_right_values() {
-    must_run(RUN, 3);
+    must_run(RUN, 4);
 }
 
 #[test]
@@ -87,6 +87,10 @@ fn old_programs_get_their_copies() {
         ("let one: str = names.get(0) else \"n\"; print(one)", "let one: str = names.get(0).copy() else \"n\"; print(one)"),
         ("let one: str = names.get(0) else word; print(one)", "let one: str = (names.get(0) else word).copy(); print(one)"),
         ("let one: str = own.is_empty() ? \"n\" : word; print(one)", "let one: str = own.is_empty() ? \"n\" : word.copy(); print(one)"),
+        (
+            "let mut a = str(\"a\"); for t in &[&mut a] { print(keep(t).name) }",
+            "let mut a = str(\"a\"); for t in &[&mut a] { print(keep(t.copy()).name) }",
+        ),
         ("for name in &names { print(keep(name).name) }", "for name in &names { print(keep(name.copy()).name) }"),
     ] {
         assert_eq!(fixed(&program(old, "&str")), program(new, "&str"));

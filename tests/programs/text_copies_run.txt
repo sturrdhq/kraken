@@ -150,3 +150,31 @@ fn main() {
 //> 42
 //> 4
 //> 17 62
+
+=== texts_behind_two_pointers
+struct User { name: str }
+
+fn all_of(texts: &[&mut str]) -> [str] {
+    let mut all: [str] = []
+    for text in texts { all.push(text.copy()) }
+    return all
+}
+
+fn main() {
+    let mut a = str("one that is long enough for the heap")
+    let mut b = str("two")
+    let mut all = all_of(&[&mut a, &mut b])
+    all[0].push('!')
+    a.push('?')
+    print(all, a, b)
+    let mut m: [str: int] = [:]
+    for text in &[&mut a, &mut b] {
+        *m.get_or_insert(text.copy(), 0) += 1
+        m[text.copy()] += 1
+        let user = User(name: text.copy())
+        print(user.name, m[user.name])
+    }
+}
+//> ["one that is long enough for the heap!", "two"] one that is long enough for the heap? two
+//> one that is long enough for the heap? 2
+//> two 2
