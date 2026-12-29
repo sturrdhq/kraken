@@ -366,6 +366,67 @@ fn main() {
 }
 //> 150 true true
 
+=== after_a_crash_in_a_key_a_map_is_as_it_was
+import "std/sync"
+
+struct Bad { n: int, name: str, stops: bool }
+
+impl Hashable for Bad {
+    fn key(&self) -> str {
+        let few = [1]
+        return if self.stops { f"{few[9 + self.n as usize]}" } else { f"{self.name} {self.n}" }
+    }
+}
+
+fn bad(n: int, stops: bool) -> Bad {
+    return Bad(n: n, name: "a name that is long enough", stops: stops)
+}
+
+struct Kept {
+    all: [Bad: str]
+    size: int
+    right: &sync.Mutex[int]
+
+    /// Also runs after a crash, and sees the map as it was before.
+    auto fn close(self) {
+        let mut found = 0
+        for i in 0..self.size {
+            if let v = self.all.get(bad(i, false)) {
+                if *v == f"a value that is long enough {i}" { found += 1 }
+            }
+        }
+        let mut seen = 0
+        for k, v in self.all { if v.ends_with(f" {k.n}") { seen += 1 } }
+        if self.all.len() as int == self.size && found == self.size && seen == self.size {
+            self.right.update(|n| { *n += 1 })
+        } else {
+            print("WRONG", self.size, self.all.len(), found, seen)
+        }
+    }
+}
+
+fn main() {
+    let right = sync.Mutex.new(0)
+    for size in 0..20 {
+        for way in 0..3 {
+            let done = sync.catch_panic(|| {
+                let mut kept = Kept(all: [:], size: size, right: &right)
+                for i in 0..size { kept.all[bad(i, false)] = f"a value that is long enough {i}" }
+                if way == 0 { kept.all[bad(size, true)] = str("never") }
+                if way == 1 {
+                    *kept.all.get_or_insert(bad(size, true), str("never")) = str("never")
+                }
+                if way == 2 { let _ = kept.all.remove(bad(size, true)) }
+                1
+            }) else 0
+            // An empty map has no key to compare with.
+            if done != 0 && size > 0 { print("NO CRASH", size, way) }
+        }
+    }
+    right.update(|n| { print(*n) })
+}
+//> 60
+
 === a_set_keeps_the_value_that_was_there_first
 import { Set } from "std/collections"
 import { Equatable, Hashable } from "std/traits"

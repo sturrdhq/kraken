@@ -4326,6 +4326,17 @@ impl<'a> CGenerator<'a> {
             self.out,
             "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, size_t cap, bool add, {key} new_key) {{\n\
              \x20   KrMapAny m = kr_map_read(map);\n\
+             \x20   if (m.cap < 8u && cap <= 8u) {{\n\
+             \x20       uint64_t hash = 0;\n\
+             \x20       if (add) {{\n\
+             \x20           {key} key = new_key;\n\
+             \x20           uint64_t salt = kr_map_salt(NULL, cap);\n\
+             \x20           hash = {hash};\n\
+             \x20       }}\n\
+             \x20       uint8_t* marks = kr_map_widen(map, entry, cap, add);\n\
+             \x20       if (add) marks[m.len] = (uint8_t)(hash >> 57);\n\
+             \x20       return m.len;\n\
+             \x20   }}\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
              {new_table}\
              \x20   uint8_t* marks = entries + cap * entry;\n\
@@ -4373,7 +4384,7 @@ impl<'a> CGenerator<'a> {
              \x20           return (KrMapPut){{ i, false }};\n\
              \x20       }}\n\
              \x20   }}\n\
-             \x20   return (KrMapPut){{ {keys}_grow(map, entry, kr_map_grown(m.cap, m.len), true, key), false }};\n\
+             \x20   return (KrMapPut){{ {keys}_grow(map, entry, kr_map_grown(m.cap, m.len, entry), true, key), false }};\n\
              }}"
         )
         .unwrap();
@@ -4391,7 +4402,7 @@ impl<'a> CGenerator<'a> {
                  \x20           return i;\n\
                  \x20       }}\n\
                  \x20   }}\n\
-                 \x20   return {keys}_grow(map, entry, kr_map_grown(m.cap, m.len), true, key);\n\
+                 \x20   return {keys}_grow(map, entry, kr_map_grown(m.cap, m.len, entry), true, key);\n\
                  }}"
             )
             .unwrap();
@@ -5260,6 +5271,8 @@ impl<'a> CGenerator<'a> {
             .unwrap();
         }
 
+        // The work for a list or a map stays on the stack while something is left in it. If a value in it holds no others, as
+        // the ends of a tree, the next one follows at once.
         for (i, elem) in list_elems.iter().enumerate() {
             let tag = l_off + i;
             let ect = self.c_type(elem);
@@ -5269,44 +5282,25 @@ impl<'a> CGenerator<'a> {
                  \x20               {ect}* _d = ({ect}*)w.u.list.data;\n\
                  \x20               size_t _idx = w.u.list.idx;\n\
                  \x20               size_t _len = w.u.list.len;\n\
-                 \x20               size_t _cap = w.u.list.cap;\n\
-                 \x20               if (_idx >= _len) {{\n\
-                 \x20                   kr_free(_d, _cap * sizeof({ect}));\n\
-                 \x20               }} else if (_idx + 1u < _len) {{\n\
-                 \x20                   kr_dstk{scc_id}_push_list(stk, {tag}u, _d, _idx + 1u, _len, _cap);"
+                 \x20               size_t _at = stk->len++;\n\
+                 \x20               for (; _idx + 1u < _len && stk->len == _at + 1u; _idx++) {{\n\
+                 \x20                   stk->buf[_at].u.list.idx = _idx + 1u;"
             )
             .unwrap();
-            self.emit_scc_drop_field(
-                scc_id,
-                elem,
-                "(&_d[_idx])",
-                &box_idx,
-                b_off,
-                &list_idx,
-                l_off,
-                &map_idx,
-                m_off,
-                0,
-                "                    ",
-            );
-            writeln!(self.out, "                }} else {{").unwrap();
-            self.emit_scc_drop_field(
-                scc_id,
-                elem,
-                "(&_d[_idx])",
-                &box_idx,
-                b_off,
-                &list_idx,
-                l_off,
-                &map_idx,
-                m_off,
-                0,
-                "                    ",
-            );
+            self.emit_scc_drop_field(scc_id, elem, "(&_d[_idx])", &box_idx, b_off, &list_idx, l_off, &map_idx, m_off, 0, "                    ");
             writeln!(
                 self.out,
-                "                    kr_free(_d, _cap * sizeof({ect}));\n\
-                 \x20               }}\n\
+                "                }}\n\
+                 \x20               if (stk->len != _at + 1u) break;\n\
+                 \x20               stk->len = _at;\n\
+                 \x20               if (_idx < _len) {{"
+            )
+            .unwrap();
+            self.emit_scc_drop_field(scc_id, elem, "(&_d[_idx])", &box_idx, b_off, &list_idx, l_off, &map_idx, m_off, 0, "                    ");
+            writeln!(
+                self.out,
+                "                }}\n\
+                 \x20               kr_free(_d, w.u.list.cap * sizeof({ect}));\n\
                  \x20               break;\n\
                  \x20           }}"
             )
@@ -5315,64 +5309,37 @@ impl<'a> CGenerator<'a> {
 
         for (i, (k, v)) in map_kvs.iter().enumerate() {
             let tag = m_off + i;
-            let km = self.mangle(k);
-            let vm = self.mangle(v);
-            let entry_ct = format!("KrMapEntry_{km}__{vm}");
-            let dk = self.emit_drop_call(k, "&_e[_idx].key");
+            let entry_ct = format!("KrMapEntry_{}__{}", self.mangle(k), self.mangle(v));
+            let drop_key = self.emit_drop_call(k, "&_e[_idx].key").map(|call| format!("{call};")).unwrap_or_default();
             writeln!(
                 self.out,
                 "            case {tag}u: {{\n\
                  \x20               {entry_ct}* _e = ({entry_ct}*)w.u.map.entries;\n\
-                 \x20               size_t _idx = w.u.map.idx;\n\
                  \x20               size_t _cap = w.u.map.cap;\n\
-                 \x20               _idx = kr_map_next(_e, sizeof({entry_ct}), _cap, _idx);\n\
-                 \x20               if (_idx >= _cap) {{\n\
-                 \x20                   kr_free(_e, kr_map_bytes(_cap, sizeof({entry_ct})));\n\
-                 \x20               }} else {{"
+                 \x20               size_t _idx = kr_map_next(_e, sizeof({entry_ct}), _cap, w.u.map.idx);\n\
+                 \x20               size_t _at = stk->len++;\n\
+                 \x20               while (_idx < _cap && stk->len == _at + 1u) {{\n\
+                 \x20                   {drop_key}\n\
+                 \x20                   size_t _ni = kr_map_next(_e, sizeof({entry_ct}), _cap, _idx + 1u);\n\
+                 \x20                   if (_ni >= _cap) break;\n\
+                 \x20                   stk->buf[_at].u.map.idx = _ni;"
             )
             .unwrap();
-            if let Some(c) = dk {
-                writeln!(self.out, "                    {c};").unwrap();
-            }
+            self.emit_scc_drop_field(scc_id, v, "(&_e[_idx].val)", &box_idx, b_off, &list_idx, l_off, &map_idx, m_off, 0, "                    ");
             writeln!(
                 self.out,
-                "                    size_t _ni = kr_map_next(_e, sizeof({entry_ct}), _cap, _idx + 1u);\n\
-                 \x20                   if (_ni < _cap) {{\n\
-                 \x20                       kr_dstk{scc_id}_push_map(stk, {tag}u, _e, _ni, _cap);"
-            )
-            .unwrap();
-            self.emit_scc_drop_field(
-                scc_id,
-                v,
-                "(&_e[_idx].val)",
-                &box_idx,
-                b_off,
-                &list_idx,
-                l_off,
-                &map_idx,
-                m_off,
-                0,
-                "                        ",
-            );
-            writeln!(self.out, "                    }} else {{").unwrap();
-            self.emit_scc_drop_field(
-                scc_id,
-                v,
-                "(&_e[_idx].val)",
-                &box_idx,
-                b_off,
-                &list_idx,
-                l_off,
-                &map_idx,
-                m_off,
-                0,
-                "                        ",
-            );
-            writeln!(
-                self.out,
-                "                        kr_free(_e, kr_map_bytes(_cap, sizeof({entry_ct})));\n\
-                 \x20                   }}\n\
+                "                    _idx = _ni;\n\
                  \x20               }}\n\
+                 \x20               if (stk->len != _at + 1u) break;\n\
+                 \x20               stk->len = _at;\n\
+                 \x20               if (_idx < _cap) {{"
+            )
+            .unwrap();
+            self.emit_scc_drop_field(scc_id, v, "(&_e[_idx].val)", &box_idx, b_off, &list_idx, l_off, &map_idx, m_off, 0, "                    ");
+            writeln!(
+                self.out,
+                "                }}\n\
+                 \x20               kr_free(_e, kr_map_bytes(_cap, sizeof({entry_ct})));\n\
                  \x20               break;\n\
                  \x20           }}"
             )
@@ -5396,9 +5363,15 @@ impl<'a> CGenerator<'a> {
             }
             let m = self.mangle(ty);
             let ct = self.c_type(ty);
+            // Many values hold no others, such as the ends of a tree. They need no stack, and mostly not even a call.
+            let nothing = self.holds_nothing(ty, "(*v)");
+            let (start, name) = match nothing {
+                Some(_) => ("KR_UNUSED KR_NOINLINE static ", format!("kr_scc{scc_id}_drop_{m}")),
+                None => (link, format!("kr_drop_{m}")),
+            };
             writeln!(
                 self.out,
-                "{link}void kr_drop_{m}({ct}* v) {{\n\
+                "{start}void {name}({ct}* v) {{\n\
                  \x20   KrDStk_scc{scc_id} _stk;\n\
                  \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = {ON_STACK}u; _stk.near = {NEAR}u;\n\
                  \x20   KrDStk_scc{scc_id}* stk = &_stk;"
@@ -5422,7 +5395,44 @@ impl<'a> CGenerator<'a> {
                 "    if (_stk.buf != _stk.inline_buf) kr_free(_stk.buf, _stk.cap * sizeof(KrDW_scc{scc_id}));\n}}"
             )
             .unwrap();
+            if let Some(nothing) = nothing {
+                writeln!(self.out, "{link}void kr_drop_{m}({ct}* v) {{\n    if (!({nothing})) {name}(v);\n}}").unwrap();
+            }
             drop_emitted.insert(ty.clone());
+        }
+    }
+
+    /// C code that is true if nothing has to be given back when the value in `place` goes away. None if that isn't quick
+    /// to find out.
+    fn holds_nothing(&self, ty: &Type, place: &str) -> Option<String> {
+        /// More fields than this take longer than they save.
+        const MOST: usize = 4;
+        if !self.needs_drop(ty) {
+            return Some("true".to_string());
+        }
+        match ty {
+            Type::Str => Some(format!("{place}.cap == 0")),
+            Type::List(_) => Some(format!("{place}.data == NULL")),
+            Type::Map(..) => Some(format!("{place}.entries == NULL")),
+            Type::Optional(_) if self.is_opt_boxed(ty) => Some(format!("{place} == NULL")),
+            Type::Struct(name) if !self.registry.closes_itself(name) => {
+                let fields = &self.structs_by_name.get(name)?.fields;
+                let held: Vec<_> = fields.iter().filter(|(_, ty)| self.needs_drop(ty)).collect();
+                // A struct can't contain itself without a list, a map or a pointer in between, so this ends.
+                let first = held.iter().take(MOST + 1);
+                let all: Option<Vec<_>> = first.map(|(field, ty)| self.holds_nothing(ty, &format!("{place}.f_{field}"))).collect();
+                all.filter(|all| all.len() <= MOST).map(|all| all.join(" && "))
+            }
+            Type::Enum(name) => {
+                let variants = &self.enums_by_name.get(name)?.variants;
+                let holds = |fields: &[(Option<String>, Type)]| {
+                    fields.iter().any(|(_, ty)| self.registry.is_boxed_enum_field(name, ty) || self.needs_drop(ty))
+                };
+                let empty = variants.iter().enumerate().filter(|(_, variant)| !holds(&variant.fields));
+                let empty = empty.fold(0u64, |all, (i, _)| all | 1u64.checked_shl(i as u32).unwrap_or(0));
+                (empty != 0 && variants.len() <= 64).then(|| format!("({empty}ull >> {}) & 1u", self.tag(name, place)))
+            }
+            _ => None,
         }
     }
 
