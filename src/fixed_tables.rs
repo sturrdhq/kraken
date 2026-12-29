@@ -4,8 +4,9 @@
 //! the end. With only fixed values in it, one table in the program is enough for all calls, as for a `const`. rustc
 //! does the same with `&[1, 2, 3]`.
 //!
-//! That is only right for a list that is read. If something changes it, takes it over or closes a value in it, each call
-//! needs a new one, and everything stays as it was. So does a list whose address goes to C, because C may write to it.
+//! That is only right for a list that is read. If something changes it, takes it over or closes a value in it, each
+//! call needs a new one, and nothing is different from before. The same is true if its address goes to C, which may
+//! write there.
 //!
 //! The checker doesn't know about any of this. For it, the list ends with the function, and so does each `&` into it.
 
