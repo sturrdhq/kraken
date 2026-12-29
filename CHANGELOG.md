@@ -8,6 +8,36 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Changes that break programs
+
+**A closure with a body in `{ }` needs `return` for its value**, as a function does. Until now, its last line was the value. Without the `{ }`, nothing changes: `|x| x * 2` still needs no `return`, and neither does `|x| if x > 0 { 1 } else { 2 }`. `kraken lint --fix` puts each missing `return` into your programs, so they do the same as before.
+
+Before:
+
+```kraken old
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        double + 1
+    })
+    print(sums)
+}
+```
+
+Now:
+
+```kraken
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        return double + 1
+    })
+    print(sums)
+}
+```
+
+If the last line is a call such as `save(x)`, and something uses the call that the closure is for, as in `let task = spawn(|| { save(x) })`, the message shows both ways: `return` to give the result back, and `let _ =` if nobody needs it.
+
 ### New
 
 - **Default values**, for the parameters of a function and the fields of a struct: with `fn connect(host: &str, port: int = 8080, tls: bool = false)`, you can write `connect("a")`, or `connect("a", tls: true)` to leave out only `port`. With `struct Options { host: str, port: int = 8080 }`, `Options(host: "a")` is enough. The value can be a number, a text, a constant, `none`, or a list, a map or a struct made of these, but no call of a function. The program is the same as with the value written out, so it costs nothing. In JSON, a field that is missing in the text gets its default value; if `fields()` says `OmitEmpty` or `OmitNone` for it, a missing one is still empty or `none`.
