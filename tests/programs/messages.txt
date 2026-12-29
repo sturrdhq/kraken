@@ -3475,3 +3475,49 @@ fn main() { print(twice(2)) }
 //>   |             ^ this value isn't returned
 //>   = help: a function only gives back a value with `return`, so write it before the value:
 //>               0 { return 1 }
+
+=== a line that starts with an operator that can't begin a value
+fn small(x: int) -> bool { return x < 10 }
+fn main() {
+    let found = small(77)
+        && small(5)
+    print(found)
+}
+//> error: a line can't start with `&&`
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let found = small(77)
+//>   |                         - the line ends here
+//> 4 |         && small(5)
+//>   |         ^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `&&` at its end:
+//>               let found = small(77) &&
+//>                   small(5)
+
+=== a line that starts with an operator that can't begin a value after a semicolon
+fn main() {
+    let a = 1
+    let y = a;
+        + a
+    print(y)
+}
+//> error: a line can't start with `+`
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let y = a;
+//>   |              - the line ends here
+//> 4 |         + a
+//>   |         ^ so this is a line of its own
+//>   = help: to go on with the line before, put the `+` at its end
+
+=== an operator that can't begin a value after a line without one
+fn main() {
+    let a = 1
+    print(a)
+        == 2
+}
+//> error: expected expression, found `==`
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         == 2
+//>   |         ^^

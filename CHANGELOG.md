@@ -10,7 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Changes that break programs
 
-**A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. In a test, the help says to write `assert`.
+**A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. That also goes for `&&`, `+`, `==` and the other operators that can't begin a value, where the message was "expected expression" before. In a test, the help says to write `assert`.
 
 Before:
 ```kraken old
