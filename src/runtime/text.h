@@ -547,7 +547,7 @@ KR_UNUSED static inline uint64_t kr_text_last(const uint8_t* end, size_t len, si
 }
 
 /* Adds a text as JSON: in quotes and with escapes. It is copied while the next byte that needs an escape is looked for. */
-KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) {
+KR_UNUSED KR_INLINE void kr_text_add_quoted_here(KrStr* b, KrStrView s) {
     /* There is always room for the rest of the text, one more byte, and 8 bytes that are written too much. */
     const size_t more = 9u;
     const uint8_t* y = s.ptr;
@@ -611,6 +611,9 @@ KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) {
     *at++ = '"';
     b->len = (size_t)(at - b->ptr);
 }
+
+/* The same as a function. In a program of several files, the others have one with the code inside, see `kr_rt_text_add_quoted`. */
+KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted_here(b, s); }
 
 /* What comes in place of a byte, at most 6 bytes. */
 typedef struct {

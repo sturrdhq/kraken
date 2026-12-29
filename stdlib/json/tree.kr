@@ -19,7 +19,7 @@ fn any_value(parser: &mut Parser, level: int) -> Json? {
     let end = value_at(parser, at, level, 0, &mut out)
     if end == 0 { return none }
     parser.at = end
-    return out
+    return taken(out)
 }
 
 /// Reads a value that is no array and no object. `b` is its first byte.
@@ -343,6 +343,10 @@ fn add_text(_text: &str, at: usize, _made: &mut str) -> usize { return at }
 /// Writes a value to a place that still has the `Json.Null` from the start. So nothing has to be dropped there, and `*out = value`
 /// would look for that each time. The body is C code of the compiler.
 fn put(out: &mut Json, value: Json) { *out = value }
+
+/// The value as it is. It was written a moment ago in parts of 8 bytes, and here it's also read in such parts: a processor may have to
+/// wait for a larger one until the small ones are in memory. The body is C code of the compiler.
+fn taken(value: Json) -> Json? { return value }
 
 /// Gives back the room that a list doesn't need, if it has room for at most 32 items. The body is C code of the compiler.
 fn give_back[T](_list: &mut [T]) {}

@@ -1976,7 +1976,7 @@ void kr_rt_text_add_html(KrStr* b, KrStrView s) { kr_text_add_html(b, s); }
 #if defined(__APPLE__)
 void kr_rt_text_copy_few(uint8_t* to, const uint8_t* from, size_t len) { kr_text_copy_few(to, from, len); }
 #endif
-void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted(b, s); }
+void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted_here(b, s); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
 bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) { return kr_split_part(s, separator, at, part); }
 KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }
@@ -2018,7 +2018,9 @@ mod tests {
     /// Clang has no work with these, so a small program that reads a `Json` stays in one file. In several, it can be slower.
     #[test]
     fn functions_that_are_a_line_of_c_do_not_count() {
-        for name in ["std/json::add_name", "std/json::put", "std/json::give_back[std/json::Member]", "std/csv::next_of"] {
+        let names =
+            ["std/json::add_name", "std/json::put", "std/json::taken", "std/json::give_back[std/json::Member]", "std/csv::next_of"];
+        for name in names {
             assert!(is_a_line_of_c(name), "{name}");
         }
         for name in ["std/json::value_at", "std/json::give_back_more", "put", "give_back[int]", "add_name", "main"] {
@@ -2773,10 +2775,19 @@ fn main() {
         }
     }
 
-    /// `never_inline` in `codegen_c.rs` knows this function by its name.
+    /// `never_inline` in `codegen_c.rs` knows these functions by their names.
     #[test]
-    fn the_multiplication_that_stays_a_call_is_in_the_library() {
+    fn the_functions_that_stay_a_call_are_in_the_library() {
         assert!(include_str!("../stdlib/crypto/ed25519.kr").contains("\nfn fe_times("));
+        assert!(include_str!("../stdlib/json/tree.kr").contains("\nfn any_value("));
+    }
+
+    /// `kr_json_add_name` calls it too. With only a call in the function for the other files, each text that is written would take a
+    /// jump more.
+    #[test]
+    fn the_function_that_writes_a_text_in_quotes_has_its_own_code() {
+        let c = build_runtime_c(false, false, false);
+        assert!(c.contains("\nvoid kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted_here(b, s); }\n"));
     }
 
     #[test]
