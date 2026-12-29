@@ -3,7 +3,7 @@ import "std/clock"
 import "std/net"
 import { WakeReason } from "std/net"
 import "std/sync"
-import { Mutex, Sender, Shared } from "std/sync"
+import { Mutex, NotReceived, Receiver, Sender, Shared } from "std/sync"
 
 /// Both ends of a new connection. Only one of them is a `Connection`.
 struct Ends {
@@ -240,6 +240,12 @@ fn report(conn: Connection, who: Who, reason: WakeReason) {
     let _ = who.to.send(Woken(name: who.name, conn: conn, reason: reason))
 }
 
+/// Whether nobody wakes up for some time, although somebody still could.
+fn nobody_wakes(woken: &Receiver[Woken]) -> bool {
+    let _kept = woken.recv_timeout(100) else err { return err == NotReceived.TimedOut }
+    return false
+}
+
 /// One handle waits to read and another one to write, both without a task. The other side reads, and only the one who
 /// wants to write wakes up.
 fn room_only_wakes_the_writer() fails str {
@@ -249,10 +255,7 @@ fn room_only_wakes_the_writer() fails str {
     let writer = ends.conn.share()
     ends.conn.park_with(5000, Who(name: str("reader"), to: woken.sender.share()), report)
     writer.park_writing_with(5000, Who(name: str("writer"), to: woken.sender.share()), report)
-    print(
-        woken.receiver.recv_timeout(100).is_none(),
-        (try read_all(&mut ends.other, sent)).len() == sent,
-    )
+    print(nobody_wakes(&woken.receiver), (try read_all(&mut ends.other, sent)).len() == sent)
     let mut first = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     print(
         first.name,
@@ -260,7 +263,7 @@ fn room_only_wakes_the_writer() fails str {
         can_write_some(&mut first.conn, "there is room"),
         next(&mut ends.other),
     )
-    print(woken.receiver.recv_timeout(100).is_none())
+    print(nobody_wakes(&woken.receiver))
     try ends.other.write_str("hello", 5000)
     let mut second = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     print(second.name, second.reason, next_of(&mut second.conn))

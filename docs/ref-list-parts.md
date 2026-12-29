@@ -41,7 +41,7 @@ A `&[T]` is a pointer and a length. Making one costs nothing, and a loop over it
 
 ## What it can do
 
-It has `[i]`, `==`, `for` loops, and the methods of a list that only read: [`len`](ref-lists.md#len), [`is_empty`](ref-lists.md#is_empty), [`get`](ref-lists.md#get), [`slice`](ref-lists.md#slice), [`contains`](ref-lists.md#contains), [`index_of`](ref-lists.md#index_of) and [`copy`](ref-lists.md#copy), which gives a list.
+It has `[i]`, `==`, `for` loops, and the methods of a list that only read: [`len`](ref-lists.md#len), [`is_empty`](ref-lists.md#is_empty), [`get`](ref-lists.md#get), [`first`](ref-lists.md#first), [`last`](ref-lists.md#last), [`slice`](ref-lists.md#slice), [`contains`](ref-lists.md#contains), [`index_of`](ref-lists.md#index_of) and [`copy`](ref-lists.md#copy), which gives a list.
 
 `==` between two of them compares the items.
 

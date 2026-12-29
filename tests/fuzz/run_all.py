@@ -158,6 +158,7 @@ USUAL = {
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
     "resultfuzz": (SOME, 30, 0.1),
+    "nestfuzz": (SOME, 30, 0.9),
     "arrfuzz3_na": (SOME, 1, 0.05),
     "fuzz2_na": (SOME, 1, 0.04),
     "mapfuzz3_na": (SOME, 1, 0.1),
@@ -921,6 +922,11 @@ def main():
         (
             "resultfuzz",
             [py, os.path.join(FUZZ_DIR, "resultfuzz.py"), kraken, os.path.join(tmp, "result"), str(seed), str(cnt(60, 15))],
+            check_tried,
+        ),
+        (
+            "nestfuzz",
+            [py, os.path.join(FUZZ_DIR, "nestfuzz.py"), kraken, os.path.join(tmp, "nest"), str(seed), str(cnt(80, 20))],
             check_tried,
         ),
         (
