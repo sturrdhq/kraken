@@ -1462,7 +1462,9 @@ impl<'a> FnChecker<'a> {
         let mut found_at: Vec<Rc<DataAt>> = Vec::new();
         // Whether a `&` leads to the data. An entry that is mutable can stand for a `&` too: a call that
         // returns `Reader(text: &h.text, words: &mut h.words)` only says that it can change `h`.
-        debug_assert!(self.has_data_behind_locks(param, start), "a lock without its data: {start:?}");
+        if cfg!(debug_assertions) && !self.has_data_behind_locks(param, start) {
+            self.without_data.borrow_mut().get_or_insert_with(|| format!("{start:?}"));
+        }
         let own_leaves = self.leaves_of(param);
         let is_lent = |b: &BorrowEntry| {
             let data = self.data_at(b);

@@ -1621,6 +1621,7 @@ impl<'p> ProgramChecker<'p> {
             checker.answers = std::mem::take(&mut self.answers).for_types_in(&self.registry);
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             self.answers = std::mem::take(&mut checker.answers);
+            self.without_data = self.without_data.take().or(checker.without_data.take());
             checker.findings.settled_sites.extend(settled_sites.drain());
             checker.findings.open_sites.extend(open_sites.drain());
             let mut found = checker.findings;
@@ -1922,6 +1923,9 @@ impl<'p> ProgramChecker<'p> {
     /// True if a check with stand-ins got to a limit. Then only that is reported, because the rest of the
     /// generic code wasn't checked, and what was found before could be a mistake only for the stand-in.
     fn stopped_with(&mut self, alone: &mut Self) -> bool {
+        if alone.diagnostics.is_empty() {
+            self.without_data = self.without_data.take().or(alone.without_data.take());
+        }
         let limit = alone.over_limit.take().and_then(|mut found| found.pop());
         let is_over = limit.is_some();
         if is_over {

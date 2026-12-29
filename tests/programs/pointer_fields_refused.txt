@@ -1280,3 +1280,29 @@ fn main() {
     print(kept[0])
 }
 //> cannot mutate `items` while it is borrowed
+
+=== a_wrong_function_keeps_a_pointer_and_another_one_uses_it
+struct Taken { list: &mut [&&mut [int]], new: [&mut [int]] }
+
+struct Whole { p: &&mut [int] }
+
+struct View { p: &[int], text: (&mut str)? }
+
+fn take(t: Taken) {
+    let mut t = t
+    t.list.push(&mut t.new[0])
+}
+
+fn view(x: Whole) -> View { return View(p: &*(*x.p), text: none) }
+
+fn same(x: &[int]) -> &[int] { return x }
+
+fn main() {
+    let mut xs = [1, 2]
+    let mut list: [&&mut [int]] = []
+    let mut p = &mut xs
+    take(Taken(list: &mut list, new: [&mut *p]))
+    let v = view(Whole(p: list[0]))
+    print(same(v.p))
+}
+//> cannot push a shorter-lived borrow into `t`
