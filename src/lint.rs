@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Ident, Import, Item, Program};
-use crate::checker;
+use crate::checker::{self, closure_return::CLOSURE_RETURN};
 use crate::diagnostics::{Failure, to_json, why};
 use crate::format::{Comment, comments, format_source};
 use crate::json::Json;
@@ -206,8 +206,22 @@ fn change_of(error: &Diagnostic) -> Option<Fix> {
     let (line, more) = (lines.next(), lines.next());
     let title = line.filter(|_| more.is_none()).map_or("Change this as the help says".to_string(), |line| format!("Write `{line}`"));
     // Until Kraken 0.6.1, the compiler made this copy by itself, so the program does the same as before.
-    let safe = error.code == Some("missing-copy");
+    // Until 0.7.0, the last line of a closure was its value without a `return`.
+    let safe = matches!(error.code, Some("missing-copy" | CLOSURE_RETURN));
     (!edits.is_empty()).then_some(Fix { title, safe, edits })
+}
+
+/// Both ways to repair a closure that doesn't say whether its last line is its value. The first one is what the program did
+/// until Kraken 0.7.0.
+fn value_or_not(error: &Diagnostic) -> Option<[Fix; 2]> {
+    if error.code != Some(CLOSURE_RETURN) || !error.change.is_empty() {
+        return None;
+    }
+    let before = |text: &str| vec![(Span::new(error.span.start, error.span.start), text.to_string())];
+    Some([
+        Fix { title: "Give it back with `return`".to_string(), safe: true, edits: before("return ") },
+        Fix { title: "Leave its value out with `let _ =`".to_string(), safe: false, edits: before("let _ = ") },
+    ])
 }
 
 fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
@@ -431,6 +445,7 @@ fn with_errors(
         let repairs = repair.for_error(&diag);
         // A repair knows more about the program around it, and has better words.
         let change = change_of(&diag).filter(|_| repairs.is_empty());
+        let both = value_or_not(&diag);
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
@@ -443,6 +458,9 @@ fn with_errors(
         let ref_fix = fix_extra_ref(&tokens, &lint);
         lint.fix = lint.fix.or(from_fix).or(ref_fix).or(change);
         lint.more = repairs;
+        if let Some(ways) = both {
+            lint.more.splice(0..0, ways);
+        }
         if lint.fix.is_none() && !lint.more.is_empty() {
             lint.fix = Some(lint.more.remove(0));
         }

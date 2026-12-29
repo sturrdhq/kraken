@@ -18,7 +18,9 @@ use super::unused_lines::useless;
 use super::written::{Edits, at};
 use super::*;
 
-const MISSING: &str = "missing-return";
+/// The code of both errors. `kraken lint --fix` puts the `return` there, because the last line was the value until Kraken
+/// 0.7.0. So a program does the same as before.
+pub(crate) const CLOSURE_RETURN: &str = "closure-return";
 
 impl<'a> FnChecker<'a> {
     /// Checks that a closure doesn't end with a value without a `return`. Its last line is `expr`, at `span`, which has a
@@ -63,7 +65,7 @@ impl<'a> FnChecker<'a> {
     #[inline(never)]
     fn has_other_mistake(&self, span: Span) -> bool {
         let is_in = |d: &Diagnostic| span.start <= d.span.start && d.span.end <= span.end;
-        self.diagnostics.iter().any(|d| is_in(d) && d.code != Some(MISSING))
+        self.diagnostics.iter().any(|d| is_in(d) && d.code != Some(CLOSURE_RETURN))
     }
 }
 
@@ -71,7 +73,7 @@ impl<'a> FnChecker<'a> {
 #[cold]
 #[inline(never)]
 fn not_returned(expr: &Expr, body: Span) -> Diagnostic {
-    let found = Diagnostic::error("this value isn't returned", expr.span).with_code(MISSING);
+    let found = Diagnostic::error("this value isn't returned", expr.span).with_code(CLOSURE_RETURN);
     // `{ x * 2 }`: between the value and each of the two brackets, there is room for one space only.
     let (before, after) = (Span::new(body.start, expr.span.start), Span::new(expr.span.end, body.end));
     if before.end - before.start <= 2 && after.end - after.start <= 2 {
@@ -95,7 +97,7 @@ fn not_returned(expr: &Expr, body: Span) -> Diagnostic {
 #[inline(never)]
 fn result_or_not(expr: &Expr) -> Diagnostic {
     Diagnostic::error("this closure doesn't say whether it gives back the value of its last line", expr.span)
-        .with_code(MISSING)
+        .with_code(CLOSURE_RETURN)
         .with_help("to give it back, write `return` before it. If nobody needs it, write `let _ =` before it")
 }
 

@@ -17,7 +17,7 @@ mod c_calls_back;
 mod c_structs;
 mod c_types;
 mod closing;
-mod closure_return;
+pub(crate) mod closure_return;
 mod closures;
 mod calls;
 mod chains;
