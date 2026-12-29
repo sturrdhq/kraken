@@ -223,15 +223,15 @@ fn main() {
 }
 //> cannot move `&mut User` out of a container
 
-=== loop_value_needs_star
+=== loop_value_cannot_be_added
 fn sum[T](xs: &[T]) -> T {
     let mut n: T = xs[0]
     for x in xs { n += x }
     return n
 }
 
-fn main() { print(sum(&[1, 2])) }
-//> cannot apply `+=` to `int` and `&int`
+fn main() { print(sum(&[1, 2]), sum(&[true, false])) }
+//> cannot apply `+=` to `bool` and `bool`
 
 === endless_type
 struct A[T] { x: T, next: A[[T]]? }

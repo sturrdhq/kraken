@@ -253,7 +253,7 @@ fn main() {
     print(last)
     for x in xs.filter(|x| {
         words.push(f"number {x}")
-        x > 0
+        return x > 0
     }) {
         last = &words[0]
         if x > 0 { continue }
@@ -301,7 +301,7 @@ fn main() {
     let mut first: &str = ""
     words.retain(|w| {
         first = w
-        true
+        return true
     })
     print(first)
 }
@@ -313,7 +313,7 @@ fn main() {
     let mut first: &str = ""
     words.sort_by(|a, b| {
         first = a
-        a < b
+        return a < b
     })
     print(first)
 }
@@ -324,7 +324,7 @@ fn main() {
     let mut words = [str("a"), str("b")]
     words.retain(|w| {
         w.push_str("c")
-        true
+        return true
     })
 }
 //> cannot call `.push_str()` on `&str`

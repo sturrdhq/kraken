@@ -153,7 +153,7 @@ fn main() {
 import "std/sync"
 fn main() {
     let list = [1]
-    let t = sync.spawn(|| { list.push(2); list })
+    let t = sync.spawn(|| { list.push(2); return list })
     print(t.wait())
 }
 //> cannot change `list` with `.push()`, because `list` was made without `mut`
@@ -488,7 +488,7 @@ fn main() {
     let t = sync.spawn(|| {
         let i = sync.spawn(|| s.len())
         print(s)
-        i.wait()
+        return i.wait()
     })
     print(t.wait())
 }
@@ -532,7 +532,7 @@ fn main() {
     let mut n = 1
     let t = sync.spawn(|| {
         sync.spawn(|| { n += 1 }).wait()
-        n
+        return n
     })
     print(t.wait())
 }
@@ -835,7 +835,7 @@ fn name(p: &Page) -> int fails &str from p.name { fail p.name }
 fn main() {
     let t = sync.spawn(|| {
         let s = str("a")
-        try part(&s)
+        return try part(&s)
     })
     t.wait() else e { print(e); return }
 }

@@ -1,0 +1,294 @@
+=== a_parameter_that_is_left_out
+fn connect(host: &str, port: int = 8080, tls: bool = false) -> str {
+    return f"{host} {port} {tls}"
+}
+
+fn main() {
+    print(connect("a.org"))
+    //~ print(connect("a.org", 8080, false))
+    print(connect("a.org", 443))
+    //~ print(connect("a.org", 443, false))
+    print(connect("a.org", tls: true))
+    //~ print(connect("a.org", 8080, tls: true))
+    print(connect("a.org", 443, true))
+    print(connect(host: "a.org", port: 1))
+    //~ print(connect(host: "a.org", port: 1, false))
+}
+//> a.org 8080 false
+//> a.org 443 false
+//> a.org 8080 true
+//> a.org 443 true
+//> a.org 1 false
+
+=== every_kind_of_value
+enum Color { Red, Mix(r: int, g: int) }
+
+struct Size { w: int, h: int }
+
+const USUAL: int = 3
+
+fn show(
+    a: int = -1,
+    b: float = 1.5,
+    c: char = 'x',
+    d: str = "text",
+    e: &str = "view",
+    f: int? = none,
+    g: [int] = [1, 2],
+    h: [str: int] = ["one": 1],
+    i: Color = Color.Mix(r: 1, g: 2),
+    j: Color = Color.Red,
+    k: Size = Size(w: 1, h: USUAL),
+    l: int = USUAL * 2 + 1,
+    m: [u8; 3] = [0; 3],
+    n: u8 = 255,
+    o: int = int.max,
+    p: &Size = &Size(w: 7, h: 8),
+    q: [str] = [],
+    r: [str: str] = [:],
+    s: bool = !true,
+) {
+    print(a, b, c, d, e, f)
+    print(g, h, i, j, k)
+    print(l, m, n, o, p, q, r, s)
+}
+
+fn main() {
+    show()
+    show(5, c: 'y')
+}
+//> -1 1.5 x text view none
+//> [1, 2] {"one": 1} Mix(1, 2) Red Size(w: 1, h: 3)
+//> 7 [0, 0, 0] 255 9223372036854775807 Size(w: 7, h: 8) [] {} false
+//> 5 1.5 y text view none
+//> [1, 2] {"one": 1} Mix(1, 2) Red Size(w: 1, h: 3)
+//> 7 [0, 0, 0] 255 9223372036854775807 Size(w: 7, h: 8) [] {} false
+
+=== a_new_list_for_each_call
+fn with_last(n: int, all: [int] = [0]) -> [int] {
+    let mut all = all
+    all.push(n)
+    return all
+}
+
+fn main() {
+    let mut a = with_last(1)
+    //~ let mut a = with_last(1, [0])
+    a.push(9)
+    let b = with_last(2)
+    //~ let b = with_last(2, [0])
+    print(a, b, with_last(3, [7]))
+}
+//> [0, 1, 9] [0, 2] [7, 3]
+
+=== calls_in_calls
+fn half(n: int = 10) -> int { return n / 2 }
+
+fn sum(a: int = 1, b: int = 2) -> int { return a + b }
+
+fn main() {
+    print(sum(half(), half(4)), sum(b: half()), half(half()))
+    //~ print(sum(half(10), half(4)), sum(1, b: half(10)), half(half(10)))
+    let xs = [1, 2, 3]
+    print(xs.map(|x| sum(x)), xs.filter(|x| sum(x, half(2)) > 2))
+    //~ print(xs.map(|x| sum(x, 2)), xs.filter(|x| sum(x, half(2)) > 2))
+}
+//> 7 6 2
+//> [3, 4, 5] [2, 3]
+
+=== methods
+struct Door {
+    open: bool
+
+    fn new(open: bool = false) -> Door { return Door(open: open) }
+
+    fn push(&mut self, times: int = 1) -> &mut Door {
+        for _ in 0..times { self.open = !self.open }
+        return self
+    }
+
+    fn shown(&self, yes: &str = "open", no: &str = "closed") -> str {
+        return (self.open ? yes : no).copy()
+    }
+}
+
+fn main() {
+    let mut door = Door.new()
+    //~ let mut door = Door.new(false)
+    print(door.shown())
+    //~ print(door.shown("open", "closed"))
+    print(door.push().push(2).shown(no: "shut"))
+    //~ print(door.push(1).push(2).shown("open", no: "shut"))
+}
+//> closed
+//> open
+
+=== generic_functions
+fn pick[T](first: T, other: T? = none, more: [T] = []) -> int {
+    return (other == none ? 1 : 2) + more.len() as int
+}
+
+fn main() {
+    print(pick(1), pick("a", "b"), pick(1.5, more: [2.5, 3.5]))
+    //~ print(pick(1, none, []), pick("a", "b", []), pick(1.5, none, more: [2.5, 3.5]))
+}
+//> 1 2 3
+
+=== a_trait_has_the_value
+trait Shape {
+    fn area(&self, scale: int = 1) -> int
+
+    fn twice(&self, plus: int = 0) -> int { return self.area() * 2 + plus }
+}
+
+struct Square { side: int }
+
+impl Shape for Square {
+    fn area(&self, scale: int) -> int { return self.side * self.side * scale }
+}
+
+struct Line { length: int }
+
+impl Shape for Line {
+    fn area(&self, scale: int) -> int { return 0 * scale }
+
+    fn twice(&self, plus: int) -> int { return -plus }
+}
+
+fn both[T: Shape](shape: &T) -> int { return shape.area() + shape.area(10) + shape.twice() }
+
+fn main() {
+    let square = Square(side: 2)
+    print(square.area(), square.area(3), square.twice(), square.twice(5), both(&square))
+    //~ print(square.area(1), square.area(3), square.twice(0), square.twice(5), both(&square))
+    let line = Line(length: 4)
+    print(line.area(), line.twice(), line.twice(5), both(&line))
+    //~ print(line.area(1), line.twice(0), line.twice(5), both(&line))
+}
+//> 4 12 8 13 52
+//> 0 0 -5 0
+
+=== a_function_that_can_fail
+fn read(name: &str, most: int = 3) -> int fails str {
+    if most < 4 { fail f"{name}: {most}" }
+    return most
+}
+
+fn main() {
+    let first = read("a") else e {
+        //~ let first = read("a", 3) else e {
+        print(e)
+        0
+    }
+    print(first, read("b", 9) else 0)
+}
+//> a: 3
+//> 0 9
+
+=== the_function_as_a_value_has_all_parameters
+fn add(a: int, b: int = 1) -> int { return a + b }
+
+fn use_it(f: fn(int, int) -> int) -> int { return f(2, 3) }
+
+fn main() {
+    let f = add
+    print(f(1, 5), use_it(add), [1, 2].map(|x| add(x)))
+}
+//> 6 5 [2, 3]
+
+=== the_fields_of_a_struct
+struct Options {
+    port: int = 8080
+    host: str
+    tls: bool = false
+    tags: [str] = []
+}
+
+fn main() {
+    let a = Options(host: "a.org")
+    //~ let a = Options(host: "a.org", port: 8080, tls: false, tags: [])
+    let b = Options(host: "b.org", tls: true)
+    //~ let b = Options(host: "b.org", tls: true, port: 8080, tags: [])
+    let c = Options(1, "c.org")
+    //~ let c = Options(1, "c.org", false, [])
+    print(a)
+    print(b)
+    print(c, a == Options(host: "a.org"))
+}
+//> Options(port: 8080, host: "a.org", tls: false, tags: [])
+//> Options(port: 8080, host: "b.org", tls: true, tags: [])
+//> Options(port: 1, host: "c.org", tls: false, tags: []) true
+
+=== all_fields_have_a_value
+struct Retry { times: int = 3, wait: float = 0.5 }
+
+struct Job { name: str = "job", retry: Retry = Retry(), then: Retry = Retry(times: 1) }
+
+fn run(job: &Job = &Job(name: "usual")) -> int { return job.retry.times + job.then.times }
+
+fn main() {
+    print(Retry(), Job())
+    print(run(), run(&Job(retry: Retry(times: 10))))
+}
+//> Retry(times: 3, wait: 0.5) Job(name: "job", retry: Retry(times: 3, wait: 0.5), then: Retry(times: 1, wait: 0.5))
+//> 4 11
+
+=== a_generic_struct
+struct Stack[T] { items: [T] = [], top: T? = none, size: int = 0 }
+
+fn main() {
+    let a: Stack[int] = Stack()
+    let b = Stack[str]()
+    let c = Stack(items: [1.5])
+    print(a, b, c)
+}
+//> Stack(items: [], top: none, size: 0) Stack(items: [], top: none, size: 0) Stack(items: [1.5], top: none, size: 0)
+
+=== each_struct_has_its_own_list
+struct Post { title: str, tags: [str] = ["new"] }
+
+fn main() {
+    let mut a = Post(title: "a")
+    let b = Post(title: "b")
+    a.tags.push("hot")
+    print(a.tags, b.tags, Post(title: "c").tags)
+}
+//> ["new", "hot"] ["new"] ["new"]
+
+=== a_variable_with_the_name_of_the_constant
+const usual: int = 3
+const NAMES: [int; 2] = [1, 2]
+const HOST: &str = "a.org"
+
+fn connect(host: &str = HOST, first: str = HOST.copy()) -> str {
+    return f"{host} {first}"
+}
+
+struct Options { size: int = usual, all: [int] = [usual, usual + 1] }
+
+fn show(a: int = usual, b: int = -usual, c: [int; 2] = NAMES) -> str {
+    return f"{a} {b} {c}"
+}
+
+fn inside(usual: int) -> str {
+    return show(usual)
+}
+
+fn main() {
+    let usual = 50
+    let NAMES = "x"
+    let HOST = "b.org"
+    print(show(), usual, NAMES)
+    print(connect(), connect(HOST))
+    print(Options(), inside(7))
+    for usual in 8..9 {
+        print(show(c: [usual, usual]))
+    }
+    let f = |usual: int| show(b: usual)
+    print(f(9))
+}
+//> 3 -3 [1, 2] 50 x
+//> a.org a.org b.org a.org
+//> Options(size: 3, all: [3, 4]) 7 -3 [1, 2]
+//> 3 -3 [8, 8]
+//> 3 9 [1, 2]

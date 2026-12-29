@@ -1135,6 +1135,9 @@ impl Names<'_> {
                 for field in &mut s.fields {
                     self.refuse_self(&field.name);
                     self.type_expr(&mut field.ty);
+                    if let Some(value) = &mut field.default {
+                        self.expr(value);
+                    }
                 }
                 s.methods.iter_mut().for_each(|m| self.function(m));
                 self.type_params.truncate(outer);
@@ -1454,6 +1457,8 @@ impl Names<'_> {
         types.chain(&mut f.return_type).chain(&mut f.error_type).for_each(|ty| self.type_expr(ty));
         self.refuse_self(&f.name);
         f.params.iter().for_each(|p| self.refuse_self(&p.name));
+        // A default value stands outside of the function, so it doesn't see the other parameters.
+        f.params.iter_mut().filter_map(|p| p.default.as_mut()).for_each(|value| self.expr(value));
         self.scopes.push(f.params.iter().map(|p| p.name.name.clone()).collect());
         self.block(&mut f.body);
         self.scopes.pop();
@@ -1991,6 +1996,7 @@ mod tests {
         all.extend(programs(include_str!("../tests/programs/try_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/self_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/c_modules_refused.txt")));
+        all.extend(programs(include_str!("../tests/programs/defaults_files_refused.txt")));
         assert!(all.len() > 120);
         for (name, src, want) in all {
             let project = project_in(&src);

@@ -79,7 +79,7 @@ def shuffled(text, depth, rnd):
 def functions(c):
     """The C code of each function and each table, by name. Without the line in the program, and the numbers of constants."""
     c = re.sub(r"\b(_kr_(?:lconst|aconst|quoted)_)\d+\b", r"\1N", c)
-    c = re.sub(r'(\{"[^"\n]*", )\d+(, \d+\})', r"\1L\2", c)
+    c = re.sub(r'(\{"[^"\n]*", )\d+((?:, \d+)+\})', r"\1L\2", c)
     c = re.sub(r"(\.kr:)\d+", r"\1L", c)
     found = {}
     for m in re.finditer(r"^([^\s/#}][^\n;]*\{)\n.*?^\}", c, re.M | re.S):

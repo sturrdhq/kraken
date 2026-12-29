@@ -557,11 +557,39 @@ fn main() { print(add(1)) }
 error: `add` takes 2 arguments, found 1
 ```
 
-**Fix:** Compare it with the signature.
+If the function has [default values](ref-functions.md#default-values), the message names the parameter that is missing:
+
+```kraken error
+fn connect(host: &str, port: int = 8080) { print(host, port) }
+
+fn main() { connect() }
+```
+
+```text
+error: `connect` needs `host`
+```
+
+**Fix:** Compare it with the signature. Only a parameter with a default value can be left out.
+
+### default-value
+
+This can't be a default value, or it can't stand here.
+
+```kraken error
+fn read(size: int, limit: int = size * 2) { print(size, limit) }
+
+fn main() { read(1) }
+```
+
+```text
+error: a default value can't use another parameter, here `size`
+```
+
+**Fix:** Use an optional, as in the help: `limit: int? = none`, and `let limit = limit else size * 2` in the function. For a field of a struct, leave the default value out, and calculate it in a function that makes the struct, such as `new`. See [Default values](ref-functions.md#default-values).
 
 ### missing-field
 
-A struct needs a value for every field.
+A struct needs a value for every field without a [default value](ref-structs.md#default-values).
 
 ```kraken error
 struct User { name: str, age: int }
@@ -570,7 +598,7 @@ fn main() { print(User(name: "Ada")) }
 ```
 
 ```text
-error: missing field `age` in `User` constructor
+error: `User` needs `age`
 ```
 
 **Fix:** Add it.
@@ -706,6 +734,8 @@ error: `sign` can finish without returning a value
 ```
 
 **Fix:** Write `return` before the value, or add a `return` at the end.
+
+For a closure, see [closure-return](#closure-return).
 
 ### missing-return-value
 
@@ -2223,7 +2253,7 @@ This type already has the trait, and there can't be a second rule.
 
 ```kraken error
 impl Equatable for int {
-    fn equals(&self, other: &int) -> bool { return *self % 10 == *other % 10 }
+    fn equals(&self, other: &int) -> bool { return self % 10 == other % 10 }
 }
 
 fn main() { print(1 == 11) }
@@ -2636,6 +2666,42 @@ error: `users.User` can't be written as JSON here
 **Fix:** Name the field in [`fields()`](std-json.md#private-fields), or write the JSON in the module of the struct.
 
 ## Closures
+
+### closure-return
+
+A closure with `{ }` gives a value only with [`return`](ref-closures.md#syntax), as a function does.
+
+```kraken error
+fn main() {
+    let double = |x: int| { x * 2 }
+    print(double(4))
+}
+```
+
+```text
+error: this value isn't returned
+  = help: a closure with `{ }` only gives back a value with `return`. For one value alone, leave out the `{ }`
+```
+
+If the last line is a call, and something uses the closure, the compiler can't know whether you want the result of that call:
+
+```kraken error
+import "std/sync"
+
+fn work() -> int { return 1 }
+
+fn main() {
+    let task = sync.spawn(|| { work() })
+    task.wait()
+}
+```
+
+```text
+error: this closure doesn't say whether it gives back the value of its last line
+  = help: to give it back, write `return` before it. If nobody needs it, write `let _ =` before it
+```
+
+**Fix:** Write `return work()` to get the result, or `let _ = work()` if nobody needs it. In older programs, [`kraken lint --fix`](tool-lint.md#use-it) writes the `return`, because that is what they did before.
 
 ### closure-changes
 

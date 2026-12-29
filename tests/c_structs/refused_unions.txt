@@ -38,7 +38,7 @@ error: the values before `..` need names
    |                    ^
    = help: write the name of the field before the value, and `:` between them
 
-error: missing field `down` in `key_event` constructor
+error: `key_event` needs `down`
   --> main.kr:24:13
    |
  6 |     struct key_event { key: i32, down: bool }

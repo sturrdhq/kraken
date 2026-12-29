@@ -37,13 +37,13 @@ fn main() {
     results.sender.close()
 
     let mut total = 0
-    while true { total += results.receiver.recv() else { break } }
+    for sum in results.receiver { total += sum }
     print(total, sync.wait_all(5000))
 }
 //> 666 true
 ```
 
-`results.sender.close()` closes the sender that `main` still has. When the last one is gone, `recv` gives `none`, and the loop ends.
+`results.sender.close()` closes the sender that `main` still has. When the last one is gone, the loop ends.
 
 ## Wait for a result
 
@@ -122,9 +122,9 @@ If the closure can fail, so can the call:
 import "std/sync"
 
 fn take(left: &mut int) -> int fails str {
-    if *left == 0 { fail "none left" }
+    if left == 0 { fail "none left" }
     *left -= 1
-    return *left
+    return left
 }
 
 fn main() {
@@ -543,8 +543,9 @@ Why `try_recv` or `recv_timeout` got no value.
 struct Receiver[T]
 ```
 
-The end of a channel that values come out of. Several tasks can have one, and each value goes to one of
-them. When the last one is gone, nothing can be sent any more, and the values that are left are dropped.
+The end of a channel that values come out of. A loop `for x in c.receiver` reads all of them. Several tasks can
+have one, and each value goes to one of them. When the last one is gone, nothing can be sent any more, and the
+values that are left are dropped.
 
 ### Receiver.recv
 
@@ -552,8 +553,8 @@ them. When the last one is gone, nothing can be sent any more, and the values th
 fn recv(&self) -> T?
 ```
 
-Takes the next value, waiting if there is none. Returns `none` when all senders are gone and nothing is
-left.
+Takes the next value, waiting if there is none. Returns `none` when all senders are gone and nothing is left.
+To read everything, write `for x in c.receiver`.
 
 ### Receiver.try_recv
 

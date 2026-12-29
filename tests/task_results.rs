@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn a_task_gives_its_result() {
-    must_run(include_str!("programs/task_results_run.txt"), 5);
+    must_run(include_str!("programs/task_results_run.txt"), 14);
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn an_unhandled_error_in_a_closure_has_one_message() {
 
 #[test]
 fn wrong_uses_of_a_task_are_refused() {
-    must_be_refused(include_str!("programs/task_results_refused.txt"), 18);
+    must_be_refused(include_str!("programs/task_results_refused.txt"), 44);
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn closures_of_tasks_work_in_a_large_program() {
             "fn f{i}(k: int) -> int {{
     return sync.spawn(|| {{
         let inner = sync.catch_panic(|| sync.spawn(|| at(k)).wait() + {i}) else 0
-        inner + (sync.catch_panic(|| at(k + 1)) else 100)
+        return inner + (sync.catch_panic(|| at(k + 1)) else 100)
     }}).wait()
 }}
 "

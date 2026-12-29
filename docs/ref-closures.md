@@ -36,12 +36,12 @@ fn main() {
 | `\|x\| x * 2` | One parameter, and the result |
 | `\|a, b\| a + b` | Two parameters |
 | `\|\| load()` | None |
-| `\|x\| { ... }` | A block with several lines. `return` gives its result |
+| `\|x\| { ... }` | A block with several lines. Only `return` gives its result |
 | `\|x: int\| x * 2` | With a type, which is only needed if nothing else says it |
 
 `return` ends this one call of the closure, and not the function around it. `break` and `continue` can't leave it.
 
-A closure with several lines gives its result with `return`, like a function:
+A closure with `{ }` gives its result only with `return`, like a function:
 
 ```kraken body
 let half = |n: int| {
@@ -51,6 +51,24 @@ let half = |n: int| {
 print(half(8), half(7))
 //> 4 0
 ```
+
+Without the word, it is an error:
+
+```kraken error
+fn main() {
+    let next = |n: int| {
+        print("called")
+        n + 1
+    }
+    print(next(1))
+}
+```
+
+```text
+error: this value isn't returned
+```
+
+A last line without a value, such as `print(x)`, needs no `return`. If it calls a function whose result may be meant or not, say which one: `return work()` or `let _ = work()`. A call such as `sync.spawn(|| { work() })`, whose task nobody uses, needs neither.
 
 ## What it may do
 
@@ -132,8 +150,8 @@ fn main() {
 //> Notes 1, saved by Ada
 ```
 
-- **It owns what it uses.** `title` moves into the closure and can't be used afterwards. If it only uses `user.name`, only that field moves, or the whole `user` if its type has a [`close`](ref-closing.md). Numbers, `bool`, functions and text in quotes are copied.
-- **It can't take a borrow along,** because it can live longer. Make a copy before: `let name = user.name.copy()`.
+- **It owns what it uses.** `title` moves into the closure and can't be used afterwards. If it only uses `user.name`, only that field moves, or the whole `user` if its type has a [`close`](ref-closing.md). Numbers, `bool`, functions and text in quotes are copied. That is also so for a [pointer to a number](ref-borrowing.md#a-pointer-to-a-number): with `n: &int`, `|x| x > n` keeps the number of now.
+- **It can't take another borrow along,** because it can live longer. Make a copy before: `let name = user.name.copy()`.
 - **It can only read what it owns,** because all copies of the closure share it. To change something, use a [`Mutex`](std-sync.md#mutex-1). It can't give away what it owns, and its result can't point into it.
 - **It closes what it owns** when the last copy is gone.
 - It can't call itself. Use a function with a name for that.

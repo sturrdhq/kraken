@@ -65,7 +65,7 @@ fn wait_and_lose(name: &str) {
         no_event()
         sender.send(1)
         sync.sleep_ms(20)
-        sender.send(2)
+        return sender.send(2)
     })
     print(event(5), "is done")
     other.wait()

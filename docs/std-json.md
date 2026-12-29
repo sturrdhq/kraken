@@ -106,7 +106,8 @@ fn main() {
 
 | In the text | What happens |
 | :--- | :--- |
-| A field is missing, or is `null` | An error. For a `T?`, it is `none` |
+| A field is missing | It gets its [default value](ref-structs.md#default-values). Without one, it is `none` for a `T?`, and an error for everything else |
+| A field is `null` | An error. For a `T?`, it is `none` |
 | A name that the struct doesn't have | It is skipped |
 | The same name twice | An error for a field of the struct, and in a map. A [`Json`](#json-without-a-struct) takes it |
 | `7.0` for an `int` | It is 7. For `7.5`, there is an error |
@@ -180,13 +181,41 @@ fn main() {
 | :--- | :--- | :--- |
 | `Name("user_id")` | Uses this name | Uses this name only |
 | `Omit` | Never | As usual |
-| `OmitNone` | Not if it is `none` | As usual |
+| `OmitNone` | Not if it is `none` | If it is missing, it is `none` |
 | `OmitEmpty` | Not if it is `none`, or an empty text, list, map, `Set`, `Deque` or `BTreeMap` | If it is missing, it is empty |
 
 - The compiler reads the list, so write it out in one `return`, without variables and calls. It costs nothing at run time.
 - A field can have several, as in `[Field.Name("t"), Field.OmitEmpty]`.
 - 0 and `false` are always written. `OmitEmpty` for a number is an error, because it would do nothing.
+- If a field is missing, `OmitNone` and `OmitEmpty` count more than its [default value](ref-structs.md#default-values). So what wasn't written comes back as it was.
+- A field with `Omit` is never written, so its value can't come back. Give it a default value or a `?`. Otherwise, reading the text again is an error.
 - If the value of a field with `Omit` is wrong, the error doesn't show the value. So a password doesn't get into a log that way.
+
+With [default values](ref-structs.md#default-values), a file with settings only has to say what is different:
+
+```kraken
+import "std/json"
+
+struct Settings {
+    host: str
+    port: int = 8080
+    tags: [str] = ["new"]
+}
+
+fn main() {
+    let text = "{\"host\": \"a.org\", \"tags\": []}"
+    let settings: Settings = json.parse(text) else err {
+        print(err)
+        return
+    }
+    print(settings)
+    print(json.stringify(&settings))
+}
+//> Settings(host: "a.org", port: 8080, tags: [])
+//> {"host":"a.org","port":8080,"tags":[]}
+```
+
+The value in the text always counts, and writing doesn't leave a default value out.
 
 ## A form of its own
 
@@ -439,7 +468,7 @@ let team: Team = try json.parse(text)
 It follows RFC 8259, so there are no comments and no comma after the last value. If a name is there twice, a
 `Json` has both, and in a map that is an error. For a struct:
 - Names have to be the same as those of the fields. Other names are skipped.
-- A field that is missing is an error, unless it is a `T?`. Then it is `none`, and so is `null`.
+- A field that is missing gets its default value. Without one, it is an error, or `none` for a `T?`. `null` is `none` too.
 - A field that is there twice is an error.
 - A number has to fit the type of the field. `7.0` is a whole number, and `7.5` is not.
 
@@ -810,7 +839,7 @@ What is different about a field in JSON.
 | :--- | :--- |
 | `Name(name: &str)` | Another name, for reading and writing. |
 | `Omit` | Never written. It is still read. |
-| `OmitNone` | Not written if it is `none`. |
+| `OmitNone` | Not written if it is `none`. If it is missing in the text, it is read as `none`. |
 | `OmitEmpty` | Not written if it is `none`, or an empty text, list or map. If it is missing in the text, it is read as empty. It is also for a struct with `fn new()` and `fn is_empty(&self) -> bool`, such as a `Set`. |
 
 ## ParseError

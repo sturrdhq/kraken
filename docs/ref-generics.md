@@ -103,7 +103,7 @@ There is no trait for `<` or `+`, so a function that needs them has no limit. `=
 
 ## Pointers in generic code
 
-- A loop over a `&[T]` gives a `&T`, also when `T` is `int`. Write `*x` for the value.
+- A loop over a `&[T]` gives a `&T`, also when `T` is `int`. Write `*x` for the value, because a `T` isn't always a number.
 - `a == b` compares the values of two `&T`, whatever `T` is.
 - `T` can be a pointer, such as `&str`. So a function that stores or returns a `T` needs a [`from`](ref-from.md), as `push` does above. For types without pointers it has no effect.
 - `x.copy()` gives a `T`.

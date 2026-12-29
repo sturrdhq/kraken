@@ -7,9 +7,11 @@
 //! A generic function is also checked once by itself, with a stand-in for each type parameter. That
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
+use super::closure_return::CLOSURE_RETURN;
 use super::*;
 use super::calls::results;
 use super::chains::{Chains, ListCall, Places, name_the_chains};
+use super::defaults::{self, Defaults, LeftOut, PutIn};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
@@ -17,12 +19,13 @@ use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
 use super::quoted::Late;
 use super::stmts::is_assignable;
+use super::numbers::{becomes_number, number_behind, with_stars};
 use super::taken::TakenAlong;
 use super::traits::type_named;
 use super::written::Edits;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
 use crate::token::IntSuffix;
-use crate::types::{ConstArm, ImplDef, NOTHING, TASK, TEXT_OF, version_name};
+use crate::types::{ConstArm, ImplDef, NOTHING, RECEIVER, TASK, TEXT_OF, version_name};
 use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, and how long its name can get. Generics that would expand
@@ -182,6 +185,8 @@ pub(super) struct Findings {
     /// Every `word.copy()` that gives a `str` although `word` is a pointer to a `&str` or a `&mut str`, because a `str` is
     /// needed there.
     pub(super) text_copies: HashSet<Span>,
+    /// The pointers that are read because a number is needed there, and how many `*` that takes. See `numbers`.
+    pub(super) stars: HashMap<Span, usize>,
     /// Every `word.copy()` as a key for `get_or_insert`, and whether the map can make it itself, only if the key is new.
     pub(super) late_copies: HashMap<Span, Late>,
     /// Every `str` that is given away as the key in `m.get_or_insert(name, 0)`, and how to write `name.copy()` instead.
@@ -217,6 +222,8 @@ pub(super) struct Findings {
     pub(super) open_errors: HashSet<Span>,
     /// What a version does with nothing.
     pub(super) nothing: Nothing,
+    /// The calls that leave out something with a default value.
+    pub(super) defaults: HashMap<Span, Vec<LeftOut>>,
 }
 
 // =============================================================================
@@ -584,25 +591,40 @@ impl Rewrite for TypesInUse<'_> {
     }
 }
 
-/// The type parameters of a struct or enum.
-/// How a loop over a type with its own `next` holds the iterator.
+/// How a loop holds the iterator that has a `next` of its own, or the receiver of a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hold {
     /// `for x in walk`, `for x in &mut walk`: the loop keeps the value that is written there.
     AsWritten,
     /// `for x in r`, where `r` is a `&mut Walk` that can be used again after the loop.
     Through,
+    /// `for x in c.receiver.share()`, `for x in work().lines`: the loop keeps the receiver that is written there, and
+    /// closes it at the end.
+    Receiver,
+    /// `for x in c.receiver`: the loop only reads it, and it can be used again after the loop.
+    ReceiverAt,
+    /// `for x in r`, where `r` is a pointer to a receiver.
+    ReceiverThrough,
+}
+
+impl Hold {
+    fn is_receiver(self) -> bool {
+        matches!(self, Hold::Receiver | Hold::ReceiverAt | Hold::ReceiverThrough)
+    }
 }
 
 /// The variable that holds the iterator. No name in a program can have spaces in it.
 pub(super) const ITERATOR: &str = "the iterator of this loop";
+/// The variable that holds the receiver of a channel, or a pointer to it.
+pub(super) const RECEIVER_HELD: &str = "the receiver of this loop";
 /// The variable with the number of the next round.
 const COUNT: &str = "the number of the next round";
 
-/// Whether `value` is what a loop over an iterator gives to its own variables, and nothing that the program says.
+/// Whether `value` is what a loop over an iterator or a receiver gives to its own variables, and nothing that the
+/// program says.
 pub(super) fn is_from_iterator(value: &Expr) -> bool {
     match &value.kind {
-        ExprKind::Ident(name) => name == ITERATOR || name == COUNT,
+        ExprKind::Ident(name) => [ITERATOR, RECEIVER_HELD, COUNT].contains(&name.as_str()),
         ExprKind::ElseBlock { expr, .. } => is_from_iterator(expr),
         ExprKind::Call { callee, .. } => is_from_iterator(callee),
         ExprKind::Field { object, .. } => is_from_iterator(object),
@@ -615,6 +637,10 @@ pub(super) fn is_from_iterator(value: &Expr) -> bool {
 /// ```text
 /// for x in walk { ... }
 /// { let mut it = walk; while true { let x = it.next() else { break }; ... } }
+/// ```
+/// A loop over the receiver of a channel is the one with `recv`, which only reads the receiver:
+/// ```text
+/// { let it = &c.receiver; while true { let x = it.recv() else { break }; ... } }
 /// ```
 /// With `for i, x in walk`, there is `let mut count = 0usize` in front of the loop, and `let i = count; count += 1` after `x`.
 struct OwnLoops(HashMap<Span, Hold>);
@@ -644,14 +670,17 @@ impl Rewrite for OwnLoops {
             span: from,
         };
         let held = match hold {
-            Hold::AsWritten => iter,
+            Hold::AsWritten | Hold::Receiver => iter,
             Hold::Through => through(UnaryOp::RefMut, through(UnaryOp::Deref, iter)),
+            Hold::ReceiverAt => through(UnaryOp::Ref, iter),
+            Hold::ReceiverThrough => through(UnaryOp::Ref, through(UnaryOp::Deref, iter)),
         };
+        let (holder, takes) = if hold.is_receiver() { (RECEIVER_HELD, "recv") } else { (ITERATOR, "next") };
         let next = expr(ExprKind::Call {
             callee: Box::new(expr(ExprKind::Field {
-                object: Box::new(expr(ExprKind::Ident(ITERATOR.to_string()))),
+                object: Box::new(expr(ExprKind::Ident(holder.to_string()))),
                 field: Ident {
-                    name: "next".to_string(),
+                    name: takes.to_string(),
                     span,
                 },
             })),
@@ -685,11 +714,11 @@ impl Rewrite for OwnLoops {
         }
         round.extend(body.stmts);
         let iterator = Ident {
-            name: ITERATOR.to_string(),
+            name: holder.to_string(),
             span: from,
         };
         stmts.extend([
-            let_(true, iterator, held),
+            let_(!hold.is_receiver(), iterator, held),
             statement(StmtKind::While {
                 cond: expr(ExprKind::Literal(Literal::Bool(true))),
                 body: Block {
@@ -708,16 +737,46 @@ impl Rewrite for OwnLoops {
     }
 }
 
-/// Mistakes in a loop that calls `next` can be about the variable that `OwnLoops` adds.
-fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
-    let quoted = format!("`{ITERATOR}`");
-    if !d.mentions(&quoted) {
-        return d;
+/// `x` or `i, x`, if `stmt` is what `OwnLoops` has made of `for x in` or `for i, x in` with what is at `over`.
+pub(super) fn names_of_loop(stmt: &Stmt, over: Span) -> Option<String> {
+    let StmtKind::While { cond, body } = &stmt.kind else { return None };
+    if cond.span.end != over.end || cond.span.start >= over.start {
+        return None;
     }
+    let StmtKind::Let { name: item, .. } = &body.stmts.first()?.kind else { return None };
+    let number = body.stmts.get(1).and_then(|stmt| match &stmt.kind {
+        StmtKind::Let { name, value, .. } => {
+            let is_number = matches!(&value.kind, ExprKind::Ident(of) if of == COUNT);
+            is_number.then_some(&name.name)
+        }
+        _ => None,
+    });
+    Some(match number {
+        Some(number) => format!("{number}, {}", item.name),
+        None => item.name.clone(),
+    })
+}
+
+/// What the program says that a loop goes over, without the pointer that `OwnLoops` puts around it.
+pub(super) fn as_written(held: &Expr) -> &Expr {
+    match &held.kind {
+        ExprKind::Unary { expr, .. } if expr.span == held.span => as_written(expr),
+        _ => held,
+    }
+}
+
+/// Mistakes in a loop that calls `next` or `recv` can be about the variable that `OwnLoops` adds.
+fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
+    let calls_next = d.mentions(&format!("`{ITERATOR}`"));
     let labels = d.labels.iter_mut().map(|label| &mut label.message);
     let texts = std::iter::once(&mut d.message).chain(labels).chain(&mut d.notes).chain(&mut d.help);
-    texts.for_each(|text| *text = text.replace(&quoted, ITERATOR));
-    if d.notes.is_empty() {
+    // With one loop in another, it can be about both.
+    texts.for_each(|text| {
+        for name in [ITERATOR, RECEIVER_HELD] {
+            *text = text.replace(&format!("`{name}`"), name);
+        }
+    });
+    if d.notes.is_empty() && calls_next {
         d.notes.push(
             "the loop calls `next` for each item. To keep an item longer than one round, `next` has to say with `from` what it borrows"
                 .to_string(),
@@ -726,6 +785,7 @@ fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
     d
 }
 
+/// The type parameters of a struct or enum.
 pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
@@ -804,6 +864,10 @@ impl Rewrite for Findings {
             }
             _ => {}
         }
+        if let Some(count) = self.stars.get(&expr.span) {
+            let span = expr.span;
+            with_stars(expr, *count, span);
+        }
     }
 }
 
@@ -812,6 +876,10 @@ struct NamesInside<'a>(&'a HashMap<Span, String>);
 
 impl Rewrite for NamesInside<'_> {
     fn expr(&mut self, expr: &mut Expr) {
+        // The `&` that `OwnLoops` adds is written nowhere, so it has the place of what it points to.
+        if matches!(&expr.kind, ExprKind::Unary { expr: inner, .. } if inner.span == expr.span) {
+            return;
+        }
         if let Some(name) = self.0.get(&expr.span) {
             expr.kind = ExprKind::Ident(name.clone());
         }
@@ -1083,6 +1151,11 @@ fn is_known_result(ty: &Type) -> bool {
         Type::Fallible { ok, err } => is_known_result(ok) && is_known(err),
         ty => is_known(ty),
     }
+}
+
+/// Whether an `actual` is copied where `wanted` is needed: a `&str` for a `str`, or a `&int` for an `int`.
+fn is_read_as(wanted: &Type, actual: &Type) -> bool {
+    becomes_str(wanted, actual) || becomes_number(wanted, actual)
 }
 
 /// Literals fit several types, so they only decide a type parameter when nothing else does.
@@ -1487,11 +1560,13 @@ impl<'p> ProgramChecker<'p> {
         };
         self.write_out_json_types(ty, made.way());
         let start = MADE_CODE + self.made_code;
-        let Some((mut body, types, len)) = json::body(&self.registry, made, ty, variant, start) else {
+        let Some((mut body, types, values, len)) = json::body(&self.registry, made, ty, variant, &mut decl.params, start) else {
             return;
         };
         self.made_code += len;
         walk_block(&mut body, &mut OfLibrary);
+        // After the names of the library: a constant of the program in one of them can have the same name.
+        walk_block(&mut body, &mut PutIn::new(&values));
         decl.body = body;
         env.extend(types);
     }
@@ -1612,6 +1687,7 @@ impl<'p> ProgramChecker<'p> {
         }
         let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
         let mut places = Places::new();
+        let mut next_copy = defaults::FIRST_PLACE;
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1621,6 +1697,12 @@ impl<'p> ProgramChecker<'p> {
             checker.answers = std::mem::take(&mut self.answers).for_types_in(&self.registry);
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             self.answers = std::mem::take(&mut checker.answers);
+            if !checker.findings.defaults.is_empty() {
+                let calls = std::mem::take(&mut checker.findings.defaults);
+                let mut found = Defaults { calls, values: &self.registry.defaults, next: &mut next_copy };
+                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut found);
+                continue;
+            }
             checker.findings.settled_sites.extend(settled_sites.drain());
             checker.findings.open_sites.extend(open_sites.drain());
             let mut found = checker.findings;
@@ -1666,7 +1748,11 @@ impl<'p> ProgramChecker<'p> {
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
-                } else if !(findings.shown.is_empty() && findings.compared.is_empty() && findings.taken.is_empty()) {
+                } else if !(findings.shown.is_empty()
+                    && findings.compared.is_empty()
+                    && findings.taken.is_empty()
+                    && findings.stars.is_empty())
+                {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
@@ -2132,6 +2218,7 @@ const CERTAIN: &[&str] = &[
     "borrow-conflict",
     "cannot-construct",
     "closing-order",
+    CLOSURE_RETURN,
     "duplicate",
     "endless-equals",
     "endless-versions",
@@ -2385,6 +2472,7 @@ impl<'a> FnChecker<'a> {
         result: Option<&TypeExpr>,
         expected: Option<&Type>,
     ) {
+        let known: Vec<&String> = params.iter().filter(|param| found.contains_key(*param)).collect();
         for literals in [false, true] {
             for (written, arg) in args {
                 let open = |p: &str| params.iter().any(|q| q == p) && !found.contains_key(p);
@@ -2403,6 +2491,7 @@ impl<'a> FnChecker<'a> {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
+        self.numbers_are_values(params, &known, found, args);
         // What one closure gives can be what the next one takes.
         let mut before = usize::MAX;
         while before != found.len() && params.iter().any(|p| !found.contains_key(p)) {
@@ -2412,6 +2501,37 @@ impl<'a> FnChecker<'a> {
                     ExprKind::Closure(closure) => self.solve_with_closure(params, found, written, arg, closure),
                     _ => self.solve_with_function(params, found, written, arg),
                 }
+            }
+        }
+    }
+
+    /// In `first(n, 1)` with `n: &int`, `T` is `int`: one of the arguments is a number, and the pointer to one can be read. A list
+    /// of pointers can't, so with `find(&pointers, 1)`, `T` stays what it is. So does a type that was `known` before.
+    fn numbers_are_values(
+        &mut self,
+        params: &[String],
+        known: &[&String],
+        found: &mut HashMap<String, Type>,
+        args: &[(&TypeExpr, &'a Expr)],
+    ) {
+        for (written, arg) in args {
+            let TypeKind::Named(name) = &written.kind else { continue };
+            let can_change = |name: &String| params.contains(name) && !known.contains(&name);
+            let Some(number) = found.get(name).filter(|_| can_change(name)).and_then(number_behind).cloned() else {
+                continue;
+            };
+            let is_part = |(written, _): &(&TypeExpr, &Expr)| {
+                !matches!(written.kind, TypeKind::Named(_)) && mentions(written, &|other: &str| other == name)
+            };
+            if args.iter().any(is_part) {
+                continue;
+            }
+            let ty = match fits_several_types(arg) {
+                true => self.try_out(|me| me.check_expr(arg, Some(&number)).ty).0,
+                false => self.type_of(arg).0,
+            };
+            if ty == number {
+                found.insert(name.clone(), number);
             }
         }
     }
@@ -2545,13 +2665,13 @@ impl<'a> FnChecker<'a> {
             self.solve(params, found, args, result, expected);
             return;
         };
-        // With `copied`, a `&str` fits a `str` too.
+        // With `copied`, a `&str` fits a `str` too, and a `&int` an `int`.
         let fits = |me: &Self, found: &HashMap<String, Type>, copied: bool| {
             let ty = match me.filled_in_call(result, params, found) {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && becomes_str(expected, &ty))
+            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && is_read_as(expected, &ty))
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
@@ -2589,7 +2709,7 @@ impl<'a> FnChecker<'a> {
                         return true;
                     }
                     has_copies = true;
-                    becomes_str(&wanted, &actual)
+                    is_read_as(&wanted, &actual)
                 })
             }
         });
@@ -2992,8 +3112,18 @@ impl<'a> FnChecker<'a> {
         args: &'a [CallArg],
         expected: Option<&Type>,
         name: &Ident,
+        call: Span,
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
+        let has_default = |p: &Param| self.registry.defaults.contains_key(&p.span);
+        if !self.registry.defaults.is_empty() && t.decl.params.iter().any(has_default) {
+            // Before the types: each argument has to stand at the place of its parameter for them.
+            let params = t.decl.params[usize::from(has_receiver)..].iter();
+            let params: Vec<(&str, Span)> = params.map(|p| (p.name.name.as_str(), p.span)).collect();
+            if self.leaves_out_params(&name.name, &params, args, call) {
+                return None;
+            }
+        }
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
         for (param, arg) in t.decl.params.iter().skip(usize::from(has_receiver)).zip(args) {
             let is_read = matches!(param.ty.kind, TypeKind::Ref { mutable: false, .. });
@@ -3284,8 +3414,8 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Handles a loop over a type with its own `next`. True if there is nothing more to check in it
-    /// now, because it gets written out as a `while` loop first, or because of a mistake.
+    /// Handles a loop over a type with its own `next`, or over the receiver of a channel. True if there is nothing more to
+    /// check in it now, because it gets written out as a `while` loop first, or because of a mistake.
     pub(super) fn has_own_loop(&mut self, iter: &ExprInfo, names: &[&Ident], span: Span) -> bool {
         let (pointer, ty) = match &iter.ty {
             Type::Ref { mutable, inner } => (Some(*mutable), &**inner),
@@ -3294,6 +3424,28 @@ impl<'a> FnChecker<'a> {
         let (Type::Struct(owner) | Type::Enum(owner)) = ty else {
             return false;
         };
+        if let Some((RECEIVER, args)) = self.registry.instances.get(owner).map(|(of, args)| (of.as_str(), args)) {
+            let item = args.first().filter(|item| names.len() > 1 && self.is_pair(item));
+            if let Some(item) = item {
+                self.wants_one_name(names, &item.to_string(), span);
+            }
+            // Nobody else has the value in `for x in work().lines`, so the loop keeps that part of it. Nothing can be
+            // taken out of a list or a value that closes itself. There, the error for a pointer says what to write.
+            let can_take = |place: &PlaceInfo| {
+                let is_part = place.kind == PlaceKind::ThroughField && place.root.is_none();
+                is_part && !place.through_ref && place.closer.is_none()
+            };
+            let stays = iter.place.as_ref().is_some_and(|place| !can_take(place));
+            let hold = match (stays, pointer.is_some()) {
+                (false, _) => Hold::Receiver,
+                (true, false) => Hold::ReceiverAt,
+                (true, true) => Hold::ReceiverThrough,
+            };
+            if item.is_none() {
+                self.write_out(names, span, hold);
+            }
+            return true;
+        }
         let Some(fits) = self.has_next(owner) else {
             return false;
         };
@@ -3313,20 +3465,40 @@ impl<'a> FnChecker<'a> {
                 .with_help("borrow it mutably with `&mut` because `next` modifies the iterator");
             self.report(found);
         } else if let (true, Some(item)) = (names.len() > 1, self.pair_of_next(owner)) {
-            let message = format!("each round gives one `{item}`, with a `key` and a `value`");
-            let found = Diagnostic::error(message, span)
-                .with_code("loop-names")
-                .with_label(names[0].span.merge(names[1].span), "so there is one variable here")
-                .with_help("write `for entry in`, and then `entry.key` and `entry.value`");
-            self.report(found);
+            self.wants_one_name(names, &item, span);
         } else {
             let hold = match pointer.is_some() && iter.place.is_some() {
                 true => Hold::Through,
                 false => Hold::AsWritten,
             };
-            self.findings.own_loops.insert(span, hold);
+            self.write_out(names, span, hold);
         }
         true
+    }
+
+    /// Notes that the loop over what is at `span` has to be written out, see `OwnLoops`.
+    fn write_out(&mut self, names: &[&Ident], span: Span, hold: Hold) {
+        // Written out, the second one would just hide the first.
+        if !self.has_name_twice(names) {
+            self.findings.own_loops.insert(span, hold);
+        }
+    }
+
+    /// Reports `for a, b in` over values that have a `key` and a `value`.
+    fn wants_one_name(&mut self, names: &[&Ident], item: &str, span: Span) {
+        let message = format!("each round gives one `{item}`, with a `key` and a `value`");
+        let found = Diagnostic::error(message, span)
+            .with_code("loop-names")
+            .with_label(names[0].span.merge(names[1].span), "so there is one variable here")
+            .with_help("write `for entry in`, and then `entry.key` and `entry.value`");
+        self.report(found);
+    }
+
+    /// Whether the struct `item` has a `key` and a `value`, see `pair_of_next`.
+    fn is_pair(&self, item: &Type) -> bool {
+        let Type::Struct(name) = item.behind_pointers() else { return false };
+        let has = |field: &str| self.registry.structs.get(name).is_some_and(|def| def.fields.iter().any(|(name, ..)| name == field));
+        has("key") && has("value")
     }
 
     /// Whether a `for` loop can use the `next` of the type `owner`, if it has one.
@@ -3524,6 +3696,10 @@ impl<'a> FnChecker<'a> {
         let mut wanted = expected;
         while let Some(Type::Optional(inner)) = wanted {
             wanted = Some(inner);
+        }
+        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, span)) {
+            self.report(found);
+            return ExprInfo::error();
         }
         let wanted = wanted.filter(|ty| matches!(ty, Type::Fn(_)) && is_assignable(self.registry, ty, &own));
         ExprInfo::primitive(wanted.cloned().unwrap_or(own))
