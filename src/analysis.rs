@@ -13,9 +13,9 @@ use crate::ast::*;
 use crate::checker::{bracket_types, copied_by, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
-use crate::names::name_before;
+use crate::names::{name_before, without_modules};
 use crate::span::Span;
-use crate::types::{NumberOp, built_in_members};
+use crate::types::{HASHABLE, NumberOp, built_in_members};
 
 pub type SymbolId = usize;
 
@@ -27,7 +27,7 @@ pub const PRIMITIVES: [&str; 19] = [
     "float", "f32", "f64", "char", "bool", "str",
 ];
 
-pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
+pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 6] = [
     (
         "assert",
         "assert(cond: bool, msg?: &str)",
@@ -43,6 +43,11 @@ pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
         "replace",
         "replace(place: &mut T, value: T) -> T",
         "Puts a new value in a place, like a variable or a field, and returns the old one.",
+    ),
+    (
+        "same_place",
+        "same_place(a: &T, b: &T) -> bool",
+        "Whether two pointers lead to the same place in memory. `==` compares the values there.",
     ),
     (
         "str",
@@ -86,6 +91,17 @@ pub struct Method {
     pub doc: &'static str,
     /// True when the method changes the value it's called on.
     pub changes: bool,
+}
+
+/// What the first or the last item is called here, for a `name` from another language or from another type: a list has
+/// `first` and `last`, and a `Deque` has `front` and `back`.
+pub fn name_of_end(name: &str, is_known: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let names = match name {
+        "first" | "front" | "head" | "begin" => ["first", "front"],
+        "last" | "back" | "end" | "peek" => ["last", "back"],
+        _ => return None,
+    };
+    names.into_iter().find(|other| *other != name && is_known(other))
 }
 
 const fn method(
@@ -390,6 +406,20 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::List,
+        "first",
+        "first() -> &T?",
+        false,
+        "Borrows the first item, or `none` if the list is empty.",
+    ),
+    method(
+        On::List,
+        "last",
+        "last() -> &T?",
+        false,
+        "Borrows the last item, or `none` if the list is empty.",
+    ),
+    method(
+        On::List,
         "slice",
         "slice(start: usize, end: usize) -> &[T]?",
         false,
@@ -497,6 +527,20 @@ pub const METHODS: &[Method] = &[
         "get(index: usize) -> &T?",
         false,
         "Borrows an item, or `none` if it's out of range.",
+    ),
+    method(
+        On::Array,
+        "first",
+        "first() -> &T?",
+        false,
+        "Borrows the first item, or `none` if the array is empty.",
+    ),
+    method(
+        On::Array,
+        "last",
+        "last() -> &T?",
+        false,
+        "Borrows the last item, or `none` if the array is empty.",
     ),
     method(
         On::Array,
@@ -1705,6 +1749,8 @@ pub struct Symbol {
     pub is_auto: bool,
     /// True for the `encode` and `decode` that JSON calls because of an `impl`.
     pub is_for_json: bool,
+    /// True for the `key` that a map calls because of an `impl Hashable`.
+    pub is_for_maps: bool,
     /// Its name is from a C header.
     pub is_c: bool,
     /// A `union` of C.
@@ -1863,6 +1909,8 @@ pub struct Analysis {
     pub lists: Vec<(Span, &'static str)>,
     /// What the calls in the open file give to each parameter with the type `str`.
     pub text_args: Vec<TextArg>,
+    /// Each `==`, `!=`, `contains` and `index_of` in the open file, without those that only meet numbers and text.
+    pub comparisons: Vec<Comparison>,
     /// Each `name.copy()` in the open file where a `str` is needed.
     pub text_copies: Vec<Span>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
@@ -1960,6 +2008,7 @@ impl Analysis {
             lists: walker.lists,
             text_args: walker.text_args,
             text_copies: walker.text_copies,
+            comparisons: walker.comparisons,
             text_reads: walker.text_reads,
             lent_closures: walker.lent_closures,
             numbers: walker.numbers,
@@ -2248,6 +2297,17 @@ impl Analysis {
             None
         });
         is_open.get()
+    }
+
+    /// True if comparing two values of this type meets a pointer, where only the place in memory counted before Kraken 0.7.
+    /// A type with an `equals` decides by itself what counts.
+    pub fn compares_a_pointer(&self, ty: &Ty) -> bool {
+        let mut found = false;
+        self.each_part(ty, &mut Vec::new(), &mut |part| {
+            found |= is_place(part);
+            !found && self.method_of(part, "equals").is_none()
+        });
+        found
     }
 
     /// Calls `look` for this type and for everything that a value of it leads to: its items, its
@@ -2580,17 +2640,31 @@ struct GenericCall {
     result: Ty,
 }
 
-/// The type whose `equals` decides whether two of these are the same. Two pointers are the same if
-/// their addresses are, but a `&[T]` compares its items.
+/// Something that compares two values.
+#[derive(Debug, Clone)]
+pub struct Comparison {
+    /// `==`, `!=`, `contains` or `index_of`.
+    pub op: &'static str,
+    pub span: Span,
+    /// The two sides, if both are pointers themselves. Not for text and parts of lists.
+    pub sides: Option<[Span; 2]>,
+    /// The type of the values.
+    pub ty: Ty,
+}
+
+/// The type whose `equals` decides whether two of these are the same.
 fn compared(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::List(item) | Ty::Array(item, _) | Ty::Opt(item) => compared(item),
-        Ty::Ref { mutable, inner } => match &**inner {
-            list @ Ty::List(_) if !mutable => compared(list),
-            _ => None,
-        },
+        Ty::Ref { inner, .. } => compared(inner),
         _ => Some(ty),
     }
+}
+
+/// True for a pointer where `==` compared the places before Kraken 0.7: not for a `&str` and a `&[T]`.
+fn is_place(ty: &Ty) -> bool {
+    let Ty::Ref { mutable, inner } = ty else { return false };
+    *mutable || **inner != Ty::named("str") && !matches!(**inner, Ty::List(_))
 }
 
 /// What a call stands before, as in the checker.
@@ -2828,6 +2902,7 @@ struct Walker {
     lists: Vec<(Span, &'static str)>,
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
+    comparisons: Vec<Comparison>,
     text_reads: Vec<Span>,
     lent_closures: Vec<Span>,
     /// True in `expect_to_read`.
@@ -2928,6 +3003,7 @@ impl Walker {
             is_pub: false,
             is_auto: false,
             is_for_json: false,
+            is_for_maps: false,
             is_c: false,
             is_union: false,
             of_trait: None,
@@ -3407,6 +3483,7 @@ impl Walker {
         }
         let ty = self.ty(&decl.ty);
         let owner = ty.fill(&types).to_string();
+        let is_for_maps = of_trait.is_some_and(|id| self.is_from(id, LANGUAGE_MODULE, &without_modules(HASHABLE)));
         let mut written = Vec::new();
         for f in &decl.functions {
             let result = self.fn_result(f);
@@ -3423,6 +3500,7 @@ impl Walker {
             }
             let symbol = &mut self.symbols[id];
             symbol.is_pub = true;
+            symbol.is_for_maps = is_for_maps;
             symbol.of_trait = of_trait;
             symbol.ty = symbol.ty.fill(&types);
             symbol.value = symbol.value.fill(&types);
@@ -5873,6 +5951,8 @@ impl Walker {
             _ if is_place => {}
             Ty::Ref { inner, .. } => self.expect(made, inner),
             Ty::Unknown => self.expect(made, ty),
+            // `ages.contains(&Pair(a: "x", b: 1))` only reads the key, so a pointer to one is enough.
+            _ if self.is_reading => self.expect(made, ty),
             _ => {}
         }
     }
@@ -6046,6 +6126,14 @@ impl Walker {
         }
     }
 
+    /// Notes that `op` at `span` compares two values of the type `ty`.
+    fn compare(&mut self, op: &'static str, span: Span, sides: Option<[Span; 2]>, ty: &Ty) {
+        let is_simple = |ty: &Ty| matches!(ty, Ty::Named(name) if PRIMITIVES.contains(&name.as_str())) || *ty == Ty::view();
+        if self.file == 0 && !is_simple(ty) {
+            self.comparisons.push(Comparison { op, span, sides, ty: ty.clone() });
+        }
+    }
+
     fn binary(&mut self, whole: &Expr, left: &Expr, op: BinaryOp, right: &Expr) -> Ty {
         let a = self.expr(left);
         let b = if matches!(op, BinaryOp::And | BinaryOp::Or) {
@@ -6084,6 +6172,8 @@ impl Walker {
             // `a == none` only looks at whether there is a value.
             let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
             if !is_none(left) && !is_none(right) {
+                let sides = [&a, &b].into_iter().all(is_place).then_some([left.span, right.span]);
+                self.compare(op.as_str(), whole.span, sides, if a.decides() { &a } else { &b });
                 let mut types = [&a, &b].into_iter().filter_map(compared);
                 let equals = types.find_map(|ty| self.method_of(ty, "equals"));
                 self.called.extend(equals.map(|id| (id, whole.span)));
@@ -6709,6 +6799,7 @@ impl Walker {
                         "read_file" => Ty::Fails(Box::new(Ty::named("str")), Box::new(Ty::view())),
                         "print" => Ty::Void,
                         "replace" => self.replaced(args, &actual),
+                        "same_place" => Ty::named("bool"),
                         "assert" => {
                             if let Some(msg) = args.get(1) {
                                 self.expect(&msg.value, &Ty::view());
@@ -7473,9 +7564,11 @@ impl Walker {
         }
         if matches!(&method.name[..], "contains" | "index_of")
             && let Ty::List(item) | Ty::Array(item, _) = &target
-            && let Some(id) = compared(item).and_then(|ty| self.method_of(ty, "equals"))
         {
-            self.called.push((id, method.span));
+            let name = if method.name == "contains" { "contains" } else { "index_of" };
+            self.compare(name, method.span, None, &target);
+            let equals = compared(item).and_then(|ty| self.method_of(ty, "equals"));
+            self.called.extend(equals.map(|id| (id, method.span)));
         }
         if let Some(item) = of_item {
             return self.result_of_item_fn(item, (whole.span, object.span), &method.name, args, &actual);
@@ -7493,7 +7586,8 @@ impl Walker {
             }
             ("pop" | "remove", Ty::List(item)) => Ty::opt(*item),
             ("next_key", Ty::Map(key, _)) => Ty::opt(Ty::reference(false, *key)),
-            ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
+            ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item))
+            | ("first" | "last", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, *item))
             }
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
@@ -7645,7 +7739,10 @@ impl Walker {
         {
             known.extend(self.function_names(parent, true));
         }
-        self.suggest(&method.name, &known);
+        match name_of_end(&method.name, |other| known.iter().any(|known| known == other)) {
+            Some(end) => self.help(format!("did you mean `{end}`?")),
+            None => self.suggest(&method.name, &known),
+        }
     }
 
     // --- when ---
@@ -9326,7 +9423,7 @@ pub(crate) mod tests {
             let Some(op) = ListOp::method(m.name) else {
                 // The checker handles these by itself.
                 let own = [
-                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
+                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "first", "last", "slice",
                     "swap", "reserve", "retain",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
@@ -9351,6 +9448,8 @@ pub(crate) mod tests {
         };
         let replace = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == "replace").unwrap();
         assert_eq!(replace.1, written("replace", FnSig::replace(item())));
+        let same_place = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == "same_place").unwrap();
+        assert_eq!(same_place.1, written("same_place", FnSig::same_place(item())));
         let key = Type::Struct("K".to_string());
         let next = METHODS.iter().find(|m| m.name == "next_key").unwrap();
         assert_eq!(
@@ -9419,6 +9518,7 @@ pub(crate) mod tests {
         let files = [
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9720,6 +9820,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10151,14 +10252,15 @@ fn up() -> Up { return Up(n: 1) }
                 "up1 == up2 -> equals, up1 != up2 -> equals",
             ),
             ("print(*(&up1) == up2)", "*(&up1) == up2 -> equals"),
-            ("print(&up1 == &up2, up1.n == up2.n)", ""),
+            ("print(&up1 == &up2, up1.n == up2.n)", "&up1 == &up2 -> equals"),
+            ("print(same_place(&up1, &up2))", ""),
             (
                 "let xs = [up1]\nprint(xs[..1] != xs[1..], &xs == &xs, xs == xs)",
                 "xs[..1] != xs[1..] -> equals, &xs == &xs -> equals, xs == xs -> equals",
             ),
             (
                 "let xs = [[up1]]\nprint(xs.contains(&xs[0]), xs[0].contains(up2), [&up1].contains(&up2))",
-                "contains -> equals, contains -> equals",
+                "contains -> equals, contains -> equals, contains -> equals",
             ),
             (
                 "let a: Up? = up1\nlet b: [Up]? = none\nprint(a == none, none != a, b == none, (none) == b)",
@@ -10170,7 +10272,7 @@ fn up() -> Up { return Up(n: 1) }
             ),
             (
                 "let xs = [&up1]\nlet a = [1]\nprint(xs == xs, a[..] == a[1..])",
-                "",
+                "xs == xs -> equals",
             ),
         ] {
             assert_eq!(of(body), want, "{body}");
@@ -10522,6 +10624,7 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10948,6 +11051,7 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -11253,6 +11357,9 @@ fn main() {
     let known = Pair(a: "x", b: 1)
     let own: Counter[Pair[&str, int]] = Counter(count: [known.copy(): 2])
     print(own.of(&known), own.of(&Pair(a: "x", b: 1)))
+    let mut ages: [Pair[str, u8]: int] = [Pair(a: "a", b: 1): 1]
+    print(ages.contains(&Pair(a: "a", b: 1)), ages[&Pair(a: "a", b: 1)], ages.get(&Pair(a: "b", b: 1)) == none)
+    print(ages.remove(&Pair(a: "a", b: 1)), ages.len())
 }
 "#;
 

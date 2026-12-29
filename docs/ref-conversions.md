@@ -21,7 +21,8 @@ fn main() {
 
 ```text
 error: cannot apply `+` to `u8` and `int`
-  = help: convert one side explicitly with `as`
+  = help: numbers of different types never mix by themselves, so convert it with `as int`:
+              print(a as int + b)
 ```
 
 ## What each conversion does

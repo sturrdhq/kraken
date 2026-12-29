@@ -446,7 +446,7 @@ fn values_with_nothing_in_them_do_the_same_as_in_rust() {
     assert_eq!(run_checked(&build(&dir.0, "kraken", &code, &checked)), run(&rust, &[]));
 
     // All entries share one value, so tasks with maps of their own would write to it at the same time.
-    let start = code.find("kr_fn_new_one(KrS_Bell* restrict v0) {").expect("the function in C");
+    let start = code.find("kr_fn_new_one(KrS_Bell v0[restrict KR_READABLE]) {").expect("the function in C");
     let body = code[start..].split("\n}").next().unwrap();
     assert!(body.contains("(*v1)") && !body.contains("(*v1) ="), "{body}");
 }

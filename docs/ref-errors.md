@@ -96,7 +96,8 @@ fn main() {
 
 ```text
 error: unhandled error from `save`
-  = help: handle the error with `else err { ... }`
+  = help: say what happens if it fails:
+              save() else err { print(err) }
 ```
 
 ## To another type of error

@@ -33,7 +33,9 @@ fn main() {
 
 ```text
 error: `name` was already moved
-  = help: borrow it with `&name`, or copy it with `name.copy()`
+  = note: each `str` has one owner at a time, and since then that isn't `name` any more
+  = help: write `&name` there if it only has to be read, or give a copy away:
+              save(name.copy())
 ```
 
 These move a value: `let b = a`, passing it to a function that takes a `T`, putting it in a field or a list, and `return`. There are three ways out:
@@ -97,7 +99,9 @@ fn main() {
 
 ```text
 error: `name` may have already been moved
-  = help: borrow it with `&name`, or copy it with `name.copy()`
+  = note: each `str` has one owner at a time, and since then that isn't `name` any more
+  = help: write `&name` there if it only has to be read, or give a copy away:
+              for _ in 0..2 { save(name.copy()) }
 ```
 
 ```kraken

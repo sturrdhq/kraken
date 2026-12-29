@@ -1,0 +1,75 @@
+the same list or not 0 0 2318932 3150497 3430371
+the same list or not 0 1 1402681 3836007 843906
+the same list or not 0 2 3702153 3599806 408674
+the same list or not 1 0 5286022 4133171 5263713
+the same list or not 1 1 2537633 6191227 1616034
+the same list or not 1 2 3582068 2408322 3988453
+the same list or not 2 0 3351936 1731835 2862587
+the same list or not 2 1 5162052 4163754 3107741
+the same list or not 2 2 6271804 239092 5551119
+a short list 0 759 260
+a short list 1 none 271
+a short list 2 770 282
+a short list 3 none none
+turn 0
+turn 1
+turn 2
+turn 3
+turn 4
+turn 5
+turn 6
+turn 7
+turn 8
+turn 9
+turn 10
+turn 11
+turn 12
+turn 13
+turn 14
+turn 15
+turn 16
+turn 17
+turn 18
+turn 19
+turn 20
+turn 21
+turn 22
+turn 23
+turn 24
+turn 25
+turn 0
+turn 1
+turn 2
+turn 3
+turn 4
+turn 5
+turn 6
+turn 7
+turn 8
+turn 9
+turn 10
+turn 11
+turn 12
+turn 13
+turn 14
+turn 15
+turn 16
+turn 17
+turn 18
+turn 19
+turn 20
+turn 21
+turn 22
+turn 23
+turn 24
+a short list is written none 1227212
+no turns 0 0 0
+multiplies 84.86999999999999 85.42999999999999 79.47999999999999
+heat 1.25 1.5 0.6500000000000001 2.2
+a method changes the place 296595 863724 2
+the place is in the list 6412455
+a new list 215276 848575
+the list grows 776 3341520
+lists change places 4544036
+starts below zero 359 none
+returns 22 none

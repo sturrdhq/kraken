@@ -43,6 +43,8 @@ Text, lists, bytes, maps, optionals, numbers and characters have these methods w
 | [`.push`](ref-lists.md#push) | Adds an item at the end. |
 | [`.reserve`](ref-lists.md#reserve) | Gets memory for more items at once. |
 | [`.get`](ref-lists.md#get) | A pointer to the item at a position, or none if there is no such item. |
+| [`.first`](ref-lists.md#first) | A pointer to the first item, or none if the list is empty. |
+| [`.last`](ref-lists.md#last) | A pointer to the last item, or none if the list is empty. |
 | [`.index_of`](ref-lists.md#index_of) | The position of the first equal item, or none. |
 | [`.join`](ref-lists.md#join) | All items in one text, with separator between them. |
 | [`.filter`](ref-lists.md#filter) | A list with the items that f says yes to. |

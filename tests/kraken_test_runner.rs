@@ -280,7 +280,7 @@ test "contextual keyword" {
     let chk_dup = run_kraken(&dir.path, &["check", dup.to_str().expect("utf8")]);
     assert!(!chk_dup.status.success());
     let dup_err = String::from_utf8_lossy(&chk_dup.stderr);
-    assert!(dup_err.contains("duplicate test \"same\""), "{dup_err}");
+    assert!(dup_err.contains("there are two tests called \"same\""), "{dup_err}");
 
     // 5. `kraken lsp` supports outline, hover, go-to-definition, and zero diagnostics on test files.
     let src = fs::read_to_string(&ctx).expect("read");

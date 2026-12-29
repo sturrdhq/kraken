@@ -49,9 +49,13 @@ impl<'a> Search<'a> {
         if !self.used.insert(name) {
             return;
         }
-        // The C code calls these without a call in the program: at the end of a value, and to compare two of them.
+        // The C code calls these without a call in the program: at the end of a value, to compare two of them, and to
+        // look for a key.
         self.function(&format!("{name}.close"));
         self.function(&format!("{name}.equals"));
+        if let Some((key, _)) = self.registry.own_key(name, &[]) {
+            self.function(&key);
+        }
         for ty in fields {
             self.ty(ty);
         }

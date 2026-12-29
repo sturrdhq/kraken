@@ -88,7 +88,7 @@ let ratio: f64 = 0.5
   - Value equality (`a == b`, `*pa == *pb`) compares contents. A type can say itself what counts as equal, with `equals` (Section 4).
   - Text compares by its content, and a `str` can be compared with a `&str`: `name == "Ada"`. The same goes for `<`, `<=`, `>` and `>=`.
   - Two `&[T]` compare their items: `xs[..2] == ys[..2]`, and also `&xs == &ys`.
-  - Pointer equality (`&a == &b` / `pa == pb` on other `&T` or `&mut T` types) compares memory addresses; dereference (`*pa == *pb`) to compare the pointed-to values.
+  - Two pointers compare the values that they point at, as in Rust: `&a == &b` gives the same as `a == b`, also for pointers inside a struct, an enum, a list or a map, and in code for many types. `same_place(pa, pb)` asks whether both lead to the same place in memory.
 - Boolean: `&&`, `||`, `!`
 - Ternary: `cond ? then_expr : else_expr` (right-associative; both branches must match type; short-circuiting)
 - Range: `0..5` leaves out its end (`0, 1, 2, 3, 4`), and `0..=5` has it. Both work in a `for`, in an index such as `xs[1..=3]` and in an arm of a `when`. Between two letters only `..=` is allowed, because in `'0'..'9'` the `9` would be missing without a word.
@@ -521,7 +521,7 @@ struct Deque[T] {
 
 - **`a == b` calls `equals`, and `a != b` gives the opposite.** So does every comparison with such a value inside: `[Deque[int]]`, `Deque[int]?`, maps, arrays, structs, enums, and `*a == *b` in generic code.
 - **The signature is always `fn equals(&self, other: &Type) -> bool`.** It doesn't need a `pub`, because `==` works everywhere.
-- **`equals` gets pointers to the two values themselves,** not to copies. So `self == other`, which compares addresses, is a quick way to see that both are the same value.
+- **`equals` gets pointers to the two values themselves,** not to copies. So `same_place(self, other)` is a quick way to see that both are the same value. `self == other` would call `equals` again, so it is an error there.
 - **`*self == *other` inside `equals` is an error,** because it would call `equals` again and never end.
 - **It is only compiled if the program uses it.** A `Deque[fn(int)]` is fine as long as nothing compares it.
 
@@ -1090,7 +1090,7 @@ kraken panic: list index out of bounds: index 5, len 2
   - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way. That never happens to a call of a function in the standard library that is written in C, such as `task.wait()`, unless it is called through a variable: a panic in there has no place of its own, so the first line is the one of the call.
   - A `close` that runs by itself at the end of a block is not a call in the source, so that line has no place.
   - The list needs no memory, so it also works if there is none left or if the stack is full.
-  - In release, a line can have no place, or it is only `...`. `clang` can make one call out of two that are the same, and then nobody knows which of them it was. With `...`, they were in different functions, and one or more can be missing there. Two panics never become one, so the first line always has its function and its place.
+  - In release, a line can have no place, or it is only `...`. `clang` can make one call out of two that are the same, and then nobody knows which of them it was. With `...`, they were in different functions, and one or more can be missing there. `...` also stands where the program doesn't know a call at all. Two panics never become one, so the first line always has its function and its place.
   - While nothing panics, it costs no time. The program has a table with the places of the calls and about 3 KB of code to read it.
 - **Before the message**, everything that the program has printed comes out.
 - **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended. If another task waits for its result with `task.wait()`, there is none, so that is a panic too.

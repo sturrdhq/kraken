@@ -20,6 +20,30 @@ pub trait From[X] {
     fn from(error: X) -> Self
 }
 
+// What `==` does with two values of a type. Without an `impl`, `==` compares every field. `!=`, `contains` and
+// `index_of` use it too.
+//
+//     impl Equatable for User {
+//         fn equals(&self, other: &User) -> bool { return self.id == other.id }
+//     }
+//
+// In generic code, `[T: Equatable]` takes every type that `==` can compare, also without an `impl`.
+pub trait Equatable {
+    fn equals(&self, other: &Self) -> bool
+}
+
+// What counts of a value when it is the key of a map or in a `Set`. Without an `impl`, that is every field, and a type with a
+// field that can't be part of a key, such as a `float`, can't be a key. `key` gives what counts instead: a field, a pointer
+// to one, or a small struct with some of them.
+//
+//     impl Hashable for User {
+//         fn key(&self) -> int { return self.id }
+//     }
+//
+// The trait doesn't say what `key` gives, because each type can give another one. An empty `impl` says that every field
+// counts, and is an error if one of them can't. In generic code, `[T: Hashable]` takes every type that can be a key.
+pub trait Hashable {}
+
 // Only the library can use the rest, and only in a `string`. A collection shows its items with these one after the other,
 // so the text of a large one never is in memory as a whole. The compiler knows them, so their code never runs.
 

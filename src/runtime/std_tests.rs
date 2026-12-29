@@ -24,6 +24,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
+const WIDE_TEST: &str = include_str!("../../scripts/runtime/wide_test.c");
 const FLOAT_TEST: &str = include_str!("../../scripts/runtime/float_test.c");
 const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
 const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
@@ -383,6 +384,18 @@ fn int_cases(cases: &mut Cases, random: &mut Random) {
             add(&format!("+{}", edge + near));
             add(&format!("{}x", edge + near));
             add(&format!("-000{}", (edge + near).unsigned_abs()));
+        }
+    }
+    // Several digits are read at once, so there is a wrong one at each place of each length.
+    for len in 1..=20 {
+        for at in 0..len {
+            for wrong in "/:0 -+٣\u{0}\u{7f}\u{80}\u{ff}".chars() {
+                let mut text: Vec<char> = (0..len).map(|_| random.pick(&['0', '1', '8', '9'])).collect();
+                text[at] = wrong;
+                add(&text.iter().collect::<String>());
+                text[0] = '-';
+                add(&text.into_iter().collect::<String>());
+            }
         }
     }
     for _ in 0..20_000 {
@@ -751,6 +764,7 @@ fn decoded(data: Option<&[u8]>) -> Vec<u8> {
 fn bytes_cases(cases: &mut Cases, random: &mut Random) {
     let mut inputs = vec![(0..=255).collect::<Vec<u8>>()];
     inputs.extend((0..6000).map(|_| random.bytes(40)));
+    inputs.extend((0..600).map(|_| random.bytes(300)));
     for data in &inputs {
         let text = hex(data);
         cases.add('h', data, b"", b"", text.clone().into_bytes());
@@ -856,6 +870,16 @@ fn check_sha256(bin: &PathBuf) {
 }
 
 #[test]
+fn numbers_of_128_bits_are_divided_and_multiplied_right() {
+    let dir = &TempDir::new("wide");
+    std::thread::scope(|s| {
+        for (name, flags) in [("wide_fast", &["-O3"][..]), ("wide_checked", SANITIZE)] {
+            s.spawn(move || println!("{name}: {}", run(&dir.build(name, WIDE_TEST, flags), &[])));
+        }
+    });
+}
+
+#[test]
 fn text_and_bytes_give_the_right_answers() {
     let dir = &TempDir::new("text");
     std::thread::scope(|s| {
@@ -886,6 +910,7 @@ fn text_and_bytes_give_the_right_answers() {
                     s.spawn(move || run(bin, &["next"]));
                     s.spawn(move || run(bin, &["html"]));
                     s.spawn(move || run(bin, &["add"]));
+                    s.spawn(move || run(bin, &["bytes"]));
                     s.spawn(move || run(bin, &["threads"]));
                 });
             });
@@ -1378,7 +1403,18 @@ fn a_task_gives_its_result_to_the_one_who_waits() {
         // The sanitizers need more memory themselves.
         let memory = (!flags.iter().any(|flag| flag.starts_with("-fsanitize"))).then_some(&["memory"][..]);
         std::thread::scope(|s| {
-            for args in [&["each"][..], &["many", "1"], &["many", "2"], &["race", "10000"]].into_iter().chain(memory) {
+            let always = [
+                &["each"][..],
+                &["many", "1"],
+                &["many", "2"],
+                &["race", "10000"],
+                &["tree", "12"],
+                &["old"],
+                &["requests"],
+                &["in_order"],
+                &["queue", "1000000"],
+            ];
+            for args in always.into_iter().chain(memory) {
                 s.spawn(move || {
                     let (code, out, errors) = outcome(Command::new(bin).args(args), b"");
                     let crashes = ["list index out of bounds: index 9, len 3", "the task has crashed, so it has no result"];
@@ -1488,18 +1524,21 @@ fn mistakes_with_tasks_end_with_a_message() {
     let bin = &dir.build("panics", SYNC_TEST, flags);
     // Here the task has moved between threads, on a stack that others have used.
     let moved = &dir.build("moved", TASKS_TEST, flags);
+    let all_wait = |open: usize| {
+        format!(
+            "too many tasks: {open} are open, and each of them waits for another one to end. Start fewer at the same \
+             time, or allow more with `sync.set_task_limit`"
+        )
+    };
+    let (two, three) = (all_wait(2), all_wait(3));
+    let one = "too many tasks: 1 is open, and it waits for another one to end. Start fewer at the same time, or allow \
+               more with `sync.set_task_limit`";
     std::thread::scope(|s| {
         for (what, message) in [
             ("twice", "this task waits for a lock that it holds itself"),
             ("other", "could not unlock"),
-            (
-                "all",
-                "too many tasks: all of them wait to start another one",
-            ),
-            (
-                "behind",
-                "too many tasks: all of them wait to start another one",
-            ),
+            ("all", three.as_str()),
+            ("behind", one), // the other one has ended, and the limit is lower now
             ("wait", "a task cannot wait until every task has ended"),
             ("none", "could not start a thread"),
             ("none_os", "could not start a thread"),
@@ -1521,23 +1560,11 @@ fn mistakes_with_tasks_end_with_a_message() {
             ("os_stack", "stack overflow"),
             ("os_arrays", "stack overflow"),
             ("os_wait", "a task cannot wait until every task has ended"),
-            (
-                "last_place",
-                "too many tasks: all of them wait to start another one",
-            ),
+            ("last_place", two.as_str()),
             // It is a different moment each time.
-            (
-                "places",
-                "too many tasks: all of them wait to start another one",
-            ),
-            (
-                "places",
-                "too many tasks: all of them wait to start another one",
-            ),
-            (
-                "places",
-                "too many tasks: all of them wait to start another one",
-            ),
+            ("places", three.as_str()),
+            ("places", three.as_str()),
+            ("places", three.as_str()),
         ] {
             s.spawn(move || {
                 let got = outcome(Command::new(moved).args(["panic", what]), b"");
@@ -1573,6 +1600,8 @@ fn connections_work() {
         "share",
         "handles",
         "wait",
+        "late",
+        "now",
         "ends",
         "busy",
         "lookups",
@@ -2203,7 +2232,7 @@ fn encrypted_connections_work() {
     all.extend(["many", "system", "texts", "alerts"]);
     all.extend(["serve_talks", "serve_hosts", "serve_alpn", "serve_certs"]);
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
-    all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside"]);
+    all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside", "late", "now"]);
     all.extend(["shared_both_ways", "shared_writers", "shared_ends"]);
     all.extend(["shared_keys", "gathers", "parts", "some"]);
     if cfg!(target_os = "macos") {

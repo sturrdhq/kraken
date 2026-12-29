@@ -230,7 +230,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`decode_base64`](std-encoding.md#decode_base64) | `std/encoding` · Returns the bytes that a text from `encode_base64` stands for. |
 | [`decode_base64_url`](std-encoding.md#decode_base64_url) | `std/encoding` · Returns the bytes that a text from `encode_base64_url` stands for. |
 | [`decode_hex`](std-encoding.md#decode_hex) | `std/encoding` · Returns the bytes that these hexadecimal digits stand for. |
-| [`DEFAULT_LEVEL`](std-compress.md#default_level) | `std/compress` · Default compression level (6), balancing speed and compressed size (about 7 ms per MB). |
+| [`DEFAULT_LEVEL`](std-compress.md#default_level) | `std/compress` · Default compression level (6), balancing speed and compressed size. |
 | [`deflate`](std-compress.md#deflate) | `std/compress` · Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files) at the default level (`DEFAULT_LEVEL`, 6). |
 | [`deflate_level`](std-compress.md#deflate_level) | `std/compress` · Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files) at `level` (from `1` fastest to `12` smallest). |
 | [`Delimiter`](std-csv.md#delimiter) | `std/csv` · What is between two values in a row. |
@@ -321,6 +321,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`fill`](std-template.md#fill) | `std/template` · Puts the values into the places of a template. |
 | [`.filter`](ref-lists.md#filter) | A list with the items that f says yes to. |
 | [`.find`](ref-all-methods.md#find) |  |
+| [`.first`](ref-lists.md#first) | A pointer to the first item, or none if the list is empty. |
 | [`float`](ref-floats.md#types) | float is another name for f64. |
 | [`float`](std-random.md#float) | `std/random` · A number from 0 up to 1. |
 | [`.floor`](ref-floats.md#floor) | The next whole number below, as a float. |
@@ -447,6 +448,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 
 | Name | What it is |
 | :--- | :--- |
+| [`.last`](ref-lists.md#last) | A pointer to the last item, or none if the list is empty. |
 | [`.len`](ref-all-methods.md#len) |  |
 | [`lerp`](std-math.md#lerp) | `std/math` · Linearly interpolates between `a` and `b` by factor `t`. |
 | [`let`](ref-variables.md#let) | let name = value makes a variable. |
@@ -751,7 +753,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Set.contains`](std-collections.md#setcontains) | `std/collections` · Whether this value is in the set. |
 | [`Set.difference`](std-collections.md#setdifference) | `std/collections` · The values that are in this set and not in the other one. |
 | [`Set.insert`](std-collections.md#setinsert) | `std/collections` · Adds a value. |
-| [`Set.intersection`](std-collections.md#setintersection) | `std/collections` · The values that are in both sets. |
+| [`Set.intersection`](std-collections.md#setintersection) | `std/collections` · The values that are in both sets, as this set has them. |
 | [`Set.is_empty`](std-collections.md#setis_empty) | `std/collections` · Whether there is nothing in it. |
 | [`Set.is_subset`](std-collections.md#setis_subset) | `std/collections` · True if every value of this set is also in the other one. |
 | [`Set.iter`](std-collections.md#setiter) | `std/collections` · Goes over all values: `for x in set.iter() { ... }`. |
@@ -761,7 +763,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Set.remove`](std-collections.md#setremove) | `std/collections` · Removes a value. |
 | [`Set.same_as`](std-collections.md#setsame_as) | `std/collections` · The same as `==`. |
 | [`Set.union`](std-collections.md#setunion) | `std/collections` · The values that are in either set. |
-| [`set_task_limit`](std-sync.md#set_task_limit) | `std/sync` · Sets the maximum number of concurrently live M:N tasks (`limit >= 1`). |
+| [`set_task_limit`](std-sync.md#set_task_limit) | `std/sync` · Sets how many tasks can be open at the same time, at least 1. |
 | [`Sha256`](std-hash.md#sha256-1) | `std/hash` · Works out the SHA-256 hash of bytes that come in pieces, such as a long file. |
 | [`sha256`](std-hash.md#sha256) | `std/hash` · Returns the SHA-256 hash of the bytes. |
 | [`Sha256.finish`](std-hash.md#sha256finish) | `std/hash` · Returns the hash of all bytes until now. |
@@ -997,7 +999,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Uuid.from_bytes`](std-uuid.md#uuidfrom_bytes) | `std/uuid` · The id with these bytes. |
 | [`Uuid.from_number`](std-uuid.md#uuidfrom_number) | `std/uuid` · The id with this `number`. |
 | [`Uuid.is_before`](std-uuid.md#uuidis_before) | `std/uuid` · Whether this id comes first: `ids.sort_by(\|a, b\| a.is_before(b))`. |
-| [`Uuid.number`](std-uuid.md#uuidnumber) | `std/uuid` · The id as one number, for the key of a map. |
+| [`Uuid.number`](std-uuid.md#uuidnumber) | `std/uuid` · The id as one number. |
 
 ## V
 

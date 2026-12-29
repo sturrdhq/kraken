@@ -24,7 +24,9 @@ fn main() {
 
 When `main` ends, the program ends, also if tasks still run. [`wait_all`](std-sync.md#wait_all) waits for them, here for up to 5,000 milliseconds, and gives `false` if that wasn't enough. Only call it in `main`.
 
-A task is light. By default, 16,384 can be alive at once, and another `spawn` waits until one of them ends. [`set_task_limit`](std-sync.md#set_task_limit) changes the number.
+A task is light. On macOS, 65,536 can be open at once, and on Linux between 16,384 and 65,536, depending on the system. One more `spawn` waits until one of them has ended, so a program can start any number of tasks that don't wait for each other. [`set_task_limit`](std-sync.md#set_task_limit) changes the number.
+
+If every open task waits for another one to end, none of them can go on. That can happen in a recursion that starts a task at each level and goes too deep. Then the next `spawn` is a [panic](ref-panics.md), which says `too many tasks`.
 
 `spawn1`, `spawn2` and `spawn3` do the same with a function and its values: `sync.spawn1(greet, "Ada")`. But they give no task to wait for, so they are for functions without a result.
 

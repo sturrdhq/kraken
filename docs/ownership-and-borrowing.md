@@ -31,7 +31,9 @@ error: `ada` was already moved
   |          --- moved here
 8 |     print(ada.age)
   |           ^^^ used here after move
-  = help: borrow it with `&ada`, or copy it with `ada.copy()`
+  = note: each `User` has one owner at a time, and since then that isn't `ada` any more
+  = help: write `&ada` there if it only has to be read, or give a copy away:
+              save(ada.copy())
 ```
 
 `save` was the owner, so `ada` was freed at its end. Line 8 would read memory that isn't there any more.
@@ -211,7 +213,10 @@ error: cannot return a borrow of local variable `text`
   |         ---- dropped when `make` returns
 3 |     return &text
   |            ^^^^^ returns a borrow of `text`
-  = help: return an owned `str` instead: change the return type to `-> str` and write `return text`
+  = help: give back the `str` itself, and not a pointer to it:
+              fn make() -> str {
+                  let text = str("hello")
+                  return text
 ```
 
 Return the value itself: `-> str` and `return text`. It moves to the caller, and nothing is copied.

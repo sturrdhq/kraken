@@ -3,6 +3,10 @@
 //! clang describes both for debuggers (DWARF, version 4), also for a function that it made a part of another one. That
 //! description only stays in the object file. `calls.rs` makes the list from it that a crash shows.
 //!
+//! It isn't complete, though. A large program is built in several C files, and `placement.rs` copies small functions into
+//! the files that call them. If clang doesn't put such a copy into its caller, it drops it with its description, and then
+//! also leaves out each call of it. The linker has to know all of them, so they are taken from what is written for it.
+//!
 //! Object files have two formats: Mach-O on macOS and ELF on Linux. Only 64 bits and little-endian, like all processors
 //! that Kraken builds for. Each read checks its limits. Something unexpected gives `None`, and then a crash shows less.
 
@@ -62,11 +66,21 @@ struct Symbol {
     len: u64,
 }
 
+/// A call in an object file that the linker has to complete, because the function can be in another file.
+struct Linked {
+    /// Where the function goes on after it.
+    after: u64,
+    /// The number of the symbol that it calls.
+    symbol: usize,
+}
+
 /// An object file, or a finished program.
 pub struct Binary {
     data: Vec<u8>,
     sections: Vec<Section>,
     symbols: Vec<Symbol>,
+    /// In the order of the addresses.
+    calls: Vec<Linked>,
     is_elf: bool,
 }
 
@@ -143,6 +157,16 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Whether the machine code has a call whose target is written at `at`, and not a jump. A call is 4 bytes long on ARM. On
+/// x86-64, the target is its end, with 4 bytes.
+fn is_call(data: &[u8], at: usize, is_arm: bool) -> bool {
+    if is_arm {
+        return Reader::new(data, at).u32().is_some_and(|code| code >> 26 == 0b100101);
+    }
+    // With the function itself, or with a place in memory that has its address.
+    data.get(..at).is_some_and(|code| code.ends_with(&[0xe8]) || code.ends_with(&[0xff, 0x15]))
+}
+
 fn text_at(data: &[u8], at: usize) -> Option<&str> {
     Reader::new(data, at).text()
 }
@@ -165,7 +189,10 @@ impl Binary {
     fn read_mach_o(mut data: Vec<u8>) -> Option<Self> {
         const SEGMENT: u32 = 0x19;
         const SYMBOLS: u32 = 2;
+        const ARM: u32 = 0x0100_000c;
         let (mut sections, mut symbols, mut changes) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut code, mut calls) = (Vec::new(), Vec::new());
+        let is_arm = Reader::new(&data, 4).u32()? == ARM;
         let mut commands = Reader::new(&data, 16);
         let count = commands.u32()?;
         commands.at = 32;
@@ -181,14 +208,18 @@ impl Binary {
                     commands.take(16)?;
                     let (addr, len) = (commands.u64()?, commands.u64()? as usize);
                     let (from, _, relocations, count) = (commands.u32()? as usize, commands.u32()?, commands.u32()?, commands.u32()?);
-                    let kind = commands.u32()? & 0xff;
+                    let flags = commands.u32()?;
                     commands.take(12)?;
                     // Sections that are only zeros aren't in the file.
-                    let is_empty = matches!(kind, 0x1 | 0xc | 0x12);
+                    let is_empty = matches!(flags & 0xff, 0x1 | 0xc | 0x12);
                     let bytes = if is_empty { 0..0 } else { from..from.checked_add(len)? };
                     data.get(bytes.clone())?;
                     if name.starts_with("__debug_") {
                         changes.push((bytes.start, relocations as usize, count));
+                    }
+                    // It has machine code.
+                    if flags & 0x8000_0400 != 0 {
+                        code.push((bytes.start, addr, relocations as usize, count));
                     }
                     sections.push(Section { name, addr, bytes });
                 }
@@ -224,7 +255,19 @@ impl Binary {
         for (at, len, value) in found {
             data.get_mut(at..at + len)?.copy_from_slice(&value.to_le_bytes()[..len]);
         }
-        Some(Self { data, sections, symbols, is_elf: false })
+        for (start, addr, at, count) in code {
+            let mut entries = Reader::new(&data, at);
+            for _ in 0..count {
+                let (place, what) = (entries.u32()?, entries.u32()?);
+                // The kind for calls and jumps has the same number on ARM and x86-64.
+                let (symbol, has_name, kind) = (what & 0xff_ffff, what >> 27 & 1 == 1, what >> 28);
+                if has_name && kind == 2 && is_call(&data, start.checked_add(place as usize)?, is_arm) {
+                    calls.push(Linked { after: addr.checked_add(u64::from(place) + 4)?, symbol: symbol as usize });
+                }
+            }
+        }
+        calls.sort_unstable_by_key(|call| call.after);
+        Some(Self { data, sections, symbols, calls, is_elf: false })
     }
 
     fn read_elf(mut data: Vec<u8>) -> Option<Self> {
@@ -232,12 +275,15 @@ impl Binary {
         const SYMBOLS: u32 = 2;
         const RELOCATIONS: u32 = 4;
         const FUNCTION: u8 = 2;
+        const MACHINE_CODE: u64 = 4;
+        const ARM: u16 = 183;
         // 64 bits, little-endian.
         if data.get(4..6)? != [2, 1] {
             return None;
         }
         // An object file (1) has no addresses yet. In a finished program, each section has its own.
-        let is_object = Reader::new(&data, 16).u16()? == 1;
+        let mut first = Reader::new(&data, 16);
+        let (is_object, is_arm) = (first.u16()? == 1, first.u16()? == ARM);
         let headers = Reader::new(&data, 40).u64()? as usize;
         let mut counts = Reader::new(&data, 58);
         let (size, mut count, mut names_in) = (counts.u16()? as usize, u64::from(counts.u16()?), u32::from(counts.u16()?));
@@ -255,17 +301,18 @@ impl Binary {
             kind: u32,
             link: usize,
             info: usize,
+            has_code: bool,
         }
         let (mut sections, mut kinds) = (Vec::new(), Vec::new());
         for i in 0..count as usize {
             let mut h = header(i)?;
-            let (name, kind, _) = (h.u32()? as usize, h.u32()?, h.u64()?);
+            let (name, kind, has_code) = (h.u32()? as usize, h.u32()?, h.u64()? & MACHINE_CODE != 0);
             let (addr, from, len) = (h.u64()?, h.u64()? as usize, h.u64()? as usize);
             let (link, info) = (h.u32()? as usize, h.u32()? as usize);
             let bytes = if matches!(kind, 0 | NOT_IN_FILE) { 0..0 } else { from..from.checked_add(len)? };
             data.get(bytes.clone())?;
             sections.push(Section { name: String::new(), addr: if is_object { (i as u64) << 32 } else { addr }, bytes });
-            kinds.push(Header { name, kind, link, info });
+            kinds.push(Header { name, kind, link, info, has_code });
         }
         let texts = sections.get(names_in as usize)?.bytes.start;
         for (section, header) in sections.iter_mut().zip(&kinds) {
@@ -289,11 +336,23 @@ impl Binary {
             }
         }
         // The addresses in an object file are only in these lists.
-        let mut found = Vec::new();
+        let (mut found, mut calls) = (Vec::new(), Vec::new());
         for (i, header) in kinds.iter().enumerate().filter(|(_, header)| header.kind == RELOCATIONS && is_object) {
-            let Some(target) = sections.get(header.info).filter(|target| target.name.starts_with(".debug_")) else { continue };
+            let (Some(target), Some(kind)) = (sections.get(header.info), kinds.get(header.info)) else { continue };
             let bytes = &sections[i].bytes;
             let mut entries = Reader::new(&data, bytes.start);
+            if kind.has_code {
+                while entries.at < bytes.end {
+                    let (at, what, _) = (entries.u64()?, entries.u64()?, entries.u64()?);
+                    // Each kind that can be for a call: 283 on ARM, the others on x86-64.
+                    if matches!(what as u32, 2 | 4 | 9 | 41 | 283) && is_call(&data, target.bytes.start.checked_add(at as usize)?, is_arm) {
+                        calls.push(Linked { after: target.addr.checked_add(at)?.checked_add(4)?, symbol: (what >> 32) as usize });
+                    }
+                }
+            }
+            if !target.name.starts_with(".debug_") {
+                continue;
+            }
             while entries.at < bytes.end {
                 let (at, what, add) = (entries.u64()? as usize, entries.u64()?, entries.u64()?);
                 let value = symbols.get((what >> 32) as usize)?.addr.wrapping_add(add);
@@ -311,17 +370,27 @@ impl Binary {
         for (at, len, value) in found {
             data.get_mut(at..at + len)?.copy_from_slice(&value.to_le_bytes()[..len]);
         }
-        Some(Self { data, sections, symbols, is_elf: true })
+        calls.sort_unstable_by_key(|call| call.after);
+        Some(Self { data, sections, symbols, calls, is_elf: true })
     }
 
-    /// The addresses of all functions and values that are in the file, by name. If two have the same name, it isn't clear
-    /// which one is meant, so both are missing.
-    pub fn addresses(&self) -> HashMap<&str, u64> {
-        let mut found: HashMap<&str, Option<u64>> = HashMap::new();
+    /// The addresses of all functions and values that are in the file, by name, each with the space up to what comes next.
+    /// Several can have the same name if they are `static` in different C files.
+    pub fn addresses(&self) -> HashMap<&str, Vec<(u64, u64)>> {
+        let mut all: Vec<u64> = self.symbols.iter().filter(|symbol| symbol.defined).map(|symbol| symbol.addr).collect();
+        all.sort_unstable();
+        all.dedup();
+        let mut found: HashMap<&str, Vec<(u64, u64)>> = HashMap::new();
         for symbol in self.symbols.iter().filter(|symbol| symbol.defined) {
-            found.entry(&symbol.name).and_modify(|addr| *addr = addr.filter(|addr| *addr == symbol.addr)).or_insert(Some(symbol.addr));
+            let next = all.get(all.partition_point(|addr| *addr <= symbol.addr));
+            let room = if symbol.len > 0 { symbol.len } else { next.map_or(0, |next| next - symbol.addr) };
+            found.entry(&symbol.name).or_default().push((symbol.addr, room));
         }
-        found.into_iter().filter_map(|(name, addr)| Some((name, addr?))).collect()
+        for places in found.values_mut() {
+            places.sort_unstable();
+            places.dedup_by_key(|(addr, _)| *addr);
+        }
+        found
     }
 
     /// The names of what an object file needs from others.
@@ -590,7 +659,7 @@ impl<'a> Unit<'a> {
                 depth -= 1;
                 around.pop();
                 if let Some(done) = open.take_if(|open| open.depth == depth) {
-                    out.push(done.finish(&files, &rows));
+                    out.push(done.finish(self.binary, &files, &rows));
                 }
                 continue;
             };
@@ -607,7 +676,7 @@ impl<'a> Unit<'a> {
                         if kind.has_children {
                             open = Some(new);
                         } else {
-                            out.push(new.finish(&files, &rows));
+                            out.push(new.finish(self.binary, &files, &rows));
                         }
                     }
                 }
@@ -641,7 +710,7 @@ impl<'a> Unit<'a> {
             {
                 let (inlined, ranges, calls) = (Vec::new(), Vec::new(), Vec::new());
                 let new = Open { start, end, name, has_all_calls: false, depth, inlined, ranges, calls };
-                out.push(new.finish(&files, &rows));
+                out.push(new.finish(self.binary, &files, &rows));
             }
         }
         Some(())
@@ -649,18 +718,24 @@ impl<'a> Unit<'a> {
 }
 
 impl<'a> Open<'a> {
-    fn finish(mut self, files: &[&'a str], rows: &[Row]) -> Function<'a> {
+    fn finish(mut self, binary: &'a Binary, files: &[&'a str], rows: &[Row]) -> Function<'a> {
         let Self { start, end, has_all_calls, .. } = self;
         let first = rows.partition_point(|row| row.addr < start);
         let rows = &rows[first..first + rows[first..].partition_point(|row| row.addr < end)];
         let mut ends = std::mem::take(&mut self.calls);
-        if !has_all_calls {
+        if has_all_calls {
+            // Those that clang left out. The others are there twice then, and the first one counts.
+            let first = binary.calls.partition_point(|call| call.after <= start);
+            let linked = binary.calls[first..].iter().take_while(|call| call.after <= end);
+            let name = |call: &Linked| binary.symbols.get(call.symbol).map(|symbol| &symbol.name[..]).filter(|name| !name.is_empty());
+            ends.extend(linked.map(|call| (call.after, name(call))));
+        } else {
             ends = rows.iter().skip(1).map(|row| (row.addr, None)).collect();
             ends.extend(self.ranges.iter().flat_map(|(low, high, _)| [(*low, None), (*high, None)]));
             ends.push((end, None));
         }
         ends.retain(|(at, _)| *at > start && *at <= end);
-        ends.sort_unstable();
+        ends.sort_by_key(|(at, _)| *at);
         ends.dedup_by_key(|(at, _)| *at);
 
         // One is inside of the other, and the inner one has the higher number. So the last one that is still open is
@@ -857,6 +932,39 @@ int alone(int x) { return x + 1; }
                 assert!(system.contains("linux"));
                 assert_eq!(alone.pieces.last().unwrap().end, alone.size, "{system}");
             }
+        }
+    }
+
+    /// clang drops such a copy if it doesn't put it into a function, and then says nothing about the calls of it.
+    #[test]
+    fn a_call_of_a_copy_that_clang_dropped_is_listed() {
+        let asks = vec!["kr_ask(x)"; 14].join(" * x + ");
+        let code = format!(
+            "extern int kr_ask(int);
+extern int large(int x);
+extern inline __attribute__((gnu_inline)) int large(int x) {{ return {asks}; }}
+static inline int middle(int x) {{ return large(x + 1) * 2; }}
+int outer(int x) {{ return middle(x) + kr_ask(large(x)); }}
+int jumps(int x) {{ return large(x); }}
+"
+        );
+        let at = |line: usize| (line as u32, code.lines().nth(line - 1).unwrap().rfind("large(x").unwrap() as u32 + 1);
+        for system in SYSTEMS {
+            let flags = [&described()[..], &["-ffunction-sections"]].concat();
+            let binary = Binary::read(compile(system, &flags, &code)).unwrap();
+            let all = binary.functions().unwrap();
+            let outer = function(&all, "outer");
+            assert!(outer.is_exact, "{system}");
+            let of = |callee: &str| outer.pieces.iter().filter(|piece| piece.callee == Some(callee)).map(short).collect::<Vec<_>>();
+            let ((_, inner), (_, own)) = (at(4), at(5));
+            let place = code.lines().nth(4).unwrap().find("middle").unwrap() as u32 + 1;
+            let mut found = of("large");
+            found.sort();
+            assert_eq!(found, [vec![("middle", 4, inner), ("outer", 5, place)], vec![("outer", 5, own)]], "{system}");
+            assert_eq!((outer.pieces.len(), of("kr_ask").len()), (3, 1), "{system}: {outer:#?}");
+            // A jump comes back to the function before, so it is no call.
+            let jumps = function(&all, "jumps").pieces.iter().filter(|piece| piece.callee.is_some());
+            assert_eq!(jumps.count(), 0, "{system}");
         }
     }
 

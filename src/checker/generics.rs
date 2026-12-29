@@ -199,6 +199,9 @@ pub(super) struct Findings {
     pub(super) without_a_call: HashMap<String, Span>,
     /// The calls of `string` for a type without an `impl Debug`. They become `f"{value}"`.
     pub(super) shown: HashSet<Span>,
+    /// The calls of `equals` for a type without one, in a version. They become `==`. With how many pointers are in front
+    /// of each of the two values.
+    pub(super) compared: HashMap<Span, Vec<usize>>,
     /// The functions that the type has itself, in a version, although an `impl` gives it others with the same names.
     pub(super) own_names: Vec<OwnName>,
     /// JSON for types with private fields, in a version whose own module can't see them.
@@ -592,9 +595,20 @@ pub(super) enum Hold {
 }
 
 /// The variable that holds the iterator. No name in a program can have spaces in it.
-const ITERATOR: &str = "the iterator of this loop";
+pub(super) const ITERATOR: &str = "the iterator of this loop";
 /// The variable with the number of the next round.
 const COUNT: &str = "the number of the next round";
+
+/// Whether `value` is what a loop over an iterator gives to its own variables, and nothing that the program says.
+pub(super) fn is_from_iterator(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Ident(name) => name == ITERATOR || name == COUNT,
+        ExprKind::ElseBlock { expr, .. } => is_from_iterator(expr),
+        ExprKind::Call { callee, .. } => is_from_iterator(callee),
+        ExprKind::Field { object, .. } => is_from_iterator(object),
+        _ => false,
+    }
+}
 
 /// Writes out loops that call `next`, so that every rule for borrows, moves and closing comes from
 /// code that could also be written by hand:
@@ -763,6 +777,24 @@ impl Rewrite for Findings {
                 });
                 expr.kind =
                     ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
+            }
+            ExprKind::Call { callee, args } if self.compared.contains_key(&span) => {
+                // `a.equals(b)` or `Equatable.equals(a, b)`
+                let nothing = || Expr { kind: ExprKind::Literal(Literal::None), span };
+                let first = match &mut callee.kind {
+                    ExprKind::Field { object, .. } if args.len() == 1 => Some(std::mem::replace(&mut **object, nothing())),
+                    _ => None,
+                };
+                let both = first.into_iter().chain(args.drain(..).map(|arg| arg.value));
+                let both = both.zip(&self.compared[&span]).map(|(value, pointers)| {
+                    (0..*pointers).fold(Box::new(value), |expr, n| {
+                        let span = expr.span.shown().hidden(n + 1);
+                        Box::new(Expr { kind: ExprKind::Unary { op: UnaryOp::Deref, expr }, span })
+                    })
+                });
+                if let Ok([left, right]) = <[Box<Expr>; 2]>::try_from(both.collect::<Vec<_>>()) {
+                    expr.kind = ExprKind::Binary { left, op: BinaryOp::Eq, right };
+                }
             }
             ExprKind::Closure(closure) => {
                 if let Some(along) = self.taken.get(&span) {
@@ -1586,7 +1618,9 @@ impl<'p> ProgramChecker<'p> {
                 checker.limits = self.registry.limits_in(within);
             }
             checker.two_names = self.two_names && kind == BodyKind::Version && self.registry.limited.is_empty();
+            checker.answers = std::mem::take(&mut self.answers).for_types_in(&self.registry);
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
+            self.answers = std::mem::take(&mut checker.answers);
             checker.findings.settled_sites.extend(settled_sites.drain());
             checker.findings.open_sites.extend(open_sites.drain());
             let mut found = checker.findings;
@@ -1632,7 +1666,7 @@ impl<'p> ProgramChecker<'p> {
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
-                } else if !findings.shown.is_empty() || !findings.taken.is_empty() {
+                } else if !(findings.shown.is_empty() && findings.compared.is_empty() && findings.taken.is_empty()) {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
@@ -1959,8 +1993,7 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             };
             let origin = Origin::mention(Span::default());
-            let limited = alone.limited_in(name);
-            alone.registry.limit(limited);
+            alone.limit_as_in(name);
             let (owner, args) = match (t.origin, name.rsplit_once('.')) {
                 (TemplateOrigin::Trait, Some((of_trait, _))) => {
                     (Some(of_trait.to_string()), of_owner.into_iter().chain(own).collect())
@@ -1969,7 +2002,7 @@ impl<'p> ProgramChecker<'p> {
             };
             alone.write_out_function(name, owner, args, origin, Impossible::RefuseIfCertain);
         }
-        alone.registry.limit(HashSet::new());
+        alone.registry.limit(HashSet::new(), HashSet::new());
         alone.settle_new_types();
         let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
         own.sort_by_key(|v| v.decl.span.start);
@@ -1995,8 +2028,7 @@ impl<'p> ProgramChecker<'p> {
             alone.in_versions.append(&mut v.found);
             let before = alone.diagnostics.len();
             let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
-            let limited = alone.limited_in(&template);
-            alone.registry.limit(limited);
+            alone.limit_as_in(&template);
             alone.check_function(&v.decl, &v.env);
             let found = match holds_borrow {
                 true => alone.take_stored_by_limits(before),
@@ -2226,8 +2258,8 @@ pub(super) fn is_about(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
 
 /// What a check changes in a function, before that.
 struct State {
-    vars: Vec<VarInfo>,
-    settled: HashMap<usize, Vec<VarInfo>>,
+    vars: Vec<SharedVar>,
+    settled: HashMap<usize, Vec<SharedVar>>,
     reported: usize,
     locks: Held,
     temps: usize,
@@ -2651,7 +2683,7 @@ impl<'a> FnChecker<'a> {
                 Some(param) => format!("write what type `{0}` has: `|{0}: int| ..`", param.name.name),
                 None => format!("specify it in brackets: `{what}[{blanks}]`"),
             };
-            let found = Diagnostic::error(format!("cannot infer type parameter `{missing}` for `{what}`"), site)
+            let found = Diagnostic::error(format!("nothing says what `{missing}` is in this call of `{what}`"), site)
                 .with_code("unknown-type-argument")
                 .with_help(help);
             self.report(why.unwrap_or(found));
@@ -2963,6 +2995,12 @@ impl<'a> FnChecker<'a> {
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
+        for (param, arg) in t.decl.params.iter().skip(usize::from(has_receiver)).zip(args) {
+            let is_read = matches!(param.ty.kind, TypeKind::Ref { mutable: false, .. });
+            if is_read && matches!(arg.value.kind, ExprKind::Unary { op: UnaryOp::Deref, .. }) {
+                self.stars_for_reads.insert(arg.value.span);
+            }
+        }
         let mut in_brackets = Vec::new();
         if let Some(written) = written {
             if !nothing::can_end_after(t.decl, written.len())
@@ -3396,7 +3434,8 @@ impl<'a> FnChecker<'a> {
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
         let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
-        let (problem, code) = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
+        let is_built_in = is_builtin_function(&name.name) || [BUILTIN_ASSERT, REPLACE, SAME_PLACE].contains(&&*name.name);
+        let (problem, code) = if is_built_in {
             (built_in(&name.name), "not-a-value")
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
@@ -3406,7 +3445,7 @@ impl<'a> FnChecker<'a> {
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
-        } else if matches!(name.name.as_str(), "assert" | "replace") {
+        } else if matches!(name.name.as_str(), "assert" | "replace" | "same_place") {
             (built_in(&name.name), "not-a-value")
         } else {
             return None;

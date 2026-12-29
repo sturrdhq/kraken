@@ -2860,10 +2860,11 @@ impl Doc {
     /// The files to read for the calls of a function, or for the ones inside it.
     fn reach_of_calls(&self, id: SymbolId, incoming: bool) -> Reach {
         let symbol = &self.analysis.symbols[id];
-        // Loops and `==` can call a private function of another module.
+        // Loops, maps and `==` can call a private function of another module.
         let is_open = symbol.is_pub
             || symbol.is_next()
             || symbol.is_equals()
+            || symbol.is_for_maps
             || !symbol.stands_for.is_empty();
         if incoming && is_open {
             Reach::Program
@@ -3209,6 +3210,8 @@ impl Doc {
             format!("`auto fn {}` runs by itself", symbol.name)
         } else if symbol.is_equals() {
             "`==` uses it".to_string()
+        } else if symbol.is_for_maps {
+            "maps use it to find a key".to_string()
         } else if symbol.is_for_json {
             "JSON calls it".to_string()
         } else if symbol.is_c {
@@ -8533,6 +8536,7 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -8765,6 +8769,10 @@ fn main() {
         assert_eq!(rename(MAIN, "main.kr", ("{ ", "next"), "after"), Ok(3));
         let taken = Err("`equals` already means something in Kraken".to_string());
         assert_eq!(rename(MAIN, "lib.kr", ("fn ", "more"), "equals"), taken);
+        // A map calls the `key` of an `impl Hashable`. Any other `key` is a name like others.
+        let keys = "struct User { id: int }\n\nimpl Hashable for User {\n    fn key(&self) -> int { return self.id }\n}\n\nstruct Door { n: int\n    fn key(&self) -> int { return self.n }\n}\n\nfn main() {\n    print([User(id: 1): 2].len(), User(id: 1).key(), Door(n: 1).key())\n}\n";
+        assert_eq!(rename(keys, "main.kr", ("Hashable for User {\n    fn ", "key"), "id_of"), kept("key", "maps use it to find a key"));
+        assert_eq!(rename(keys, "main.kr", ("n: int\n    fn ", "key"), "number"), Ok(2));
         // Without the loop, `next` is like any other function.
         let calls = MAIN.replace(
             "    for x in lib.down() { print(x) }\n",
@@ -9012,8 +9020,8 @@ fn main() {
         const START: &str = "struct User {\n    name: str\n    tags: [str]\n}\n\nfn f(xs: &mut [int], fixed: [int; 3], us: &[User], s: &str, n: usize) {\n    let mut own = [1]\n    ";
         let main = |line: &str| format!("{START}{line}\n}}\n");
         let read = [
-            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "slice",
-            "copy", "string",
+            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first",
+            "last", "slice", "copy", "string",
         ];
         for value in [
             "xs[1..]",
@@ -9148,36 +9156,36 @@ fn main() {
             (
                 "[int]",
                 &[
-                    "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get",
+                    "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first", "last",
                     "slice",
                 ],
                 &[
                     "len", "is_empty", "filter", "map", "find", "any", "all", "count", "retain", "sort_by",
-                    "contains", "index_of", "push", "pop", "get", "slice", "swap", "insert", "remove", "append",
+                    "contains", "index_of", "push", "pop", "get", "first", "last", "slice", "swap", "insert", "remove", "append",
                     "extend", "truncate", "remove_range", "reserve", "clear", "reverse",
                 ],
             ),
             (
                 "[int; 2]",
                 &[
-                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get",
+                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get", "first", "last",
                     "slice",
                 ],
                 &[
                     "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
-                    "get", "slice", "swap",
+                    "get", "first", "last", "slice", "swap",
                 ],
             ),
             (
                 "[u8; 4]",
                 &[
-                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get",
+                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get", "first", "last",
                     "slice", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le",
                     "read_u64_be",
                 ],
                 &[
                     "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
-                    "get", "slice", "swap", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be",
+                    "get", "first", "last", "slice", "swap", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be",
                     "read_u64_le", "read_u64_be", "write_u16_le", "write_u16_be", "write_u32_le", "write_u32_be", "write_u64_le",
                     "write_u64_be",
                 ],
@@ -9295,7 +9303,8 @@ fn main() {
             );
         }
         let shared = [
-            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "slice",
+            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first",
+            "last", "slice",
         ];
         for (ty, value) in [
             ("&mut &[int]", "x"),
@@ -9631,6 +9640,7 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9654,6 +9664,7 @@ fn main() {
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/struct_keys_refused.txt"),
+            include_str!("../tests/programs/pointer_equality_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/moved_refused.txt"),
@@ -9744,6 +9755,8 @@ fn main() {
                             "already declared",
                             "already has",
                             "duplicate",
+                            "both variables",
+                            "there are two",
                             "redefine built-in",
                         ]
                         .iter()
@@ -13860,9 +13873,9 @@ fn main() {
             ),
             ("shapes/b.kr", "pub struct Part { pub name: str }\n"),
         ]);
-        let a = ["shapes/a.kr:1:6 duplicate type `Part`"];
+        let a = ["shapes/a.kr:1:6 there are two types called `Part`"];
         assert_eq!(errors_in(server, "shapes/a.kr"), a);
-        let b = ["shapes/b.kr:1:12 duplicate type `Part`"];
+        let b = ["shapes/b.kr:1:12 there are two types called `Part`"];
         assert_eq!(errors_in(server, "shapes/b.kr"), b);
         assert_eq!(errors_in(server, "main.kr"), [""; 0]);
         let problem = &server.docs[&uri("shapes/a.kr")].problems()[0];
@@ -13981,6 +13994,10 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         )));
         all.extend(programs_in(include_str!("../tests/programs/debug_run.txt")));
         all.extend(programs_in(include_str!("../tests/programs/try_run.txt")));
+        for file in [include_str!("../tests/programs/hashable_run.txt"), include_str!("../tests/programs/equatable_run.txt")] {
+            let one_file = |(name, src, want): (&str, String, String)| (name.to_string(), vec![("main.kr".to_string(), src)], want);
+            all.extend(crate::checker::tests::programs(file).into_iter().map(one_file));
+        }
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
@@ -14046,6 +14063,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                     "`close` has to keep",
                                     "`next` has to keep",
                                     "`equals` has to keep",
+                                    "`key` has to keep",
                                 ];
                                 let is_right = is_right.iter().any(|start| e.starts_with(start));
                                 assert!(is_right, "{place}: {e}");
@@ -14079,7 +14097,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         assert_eq!(unknown, want);
         let (renamed, refused) = (renamed.into_inner(), refused.into_inner());
         assert!(
-            renamed > 400 && refused > 0 && refused < 40,
+            renamed > 400 && refused > 0 && refused < 60,
             "{renamed} {refused}"
         );
     }

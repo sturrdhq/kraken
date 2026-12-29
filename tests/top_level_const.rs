@@ -426,7 +426,7 @@ fn const_errors_cycles_mutation_types_and_non_const_initializers() {
         "dup_const",
         &[("main.kr", "const X = 1\nconst X = 2\nfn main() {}\n")],
     );
-    assert!(err.contains("duplicate constant `X`"), "{err}");
+    assert!(err.contains("there are two constants called `X`"), "{err}");
 
     let err = check_err(
         "conflict_fn",

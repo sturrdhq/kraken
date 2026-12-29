@@ -1,0 +1,686 @@
+=== only_the_number_counts
+import { Set, sort } from "std/collections"
+
+struct User { id: int, name: str, score: float }
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+fn main() {
+    let mut m: [User: str] = [:]
+    m[User(id: 1, name: "Ada", score: 1.5)] = "first"
+    m[User(id: 2, name: "Ben", score: 2.5)] = "second"
+    m[User(id: 1, name: "Eve", score: 0.5)] = "third"
+    let ada = User(id: 1, name: "Zoe", score: 9.0)
+    print(m.len(), m[ada], m.contains(&ada), ada.key())
+    *m.get_or_insert(User(id: 2, name: "Tom", score: 0.0), str("new")) = "changed"
+    let mut lines: [str] = []
+    for user, what in &m { lines.push(f"{user.id} {user.name} {what}") }
+    sort(&mut lines)
+    print(lines)
+    print(m.remove(&ada), m.len())
+    let mut s: Set[User] = Set.new()
+    s.insert(User(id: 5, name: "A", score: 0.0))
+    s.insert(User(id: 5, name: "B", score: 0.0))
+    print(s.len(), User(id: 1, name: "a", score: 0.0) == User(id: 1, name: "b", score: 0.0))
+}
+//> 2 third true 1
+//> ["1 Eve third", "2 Ben changed"]
+//> "third" 1
+//> 1 false
+
+=== a_key_can_be_text_a_pointer_or_made_new
+struct User { email: str, tags: [str] }
+
+impl Hashable for User {
+    fn key(&self) -> &str { return &self.email }
+}
+
+struct Home { x: int, y: int }
+
+struct Person { home: Home, weight: float }
+
+impl Hashable for Person {
+    fn key(&self) -> &Home { return &self.home }
+}
+
+struct NameKey { first: &str, last: &str }
+
+struct Full { first: str, last: str, age: float }
+
+impl Hashable for Full {
+    fn key(&self) -> NameKey { return NameKey(first: &self.first, last: &self.last) }
+}
+
+struct Upper { name: str, n: float }
+
+impl Hashable for Upper {
+    fn key(&self) -> str { return self.name.to_lower() }
+}
+
+enum Shape {
+    Circle(float)
+    Box(float, float)
+}
+
+impl Hashable for Shape {
+    fn key(&self) -> bool {
+        when self {
+            Circle(_) { return true }
+            Box(_, _) { return false }
+        }
+    }
+}
+
+fn main() {
+    let mut users = [User(email: "a@b", tags: ["x"]): 1, User(email: "c@d", tags: []): 2]
+    users[User(email: "a@b", tags: ["y"])] += 10
+    print(users.len(), users[User(email: "a@b", tags: [])])
+    let other = [User(email: "c@d", tags: ["other"]): 2, User(email: "a@b", tags: []): 11]
+    print(users == other)
+    let mut people: [Person: int] = [:]
+    for i in 0..300 {
+        *people.get_or_insert(Person(home: Home(x: i % 100, y: 1), weight: i as float), 0) += 1
+    }
+    print(people.len(), people[Person(home: Home(x: 5, y: 1), weight: 0.0)])
+    let mut full: [Full: int] = [:]
+    for i in 0..300 {
+        *full.get_or_insert(Full(first: f"f{i % 10}", last: f"l{i % 3}", age: i as float), 0) += 1
+    }
+    print(full.len(), full[Full(first: "f3", last: "l0", age: 0.0)])
+    let mut upper: [Upper: int] = [:]
+    for i in 0..300 {
+        let name = if i % 2 == 0 { f"NAME{i % 10}" } else { f"name{i % 10}" }
+        *upper.get_or_insert(Upper(name: name, n: 0.0), 0) += 1
+    }
+    print(upper.len(), upper[Upper(name: "nAmE4", n: 1.0)])
+    let shapes = [Shape.Circle(1.0): 1, Shape.Box(1.0, 2.0): 2, Shape.Circle(3.0): 3]
+    print(shapes.len(), shapes[Shape.Circle(9.0)])
+}
+//> 2 11
+//> true
+//> 100 3
+//> 30 10
+//> 10 30
+//> 2 3
+
+=== inside_other_keys
+struct User { id: int, tags: [str] }
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+struct Team { lead: User, size: int }
+
+enum Who {
+    One(User)
+    Many(Team, int)
+    Nobody
+}
+
+fn main() {
+    let mut teams: [Team: int] = [:]
+    teams[Team(lead: User(id: 1, tags: ["1"]), size: 1)] = 1
+    teams[Team(lead: User(id: 1, tags: ["2"]), size: 1)] = 2
+    teams[Team(lead: User(id: 1, tags: ["2"]), size: 2)] = 3
+    print(teams.len(), teams[Team(lead: User(id: 1, tags: []), size: 1)])
+    let many: [[User?; 2]: int] = [
+        [User(id: 1, tags: []), none]: 1,
+        [none, User(id: 1, tags: [])]: 2,
+    ]
+    print(many[[User(id: 1, tags: ["z"]), none]], many[[none, User(id: 1, tags: ["z"])]])
+    let mut who: [Who: str] = [Who.Nobody: "nobody"]
+    who[Who.One(User(id: 1, tags: ["a"]))] = "one"
+    who[Who.Many(Team(lead: User(id: 1, tags: ["a"]), size: 3), 4)] = "many"
+    print(who[Who.One(User(id: 1, tags: []))], who[Who.Nobody], who.len())
+    print(who.contains(Who.Many(Team(lead: User(id: 1, tags: []), size: 3), 4)))
+    print(who.contains(Who.Many(Team(lead: User(id: 1, tags: []), size: 3), 5)))
+}
+//> 2 2
+//> 1 2
+//> one nobody 3
+//> true
+//> false
+
+=== in_code_for_many_types
+struct Point { x: int, y: int }
+
+struct User { id: int, score: float }
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+struct Pair[A, B] { a: A, b: B }
+
+impl Hashable for Pair[A: Hashable, B] {
+    fn key(&self) -> &A { return &self.a }
+}
+
+fn count[T: Hashable](items: &[T]) -> [T: int] {
+    let mut found: [T: int] = [:]
+    for item in items { *found.get_or_insert(item.copy(), 0) += 1 }
+    return found
+}
+
+struct Index[K: Hashable] {
+    at: [K: int]
+
+    fn add(&mut self from key, key: K, n: int) { self.at[key] = n }
+
+    fn find(&self, key: &K) -> int { return *(self.at.get(*key) else { return 0 }) }
+}
+
+fn main() {
+    let words = count(&["a", "b", "a"])
+    print(words["a"], words["b"])
+    print(count(&[1, 2, 1])[1], count(&[true, true])[true], count(&['x'])['x'])
+    let points = count(&[Point(x: 1, y: 2), Point(x: 1, y: 2)])
+    print(points[Point(x: 1, y: 2)])
+    let users = count(&[User(id: 1, score: 0.5), User(id: 1, score: 1.5)])
+    print(users.len(), users[User(id: 1, score: 9.0)])
+    let mut pairs: [Pair[int, float]: int] = [:]
+    pairs[Pair(a: 1, b: 0.5)] = 1
+    pairs[Pair(a: 1, b: 1.5)] = 2
+    pairs[Pair(a: 2, b: 1.5)] = 3
+    print(pairs.len(), pairs[Pair(a: 1, b: 0.0)])
+    let deep = count(
+        &[Pair(a: User(id: 3, score: 0.1), b: [1]), Pair(a: User(id: 3, score: 0.2), b: [2, 3])],
+    )
+    print(deep.len())
+    let mut index: Index[User] = Index(at: [:])
+    index.add(User(id: 7, score: 0.0), 70)
+    print(index.find(&User(id: 7, score: 1.0)), index.find(&User(id: 8, score: 1.0)))
+}
+//> 2 1
+//> 2 2 1
+//> 2
+//> 1 2
+//> 2 2
+//> 1
+//> 70 0
+
+=== an_empty_impl_says_that_all_fields_count
+struct Point { x: int, y: int }
+
+impl Hashable for Point {}
+
+fn main() {
+    let m = [Point(x: 1, y: 2): 5]
+    print(m[Point(x: 1, y: 2)], m.contains(Point(x: 2, y: 1)))
+}
+//> 5 false
+
+=== with_an_own_equals
+struct User { id: int, name: str }
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+struct Word {
+    text: str
+
+    fn equals(&self, other: &Word) -> bool { return self.text.to_lower() == other.text.to_lower() }
+}
+
+impl Hashable for Word {
+    fn key(&self) -> str { return self.text.to_lower() }
+}
+
+struct Run { id: int, go: fn(int) -> int }
+
+impl Hashable for Run {
+    fn key(&self) -> int { return self.id }
+}
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn main() {
+    let a = [User(id: 1, name: "a"): 5]
+    let b = [User(id: 1, name: "b"): 5]
+    print(a == b, a != b, User(id: 1, name: "") == User(id: 1, name: "x"))
+    let words = [Word(text: "One"): 1, Word(text: "two"): 2]
+    print(words[Word(text: "ONE")], words[Word(text: "Two")], words.contains(Word(text: "three")))
+    let runs = [Run(id: 1, go: twice): 1]
+    for run, n in &runs { print((run.go)(n + 20)) }
+}
+//> true false true
+//> 1 2 false
+//> 42
+
+=== key_is_an_ordinary_name_too
+struct Entry {
+    key: str
+
+    fn key(&self) -> int { return 7 }
+}
+
+struct Lock { id: int }
+
+trait Named { fn key(&self) -> str }
+
+impl Named for Lock {
+    fn key(&self) -> str { return f"lock {self.id}" }
+}
+
+fn main() {
+    let entries = [Lock(id: 1): Entry(key: "a")]
+    print(entries[Lock(id: 1)].key(), entries[Lock(id: 1)].key, Lock(id: 3).key())
+}
+//> 7 a lock 3
+
+=== a_crash_in_a_key_changes_nothing
+import "std/sync"
+
+struct Bad { n: int, name: str }
+
+impl Hashable for Bad {
+    fn key(&self) -> str {
+        let made = f"{self.name} with more text than fits {self.n}"
+        let few = [1, 2, 3]
+        return if self.n == 13 { f"{few[self.n as usize]}" } else { made }
+    }
+}
+
+struct Two { a: Bad, b: Bad }
+
+fn bad(n: int) -> Bad { return Bad(n: n, name: f"a name that is long enough {n}") }
+
+fn value(n: int) -> str { return f"a value that is long enough {n}" }
+
+fn main() {
+    let filled = sync.catch_panic(|| {
+        let mut mine: [Bad: str] = [:]
+        for i in 5..20 { mine[bad(i)] = value(i) }
+        mine.len()
+    }) else 0
+    let added = sync.catch_panic(|| {
+        let mut mine: [Bad: str] = [bad(1): value(1)]
+        *mine.get_or_insert(bad(13), value(13)) = "never"
+        mine.len()
+    }) else 0
+    let looked = sync.catch_panic(|| {
+        let mine: [Bad: str] = [bad(1): value(1)]
+        mine[bad(13)].len()
+    }) else 0
+    let written = sync.catch_panic(|| {
+        let mine: [Bad: str] = [bad(1): value(1), bad(13): value(13), bad(2): value(2)]
+        mine.len()
+    }) else 0
+    let removed = sync.catch_panic(|| {
+        let mut mine: [Two: str] = [Two(a: bad(1), b: bad(2)): value(1)]
+        let _ = mine.remove(Two(a: bad(1), b: bad(13)))
+        mine.len()
+    }) else 0
+    print(filled, added, looked, written, removed)
+}
+//> 0 0 0 0 0
+
+=== a_crash_at_every_place_while_a_map_grows
+import "std/sync"
+
+struct Moody { n: int, name: str, left: &sync.Mutex[int] }
+
+impl Hashable for Moody {
+    fn key(&self) -> str {
+        let few = [1]
+        let mut left = 0
+        self.left.update(|n| {
+            *n -= 1
+            left = *n
+        })
+        return if left < 0 { f"{few[9 + self.n as usize]}" } else { f"{self.name} {self.n}" }
+    }
+}
+
+fn main() {
+    let mut done = 0
+    let mut stopped = 0
+    for most in 0..150 {
+        let left = sync.Mutex.new(most)
+        let len = sync.catch_panic(|| {
+            let mut m: [Moody: str] = [:]
+            for i in 0..20 {
+                m[Moody(
+                    n: i,
+                    name: "a name that is long",
+                    left: &left,
+                )] = f"a long enough value {i}"
+                *m.get_or_insert(
+                    Moody(n: i / 2, name: "a name that is long", left: &left),
+                    str("a new one"),
+                ) = "changed"
+            }
+            m.len()
+        }) else 0
+        if len == 20 { done += 1 } else { stopped += 1 }
+    }
+    print(done + stopped, done > 0, stopped > 80)
+}
+//> 150 true true
+
+=== a_set_keeps_the_value_that_was_there_first
+import { Set } from "std/collections"
+import { Equatable, Hashable } from "std/traits"
+
+struct User {
+    id: int
+    name: str
+}
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+fn user(id: int, name: &str) -> User { return User(id: id, name: name.copy()) }
+
+/// The names, in the order of the ids.
+fn names(set: &Set[User]) -> str {
+    let mut out: [str] = []
+    for id in 0..10 {
+        for one in set.iter() {
+            if one.id == id { out.push(f"{id} {one.name}") }
+        }
+    }
+    return out.join(", ")
+}
+
+fn main() {
+    let mut set: Set[User] = Set.new()
+    print(set.insert(user(1, "old")), set.insert(user(1, "new")), set.len(), names(&set))
+    print(names(&Set.of(&[user(1, "first"), user(1, "second"), user(1, "third")])))
+
+    let a = Set.of(&[user(1, "a"), user(2, "a")])
+    let same = Set.of(&[user(2, "b"), user(3, "b")])
+    let larger = Set.of(&[user(2, "c"), user(3, "c"), user(4, "c")])
+    print(names(&a.union(&same)), "|", names(&a.union(&larger)), "|", names(&larger.union(&a)))
+    print(
+        names(&a.intersection(&same)),
+        "|",
+        names(&a.intersection(&larger)),
+        "|",
+        names(&larger.intersection(&a)),
+    )
+    print(names(&a.difference(&same)), "|", names(&larger.difference(&a)))
+    print(a.contains(&user(2, "other")), a == Set.of(&[user(2, "x"), user(1, "y")]))
+
+    print(set.remove(&user(1, "other")), set.insert(user(1, "new")), names(&set))
+
+    // The key of a map is the newest one, except in `get_or_insert`.
+    let mut ages: [User: int] = [user(1, "old"): 1]
+    ages[user(1, "new")] = 2
+    *ages.get_or_insert(user(1, "newest"), 0) += 1
+    for one, age in &ages { print(one.name, age) }
+}
+//> true false 1 1 old
+//> 1 first
+//> 1 a, 2 a, 3 b | 1 a, 2 a, 3 c, 4 c | 1 a, 2 c, 3 c, 4 c
+//> 2 a | 2 a | 2 c
+//> 1 a | 3 c, 4 c
+//> true true
+//> true true 1 new
+//> new 3
+
+=== a_set_keeps_the_first_of_two_values_that_can_be_told_apart
+import { Set } from "std/collections"
+
+// Keys without an own rule on the outside. Which of two equal ones is in the set afterwards? "first" is right everywhere.
+struct Tag { text: &str }
+
+struct Mixed { name: str, from_line: &str }
+
+struct User { id: int, note: str }
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+struct Team { lead: User, city: str }
+
+enum Seat { Of(User), Named(str, &str), Free }
+
+struct Box[T] { value: T, more: str }
+
+fn user(note: &str) -> User { return User(id: 1, note: note.copy()) }
+
+fn add[T: Hashable](s: &mut Set[T] from v, v: T) -> bool { return s.insert(v) }
+
+fn which(note: &str) -> &str { return note == "first" ? "first" : "SECOND" }
+
+fn place(k: &str, first: &str) -> &str { return same_place(k, first) ? "first" : "SECOND" }
+
+fn main() {
+    let one = f"te{"xt"}"
+    let two = f"tex{"t"}"
+    let mut views: Set[&str] = Set.new()
+    print(views.insert(&one), views.insert(&two), views.len())
+    for k in views.iter() { print("&str:", place(k, &one)) }
+    let mut tags: Set[Tag] = Set.new()
+    print(tags.insert(Tag(text: &one)), add(&mut tags, Tag(text: &two)))
+    for k in tags.iter() { print("&str in a struct:", place(k.text, &one)) }
+    let mut mixed: Set[Mixed] = Set.new()
+    print(
+        mixed.insert(Mixed(name: "n", from_line: &one)),
+        add(&mut mixed, Mixed(name: "n", from_line: &two)),
+    )
+    for k in mixed.iter() { print("&str next to a text:", place(k.from_line, &one)) }
+    let mut teams: Set[Team] = Set.new()
+    print(
+        teams.insert(Team(lead: user("first"), city: "c")),
+        add(&mut teams, Team(lead: user("second"), city: "c")),
+    )
+    for k in teams.iter() { print("own rule in a field:", which(&k.lead.note)) }
+    let mut maybe: Set[User?] = Set.new()
+    print(
+        maybe.insert(user("first")),
+        add(&mut maybe, user("second")),
+        maybe.insert(none),
+        maybe.insert(none),
+    )
+    for k in maybe.iter() { if let u = k { print("own rule in an optional:", which(&u.note)) } }
+    let mut pairs: Set[[User; 2]] = Set.new()
+    print(
+        pairs.insert([user("first"), user("first")]),
+        add(&mut pairs, [user("second"), user("second")]),
+    )
+    for k in pairs.iter() { print("own rule in an array:", which(&k[0].note), which(&k[1].note)) }
+    let mut seats: Set[Seat] = Set.new()
+    print(seats.insert(Seat.Of(user("first"))), add(&mut seats, Seat.Of(user("second"))))
+    let mut named: Set[Seat] = Set.new()
+    print(named.insert(Seat.Named("x", &one)), named.insert(Seat.Named("x", &two)))
+    for k in [&seats, &named] {
+        for seat in k.iter() {
+            when seat {
+                Of(u) { print("own rule in an enum:", which(&u.note)) }
+                Named(_, at) { print("&str in an enum:", place(at, &one)) }
+                Free {}
+            }
+        }
+    }
+    let mut boxes: Set[Box[User]] = Set.new()
+    print(
+        boxes.insert(Box(value: user("first"), more: "m")),
+        add(&mut boxes, Box(value: user("second"), more: "m")),
+    )
+    for k in boxes.iter() { print("own rule in a generic struct:", which(&k.value.note)) }
+    let mut deep: Set[Box[Box[&str]]] = Set.new()
+    print(
+        deep.insert(Box(value: Box(value: &one, more: "a"), more: "b")),
+        add(&mut deep, Box(value: Box(value: &two, more: "a"), more: "b")),
+    )
+    for k in deep.iter() { print("&str two levels down:", place(k.value.value, &one)) }
+}
+//> true false 1
+//> &str: first
+//> true false
+//> &str in a struct: first
+//> true false
+//> &str next to a text: first
+//> true false
+//> own rule in a field: first
+//> true false true false
+//> own rule in an optional: first
+//> true false
+//> own rule in an array: first first
+//> true false
+//> true false
+//> own rule in an enum: first
+//> &str in an enum: first
+//> true false
+//> own rule in a generic struct: first
+//> true false
+//> &str two levels down: first
+
+=== a_set_frees_one_of_two_equal_values
+import { Set } from "std/collections"
+
+// A `Set` can keep the new one of two such values, because nobody can tell them apart. Each one is freed once.
+struct Plain { name: str, more: str?, two: [str; 2] }
+
+enum Fruit { Named(str, int), None }
+
+fn plain(i: int) -> Plain {
+    return Plain(
+        name: f"n{i % 2}",
+        more: i % 2 == 0 ? f"more{i % 2}" : none,
+        two: [f"a{i % 2}", "b"],
+    )
+}
+
+fn add[T: Hashable](s: &mut Set[T] from v, v: T) -> bool { return s.insert(v) }
+
+fn main() {
+    let mut words: Set[str] = Set.new()
+    let mut plains: Set[Plain] = Set.new()
+    let mut maybe: Set[str?] = Set.new()
+    let mut fruits: Set[Fruit] = Set.new()
+    let mut new = 0
+    for i in 0..60 {
+        if words.insert(f"word {i % 20}") { new += 1 }
+        if add(&mut plains, plain(i)) { new += 1 }
+        if maybe.insert(i % 3 == 0 ? none : f"maybe {i % 3}") { new += 1 }
+        if add(&mut fruits, i % 4 == 0 ? Fruit.None : Fruit.Named(f"fruit {i % 4}", i % 4)) {
+            new += 1
+        }
+    }
+    print(new, words.len(), plains.len(), maybe.len(), fruits.len())
+    for i in 0..3 {
+        let one: str? = f"maybe {i}"
+        print(words.contains(&f"word {i * 10}"), plains.contains(&plain(i)), maybe.contains(&one))
+    }
+    let more = Set.of(&[f"word 1", f"word 1", f"word 30"])
+    print(
+        words.union(&more).len(),
+        more.union(&words).len(),
+        words.intersection(&more).len(),
+        more == Set.of(&[f"word 30", f"word 1"]),
+    )
+}
+//> 29 20 2 3 4
+//> true true false
+//> true true true
+//> false true true
+//> 21 21 1 true
+
+=== a_text_that_nothing_reads_later_goes_into_the_map
+struct Row { name: str, n: int }
+
+fn count(words: &[str]) -> [str: int] {
+    let mut out: [str: int] = [:]
+    for word in words {
+        let low = word.to_lower()
+        *out.get_or_insert(low, 0) += 1
+    }
+    return out
+}
+
+fn put(m: &mut [str: usize], name: str) -> usize {
+    let before = m.len()
+    m.get_or_insert(name, 0)
+    return m.len() - before
+}
+
+fn main() {
+    let counts = count(&["A long word that is on the heap", "a LONG word that is on the heap", "b"])
+    print(counts["a long word that is on the heap"], counts["b"], counts.len())
+
+    let mut m: [str: usize] = [:]
+    print(
+        put(&mut m, f"{"first"} text that is long enough for the heap"),
+        put(&mut m, f"{"first"} text that is long enough for the heap"),
+    )
+
+    // Read later: in the value, in the next statement, through a pointer.
+    let a = f"{"a"} text that is long enough for the heap"
+    m.get_or_insert(a.copy(), a.len())
+    let b = f"{"b"} text that is long enough for the heap"
+    m.get_or_insert(b.copy(), 1)
+    print(b)
+    let c = f"{"c"} text that is long enough for the heap"
+    let view: &str = &c
+    m.get_or_insert(c.copy(), 2)
+    print(view)
+
+    // A variable from outside the loop, which gets a new text each time, and one that doesn't.
+    let mut d = f"{"d"} text that is long enough for the heap"
+    let e = f"{"e"} text that is long enough for the heap"
+    for i in 0..3 {
+        m.get_or_insert(d, i as usize)
+        d = f"{i} is a text that is long enough for the heap"
+        *m.get_or_insert(e.copy(), 0) += i as usize
+    }
+
+    // Only on one way.
+    for i in 0..4 {
+        let f = f"{i % 2} is another text, long enough for the heap"
+        if i > 0 { m.get_or_insert(f, i as usize) } else { print(f) }
+    }
+    let row = Row(name: f"{"r"} text that is long enough for the heap", n: 3)
+    m.get_or_insert(row.name.copy(), 7)
+    print(row.name, row.n)
+
+    // In a closure, which can run again.
+    let g = f"{"g"} text that is long enough for the heap"
+    let add = |m: &mut [str: usize]| { *m.get_or_insert(g.copy(), 0) += 1 }
+    add(&mut m)
+    add(&mut m)
+
+    for letter in ["a", "b", "c", "d", "e", "g", "r", "0", "1", "2"] {
+        let mut found = 0
+        let mut sum: usize = 0
+        for name, n in &m {
+            if name.starts_with(letter) {
+                found += 1
+                sum += n
+            }
+        }
+        print(letter, found, sum)
+    }
+}
+//> 2 1 2
+//> 1 0
+//> b text that is long enough for the heap
+//> c text that is long enough for the heap
+//> 0 is another text, long enough for the heap
+//> r text that is long enough for the heap 3
+//> a 1 39
+//> b 1 1
+//> c 1 2
+//> d 1 0
+//> e 1 3
+//> g 1 2
+//> r 1 7
+//> 0 2 3
+//> 1 2 3
+//> 2 0 0

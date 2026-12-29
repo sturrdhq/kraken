@@ -13,7 +13,9 @@ fn main() {
 //>   |             - moved here
 //> 4 |     print(a, b)
 //>   |           ^ used here after move
-//>   = help: borrow it with `&a`, or copy it with `a.copy()`
+//>   = note: each `str` has one owner at a time, and since then that isn't `a` any more
+//>   = help: write `&a` there if it only has to be read, or give a copy away:
+//>               let b = a.copy()
 
 === moved in a branch
 fn f(c: bool) {
@@ -29,7 +31,9 @@ fn main() { f(true) }
 //>   |                    - may be moved here
 //> 4 |     print(a)
 //>   |           ^ used here
-//>   = help: borrow it with `&a`, or copy it with `a.copy()`
+//>   = note: each `str` has one owner at a time, and since then that isn't `a` any more
+//>   = help: write `&a` there if it only has to be read, or give a copy away:
+//>               if c { let b = a.copy(); print(b) }
 
 === part moved
 struct P { a: str, b: str }
@@ -64,6 +68,7 @@ fn main() {
 //>   |     ^^^^^^^^^^^^^^^^^ modified here
 //> 5 |     print(first)
 //>   |           ----- borrow is still used here
+//>   = note: `xs` can get another place in memory then, and `first` would point at the old one
 //>   = help: finish using `first` before calling `xs.push`
 
 === number borrowed from a list
@@ -82,6 +87,7 @@ fn main() {
 //>   |     ^^^^^^^^^^ modified here
 //> 5 |     print(first)
 //>   |           ----- borrow is still used here
+//>   = note: `xs` can get another place in memory then, and `first` would point at the old one
 //>   = help: finish using `first` before calling `xs.push`, or copy the element with `let first = xs[0]`
 
 === borrowed twice in one call
@@ -127,7 +133,10 @@ fn main() { print(f()) }
 //>   |         - dropped when `f` returns
 //> 3 |     return &s
 //>   |            ^^ returns a borrow of `s`
-//>   = help: return an owned `str` instead: change the return type to `-> str` and write `return s`
+//>   = help: give back the `str` itself, and not a pointer to it:
+//>               fn f() -> str {
+//>                   let s = str("a")
+//>                   return s
 
 === shorter life
 fn main() {
@@ -377,14 +386,18 @@ fn main() {
 //>   |
 //> 5 |     for i in 0..3 { eat(s) }
 //>   |                         ^ moved in a previous loop iteration
-//>   = help: borrow it with `&s`, or copy it with `s.copy()`
+//>   = note: each `str` has one owner at a time, and since then that isn't `s` any more
+//>   = help: write `&s` there if it only has to be read, or give a copy away:
+//>               for i in 0..3 { eat(s.copy()) }
 //>
 //> error: `p.a` may have already been moved
 //>  --> main.kr:7:22
 //>   |
 //> 7 |     while true { eat(p.a) }
 //>   |                      ^^^ moved in a previous loop iteration
-//>   = help: borrow it with `&p.a`, or copy it with `p.a.copy()`
+//>   = note: each `str` has one owner at a time, and since then that isn't `p.a` any more
+//>   = help: write `&p.a` there if it only has to be read, or give a copy away:
+//>               while true { eat(p.a.copy()) }
 
 === constants and structs that look like the name
 const MAX_USERS: int = 100
@@ -411,6 +424,8 @@ fn main() {
 //>   |
 //> 6 |     MAX_USER = 3
 //>   |     ^^^^^^^^
+//>   = help: a new variable is made with `let`:
+//>               let MAX_USER = 3
 //>
 //> error: cannot find function `Usr`
 //>  --> main.kr:7:13
@@ -621,7 +636,8 @@ fn main() {
 //> ...
 //> 5 |     area(w, "a")
 //>   |          ^ expected `i32`, found `i64`
-//>   = help: convert explicitly with `as i32`
+//>   = help: numbers of different types never mix by themselves, so convert it with `as i32`. A number that doesn't fit becomes another one:
+//>               area(w as i32, "a")
 //>
 //> error: type mismatch: expected `str?`, found `&str?`
 //>  --> main.kr:6:13
@@ -636,6 +652,9 @@ fn main() {
 //> error: `area` takes 2 arguments, found 1
 //>  --> main.kr:7:5
 //>   |
+//> 1 | fn area(width: i32, name: str?) {}
+//>   |    ---- defined here
+//> ...
 //> 7 |     area(1)
 //>   |     ^^^^^^^
 
@@ -704,22 +723,25 @@ fn main() { let x: i32 = f(1) + g(1) }
 //>   |                 ---          ^ expected `i64`, found `i32`
 //>   |                 |
 //>   |                 return type is `i64`
-//>   = help: convert explicitly with `as i64`
+//>   = help: numbers of different types never mix by themselves, so convert it with `as i64`:
+//>               fn f(a: i32) -> i64 { return a as i64 }
 //>
-//> error: `g` does not return a value on every path
-//>  --> main.kr:2:21
+//> error: `g` can finish without returning a value
+//>  --> main.kr:3:8
 //>   |
 //> 2 | fn g(a: i32) -> i64 {
-//>   |                 --- ^
-//>   |                 |
-//>   |                 must return `i64`
+//>   |                 --- must return `i64`
+//> 3 |     if a > 1 { return 1 }
+//>   |        ^^^^^ if this is `false`, nothing is returned
+//>   = help: add a `return` with a value of type `i64` after the `if`
 //>
 //> error: type mismatch: expected `i32`, found `i64`
 //>  --> main.kr:5:26
 //>   |
 //> 5 | fn main() { let x: i32 = f(1) + g(1) }
 //>   |                          ^^^^^^^^^^^
-//>   = help: convert explicitly with `as i32`
+//>   = help: numbers of different types never mix by themselves, so convert it with `as i32`. A number that doesn't fit becomes another one:
+//>               fn main() { let x: i32 = (f(1) + g(1)) as i32 }
 
 === error that nothing handles
 fn load() -> int fails str { return 1 }
@@ -744,7 +766,8 @@ fn main() {
 //> ...
 //> 4 |     let a = load()
 //>   |             ^^^^^^ error is not handled here
-//>   = help: handle the error with `else err { ... }`
+//>   = help: say what happens if it fails:
+//>               let a = load() else 0
 //>
 //> error: cannot use `try` in `main` because it does not declare `fails`
 //>  --> main.kr:5:13
@@ -752,13 +775,6 @@ fn main() {
 //> 5 |     let b = try load()
 //>   |             ^^^^^^^^^^
 //>   = help: `main` cannot declare `fails`; handle the error with `else err { ... }`
-//>
-//> error: unhandled error on `int fails str`
-//>  --> main.kr:6:11
-//>   |
-//> 6 |     print(a, b, helper())
-//>   |           ^
-//>   = help: handle the error with `else err { ... }`
 
 === wrong kind of error
 fn load() -> int fails str { return 1 }
@@ -786,8 +802,9 @@ fn main() {
 //> 4 |     let u = find()
 //>   |         - has type `User?` (may be `none`)
 //> 5 |     print(u.age)
-//>   |             ^^^ unwrap `u` before reading `.age`
-//>   = help: handle `none` with `else`, such as `let u = ... else { return }`
+//>   |             ^^^ `u` can be `none` here
+//>   = help: say what happens if it is `none`:
+//>               let u = find() else { return }
 
 === nothing to use
 fn log() {}
@@ -802,6 +819,8 @@ fn main() {
 //> 2 | fn main() {
 //> 3 |     let a = log()
 //>   |             ^^^^^
+//>   = help: there is nothing to keep, so leave out the `let`:
+//>               log()
 
 === not mutable
 fn grow(xs: &mut [int]) { xs.push(1) }
@@ -814,45 +833,56 @@ fn main() {
     let n = 1
     n = 2
 }
-//> error: cannot call `.push()` through a read-only `&` borrow
+//> error: cannot change what `xs` points at with `.push()`, because `xs` is a `&`
 //>  --> main.kr:2:20
 //>   |
 //> 2 | fn f(xs: &[int]) { xs.push(1) }
-//>   |                    ^^
+//>   |      --            ^^
+//>   |      |
+//>   |      can only read
+//>   = help: take `xs: &mut [int]`, and pass it with `&mut`
 //>
-//> error: cannot call `.push()` on `xs` because it is not mutable
+//> error: cannot change `xs` with `.push()`, because `xs` was made without `mut`
 //>  --> main.kr:5:5
 //>   |
 //> 4 |     let xs = [1]
-//>   |         -- declared without `mut`
+//>   |         -- made without `mut`
 //> 5 |     xs.push(2)
 //>   |     ^^
+//>   = help: write `let mut`:
+//>               let mut xs = [1]
 //>
-//> error: cannot assign to `xs` because it is not mutable
+//> error: cannot change `xs`, because it was made without `mut`
 //>  --> main.kr:6:5
 //>   |
 //> 4 |     let xs = [1]
-//>   |         -- declared without `mut`
+//>   |         -- made without `mut`
 //> 5 |     xs.push(2)
 //> 6 |     xs[0] = 1
 //>   |     ^^^^^
+//>   = help: write `let mut`:
+//>               let mut xs = [1]
 //>
-//> error: cannot borrow `xs` as `&mut` because it is not mutable
+//> error: cannot use `&mut` on `xs`, because it was made without `mut`
 //>  --> main.kr:7:10
 //>   |
 //> 4 |     let xs = [1]
-//>   |         -- declared without `mut`
+//>   |         -- made without `mut`
 //> ...
 //> 7 |     grow(&mut xs)
 //>   |          ^^^^^^^
+//>   = help: write `let mut`:
+//>               let mut xs = [1]
 //>
-//> error: cannot assign to `n` because it is not mutable
+//> error: cannot change `n`, because it was made without `mut`
 //>  --> main.kr:9:5
 //>   |
 //> 8 |     let n = 1
-//>   |         - declared without `mut`
+//>   |         - made without `mut`
 //> 9 |     n = 2
 //>   |     ^
+//>   = help: write `let mut`:
+//>               let mut n = 1
 
 === variants without an arm
 enum Shape { Circle(float), Square(float), Empty }
@@ -906,7 +936,7 @@ fn f() {}
 const N: int = 1
 const N: int = 2
 fn main() {}
-//> error: duplicate type `A`
+//> error: there are two types called `A`
 //>  --> main.kr:2:8
 //>   |
 //> 1 | struct A { x: int, x: int }
@@ -914,7 +944,7 @@ fn main() {}
 //> 2 | struct A { y: int }
 //>   |        ^
 //>
-//> error: duplicate constant `N`
+//> error: there are two constants called `N`
 //>  --> main.kr:6:7
 //>   |
 //> 5 | const N: int = 1
@@ -922,7 +952,7 @@ fn main() {}
 //> 6 | const N: int = 2
 //>   |       ^
 //>
-//> error: duplicate field `x` in `A`
+//> error: `A` has two fields called `x`
 //>  --> main.kr:1:20
 //>   |
 //> 1 | struct A { x: int, x: int }
@@ -930,7 +960,7 @@ fn main() {}
 //>   |            |
 //>   |            first defined here
 //>
-//> error: duplicate parameter `a` in `f`
+//> error: `f` has two parameters called `a`
 //>  --> main.kr:3:14
 //>   |
 //> 3 | fn f(a: int, a: int) {}
@@ -938,7 +968,7 @@ fn main() {}
 //>   |      |
 //>   |      first defined here
 //>
-//> error: duplicate function `f`
+//> error: there are two functions called `f`
 //>  --> main.kr:4:4
 //>   |
 //> 3 | fn f(a: int, a: int) {}
@@ -1209,7 +1239,7 @@ fn main() {
 === type parameter that nothing tells
 struct Box[T] { items: [T] }
 fn main() { let b = Box(items: []) }
-//> error: cannot infer type parameter `T` for `Box`
+//> error: nothing says what `T` is in this call of `Box`
 //>  --> main.kr:2:21
 //>   |
 //> 2 | fn main() { let b = Box(items: []) }
@@ -1383,7 +1413,7 @@ fn first(xs: &[int]) -> int? {
     if xs.is_empty() { none }
     return xs[0]
 }
-//> error: cannot infer type of `none`
+//> error: nothing says what could be here instead of `none`
 //>  --> main.kr:2:24
 //>   |
 //> 2 |     if xs.is_empty() { none }
@@ -1394,7 +1424,7 @@ fn first(xs: &[int]) -> int? {
 fn main() {
     { none }
 }
-//> error: cannot infer type of `none`
+//> error: nothing says what could be here instead of `none`
 //>  --> main.kr:2:7
 //>   |
 //> 2 |     { none }
@@ -1469,7 +1499,7 @@ fn main() {
         _ {}
     }
 }
-//> error: duplicate `when` arm for `2`
+//> error: there are two arms for `2`
 //>  --> main.kr:5:9
 //>   |
 //> 4 |         1 | 2 { print("a") }
@@ -2430,11 +2460,36 @@ fn main() {
 //>   5 |     m.insert(Point(x: 1, y: 2), 3)
 //>     |       ^^^^^^ called here
 //>     |
-//>    ::: <std>/collections/btree.kr:515:27
+//>    ::: <std>/collections/btree.kr:663:27
 //>     |
-//> 515 |     while i + 8 <= len && keys[i + 7] < *key { i += 8 }
+//> 663 |     while i + 8 <= len && keys[i + 7] < *key { i += 8 }
 //>     |                           ------------------ needed here
 //>     = note: in `std/collections.search_ord[Point]` (`K` is `Point`)
+//>     = help: only numbers, `char` and text have an order, so a `BTreeMap` needs one of them as its key
+
+=== an enum as the key of a BTreeMap, for get and insert
+import { BTreeMap } from "std/collections"
+enum Size { Small, Large }
+fn is_known(prices: &BTreeMap[Size, int]) -> bool { return prices.get(&Size.Large).is_some() }
+fn main() {
+    let mut prices: BTreeMap[Size, int] = BTreeMap.new()
+    prices.insert(Size.Large, 3)
+    print(is_known(&prices))
+}
+//> error: cannot compare `Size` and `Size` with `<`
+//>    --> main.kr:3:67
+//>     |
+//>   3 | fn is_known(prices: &BTreeMap[Size, int]) -> bool { return prices.get(&Size.Large).is_some() }
+//>     |                                                                   ^^^ called here
+//> ...
+//>   6 |     prices.insert(Size.Large, 3)
+//>     |            ^^^^^^ here too
+//>     |
+//>    ::: <std>/collections/btree.kr:663:27
+//>     |
+//> 663 |     while i + 8 <= len && keys[i + 7] < *key { i += 8 }
+//>     |                           ------------------ needed here
+//>     = note: in `std/collections.search_ord[Size]` (`K` is `Size`)
 //>     = help: only numbers, `char` and text have an order, so a `BTreeMap` needs one of them as its key
 
 === a search in items without an order
@@ -2531,7 +2586,9 @@ fn main() {
 //> ...
 //> 8 |             let t = s
 //>   |                     ^ used here after move
-//>   = help: borrow it with `&s`, or copy it with `s.copy()`
+//>   = note: each `str` has one owner at a time, and since then that isn't `s` any more
+//>   = help: write `&s` there if it only has to be read, or give a copy away:
+//>               eat(s.copy())
 
 === reserve while a pointer is in use
 fn main() {
@@ -2549,6 +2606,7 @@ fn main() {
 //>   |     ^^^^^^^^^^^^^^ modified here
 //> 5 |     print(p.len())
 //>   |           - borrow is still used here
+//>   = note: `xs` can get another place in memory then, and `p` would point at the old one
 //>   = help: finish using `p` before calling `xs.reserve`
 
 === sorting_with_a_limit
@@ -2739,7 +2797,7 @@ fn main() {
     let b = Box(make: |x| x)
     print(b.make(1))
 }
-//> error: cannot infer type parameter `T` for `Box`
+//> error: nothing says what `T` is in this call of `Box`
 //>  --> main.kr:4:13
 //>   |
 //> 4 |     let b = Box(make: |x| x)
@@ -2877,7 +2935,7 @@ fn main() {
     xs.remove_range(0..2)
     print(xs)
 }
-//> error: `.remove_range(start, end)` expects 2 positional arguments
+//> error: `.remove_range(start, end)` takes 2 arguments, found 1
 //>  --> main.kr:3:5
 //>   |
 //> 3 |     xs.remove_range(0..2)
@@ -2971,6 +3029,7 @@ fn main() {
 //> 11 |     print(rest)
 //>    |           ---- borrow is still used here
 //>    = note: without a `from`, the result of `write` can point into `out`
+//>    = note: `out` can get another place in memory then, and `rest` would point at the old one
 //>    = help: finish using `rest` before calling `out.push`, or write `-> &str from line` if the result of `write` only comes from there
 
 === the bytes again in the same call as a result without a from
@@ -3018,6 +3077,7 @@ fn main() {
 //> 10 |     print(word)
 //>    |           ---- borrow is still used here
 //>    = note: without a `from`, the result of `read` can point into `out`
+//>    = note: `out` can get another place in memory then, and `word` would point at the old one
 //>    = help: finish using `word` before calling `out.push`, or write `-> &str from line` if the result of `read` only comes from there
 
 === a parser with a text and a buffer of its own
@@ -3060,7 +3120,8 @@ fn main() { save() }
 //>   |                 --- can fail with `str`
 //> 2 | fn main() { save() }
 //>   |             ^^^^^^ error is not handled here
-//>   = help: handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+//>   = help: say what happens if it fails:
+//>               fn main() { save() else err { print(err) } }
 
 === an error put in _
 fn save() fails str { fail str("full") }
@@ -3072,7 +3133,8 @@ fn main() { let _ = save() }
 //>   |                 --- can fail with `str`
 //> 2 | fn main() { let _ = save() }
 //>   |                     ^^^^^^ error is not handled here
-//>   = help: handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+//>   = help: say what happens if it fails:
+//>               fn main() { let _ = save() else err { print(err) } }
 
 === a block after else that hides the error
 fn save() fails str { fail str("full") }
@@ -3166,7 +3228,7 @@ fn main() {
         _ { print(3) }
     }
 }
-//> error: duplicate `when` arm: `'a'` is `97`, and so is an earlier arm
+//> error: `'a'` is `97`, and there is already an arm for that
 //>  --> main.kr:5:9
 //>   |
 //> 4 |         97 { print(1) }
@@ -3186,14 +3248,15 @@ fn main() {
 //>   |
 //> 4 |     out.push(c)
 //>   |              ^
-//>   = help: convert explicitly with `as u8`
+//>   = help: each letter has a number, and `as` gives it:
+//>               out.push(c as u8)
 //>
 //> error: cannot compare `u8` and `char` with `==`
 //>  --> main.kr:5:16
 //>   |
 //> 5 |     print(out, out[0] == c)
 //>   |                ^^^^^^^^^^^
-//>   = help: convert one side explicitly with `as`
+//>   = help: convert one of them with `as`
 
 === a range: two arms have it all
 fn f(x: int) -> int {
@@ -3343,3 +3406,170 @@ fn main() {}
 //> 3 |     print(line.starts_with(name), line == name)
 //>   |                                   ^^^^^^^^^^^^
 //>   = help: the bytes of a text are `name.bytes()`
+
+=== a line that starts with an operator
+fn small(x: int) -> bool { return x < 10 }
+fn is_seven(x: int) -> bool { return x == 77 }
+fn main() {
+    let found = small(77)
+        || is_seven(77)
+    print(found)
+}
+//> error: this line does nothing
+//>  --> main.kr:5:9
+//>   |
+//> 4 |     let found = small(77)
+//>   |                         - the line ends here
+//> 5 |         || is_seven(77)
+//>   |         ^^^^^^^^^^^^^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `||` at its end:
+//>               let found = small(77) ||
+//>                   is_seven(77)
+
+=== a line after return that starts with an operator
+fn twice(x: int) -> int {
+    return x * 2
+        - 1
+}
+fn main() { print(twice(2)) }
+//> error: this line does nothing
+//>  --> main.kr:3:9
+//>   |
+//> 2 |     return x * 2
+//>   |                - the line ends here
+//> 3 |         - 1
+//>   |         ^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `-` at its end:
+//>               return x * 2 -
+//>                   1
+
+=== a line that starts with an operator after a semicolon
+fn main() {
+    let a = 1
+    let y = a;
+        - a
+    print(y)
+}
+//> error: this line does nothing
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let y = a;
+//>   |             - the line ends here
+//> 4 |         - a
+//>   |         ^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `-` at its end
+
+=== a function of a module alone
+import "std/sync"
+fn main() {
+    sync.yield_now
+}
+//> error: nothing uses this name
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     sync.yield_now
+//>   |     ^^^^^^^^^^^^^^
+//>   = help: to call it, write `()` after `yield_now`
+
+=== a comparison of a call alone
+fn g() -> int { return 1 }
+fn main() {
+    g() == 1
+}
+//> error: nothing uses this comparison
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     g() == 1
+//>   |     ^^^^^^^^
+//>   = help: leave it out, or use it
+
+=== a function name alone
+fn go() { print(1) }
+fn main() {
+    go
+}
+//> error: nothing uses this name
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     go
+//>   |     ^^
+//>   = help: to call it, write `go()`
+
+=== a comparison for a new value
+fn main() {
+    let mut count = 0
+    count == 1
+    print(count)
+}
+//> error: nothing uses this comparison
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     count == 1
+//>   |     ^^^^^^^^^^
+//>   = help: to give `count` a new value, write `=` instead of `==`
+
+=== a last line without return
+fn twice(x: int) -> int {
+    let y = x * 2
+    when y {
+        0 { 1 }
+        _ { y }
+    }
+}
+fn main() { print(twice(2)) }
+//> error: `twice` can finish without returning a value
+//>  --> main.kr:4:13
+//>   |
+//> 1 | fn twice(x: int) -> int {
+//>   |                     --- must return `int`
+//> ...
+//> 4 |         0 { 1 }
+//>   |             ^ this value isn't returned
+//>   = help: a function only gives back a value with `return`, so write it before the value:
+//>               0 { return 1 }
+
+=== a line that starts with an operator that can't begin a value
+fn small(x: int) -> bool { return x < 10 }
+fn main() {
+    let found = small(77)
+        && small(5)
+    print(found)
+}
+//> error: a line can't start with `&&`
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let found = small(77)
+//>   |                         - the line ends here
+//> 4 |         && small(5)
+//>   |         ^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `&&` at its end:
+//>               let found = small(77) &&
+//>                   small(5)
+
+=== a line that starts with an operator that can't begin a value after a semicolon
+fn main() {
+    let a = 1
+    let y = a;
+        + a
+    print(y)
+}
+//> error: a line can't start with `+`
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let y = a;
+//>   |              - the line ends here
+//> 4 |         + a
+//>   |         ^ so this is a line of its own
+//>   = help: to go on with the line before, put the `+` at its end
+
+=== an operator that can't begin a value after a line without one
+fn main() {
+    let a = 1
+    print(a)
+        == 2
+}
+//> error: expected expression, found `==`
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         == 2
+//>   |         ^^

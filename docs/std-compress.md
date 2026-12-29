@@ -39,7 +39,7 @@ Everything in `std/compress`:
 
 | Name | What it is |
 | :--- | :--- |
-| [`DEFAULT_LEVEL`](#default_level) | Default compression level (6), balancing speed and compressed size (about 7 ms per MB). |
+| [`DEFAULT_LEVEL`](#default_level) | Default compression level (6), balancing speed and compressed size. |
 | [`MIN_LEVEL`](#min_level) | Fastest compression level (1). |
 | [`MAX_LEVEL`](#max_level) | Smallest output compression level (12). |
 | [`gzip`](#gzip) | Compresses `data` into gzip format (RFC 1952) at the default level (`DEFAULT_LEVEL`, 6). |
@@ -60,7 +60,7 @@ Everything in `std/compress`:
 const DEFAULT_LEVEL: int = 6
 ```
 
-Default compression level (6), balancing speed and compressed size (about 7 ms per MB).
+Default compression level (6), balancing speed and compressed size.
 
 ### MIN_LEVEL
 

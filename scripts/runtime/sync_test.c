@@ -1370,10 +1370,12 @@ static void has_lock_often(void* args) {
     atomic_fetch_sub(&crowd_here, 1);
 }
 
-/* If the only worker is busy for long, the watcher starts another one. Returns whether it could do that. */
+/* If the only worker is busy for long, the watcher starts another one. Returns whether it could do that. If somebody
+ * has just asked it to look, it would still do so once, and then help again. So that is taken back too. */
 static bool crowd_no_help(void) {
     kr_tasks_lock();
     bool helps = atomic_exchange(&kr_tasks.look_helps, false);
+    atomic_store(&kr_tasks.looks, false);
     kr_sys_unlock(&kr_tasks.lock);
     return helps;
 }
@@ -1714,11 +1716,24 @@ static void ends_at_once(void* args) {
     atomic_fetch_add(&news_begun, 1);
 }
 
+static _Atomic int64_t only_calculates_ns; /* so long it has worked */
+static atomic_bool only_calculates_stop;
+
+static void* only_calculates(void* arg) {
+    while (!atomic_load(&only_calculates_stop)) {
+        struct timespec t;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        atomic_store(&only_calculates_ns, (int64_t)t.tv_sec * 1000000000 + t.tv_nsec);
+    }
+    return arg;
+}
+
 /* These pairs always have a task that is ready, and never end on their own. New ones begin all the same, also
- * if none of them ends. Returns how many us that took for each. When the pairs have ended and nothing is left to
- * do, five more begin, one after the other. `waits` is how often the worker thought that it was too early for
- * one of those. How long they take says little: on a busy computer, a thread that has worked hard can wait for
- * more than 10 ms until it runs again. */
+ * if none of them ends. Returns how many us that took for each. The clock for that is a thread that only calculates:
+ * if other programs need the processors, it gets less time, as the workers do. But if a worker sleeps, it goes on.
+ * When the pairs have ended and nothing is left to do, five more begin, one after the other. `waits` is how often
+ * the worker thought that it was too early for one of those. How long they take says little: on a busy computer, a
+ * thread that has worked hard can wait for more than 10 ms until it runs again. */
 static int crowd_with_hogs(int n, int* waits) {
     enum { HOGS = 32 };
     KrChannel* c[HOGS][2];
@@ -1726,11 +1741,18 @@ static int crowd_with_hogs(int n, int* waits) {
     atomic_store(&news_begun, 0);
     news_wait = kr_channel_new(1, sizeof(int));
     for (int i = 0; i < HOGS; i++) starts_pair(c[i], 0);
-    kr_time_sleep_ms(2);
+    pthread_t beside;
+    atomic_store(&only_calculates_ns, 0);
+    atomic_store(&only_calculates_stop, false);
+    CHECK(pthread_create(&beside, NULL, only_calculates, NULL) == 0, "thread");
+    while (atomic_load(&only_calculates_ns) < 2000000) kr_time_sleep_ms(1);
     int64_t start = kr_time_timer_ns();
+    int64_t worked = atomic_load(&only_calculates_ns);
     for (int i = 0; i < n; i++) kr_spawn(begins_and_waits, NULL, 0);
     while (atomic_load(&news_begun) < n && kr_time_timer_ns() - start < 20000000000) kr_time_sleep_ms(1);
-    int64_t took = kr_time_timer_ns() - start;
+    int64_t took = atomic_load(&only_calculates_ns) - worked;
+    atomic_store(&only_calculates_stop, true);
+    CHECK(pthread_join(beside, NULL) == 0, "join");
     CHECK(atomic_load(&news_begun) == n, "new tasks begin although others are always ready");
     atomic_store(&hogs_stop, true);
     while (atomic_load(&begun_now) > 0) kr_time_sleep_ms(1);
@@ -2427,8 +2449,8 @@ static void holds_a_worker(void* args) {
 /* So many workers may be awake, also while tasks run. Those read `processors`, so that stays as it is. But whenever the
  * watcher looks, it computes `allowed` from that again. So first it must not look any more. */
 static void crowd_allows(size_t n) {
+    (void)crowd_no_help();
     kr_tasks_lock();
-    atomic_store(&kr_tasks.look_helps, false);
     atomic_store(&kr_tasks.allowed, n);
     kr_sys_unlock(&kr_tasks.lock);
 }

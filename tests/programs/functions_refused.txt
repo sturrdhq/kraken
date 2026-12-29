@@ -194,7 +194,7 @@ fn main() { let f = Shape.Circle }
 fn id[T](x: T) -> T { return x }
 
 fn main() { let f = id }
-//> cannot infer type parameter `T` for `id`
+//> nothing says what `T` is in this call of `id`
 
 === a_generic_function_with_too_many_types
 fn id[T](x: T) -> T { return x }
@@ -316,7 +316,7 @@ fn main() {}
 fn call(f: fn(a: &str, a: &str) -> &str) {}
 
 fn main() {}
-//> duplicate parameter `a` in a function type
+//> this function type has two parameters called `a`
 
 === a_result_that_cannot_borrow
 fn call(f: fn(a: &str) -> int from a) {}

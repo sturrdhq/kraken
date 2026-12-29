@@ -116,8 +116,8 @@ fn main() {}
 //> main.kr:30:53 type mismatch: expected `int`, found `int?`
 //> main.kr:32:71 `&T` has no method `done2`
 //> main.kr:37:13 cannot move `T` through a pointer
-//> main.kr:41:34 cannot call `.grow()` on `x` because it is not mutable
-//> main.kr:43:40 cannot call `.grow()` through a read-only `&` borrow
+//> main.kr:41:34 cannot change `x` with `.grow()`, because `x` is a parameter
+//> main.kr:43:40 cannot change what `all` points at with `.grow()`, because `all` is a `&`
 //> main.kr:45:56 `T.name` takes 0 arguments, found 1
 //> main.kr:47:55 type mismatch: expected `U`, found `T`
 //> main.kr:49:84 type mismatch: expected `U`, found `T`
@@ -640,7 +640,7 @@ fn main() {}
 //> main.kr:17:51 `nothing` does not return a value
 //> main.kr:19:58 `area` takes `self`
 //> main.kr:21:54 `x` has type `&T` and cannot be called
-//> main.kr:23:44 cannot call `.grow()` on `x` because it is not mutable
+//> main.kr:23:44 cannot change `x` with `.grow()`, because `x` is a parameter
 //> main.kr:25:62 list index must be an integer, found `T`
 
 === changed_while_a_part_is_in_use
@@ -988,7 +988,7 @@ fn main() {}
 //> main.kr:11:44 type mismatch: expected `&[&T]`, found `[&T]`
 //> main.kr:13:43 type mismatch: expected `&int`, found `[&T]`
 //> main.kr:15:43 type mismatch: expected `&T`, found `T`
-//> main.kr:17:38 cannot infer type parameter `U` for `list`
+//> main.kr:17:38 nothing says what `U` is in this call of `list`
 //> main.kr:19:43 type mismatch: expected `&[T]`, found `[T]`
 //> main.kr:22:19 type mismatch: expected `&[T]`, found `[T]`
 //> main.kr:26:43 type mismatch: expected `&int`, found `int`
@@ -1503,3 +1503,116 @@ impl Pack for Bag {
 fn main() { print(Bag(n: 1).with(&Bag(n: 2)), Bag(n: 1).with(&3)) }
 //> main.kr:16:48 `Y` has no field `n`
 //> main.kr:19:57 `int` doesn't have the trait `Sized`
+
+=== the_functions_without_a_limit_come_first
+--- main.kr
+// A `&str` can point into a `T` with a limit, and not into one without. The compiler remembers what it finds out about
+// a type, so this must not go from one of these functions to the next.
+
+trait Named {
+    fn name(&self) -> &str
+
+    fn rename(&mut self)
+}
+
+fn label[T](x: &T) -> &str { return "x" }
+
+fn gone[T](_: T) {}
+
+fn plain[T](x: T) {
+    let s = label(&x)
+    gone(x)
+    print(s)
+}
+
+fn plain_mut[T](x: &mut T from y, y: T) {
+    let s = label(x)
+    *x = y
+    print(s)
+}
+
+fn plain_list[T](xs: [T]) {
+    let mut all: [&str] = []
+    for x in &xs { all.push(label(x)) }
+    gone(xs)
+    print(all.len())
+}
+
+fn limited[T: Named](x: T) {
+    let s = x.name()
+    gone(x)
+    print(s)
+}
+
+fn limited_mut[T: Named](x: &mut T) {
+    let s = x.name()
+    x.rename()
+    print(s)
+}
+
+fn limited_list[T: Named](xs: [T]) {
+    let mut all: [&str] = []
+    for x in &xs { all.push(x.name()) }
+    gone(xs)
+    print(all.len())
+}
+
+fn main() { print(1) }
+//> main.kr:35:10 cannot move `x` while it is borrowed
+//> main.kr:41:5 cannot mutably borrow `x` while it is borrowed
+//> main.kr:48:10 cannot move `xs` while it is borrowed
+
+=== the_functions_without_a_limit_come_last
+--- main.kr
+trait Named {
+    fn name(&self) -> &str
+
+    fn rename(&mut self)
+}
+
+fn label[T](x: &T) -> &str { return "x" }
+
+fn gone[T](_: T) {}
+
+fn limited[T: Named](x: T) {
+    let s = x.name()
+    gone(x)
+    print(s)
+}
+
+fn limited_mut[T: Named](x: &mut T) {
+    let s = x.name()
+    x.rename()
+    print(s)
+}
+
+fn limited_list[T: Named](xs: [T]) {
+    let mut all: [&str] = []
+    for x in &xs { all.push(x.name()) }
+    gone(xs)
+    print(all.len())
+}
+
+fn plain[T](x: T) {
+    let s = label(&x)
+    gone(x)
+    print(s)
+}
+
+fn plain_mut[T](x: &mut T from y, y: T) {
+    let s = label(x)
+    *x = y
+    print(s)
+}
+
+fn plain_list[T](xs: [T]) {
+    let mut all: [&str] = []
+    for x in &xs { all.push(label(x)) }
+    gone(xs)
+    print(all.len())
+}
+
+fn main() { print(1) }
+//> main.kr:13:10 cannot move `x` while it is borrowed
+//> main.kr:19:5 cannot mutably borrow `x` while it is borrowed
+//> main.kr:26:10 cannot move `xs` while it is borrowed
