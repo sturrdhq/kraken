@@ -563,6 +563,13 @@ struct ExprInfo {
 }
 
 impl ExprInfo {
+    /// Leaves nothing of the value, after an error about it. Only whether it `diverges` stays.
+    #[cold]
+    #[inline(never)]
+    fn become_error(&mut self) {
+        *self = Self { diverges: self.diverges, ..Self::error() };
+    }
+
     fn error() -> Self {
         Self {
             ty: Type::Error,
@@ -1217,6 +1224,15 @@ impl<'a> FnChecker<'a> {
             }
             Some(_) => {}
         }
+    }
+
+    /// Reports what `make` gives. For the functions that call themselves: each value in them needs room on the stack in
+    /// every step, without optimization also if this step has no mistake.
+    #[cold]
+    #[inline(never)]
+    fn report_made(&mut self, make: impl FnOnce(&Self) -> Diagnostic) {
+        let found = make(self);
+        self.report(found);
     }
 
     /// Where the same error already is in `diagnostics`.

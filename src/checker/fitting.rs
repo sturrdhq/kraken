@@ -330,8 +330,16 @@ impl FnChecker<'_> {
         })
     }
 
-    /// The same with the whole error. `what` names the condition.
-    pub(super) fn wrong_condition(&self, what: &str, ty: &Type, value: &Expr) -> Diagnostic {
+    /// Reports the whole error. `what` names the condition. Functions that call themselves for the parts of a program need
+    /// this, so it has the stack for the error, and not they.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wrong_condition(&mut self, what: &str, ty: &Type, value: &Expr) {
+        let found = self.condition_error(what, ty, value);
+        self.report(found);
+    }
+
+    pub(super) fn condition_error(&self, what: &str, ty: &Type, value: &Expr) -> Diagnostic {
         let found = Diagnostic::error(format!("{what} must be `bool`, found `{ty}`"), value.span).with_code("condition-type");
         match self.as_condition(ty, value) {
             Some(fit) => fit.on(found),
@@ -339,8 +347,15 @@ impl FnChecker<'_> {
         }
     }
 
-    /// The error for an index of the type `ty`. `what` has the items.
-    pub(super) fn wrong_index(&self, what: &str, ty: &Type, value: &Expr) -> Diagnostic {
+    /// Reports an index of the type `ty`. `what` has the items.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wrong_index(&mut self, what: &str, ty: &Type, value: &Expr) {
+        let found = self.index_error(what, ty, value);
+        self.report(found);
+    }
+
+    fn index_error(&self, what: &str, ty: &Type, value: &Expr) -> Diagnostic {
         let found = Diagnostic::error(format!("{what} index must be an integer, found `{ty}`"), value.span).with_code("operand-type");
         if matches!(ty, Type::Float(_)) && self.env.is_empty() {
             let help = "an index is a whole number, and `as int` leaves out what is after the point";
