@@ -8016,6 +8016,8 @@ impl<'a> CGenerator<'a> {
     /// The condition of an `assert`, as the program has it, for its message. One in several lines becomes one line, and one
     /// with a comment in it isn't shown.
     fn condition(&self, at: Span) -> Option<String> {
+        // In `assert(on)` with `on: &bool`, the checker has put a `*` in front.
+        let at = at.shown();
         let sources = &self.module.sources;
         let (file, start) = sources.get(sources.partition_point(|(_, start)| *start <= at.start).checked_sub(1)?)?;
         let is_in_the_file = at != Span::default() && at.end - start <= file.src.len();
