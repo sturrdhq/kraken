@@ -49,3 +49,104 @@ fn main() {
 //> true false true
 //> true true false
 //> true false true
+
+=== keys_that_a_program_keeps
+struct User { name: str, n: int }
+
+struct Counter {
+    seen: [str: int]
+    last: str
+
+    fn add(&mut self, word: str) { *self.seen.get_or_insert(word, 0) += 1 }
+
+    fn again(&mut self) -> int {
+        *self.seen.get_or_insert(self.last.copy(), 0) += 1
+        return self.seen.len() as int
+    }
+}
+
+fn later(m: &mut [str: int], name: str) -> str {
+    *m.get_or_insert(name.copy(), 0) += 1
+    return name
+}
+
+fn behind(m: &mut [str: int], user: &User) { *m.get_or_insert(user.name.copy(), 0) += user.n }
+
+fn each(f: &mut fn(int)) {
+    f(1)
+    f(2)
+}
+
+fn main() {
+    let mut m: [str: int] = [:]
+    let name = str("Ada")
+    *m.get_or_insert(name.copy(), 1) += 1
+    print(m, name)
+    let user = User(name: "Bob", n: 2)
+    *m.get_or_insert(user.name.copy(), 1) += 1
+    print(user)
+    behind(&mut m, &user)
+    let names = [str("x"), str("y")]
+    for i in 0..2 { *m.get_or_insert(names[i].copy(), i) += 1 }
+    let key = str("in a loop, and long enough for the heap")
+    for _ in 0..3 { *m.get_or_insert(key.copy(), 0) += 1 }
+    let yes = m.len() > 2
+    let other = str("other")
+    *m.get_or_insert(yes ? other.copy() : str("none"), 0) += 1
+    print(other, later(&mut m, "Ada"))
+    let part = name[..1]
+    *m.get_or_insert(name.copy(), 0) += 1
+    print(part)
+    each(|n| { *m.get_or_insert(key.copy(), 0) += n })
+    let gone = str("given away, and long enough for the heap")
+    *m.get_or_insert(gone, 0) += 1
+    *m.get_or_insert(f"given away, and long enough for the {"heap"}", 0) += 1
+    let mut counter = Counter(seen: [:], last: "z")
+    counter.add("q")
+    counter.add("q")
+    print(counter.again(), counter.again(), counter.seen["q"], counter.last)
+    print(m.len(), m["Ada"], m["Bob"], m["x"], m["y"], m[&key], m["other"], m["given away, and long enough for the heap"])
+}
+//> {"Ada": 2} Ada
+//> User(name: "Bob", n: 2)
+//> other Ada
+//> A
+//> 2 2 2 z
+//> 7 4 4 1 2 6 1 2
+
+=== keys_that_are_given_away
+fn text(n: int) -> str { return f"a text that is long enough for the heap: {n}" }
+
+fn add(m: &mut [str: int], name: str) { *m.get_or_insert(name, 0) += 1 }
+
+fn value(n: int) -> int fails str {
+    if n == 3 { fail text(n) }
+    return n
+}
+
+fn risky(m: &mut [str: int], n: int) -> int fails str {
+    let name = text(100 + n)
+    return *m.get_or_insert(name, try value(n))
+}
+
+fn main() {
+    let mut m: [str: int] = [:]
+    for i in 0..40 { add(&mut m, text(i % 10)) }
+    for i in 0..5 { print(risky(&mut m, i) else e { e.len() as int }) }
+    for i in 0..6 {
+        let name = text(200 + i)
+        let other = text(i)
+        if i % 2 == 0 { *m.get_or_insert(name, 0) += 1 }
+        *m.get_or_insert(i % 3 == 0 ? other : text(i + 1), 0) += 1
+        *m.get_or_insert(text(i).copy(), 0) += 1
+    }
+    let mut all = 0
+    for _, n in &m { all += n }
+    print(m.len(), all)
+}
+//> 0
+//> 1
+//> 2
+//> 42
+//> 4
+//> 17 62

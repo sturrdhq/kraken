@@ -1022,8 +1022,8 @@ impl FnSig {
         Self::built_in("map.next_key", [("self", map), ("at", at)], result)
     }
 
-    /// `fn get_or_insert(&mut self from key, value, key: K, value: V) -> &mut V` of a map. With `str` keys, `key` is a
-    /// `&str`: the map only copies the text if it doesn't have the key yet.
+    /// `fn get_or_insert(&mut self from key, value, key: K, value: V) -> &mut V` of a map. With `str` keys, this is the one for
+    /// a key that the map only reads: `key` is a `&str`, and the map copies the text if it doesn't have the key yet.
     pub fn get_or_insert(key: Type, value: Type, keeps: [bool; 2]) -> Self {
         let map = Type::make_ref(true, Type::Map(Box::new(key.clone()), Box::new(value.clone())));
         let is_copied = key == Type::Str;

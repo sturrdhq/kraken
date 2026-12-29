@@ -61,7 +61,7 @@ pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use quoted::{Values, becomes_str, gives_only_quoted, known_so_far, points_to_text, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
-pub(crate) use quoted::{copied_by, has_only_quoted};
+pub(crate) use quoted::{copied_by, has_only_quoted, is_key_to_read};
 pub(crate) use traits::is_name_of;
 pub(crate) use wording::only_reads;
 pub use uses::{block_reads, reads, stmts_read};
