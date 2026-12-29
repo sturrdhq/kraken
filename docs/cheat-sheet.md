@@ -57,6 +57,7 @@ JSON, a web server, HTTPS and SQLite are in the [library](std-overview.md), so y
 | Write | Meaning | More |
 | :--- | :--- | :--- |
 | `struct User { name: str }` | Values that belong together | [Structs](ref-structs.md) |
+| `struct Options { port: int = 8080 }` | A field with a [default value](ref-structs.md#default-values), so `Options()` works. A parameter can have one too | [Structs](ref-structs.md) |
 | `enum Shape { Dot, Circle(r: float) }` | One of several things | [Enums](ref-enums.md) |
 | `fn area(&self) -> float { }` | A method, inside the type | [Methods](ref-methods.md) |
 | `trait Area { fn area(&self) -> float }` | A function that several types can have | [Traits](ref-traits.md) |
@@ -75,6 +76,7 @@ JSON, a web server, HTTPS and SQLite are in the [library](std-overview.md), so y
 | `for i in 0..n { }` | The numbers from 0 to `n - 1` | [Loops](ref-loops.md) |
 | `for x in &xs { }` | Read every item | [Loops](ref-loops.md#for) |
 | `for x in &mut xs { }` | Change every item | [Loops](ref-loops.md#for) |
+| `for x in c.receiver { }` | Read a channel to its end | [Loops](ref-loops.md#over-a-channel) |
 | `for i, x in xs { }` | The number of each item, and the item | [Loops](ref-loops.md#count-the-items) |
 | `for k, v in &map { }` | Keys and values | [Loops](ref-loops.md#for) |
 | `while a { }` | As long as `a` is true | [Loops](ref-loops.md#while) |

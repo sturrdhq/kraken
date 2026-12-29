@@ -257,7 +257,11 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char*
 typedef struct KrAt {
     const char* file;
     unsigned line;
-    unsigned col;
+    unsigned col : 29;
+    /* Which numbers of the check can be negative: 1 for the index or the start of a part, 2 for the end of a part. */
+    unsigned below : 2;
+    /* The part was written with `..=`, and its end is one more than the last position. */
+    unsigned with_last : 1;
 } KrAt;
 
 /* Crashes with a message about a failed check. `at` can be NULL. */
@@ -266,7 +270,7 @@ typedef struct KrAt {
     if (KR_C_PRINTED) fflush(stdout); \
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
-    else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
+    else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (unsigned)(at)->col); \
     kr_calls_show((at) != NULL); \
     funlockfile(stderr); \
     kr_show_cut(); \
@@ -277,18 +281,28 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_at(const
     KR_PANIC_SHOW(at, "%s", msg);
 }
 
+/* `n` came from a number that can be negative, if `is_signed`. Then this makes it positive, and returns the sign to show. */
+KR_UNUSED static inline const char* kr_sign(size_t* n, bool is_signed) {
+    if (!is_signed || *n <= SIZE_MAX / 2u) return "";
+    *n = 0u - *n;
+    return "-";
+}
+#define KR_BELOW(at, which) ((at) != NULL && ((at)->below & (which)) != 0u)
+
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_oob(size_t idx, size_t len, const KrAt* at) {
-    KR_PANIC_SHOW(at, "list index out of bounds: index %zu, len %zu", idx, len);
+    const char* sign = kr_sign(&idx, KR_BELOW(at, 1u));
+    KR_PANIC_SHOW(at, "list index out of bounds: index %s%zu, len %zu", sign, idx, len);
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_array_oob(size_t idx, size_t len, const KrAt* at) {
-    KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
+    const char* sign = kr_sign(&idx, KR_BELOW(at, 1u));
+    KR_PANIC_SHOW(at, "array index out of bounds: index %s%zu, len %zu", sign, idx, len);
 }
 
 /* `bytes` bytes from `idx` on are too many. `below` says that `idx` was a number that can be negative. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at) {
-    below = below && idx > SIZE_MAX / 2u;
-    KR_PANIC_SHOW(at, "%s index out of bounds: %zu bytes at index %s%zu, len %zu", of, bytes, below ? "-" : "", below ? 0u - idx : idx, len);
+    const char* sign = kr_sign(&idx, below);
+    KR_PANIC_SHOW(at, "%s index out of bounds: %zu bytes at index %s%zu, len %zu", of, bytes, sign, idx, len);
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
@@ -321,8 +335,21 @@ KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more,
     kr_panic_room(more, one, many, at);
 }
 
+#define KR_DOTS(at) ((at) != NULL && (at)->with_last != 0u ? "..=" : "..")
+
+/* The end of a part, as it is in the program. With `..=`, `to` is one more if the last position was below 2^62, and the
+ * same if not. So only 2^62 itself is shown wrong, as one less. */
+KR_UNUSED static inline size_t kr_written_end(size_t to, const KrAt* at) {
+    return at != NULL && at->with_last != 0u && to <= SIZE_MAX / 4u + 1u ? to - 1u : to;
+}
+
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
-    KR_PANIC_SHOW(at, "list part out of bounds: %zu..%zu, len %zu", from, to, len);
+    bool is_inside = from <= len && to <= len;
+    to = kr_written_end(to, at);
+    if (is_inside) KR_PANIC_SHOW(at, "list part starts at %zu, but ends at %zu", from, to);
+    const char* sign_from = kr_sign(&from, KR_BELOW(at, 1u));
+    const char* sign_to = kr_sign(&to, KR_BELOW(at, 2u));
+    KR_PANIC_SHOW(at, "list part out of bounds: %s%zu%s%s%zu, len %zu", sign_from, from, KR_DOTS(at), sign_to, to, len);
 }
 
 #if defined(KR_TASKS)
@@ -777,6 +804,11 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 #define KR_SLAB_MAX ((size_t)(4 * 1024 * 1024))
 #define KR_BATCH_BYTES ((size_t)(16 * 1024))
 #define KR_BATCH_MAX ((size_t)256)
+/* How many lists with a gap a thread looks at before it asks the system for memory: of one size, and of all. */
+#define KR_CUT_TRIES 2u
+#define KR_CUT_GAPS ((size_t)4)
+/* With large requests it is one list for each 128 KB that it is about to ask for. */
+#define KR_CUT_LOOK ((size_t)(128 * 1024))
 
 /* All zero is a valid start: with no blocks and no room, both the first
  * allocation and the first free of a thread take the slow path. */
@@ -793,7 +825,11 @@ typedef struct KrAllocState {
     size_t slab_rem;
     size_t slab_next;
     struct KrPlace* place; /* NULL until the thread needs one */
+    size_t cut_class;      /* where `kr_slab_from_lists` goes on, less 1 */
+    uint32_t map_wait;     /* new maps left before one is counted, see map.h */
+    uint32_t map_random;
 } KrAllocState;
+#define KR_HAS_ALLOC_STATE
 
 /* Lists that a thread doesn't need now. Threads share a place if there are more
  * than KR_PLACES of them. */
@@ -869,8 +905,8 @@ KR_UNUSED static void kr_ready_set(size_t c, size_t bit, bool ready) {
     else atomic_fetch_and_explicit(&kr_shared[c].ready, ~bit, memory_order_release);
 }
 
-KR_UNUSED static void kr_place_push(KrPlace* p, size_t c, void* list) {
-    kr_lock(&p->lock);
+/* The caller holds the lock of the place. */
+KR_UNUSED static void kr_place_link(KrPlace* p, size_t c, void* list) {
     void* older = p->newest[c];
     kr_block_set_word(list, 1, older);
     p->newest[c] = list;
@@ -880,13 +916,18 @@ KR_UNUSED static void kr_place_push(KrPlace* p, size_t c, void* list) {
         p->oldest[c] = list;
         kr_ready_set(c, (size_t)1 << (p - kr_places), true);
     }
+}
+
+KR_UNUSED static void kr_place_push(KrPlace* p, size_t c, void* list) {
+    kr_lock(&p->lock);
+    kr_place_link(p, c, list);
     kr_unlock(&p->lock);
 }
 
 /* A thread takes the newest list from its own place. From the place of another
- * thread it takes the oldest one, because that thread needs its newest ones next. */
-KR_UNUSED static void* kr_place_pop(KrPlace* p, size_t c, bool own) {
-    kr_lock(&p->lock);
+ * thread it takes the oldest one, because that thread needs its newest ones next.
+ * The caller holds the lock of the place. */
+KR_UNUSED static void* kr_place_unlink(KrPlace* p, size_t c, bool own) {
     void* list = own ? p->newest[c] : p->oldest[c];
     if (list != NULL && p->newest[c] == p->oldest[c]) {
         p->newest[c] = NULL;
@@ -897,6 +938,12 @@ KR_UNUSED static void* kr_place_pop(KrPlace* p, size_t c, bool own) {
     } else if (list != NULL) {
         p->oldest[c] = kr_block_word(kr_block_word(list, 0), 1);
     }
+    return list;
+}
+
+KR_UNUSED static void* kr_place_pop(KrPlace* p, size_t c, bool own) {
+    kr_lock(&p->lock);
+    void* list = kr_place_unlink(p, c, own);
     kr_unlock(&p->lock);
     return list;
 }
@@ -1064,6 +1111,76 @@ KR_UNUSED static inline void kr_free_small(KrAllocState* st, void* ptr, size_t c
     kr_block_set_word(ptr, 0, head);
 }
 
+/* Returns the size of a list in bytes if its blocks lie side by side without a gap, or 0. `low` gets the lowest address. */
+KR_UNUSED static size_t kr_blocks_run(void* list, size_t c, uint8_t** low) {
+    size_t b = c << 4;
+    uintptr_t first = (uintptr_t)list;
+    uintptr_t at = first;
+    /* The list is in the reverse of the order in which the blocks were freed. */
+    size_t step = (uintptr_t)kr_block_word(list, 0) < first ? (size_t)0 - b : b;
+    uintptr_t next;
+    for (;;) {
+        next = (uintptr_t)kr_block_word((void*)at, 0);
+        uintptr_t expected = at + step;
+        /* Without this, the compiler takes `next` for the next address, as the two are the same. Then each load waits for the
+         * one before it. */
+        __asm__("" : "+r"(expected));
+        if (next != expected) break;
+        at += step;
+    }
+    if (next != 0) return 0;
+    *low = (uint8_t*)(at < first ? at : first);
+    return (at < first ? first - at : at - first) + b;
+}
+
+/* Values that were made one after the other are often freed in the same order too, for example the old tables of many maps that
+ * grow. Then whole lists of freed blocks are one piece of memory. Before a thread asks the system for more, it cuts such a
+ * piece into blocks of the size that it needs. Lists that are neighbours are joined first, because the end of each piece is
+ * too small for a block and leaves a gap.
+ *
+ * Most of these blocks aren't in the cache. So if the lists have gaps, it only looks at a few of them, and the next time it
+ * goes on with the size where it stopped. */
+KR_UNUSED static bool kr_slab_from_lists(KrAllocState* st) {
+    KrPlace* p = st->place;
+    size_t own = (size_t)1 << (p - kr_places);
+    size_t looks = st->slab_next / KR_CUT_LOOK;
+    if (looks < KR_CUT_GAPS) looks = KR_CUT_GAPS;
+    size_t gaps = 0;
+    for (size_t i = 1; i < KR_CLASSES; i++) {
+        size_t c = st->cut_class + 1u;
+        if ((atomic_load_explicit(&kr_shared[c].ready, memory_order_relaxed) & own) != 0) {
+            uint8_t* start = NULL;
+            size_t size = 0;
+            kr_lock(&p->lock);
+            for (size_t tries = 0; size < KR_SLAB_MIN && p->oldest[c] != NULL;) {
+                uint8_t* low = NULL;
+                size_t more = kr_blocks_run(p->oldest[c], c, &low);
+                if (more < KR_SMALL_MAX) {
+                    if (size > 0) break;
+                    /* A list with a gap goes to the other end, so that it isn't in the way of the next ones. */
+                    kr_place_link(p, c, kr_place_unlink(p, c, false));
+                    gaps++;
+                    if (++tries == KR_CUT_TRIES || gaps == looks) break;
+                    continue;
+                }
+                if (size > 0 && low + more != start && start + size != low) break;
+                if (size == 0 || low < start) start = low;
+                size += more;
+                kr_place_unlink(p, c, false);
+            }
+            kr_unlock(&p->lock);
+            if (size > 0) {
+                st->slab_cur = start;
+                st->slab_rem = size;
+                return true;
+            }
+        }
+        st->cut_class = (st->cut_class + 1u) % (KR_CLASSES - 1u);
+        if (gaps == looks) break;
+    }
+    return false;
+}
+
 KR_UNUSED static void kr_new_slab(KrAllocState* st) {
     size_t rem = st->slab_rem;
     st->slab_rem = 0;
@@ -1079,6 +1196,7 @@ KR_UNUSED static void kr_new_slab(KrAllocState* st) {
         st->slab_cur = (uint8_t*)rest;
         return;
     }
+    if (kr_slab_from_lists(st)) return;
 
     size_t slab_sz = st->slab_next ? st->slab_next : KR_SLAB_MIN;
     st->slab_cur = (uint8_t*)malloc(slab_sz);
@@ -1491,17 +1609,8 @@ KR_UNUSED KR_NOINLINE static void kr_large_free(void* ptr, size_t bytes) {
 }
 #endif
 
-KR_UNUSED static inline void* kr_xmalloc(size_t size) {
-    if (size == 0) return NULL;
-    if (size > KR_SMALL_MAX) {
-#if defined(__APPLE__)
-        if (size >= KR_LARGE) return kr_large_new(size, KR_LARGE_STAYS);
-#endif
-        void* p = malloc(size);
-        if (!p) kr_fatal("out of memory");
-        return p;
-    }
-    KrAllocState* st = kr_tls_here();
+/* `size` is 1 to KR_SMALL_MAX. */
+KR_UNUSED static inline void* kr_xmalloc_small(KrAllocState* st, size_t size) {
     size_t c = (size + 15u) >> 4;
     KrClass* cl = &st->cls[c];
     void* f = cl->head;
@@ -1520,6 +1629,24 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
         return p;
     }
     return kr_alloc_slow(st, c);
+}
+
+KR_UNUSED static inline void* kr_xmalloc(size_t size) {
+    if (size == 0) return NULL;
+    if (size > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        if (size >= KR_LARGE) return kr_large_new(size, KR_LARGE_STAYS);
+#endif
+        void* p = malloc(size);
+        if (!p) kr_fatal("out of memory");
+        return p;
+    }
+    return kr_xmalloc_small(kr_tls_here(), size);
+}
+
+/* For a caller that needs the state of its thread too. Finding it takes time on macOS. */
+KR_UNUSED static inline void* kr_xmalloc_on(KrAllocState* st, size_t size) {
+    return size <= KR_SMALL_MAX ? kr_xmalloc_small(st, size) : kr_xmalloc(size);
 }
 
 KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
@@ -1591,6 +1718,10 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     return q;
 }
 
+#endif
+
+#if !defined(KR_HAS_ALLOC_STATE)
+#define kr_xmalloc_on(st, size) kr_xmalloc(size)
 #endif
 
 /* ============================================================================
@@ -1824,10 +1955,46 @@ KR_UNUSED static inline KrOpt_strview kr_strview_slice_opt(KrStrView s, size_t s
     return out;
 }
 
+/* `from..to` isn't a part of the text `s`: it's too long, it's the wrong way round, or it cuts a character in two. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_text_part(KrStrView s, size_t from, size_t to, const KrAt* at) {
+    size_t written = kr_written_end(to, at);
+    if (from > s.len || to > s.len) {
+        const char* sign_from = kr_sign(&from, KR_BELOW(at, 1u));
+        const char* sign_to = kr_sign(&written, KR_BELOW(at, 2u));
+        KR_PANIC_SHOW(at, "text part out of bounds: %s%zu%s%s%zu, len %zu", sign_from, from, KR_DOTS(at), sign_to, written, s.len);
+    }
+    if (from > to) KR_PANIC_SHOW(at, "text part starts at %zu, but ends at %zu", from, written);
+    bool is_start = !kr_is_utf8_boundary(s.ptr, s.len, from);
+    size_t first = is_start ? from : to;
+    size_t end = first;
+    while (!kr_is_utf8_boundary(s.ptr, s.len, first)) first--;
+    while (!kr_is_utf8_boundary(s.ptr, s.len, end)) end++;
+    KR_PANIC_SHOW(at, "text part %zu%s%zu %s in the middle of `%.*s` (bytes %zu..%zu)", from, KR_DOTS(at), written, is_start ? "starts" : "ends",
+        (int)(end - first), (const char*)s.ptr + first, first, end);
+}
+
+/* `s[a..=b]` isn't a part of the text `s`, see `kr_strview_slice_last`. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_text_last(KrStrView s, const KrAt* at) {
+    KR_PANIC_SHOW(at, "text part is out of bounds, ends before it starts, or cuts a character in two, len %zu", s.len);
+}
+
 KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t start, size_t end, const KrAt* at) {
     KrOpt_strview o = kr_strview_slice_opt(s, start, end);
     if (o.val.len == SIZE_MAX) {
-        kr_panic_at("string slice out of bounds or not on UTF-8 character boundary", at);
+        kr_panic_text_part(s, start, end, at);
+    }
+    return o.val;
+}
+
+/* For `s[a..=b]`. In fast code the message comes without the numbers: a loop that has to keep them took up to 13 % more time. */
+KR_UNUSED static inline KrStrView kr_strview_slice_last(KrStrView s, size_t start, size_t end, const KrAt* at) {
+    KrOpt_strview o = kr_strview_slice_opt(s, start, end);
+    if (o.val.len == SIZE_MAX) {
+#if defined(__OPTIMIZE__)
+        kr_panic_text_last(s, at);
+#else
+        kr_panic_text_part(s, start, end, at);
+#endif
     }
     return o.val;
 }
@@ -3005,7 +3172,11 @@ pub const KR_AT_TYPE: &str = "\
 typedef struct KrAt {
     const char* file;
     unsigned line;
-    unsigned col;
+    unsigned col : 29;
+    /* Which numbers of the check can be negative: 1 for the index or the start of a part, 2 for the end of a part. */
+    unsigned below : 2;
+    /* The part was written with `..=`, and its end is one more than the last position. */
+    unsigned with_last : 1;
 } KrAt;
 ";
 
@@ -3530,7 +3701,7 @@ fn main() {
                     let bin = &dir.build(name, source, flags);
                     std::thread::scope(|s| {
                         let tests = [
-                            "order", "own", "crowd", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
+                            "order", "own", "crowd", "mixed", "sizes", "keep-here", "keep-there", "handoff", "swap", "exits",
                             "large", "large-last", "large-sizes", "large-direct", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {

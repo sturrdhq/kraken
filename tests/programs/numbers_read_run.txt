@@ -1,0 +1,522 @@
+=== a_pointer_goes_where_a_number_is_needed
+struct Point { x: int, on: bool }
+
+enum Shape { Circle(r: int), Empty }
+
+fn takes(x: int) -> int { return x }
+
+fn maybe(x: int?) -> int { return x else -1 }
+
+fn size(shape: Shape) -> int {
+    return when shape {
+        Circle(r) { r }
+        Empty { 0 }
+    }
+}
+
+fn given(r: &int) -> int {
+    return r
+    //~ return *r
+}
+
+fn last(r: &int) -> int? {
+    return r
+    //~ return *r
+}
+
+fn all(r: &int, s: &int, flag: &bool) {
+    let a: int = r
+    //~ let a: int = *r
+    let b: int? = s
+    //~ let b: int? = *s
+    print(a, b, takes(r), maybe(s), takes(x: r))
+    //~ print(a, b, takes(*r), maybe(*s), takes(x: *r))
+    let p = Point(x: r, on: flag)
+    //~ let p = Point(x: *r, on: *flag)
+    print(p.x, p.on, size(Shape.Circle(r: s)), given(r), last(s))
+    //~ print(p.x, p.on, size(Shape.Circle(r: *s)), given(r), last(s))
+    let mut c = 1
+    c = r
+    //~ c = *r
+    c += s
+    //~ c += *s
+    c -= takes(r)
+    //~ c -= takes(*r)
+    print(c)
+}
+
+fn main() {
+    let a = 4
+    let b = 5
+    let on = true
+    all(&a, &b, &on)
+}
+//> 4 5 4 5 4
+//> 4 true 5 4 5
+//> 5
+=== operators_read_the_number
+fn numbers(r: &int, s: &int) {
+    print(r + 1, 1 + r, r + s, r * 2 - s / 3, r % 3, -r, ~r)
+    //~ print(*r + 1, 1 + *r, *r + *s, *r * 2 - *s / 3, *r % 3, -*r, ~*r)
+    print(r & 1, r | s, r ^ s, r << 2, s >> 1)
+    //~ print(*r & 1, *r | *s, *r ^ *s, *r << 2, *s >> 1)
+    print(r < 3, 3 < r, r < s, r >= s, r == 4, 4 == r, r != 4, r == s)
+    //~ print(*r < 3, 3 < *r, *r < *s, *r >= *s, *r == 4, 4 == *r, *r != 4, *r == *s)
+    print((r + 1) * (s - 1), (r < s ? r : s) + 1)
+    //~ print((*r + 1) * (*s - 1), *(*r < *s ? r : s) + 1)
+    let c = 4
+    print(r == &c, &c == r, r == &5)
+}
+
+fn others(f: &float, small: &u8, letter: &char, on: &bool) {
+    print(f * 2.0, 1.0 - f, -f, f < 2.0)
+    //~ print(*f * 2.0, 1.0 - *f, -*f, *f < 2.0)
+    print(small + 1, 255 - small, small == 7)
+    //~ print(*small + 1, 255 - *small, *small == 7)
+    print(letter == 'a', letter < 'c', 'b' > letter)
+    //~ print(*letter == 'a', *letter < 'c', 'b' > *letter)
+    print(!on, on && small == 7, on || letter == 'x', on == true)
+    //~ print(!*on, *on && *small == 7, *on || *letter == 'x', *on == true)
+    print(small as int + 300, f as int, letter as u32, on as int)
+    //~ print(*small as int + 300, *f as int, *letter as u32, *on as int)
+}
+
+fn main() {
+    let a = 4
+    let b = 5
+    numbers(&a, &b)
+    let f = 1.5
+    let small: u8 = 7
+    let letter = 'a'
+    let on = true
+    others(&f, &small, &letter, &on)
+}
+//> 5 5 9 7 1 -4 -5
+//> 0 5 1 16 2
+//> false true true false true true false false
+//> 20 5
+//> true true false
+//> 3 -0.5 -1.5 true
+//> 8 248 true
+//> true true true
+//> false true true true
+//> 307 1 97 1
+=== conditions_places_and_ranges
+fn all(r: &int, on: &bool, xs: &[int]) {
+    if on { print("on") }
+    //~ if *on { print("on") }
+    if r > 1 && on { print("large") }
+    //~ if *r > 1 && *on { print("large") }
+    print(on ? 1 : 2)
+    //~ print(*on ? 1 : 2)
+    let mut rounds = 0
+    while on {
+        //~ while *on {
+        rounds += 1
+        if rounds == r { break }
+        //~ if rounds == *r { break }
+    }
+    print(rounds, xs[r], xs[r - 1])
+    //~ print(rounds, xs[*r], xs[*r - 1])
+    let mut sum = 0
+    for i in 0..r { sum += i }
+    //~ for i in 0..*r { sum += i }
+    for i in r..5 { sum += i * 10 }
+    //~ for i in *r..5 { sum += i * 10 }
+    print(sum, xs[r..], xs[..r])
+    //~ print(sum, xs[*r..], xs[..*r])
+    let mut total = 0
+    for x in xs {
+        if x > 1 { total += x * x }
+    }
+    print(total)
+    assert(on)
+    //~ assert(*on)
+}
+
+fn main() {
+    let a = 2
+    let on = true
+    all(&a, &on, &[1, 2, 3])
+}
+//> on
+//> large
+//> 1
+//> 2 3 2
+//> 91 [3] [1, 2]
+//> 13
+=== lists_maps_and_methods
+fn all(r: &int, s: &int) {
+    let list: [int] = [r, s]
+    //~ let list: [int] = [*r, *s]
+    print(list, [1, r])
+    //~ print(list, [1, *r])
+    let mut more = [1]
+    more.push(r)
+    //~ more.push(*r)
+    more[0] = s
+    //~ more[0] = *s
+    print(more)
+    let mut ages = ["ada": 1]
+    ages["bob"] = r
+    //~ ages["bob"] = *r
+    print(ages["ada"], ages["bob"])
+    let mut names = [1: "one"]
+    names[r] = "four"
+    //~ names[*r] = "four"
+    print(names[1], names.contains(r), names[r])
+    //~ print(names[1], names.contains(*r), names[*r])
+    print(r.max(3), r.min(s), 3.max(r), 9.clamp(r, s), r.abs())
+    //~ print(r.max(3), r.min(*s), 3.max(*r), 9.clamp(*r, *s), r.abs())
+    let two: [int; 2] = [r, 0]
+    //~ let two: [int; 2] = [*r, 0]
+    print(two)
+}
+
+fn main() {
+    let a = 4
+    let b = 5
+    all(&a, &b)
+}
+//> [4, 5] [1, 4]
+//> [5, 4]
+//> 1 4
+//> one true four
+//> 4 4 4 5 4
+//> [4, 0]
+=== a_number_beside_a_pointer_makes_both_numbers
+fn all(r: &int, s: &int, on: bool) {
+    let c = on ? r : 0
+    //~ let c = on ? *r : 0
+    let d = on ? 0 : r
+    //~ let d = on ? 0 : *r
+    let mut e = [r, 1]
+    //~ let mut e = [*r, 1]
+    e.push(c + d)
+    let mut f = ["r": r, "one": 1]
+    //~ let mut f = ["r": *r, "one": 1]
+    f["two"] = 2
+    print(c, d, e, f["r"] + f["two"])
+    let g = if on { r } else { 7 }
+    //~ let g = if on { *r } else { 7 }
+    let h = when g {
+        1 { 8 }
+        4 { s }
+        //~ 4 { *s }
+        5 { return }
+        _ { 9 }
+    }
+    let i = [on ? r : s, 3]
+    //~ let i = [on ? *r : *s, 3]
+    print(g, h, i)
+}
+
+fn main() {
+    let a = 4
+    let b = 5
+    all(&a, &b, true)
+}
+//> 4 0 [4, 1, 4] 6
+//> 4 5 [4, 3]
+=== the_value_before_else_is_read
+struct Point { x: int, best: &int? }
+
+enum Problem { Missing }
+
+fn find(xs: &[int], at: int) -> &int fails Problem {
+    if at >= xs.len() as int { fail Problem.Missing }
+    return &xs[at]
+}
+
+fn takes(x: int) -> int { return x }
+
+fn all(m: &[str: int], xs: &[int], r: &int) -> int {
+    let a = m.get("a") else 0
+    let b = m.get("b") else 0
+    print(a, b, a + b, xs.get(9) else -1)
+    let c = m.get("b") else {
+        print("none")
+        3
+    }
+    let d: int = xs.get(0) else 0
+    let e: int? = xs.get(5) else 8
+    print(c, d, e, takes(xs.get(1) else 9), (xs.get(1) else 9) + 1)
+    let f = xs.get(1) else { return 0 }
+    let g = xs.get(7) else r
+    print(f + 1, same_place(g, r), g + 1)
+    let h = find(xs, 1) else 0
+    let i = find(xs, 9) else err {
+        print(err)
+        -9
+    }
+    print(h, i)
+    let p = Point(x: 1, best: r)
+    let q = Point(x: 1, best: none)
+    print(p.best else 0, q.best else 0)
+    let on = ["a": true]
+    let letters = ['a']
+    print(on.get("a") else false, on.get("b") else false, letters.get(3) else 'z')
+    if on.get("a") else false { print("on") }
+    let total = xs.map(|x| m.get("a") else x)
+    print(total)
+    return m.get("a") else 0
+}
+
+fn main() {
+    let a = 4
+    print(all(&["a": 1], &[6, 7], &a))
+}
+//> 1 0 1 -1
+//> none
+//> 3 6 8 7 8
+//> 8 true 5
+//> Missing
+//> 7 -9
+//> 4 0
+//> true false z
+//> on
+//> [1, 1]
+//> 1
+=== if_let_with_the_type_of_the_number
+fn made() -> [int] { return [7, 8] }
+
+fn front(xs: &mut [int]) -> &mut int? {
+    if xs.is_empty() { return none }
+    return &mut xs[0]
+}
+
+fn largest(xs: &[int]) -> int {
+    if let mut best: int = xs.get(0) {
+        for x in xs { if x > best { best = x } }
+        return best
+    }
+    return -1
+}
+
+fn main() {
+    let mut xs = [4, 9, 2]
+    let prices = ["a": 1.5]
+    print(largest(&xs), largest(&[]))
+    if let mut price: float = prices.get("a") {
+        price += 1.0
+        print(price, prices)
+    }
+    // The number stays the same, whatever happens to the list.
+    if let first: int = xs.get(0) {
+        xs.clear()
+        xs.push(first + 1)
+        print(first, xs)
+    }
+    if let first: int = front(&mut xs) { print(first * 2) }
+    let next = if let n: int = xs.get(5) {
+        n
+    } else if let n: int = made().get(1) {
+        n + 1
+    } else {
+        0
+    }
+    let none_there: &int? = none
+    if let n: int = none_there { print(n) } else { print(next) }
+    if let maybe: int? = xs.get(0) { print(maybe) }
+}
+//> 9 -1
+//> 2.5 {"a": 1.5}
+//> 4 [5]
+//> 10
+//> 9
+//> 5
+=== a_number_out_of_a_pattern
+enum Step { Go(n: int, by: &int), Done }
+
+fn next(step: &mut Step, limit: int) -> bool {
+    when step {
+        Go(n, by) {
+            *n += by
+            //~ *n += **by
+            return n > limit || n + 1 == limit
+            //~ return *n > limit || *n + 1 == limit
+        }
+        Done { return false }
+    }
+}
+
+fn main() {
+    let two = 2
+    let mut step = Step.Go(1, &two)
+    print(next(&mut step, 5), next(&mut step, 5), next(&mut step, 6))
+    let mut last = Step.Done
+    print(next(&mut last, 3))
+}
+//> false false true
+//> false
+=== pointers_beside_each_other_stay_pointers
+fn larger(r: &int, s: &int) -> &int {
+    return r > s ? r : s
+    //~ return *r > *s ? r : s
+}
+
+fn main() {
+    let a = 4
+    let b = 5
+    let c = 4
+    let r = &a
+    let s = &b
+    let both = [r, s]
+    let one = r
+    let best = larger(r, s)
+    print(same_place(both[0], &a), same_place(one, r), same_place(best, &b))
+    print(both.contains(&r), both.map(|x| x + 1))
+    //~ print(both.contains(&r), both.map(|x| *x + 1))
+    let top = &both[1]
+    print(top, top + 1)
+    //~ print(top, **top + 1)
+}
+//> true true true
+//> true [5, 6]
+//> 5 6
+=== a_pointer_that_can_change_the_number
+fn takes(x: int) -> int { return x }
+
+fn next(n: &mut int, r: &int) -> int {
+    let old: int = n
+    //~ let old: int = *n
+    *n += 1
+    *n += r
+    //~ *n += *r
+    if n > 3 { *n = r }
+    //~ if *n > 3 { *n = *r }
+    print(n + 1, takes(n), n == 4, n < r)
+    //~ print(*n + 1, takes(*n), *n == 4, *n < *r)
+    *n = takes(n) * 2
+    //~ *n = takes(*n) * 2
+    return old
+}
+
+struct Counter {
+    hits: &mut int
+
+    fn hit(&mut self) -> int {
+        *self.hits += 1
+        return self.hits
+        //~ return *self.hits
+    }
+}
+
+fn main() {
+    let mut a = 1
+    let b = 4
+    print(next(&mut a, &b), a)
+    let mut counter = Counter(hits: &mut a)
+    print(counter.hit(), counter.hit())
+}
+//> 5 4 true false
+//> 1 8
+//> 9 10
+=== closures_read_the_number
+fn count(xs: &[int], limit: &int) -> int {
+    return xs.filter(|x| x > limit).len() as int
+    //~ return xs.filter(|x| x > *limit).len() as int
+}
+
+fn main() {
+    let xs = [1, 2, 3, 4]
+    let two = 2
+    let places = [&xs[0], &xs[2]]
+    print(count(&xs, &two), places.map(|x| x * 2), places.filter(|x| x > 1))
+    //~ print(count(&xs, &two), places.map(|x| *x * 2), places.filter(|x| *x > 1))
+    let own: [int] = places.map(|x| x)
+    //~ let own: [int] = places.map(|x| *x)
+    print(own, places.any(|x| x == 3), places.all(|x| x < two))
+    //~ print(own, places.any(|x| *x == 3), places.all(|x| *x < two))
+    let more = |x: &int| x + 1
+    //~ let more = |x: &int| *x + 1
+    let same: fn(&int) -> int = |x| x
+    //~ let same: fn(&int) -> int = |x| *x
+    print(more(&two), same(&two))
+}
+//> 2 [2, 6] [3]
+//> [1, 3] true false
+//> 3 2
+=== a_kept_closure_takes_the_number_along
+struct Limits { low: int, high: int }
+
+fn takes(x: int) -> int { return x }
+
+fn above(r: &int) -> fn(int) -> bool {
+    return |x| x > r
+    //~ return |x| x > *r
+}
+
+fn between(limits: &Limits, r: &int) -> fn(int) -> int {
+    return |x| x + limits.low * takes(r) + r
+    //~ return |x| x + limits.low * takes(*r) + *r
+}
+
+fn fallback(r: &int) -> fn(bool) -> int {
+    return |on| {
+        let inner = || r + 1
+        //~ let inner = || *r + 1
+        if on { return r }
+        //~ if on { return *r }
+        return inner() * 10
+    }
+}
+
+fn main() {
+    let mut a = 4
+    let is_above = above(&a)
+    let sum = between(&Limits(low: 2, high: 9), &a)
+    let either = fallback(&a)
+    a = 100
+    print(is_above(4), is_above(5), sum(1), either(true), either(false), a)
+}
+//> false true 13 4 50 100
+=== code_for_many_types
+struct Box[T] {
+    value: T
+
+    fn get(&self) -> &T { return &self.value }
+}
+
+fn first[T](a: T, b: T) -> T { return a }
+
+fn out[T](a: &T) -> T {
+    return a
+    //~ return *a
+}
+
+fn total[T](xs: &[T], start: T, add: fn(T, &T) -> T) -> T {
+    let mut sum = start
+    for x in xs { sum = add(sum, x) }
+    return sum
+}
+
+fn all(r: &int, s: &int, f: &float) {
+    let a = first(r, 1)
+    //~ let a = first(*r, 1)
+    let b = first(1, r)
+    //~ let b = first(1, *r)
+    let c = first(r, s)
+    let d: int = first(r, s)
+    //~ let d: int = *first(r, s)
+    print(a + 1, b + 1, c + 1, d, same_place(c, r))
+    //~ print(a + 1, b + 1, *c + 1, d, same_place(c, r))
+    print(out(r) + 1, out(f) + 0.5, first(f, 2.5))
+    //~ print(out(r) + 1, out(f) + 0.5, first(*f, 2.5))
+    let box = Box(value: 3)
+    print(box.get() + 1, box.get() == 3)
+    //~ print(*box.get() + 1, *box.get() == 3)
+    print(total(&[1, 2, 3], 0, |sum, x| sum + x))
+    //~ print(total(&[1, 2, 3], 0, |sum, x| sum + *x))
+}
+
+fn main() {
+    let a = 4
+    let b = 5
+    let f = 1.5
+    all(&a, &b, &f)
+}
+//> 5 2 5 4 true
+//> 5 2 1.5
+//> 4 true
+//> 6

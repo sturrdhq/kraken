@@ -249,17 +249,14 @@ More: [`std/clock`](std-clock.md)
 
 ## Share work between tasks
 
-Three tasks take numbers from one channel, and send their squares into another. When the sender is closed, they end.
+Three tasks take numbers from one channel, and send their squares into another. A loop over a receiver ends when all of its senders are closed.
 
 ```kraken
 import "std/sync"
 import { Receiver, Sender } from "std/sync"
 
 fn worker(jobs: Receiver[int], out: Sender[int]) {
-    while true {
-        let n = jobs.recv() else { break }
-        let _ = out.send(n * n)
-    }
+    for n in jobs { let _ = out.send(n * n) }
 }
 
 fn main() {
@@ -269,6 +266,7 @@ fn main() {
     for _ in 0..3 {
         sync.spawn2(worker, jobs.receiver.share(), out.sender.share())
     }
+    out.sender.close()
 
     for n in 1..6 {
         let _ = jobs.sender.send(n)
@@ -276,10 +274,7 @@ fn main() {
     jobs.sender.close()
 
     let mut total = 0
-    for _ in 1..6 {
-        let sq = out.receiver.recv() else { break }
-        total += sq
-    }
+    for square in out.receiver { total += square }
 
     let done = sync.wait_all(5000)
     print(done, total)

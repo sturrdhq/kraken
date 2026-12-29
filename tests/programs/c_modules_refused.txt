@@ -295,7 +295,7 @@ extern "C" from "s.h" {
 }
 //> main.kr:8:18 the value of `SIZE` is in a C header, so it isn't known yet here
 //> main.kr:4:19 `s.Dot` has no field `y`
-//> main.kr:4:13 missing field `x` in `s.Dot` constructor
+//> main.kr:4:13 `s.Dot` needs `x`
 //> main.kr:5:12 type mismatch: expected `*mut s.Dot`, found `int`
 //> main.kr:6:12 `s.pen` is a struct of C, so only a pointer to it can be used
 //> main.kr:7:23 `s.Dot` has no field `z`

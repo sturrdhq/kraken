@@ -343,9 +343,35 @@ fn main() {
 - **`.copy()` gives a `str` there** however many pointers lead to the text: `word` can be a `&str`, a `&&str` or a `&mut str`. Where no `str` is needed, a copy of a `&&str` is a `&str`.
 - **A `str` is never copied.** `greet(name)` with a `str` gives it away, so using `name` later is an error. `greet(name.copy())` keeps it. `kraken lint` says where a copy isn't needed.
 - **Without a type, it stays a `&str`:** `let x = "a"`, `["a", "b"]`, and `id("a")` in `fn id[T](x: T)`. So to change a text later, write `let mut out = str("")` or `let mut out: str = ""`.
-- **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`.
+- **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`. Formatted text next to one is a new `str` and needs no copy, wherever it stands.
 - **Where the text is only read, it needs no copy:** `name == "Ada"`, `ages[word]`, `ages[word] += 1`, `names.contains(word)` and `when &name { "Ada" { .. } }` use the text where it is. Only `names == ["Ada"]` makes the list first. `ages[word.copy()] = 1` needs one, because the key can be new.
 - **A text in quotes works as a `&&str` too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
+
+### A Pointer to a Number Where a Number Is Needed
+Where a number, a `bool` or a `char` is needed, a pointer to one is enough. There, `r` means `*r`, and the program is the same as the one with the `*`: reading a number costs no more than reading the pointer.
+
+```kraken
+fn next(r: &int) -> int { return r + 1 }
+
+fn above(low: &int) -> fn(int) -> bool { return |x| x > low }
+
+fn main() {
+    let ages = ["ada": 36]
+    let mut age = ages.get("ada") else 0
+    let is_older = above(&age)
+    age += 1
+    print(age, next(&age), is_older(37), is_older(36)) // 37 38 true false
+}
+```
+
+- **Where:** arguments, fields, enum values, `let x: int = r` and other assignments, `if let x: int = xs.get(0)`, `return`, the items of a list, the keys and values of a map; both sides of an operator, `-r` and `!r`; the condition of `if`, `while` and `? :`; an index, a range and `r as float`. An `int?` works too. A `&mut int` is only read there, and it stays usable.
+- **Next to a number, a pointer to one is a number:** `ages.get("ada") else 0`, `known ? r : 0`, `[r, 0]` and `first(r, 0)` with `fn first[T](a: T, b: T)`. Only a `&mut int` in front of the number needs its `*`, as in `[*n, 0]`: it could be meant to go into the list itself. `[0, n]` works.
+- **Where nothing needs a number, it stays a pointer:** `let a = r`, `[r, s]`, `known ? r : s` and `first(r, s)`.
+- **`a == b` compares the values** of two pointers anyway. For the place, there is `same_place(a, b)`.
+- **To change the number, the `*` has to be written:** `*n += 1` with `n: &mut int`. It shows that something changes which belongs to somebody else.
+- **A closure that is kept takes the number along,** as with `*low`. If the number changes later, the closure has the old one.
+- **What stays an error:** a `&int?` where an `int?` is needed (write `.copy()`), a `[&int]` for a `[int]`, another type of number (write `r as float`), and a `&` in front of a number: with `fn half(x: int)`, `half(&count)` has one sign too many.
+- In generic code, `return a` with `a: &T` and the result `T` is right for a number, and for all other types an error that names the type.
 
 ### Text Over Several Lines (`"""`)
 ```kraken
@@ -467,6 +493,37 @@ fn log(msg: &str) {
     print(msg)
 }
 ```
+
+### Default Values (`port: int = 8080`)
+A parameter and a field of a struct can have a default value. Who leaves it out gets it, as if it had been written there:
+
+```kraken
+struct Options {
+    port: int = 8080
+    host: str
+    tags: [str] = []
+}
+
+fn connect(host: &str, port: int = 8080, tls: bool = false) -> str {
+    return f"{host}:{port} {tls}"
+}
+
+fn main() {
+    print(connect("a.org"), connect("a.org", 443), connect("a.org", tls: true))
+    print(Options(host: "a.org"), Options(1, "b.org"))
+}
+```
+
+- **It costs nothing.** The compiler writes the value into the call, so the program is the same as with all values written.
+- **What it can be:** a number, a text, a `bool`, a `char`, `none`, a named constant, `-` and sums of these; a list, a map, a variant of an enum and a struct made of them, also with a `&` in front for a parameter. The only call is `HOST.copy()`, for a constant text where a `str` is needed. Another one, such as `= now()`, would hide work and errors. Neither can another parameter: use `limit: int? = none`, and `let limit = limit else size * 2` in the function.
+- **A new one each time:** `tags: [str] = ["new"]` makes a list for every call and every struct. Changing one changes no other.
+- **The order:** in a function, the parameters with a default stand at the end, and in a struct they can stand anywhere. Names never change the order of the arguments, so who leaves one out names all after it: `connect("a.org", true)` stays an error.
+- **Names in a default value** belong to the module of the function or the struct, so a private constant works for every caller. A private field with a default can still only be set by its own module, so nobody else can make the struct.
+- **The value is checked where it is written,** also if nobody uses it. A default decides no type: `x: T = 1` is an error, and `other: T? = none` and `all: [T] = []` are right.
+- **None for** a `&mut` parameter, because nobody could see what changes, and for closures, `main`, functions and structs of C, and the values of a variant.
+- **A trait has the default,** and an `impl` can't write another one. Otherwise the meaning of a call would depend on the type.
+- **A function as a value has none:** `let f = connect` is a `fn(&str, int, bool) -> str`, and `f("a.org")` is an error.
+- **JSON:** a value in the text always wins, and a missing field gets its default. If `fields()` says something else about a missing field, that counts: with `OmitEmpty` it is empty, and with `OmitNone` it is `none`. With `limit: int? = 10`, a `null` in the text is `none`, and only a missing one is 10. Writing doesn't look at default values: every field is written.
 
 ### Methods
 Functions can be written inside a `struct` or `enum`, after its fields or variants. Only the functions of a trait can also go into an `impl`, outside of the type (see Traits below).
@@ -1125,7 +1182,7 @@ fn main() {
 - **Which types.** Structs, enums, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination, and `Set`, `Deque` and `BTreeMap` from `std/collections`. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers and `T??`. A `&str` or another pointer can be written, but not read.
 - **Without a type**, as in `let value = json.parse(text) else { return }`, the result is a `Json`, which can hold everything.
 - **`none` for any mistake.** In a function that gives a `User?`, that is `return json.parse(text) else { return none }`. A plain `else` never comes after an optional of a call that can fail, so the type here is `User`, and `null` is a mistake too. After `try` or `else err`, the type is `User?`, and `null` gives `none`. That is also so for a `Json?`; it used to be a `Json` with `null` in it.
-- **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless its type is a `T?`. Then it is `none`, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
+- **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless it has a default value or its type is a `T?`. Without a default, that one is `none` then, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
 - **A mistake** gives a `ParseError` with the place: `users[3].age: expected a number, found "x" (line 1, column 84)`. What a stranger wrote is cut after 40 characters, and control characters are shown as `\u000a`.
 - **Writing** puts the fields in the order of the struct. An empty optional is `null`, and so are `nan` and infinite numbers. The members of a map can come in another order in each run. Sorting them would cost two to three times the work. A `BTreeMap` is the way to a fixed order: its members are written in the order of the keys. `json.pretty` writes the same over several lines.
 - **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there. A private field that `fields()` names is open to every module (see below).
@@ -1278,10 +1335,7 @@ import "std/sync"
 import { Receiver, Sender } from "std/sync"
 
 fn measure(words: Receiver[str], sizes: Sender[usize]) {
-    while true {
-        let word = words.recv() else { return }
-        if !sizes.send(word.len()) { return }
-    }
+    for word in words { if !sizes.send(word.len()) { return } }
 }
 
 fn main() {
@@ -1292,11 +1346,12 @@ fn main() {
         if !words.sender.send(str(word)) { return }
     }
     words.sender.close()
-    while true { print(sizes.receiver.recv() else { break }) }
+    for size in sizes.receiver { print(size) }
 }
 ```
 
 - **`sync.channel[T](room)`** gives a `Channel[T]` with the fields `sender` and `receiver`. Each end moves on its own, so a task gets only the one it needs. `share()` makes another end of the same kind. Several tasks can receive from one channel, and each value goes to one of them.
+- **`for x in receiver`** is the loop `while true { let x = receiver.recv() else { break } .. }`. It reads the receiver and doesn't take it, so what a `break` leaves is still there, and the receiver can be used after the loop. As a loop over a list, it keeps the receiver borrowed until it ends. A receiver that has no name, as in `for x in work().lines`, belongs to the loop.
 - **When the last sender is gone**, also because its task had a panic, the receivers get what is left, and then `recv()` gives `none`. That is how a loop over a channel ends. So close the sender that you don't need any more: a task that waits for the end and has a sender itself waits forever.
 - **When the last receiver is gone**, nothing can be sent any more, also by a task that already waits for room. What is still inside closes at once.
 - **`send`** waits while there is no room. It gives `false`, and drops the value, if nobody receives any more.

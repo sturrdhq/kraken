@@ -121,6 +121,7 @@ impl<'p> ProgramChecker<'p> {
         program.lengths.iter().for_each(|len| self.work_out_length(len));
         self.resolve_declarations(program);
         self.resolve_consts();
+        let defaults = self.collect_defaults(program);
         for f in program.items.iter().flat_map(Item::functions) {
             if f.is_c {
                 self.check_c_signature(f);
@@ -144,6 +145,7 @@ impl<'p> ProgramChecker<'p> {
         self.check_recursive_value_types(&program.items);
         self.check_top_level_array_sizes(&program.items);
         self.settle_new_types();
+        self.check_defaults(defaults);
         if self.has_generics() {
             self.check_generics_alone();
         }

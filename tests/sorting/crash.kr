@@ -60,7 +60,7 @@ fn try_one[T](n: int, order: str, bad: int, odd: int, more: &T, seed: int) -> in
             if limit[asked == bad ? 5 : 1] != 1 || a.name.len() < 20 || b.name.len() < 20 {
                 return false
             }
-            when odd {
+            return when odd {
                 0 { a.key < b.key }
                 1 { answers.bool() }
                 2 { true }

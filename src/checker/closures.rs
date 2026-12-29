@@ -43,6 +43,8 @@ pub(super) struct Around {
     pub(super) given_away: Vec<GivenAway>,
     /// Where the value at the end of its body is.
     pub(super) result: Option<Span>,
+    /// Its body, if that stands in `{ }`. Then only a `return` gives a value.
+    pub(super) block: Option<Span>,
     /// The types of what it gives, and of the error that it can fail with.
     pub(super) gives: Option<Type>,
     pub(super) fails: Option<Type>,
@@ -81,6 +83,7 @@ impl Around {
             named: Vec::new(),
             given_away: Vec::new(),
             result,
+            block: closure.is_block.then_some(closure.body.span),
             gives: None,
             fails: None,
             leads_to: Gives::default(),
@@ -280,6 +283,9 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_closure(&mut self, closure: &'a Closure, expected: Option<&Type>, span: Span) -> ExprInfo {
         let expected = expected.map(Type::in_sum);
         let Some((can_change, wanted)) = expected.and_then(Type::as_closure) else {
+            if self.line_start == Some(span.start) {
+                return self.check_closure_of_line(closure, expected, span);
+            }
             return self.check_kept_closure(closure, expected, span);
         };
         let head = head_of(closure, span);
@@ -460,15 +466,8 @@ impl<'a> FnChecker<'a> {
         let (_, diverges) = self.check_block(body, None, false);
         if !diverges {
             if wanted.return_type != Type::Void {
-                let message = match &wanted.return_type {
-                    Type::Unknown => "this closure has to give a value".to_string(),
-                    ty => format!("this closure has to give a `{ty}`"),
-                };
                 let at = body.stmts.last().map_or(body.span, |stmt| stmt.span);
-                let found = Diagnostic::error(message, at)
-                    .with_code("missing-return")
-                    .with_help("end it with the value, or with `return` and the value");
-                self.report(found);
+                self.report(closure_return::has_to_give(&wanted.return_type, at));
             }
             self.leave(first_var, &[], Way::End, body.span);
         }

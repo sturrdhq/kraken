@@ -13,6 +13,8 @@ kraken lint --fix    # repair what is safe to repair
 
 It also repairs programs from before Kraken 0.6.1: it adds each [missing `.copy()`](ref-compiler-errors.md#missing-copy), so the program does what it did before. Because the program can't be built without them, they come first, and the other repairs come when none is missing any more.
 
+In the same way, it writes the [`return` in a closure](ref-compiler-errors.md#closure-return) where an older program left it out.
+
 ## Turn a warning off
 
 Write its name in a comment on the same line, or on the line above:
@@ -114,6 +116,10 @@ A letter with an `as u8` that isn't needed: `b == '0' as u8`. A [letter of one b
 ### split-character
 
 A range such as `text[i..i + 1]` that can cut a character with several bytes in half, which is a [panic](ref-panics.md). Use [`slice`](ref-text.md#slice).
+
+### waits-forever
+
+A loop over a channel that never ends, because the same function still has an open sender: `for x in c.receiver`, without `c.sender.close()` before it. The help shows the line to write. `--fix` doesn't write it, because only you know whether the loop should end. The warning only comes if it is certain.
 
 ### closes-right-away
 

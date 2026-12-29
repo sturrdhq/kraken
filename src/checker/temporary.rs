@@ -16,6 +16,9 @@ impl<'a> FnChecker<'a> {
                 .with_code(code)
                 .with_help("bind the value to a variable with `let` first");
         };
+        if [generics::ITERATOR, generics::RECEIVER_HELD].contains(&name.name.as_str()) {
+            return self.temporary_of_loop(name.span, value, new).with_code(code);
+        }
         let word = if mutable { "let mut" } else { "let" };
         let keeper = self.name_for(new, false, &name.name);
         // Formatted text gives a `&str` by itself where one is wanted. A variable needs the `&`.
@@ -32,6 +35,23 @@ impl<'a> FnChecker<'a> {
             .with_primary_label("no variable keeps it")
             .with_label(name.span, "points into it")
             .with_help(help)
+    }
+
+    /// The same for a loop over what is at `over`. Nobody wrote the variable that has `held` then. The new value in it
+    /// is `new`.
+    fn temporary_of_loop(&mut self, over: Span, held: &'a Expr, new: &'a Expr) -> Diagnostic {
+        let held = generics::as_written(held);
+        let keeper = self.name_for(new, false, "");
+        let own = if self.is_changed(held, new) { "let mut" } else { "let" };
+        let rest = self.remaining_scopes.last().map(|scope| scope.remaining).unwrap_or_default();
+        let names = rest.iter().find_map(|stmt| generics::names_of_loop(stmt, over));
+        let names = names.unwrap_or_else(|| "x".to_string());
+        let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
+        let lines = new.text_with(None).zip(held.text_with(Some((new.span, &format!("{and}{keeper}")))));
+        let lines = lines.map(|(new, rest)| format!(":\n{own} {keeper} = {new}\nfor {names} in {rest} {{ .. }}"));
+        Diagnostic::error("this value is gone before the loop starts", new.span)
+            .with_primary_label("no variable keeps it")
+            .with_help(format!("keep the value in a variable first{}", lines.unwrap_or_default()))
     }
 
     /// What to do instead of changing `expr`, which is a new value or a part of one. `then` says how it goes on once the

@@ -1,4 +1,4 @@
-error: missing field `y` in `point` constructor
+error: `point` needs `y`
   --> main.kr:11:13
    |
  4 |     struct point { x: f32, y: f32 }

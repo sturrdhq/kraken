@@ -17,11 +17,13 @@ mod c_calls_back;
 mod c_structs;
 mod c_types;
 mod closing;
+pub(crate) mod closure_return;
 mod closures;
 mod calls;
 mod chains;
 mod consts;
 mod decls;
+mod defaults;
 mod exprs;
 mod generics;
 mod hashable;
@@ -35,6 +37,7 @@ mod lists;
 mod fitting;
 mod map_keys;
 mod nothing;
+mod numbers;
 mod own_names;
 mod quoted;
 mod stmts;
@@ -65,7 +68,7 @@ pub(crate) use generics::{replace_self, type_to_expr};
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
-use quoted::{Values, becomes_str, gives_only_quoted, known_so_far, points_to_text, quoted_fits, value_of};
+use quoted::{Values, becomes_str, gives_only_quoted, is_gone_after_block, known_so_far, points_to_text, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::{copied_by, has_only_quoted, is_key_to_read};
 pub(crate) use traits::is_name_of;
@@ -930,8 +933,8 @@ struct FnChecker<'a> {
     vars: Vec<SharedVar>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
-    /// The names of the variables that were made with a type, as in `let n: int = 1`.
-    with_type: HashSet<Span>,
+    /// The names of the variables that were made with a type, as in `let n: int = 1`, and the place of that type.
+    with_type: HashMap<Span, Span>,
     /// The names of the variables that were compared with `none`, as in `if n != none`.
     asked_for_none: HashSet<Span>,
     /// The value in the last `if let` or in front of the last `else`.
@@ -982,6 +985,8 @@ struct FnChecker<'a> {
     path_goes_on: bool,
     /// The next expression is only read, so its text isn't copied: see `check_read`.
     only_reads: bool,
+    /// The next expression has to be a number, so a pointer to one is read: see `check_number`.
+    needs_number: bool,
     /// The name in the call that is being checked, if it is the value of a `try` or stands right before an `else`.
     call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
@@ -991,6 +996,10 @@ struct FnChecker<'a> {
     /// Lines that are only a value that the function could give back. They are reported only if the function can't get
     /// to its end, because otherwise the error that a `return` is missing says it better.
     kept_values: Vec<Diagnostic>,
+    /// Where the operator is at the start of a line that gets the error that it does nothing, as the end of the line
+    /// before. A `*` there is that of a product then, so it isn't an error that there is no pointer behind it. And a
+    /// `||` there is that of a condition, so its closure is never kept, and what it can't take along doesn't count.
+    line_start: Option<usize>,
     /// The last line of an `else` block that has to give a value. If it ends with `;`, the block has an error of its own.
     else_value_end: Option<Span>,
     /// What is closing right now, for error messages.
@@ -1051,6 +1060,10 @@ struct FnChecker<'a> {
     open_results: Vec<String>,
     /// The bodies of the closures that can give nothing, although nobody has said yet what they give.
     can_give_nothing: HashSet<Span>,
+    /// The bodies of the closures that own what they use and whose place doesn't say whether they give a value.
+    open_closures: HashSet<Span>,
+    /// The bodies of the closures in a call whose value nobody uses, see `closure_return`.
+    in_unused_calls: HashSet<Span>,
     /// The function that a call gets and that gives nothing, so that the call gives nothing either. The key is the place
     /// of the name in front of the brackets.
     gives_nothing_because: HashMap<Span, Span>,
@@ -1100,7 +1113,7 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
-            with_type: HashSet::new(),
+            with_type: HashMap::new(),
             asked_for_none: HashSet::new(),
             unwraps: None,
             sum: None,
@@ -1125,10 +1138,12 @@ impl<'a> FnChecker<'a> {
             pinned: Vec::new(),
             path_goes_on: false,
             only_reads: false,
+            needs_number: false,
             call_before_else: None,
             statement: None,
             line: unused_lines::Line::First,
             kept_values: Vec::new(),
+            line_start: None,
             else_value_end: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
@@ -1148,6 +1163,8 @@ impl<'a> FnChecker<'a> {
             probed: HashMap::new(),
             open_results: Vec::new(),
             can_give_nothing: HashSet::new(),
+            open_closures: HashSet::new(),
+            in_unused_calls: HashSet::new(),
             gives_nothing_because: HashMap::new(),
             cannot_fail_because: HashMap::new(),
             has_nothing: env.values().any(|ty| *ty == Type::Void),

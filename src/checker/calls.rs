@@ -1,6 +1,6 @@
 use super::answers::{DataAt, Leaf};
 use super::borrows::View;
-use super::c_structs::ZERO_REST;
+use super::defaults::is_put_in;
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
 use super::*;
@@ -350,14 +350,14 @@ impl<'a> FnChecker<'a> {
                 let name = Ident::new(format!("{fname}{form}"), callee.span);
                 let sig = match form {
                     "_only" => Some(self.hidden_form(&name.name, name.span)),
-                    _ => self.function_version(&name.name, None, None, false, args, expected, &name),
+                    _ => self.function_version(&name.name, None, None, false, args, expected, &name, span),
                 };
                 return match sig {
                     Some(sig) => self.check_user_fn_call(&sig, None, args, span),
                     None => ExprInfo::error(),
                 };
             }
-            let sig = self.function_version(fname, None, types.as_deref(), false, args, expected, &name);
+            let sig = self.function_version(fname, None, types.as_deref(), false, args, expected, &name, span);
             let Some(sig) = sig else {
                 return ExprInfo::error();
             };
@@ -826,7 +826,7 @@ impl<'a> FnChecker<'a> {
                 has_self()
             } else {
                 let sig =
-                    self.function_version(&template, Some(name), types.as_deref(), false, args, expected, member);
+                    self.function_version(&template, Some(name), types.as_deref(), false, args, expected, member, span);
                 return match sig {
                     Some(sig) => self.check_user_fn_call(&sig, None, args, span),
                     None => ExprInfo::error(),
@@ -871,6 +871,14 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let self_count = usize::from(receiver.is_some());
+        if self.has_default(&sig.params[self_count..]) {
+            let params: Vec<(&str, Span)> = sig.params[self_count..].iter().map(|(name, _, place)| (name.as_str(), *place)).collect();
+            let start = receiver.as_ref().map_or(span.start, |(object, _)| object.span.end);
+            let name = self.as_called(sig, start..args.first().map_or(span.end, |arg| arg.span.start));
+            if self.leaves_out_params(&name, &params, args, span) {
+                return ExprInfo::error();
+            }
+        }
         if args.len() + self_count != sig.params.len() {
             let start = receiver.as_ref().map_or(span.start, |(object, _)| object.span.end);
             self.report_made(|this| {
@@ -912,6 +920,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let can_edit = !sig.name.contains('[') && module_of(&sig.name) == module_of(&self.fn_name);
+        let leaves_out = args.iter().any(|arg| is_put_in(arg.value.span));
         for (arg, (pname, pty, pspan)) in args.iter().zip(&sig.params[self_count..]) {
             if let Some(n) = &arg.name
                 && !is_name_of(&n.name, pname)
@@ -935,7 +944,13 @@ impl<'a> FnChecker<'a> {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
+            let errors = self.diagnostics.len();
+            // After a mistake, `info` has no type any more.
+            let given = leaves_out.then(|| info.ty.clone());
             self.check_type_for(pty, &mut info, &arg.value, Wanted::Param(*pspan));
+            if let Some(given) = given.filter(|_| self.diagnostics.len() > errors) {
+                self.or_with_name(&sig.params[arg_infos.len()..], &args[arg_infos.len() - self_count..], &given);
+            }
 
             // Reborrow `&mut T` arguments when passed to a `&mut T` or `&T` (or `&str`) parameter,
             // so `show(u); edit(u)` and `edit(u); edit(u)` work cleanly without consuming `u`!
@@ -1106,8 +1121,9 @@ impl<'a> FnChecker<'a> {
             return recv;
         }
 
-        // A `&T` can be passed along as it is.
-        if !mutable && matches!(recv.ty, Type::Ref { mutable: false, .. }) {
+        // A `&T` can be passed along as it is. For a `&&T`, the method gets the pointer behind it, as with `(*x).len()`.
+        let is_one_pointer = |ty: &Type| matches!(ty, Type::Ref { mutable: false, inner } if !matches!(**inner, Type::Ref { .. } | Type::StrView));
+        if !mutable && is_one_pointer(&recv.ty) {
             if let Some(p) = &recv.place {
                 self.check_place_not_locked(p, false, "use", span);
             }
@@ -2153,7 +2169,7 @@ impl<'a> FnChecker<'a> {
         let registry = self.registry;
         let def = &registry.structs[name];
         let user = &self.fn_name;
-        let is_private = |field: &str| self.registry.is_private(user, name, field, false);
+        let is_private = |field: &str| !is_put_in(span) && self.registry.is_private(user, name, field, false);
         if let Some((field, _, place)) = def.fields.iter().find(|(field, _, _)| is_private(field)) {
             let maker = |f: &'a FnSig| {
                 let member = f.name.strip_prefix(name)?.strip_prefix('.')?;
@@ -2168,6 +2184,9 @@ impl<'a> FnChecker<'a> {
                 .with_label(*place, "private field defined here")
                 .with_some_help(maker.map(|maker| format!("use `{name}.{maker}(...)` instead")));
             self.report(found);
+        }
+        if self.leaves_out_fields(name, args, span) {
+            return ExprInfo::error();
         }
         let (rest, args) = match args.split_last() {
             Some((last, before)) if last.is_rest() => (Some(last.span), before),
@@ -2198,20 +2217,35 @@ impl<'a> FnChecker<'a> {
         let lock_start = self.held();
 
         if all_positional {
-            if args.len() != def.fields.len() {
+            let is_short = args.len() < def.fields.len() && self.has_defaults(name);
+            if args.len() != def.fields.len() && !is_short {
                 let message = format!("`{name}` has {}, found {}", count(def.fields.len(), "field"), args.len());
                 self.report(Diagnostic::error(message, span).with_code("field-count"));
                 return ExprInfo::error();
             }
-            for (arg, (fname, fty, _)) in args.iter().zip(&def.fields) {
+            let leaves_out = is_short || args.iter().any(|arg| is_put_in(arg.value.span));
+            let before = self.diagnostics.len();
+            for (at, (arg, (fname, fty, _))) in args.iter().zip(&def.fields).enumerate() {
                 let mut info = self.check_expr(&arg.value, Some(fty));
                 self.needs_value(&mut info, &arg.value);
+                let errors = self.diagnostics.len();
+                // After a mistake, `info` has no type any more.
+                let given = leaves_out.then(|| info.ty.clone());
                 self.check_value_type(fty, &mut info, &arg.value);
+                if let Some(given) = given.filter(|_| self.diagnostics.len() > errors) {
+                    self.or_with_fields(&def.fields, args, at, &given);
+                }
                 self.consume_value(&info, arg.value.span);
                 self.hold_argument(&info);
                 max_depth = max_depth.max(info.value_depth);
                 min_write_depth = min_write_depth.min(info.write_depth);
                 combine_borrows(&mut borrows, self.pointers_of_field(info, &made, fname));
+            }
+            if is_short {
+                if let Some(found) = self.needs_fields(name, args, span).filter(|_| self.diagnostics.len() == before) {
+                    self.report(found.with_code("field-count"));
+                }
+                return ExprInfo::error();
             }
         } else {
             let mut provided: HashMap<&str, Span> = HashMap::new();
@@ -2245,15 +2279,11 @@ impl<'a> FnChecker<'a> {
                     let _ = self.check_expr(&arg.value, None);
                 }
             }
-            for (fname, _, place) in &def.fields {
-                if !provided.contains_key(fname.as_str()) && rest.is_none() && !is_union {
-                    let help = self.registry.c_layouts.contains_key(name).then_some(ZERO_REST);
-                    let found = Diagnostic::error(format!("missing field `{fname}` in `{name}` constructor"), span)
-                        .with_code("missing-field")
-                        .with_label(*place, "defined here")
-                        .with_some_help(help);
-                    self.report(found);
-                }
+            if rest.is_none()
+                && !is_union
+                && let Some(found) = self.needs_fields(name, args, span)
+            {
+                self.report(found.with_code("missing-field"));
             }
         }
 
@@ -2643,7 +2673,7 @@ impl<'a> FnChecker<'a> {
                 self.runs_once.insert(closure.body.span);
             }
             let sig =
-                self.function_version(&template, Some(&owner), types.as_deref(), true, args, expected, method);
+                self.function_version(&template, Some(&owner), types.as_deref(), true, args, expected, method, span);
             let Some(sig) = sig else {
                 return ExprInfo::error();
             };
