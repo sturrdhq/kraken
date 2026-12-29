@@ -16905,9 +16905,12 @@ fn plan_loop_outline(
             continue;
         }
         let is_live_in = reads_in.contains(&id) && defs_out.contains(&id);
-        // Read outside, or by the loop itself the next time it starts, in a later round of a loop around it.
+        // Read outside, or by the loop itself the next time it starts, in a later round of a loop around it. What a closure
+        // writes to a variable of the function around it is read there.
         let is_live_out = defs_in.contains(&id)
-            && (reads_out.contains(&id) || is_live_in && is_read_before_set(f, exit_bb, id));
+            && (reads_out.contains(&id)
+                || f.captured().contains(&id)
+                || is_live_in && is_read_before_set(f, exit_bb, id));
 
         if is_live_in || is_live_out {
             if addr_taken.contains(&id)
