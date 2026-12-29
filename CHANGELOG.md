@@ -10,7 +10,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### New
 
-- **More lines that start with an operator get the message about the line before.** That is also the case after a line that starts with `-`, `*`, `&` or `||` itself. A line with `?` and the line with `:` after it give one message and not two, and so does a line that goes on in brackets over more lines. And `* b` after `let y = a` says that the line does nothing, and no longer that `b` isn't a pointer. The same goes for `|| name == "Ada"`, which said that a closure can't take `name` along. A condition of `if`, `while` or `when` that goes on with an operator on the next line says that it ends on the line before, and shows both lines with the operator at the end of the first one. Before, the message was "expected `{`".
+- **More lines that start with an operator get the message about the line before.** That is also the case after a line that starts with `-`, `*`, `&` or `||` itself. A line with `?` and the line with `:` after it give one message and not two, and so does a line that goes on in brackets over more lines. And `* b` after `let y = a` says that the line does nothing, and no longer that `b` isn't a pointer.
+- **A condition that goes on with an operator on the next line says that it ends on the line before.** That is the case for `if`, `while`, `when` and `for`, and the message shows both lines with the operator at the end of the first one. Before, it was "expected `{`". It still is if the next line can be the first line of the block, as `*m = 3` after `if a > 1`. And `|| name == "Ada"` after a line that can go on says that the line does nothing, and no longer that a closure can't take `name` along.
 
 ## 0.7.0
 

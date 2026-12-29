@@ -69,6 +69,9 @@ fn is_pair(open: &TokenKind, close: &TokenKind) -> bool {
     )
 }
 
+/// What `parse_cond_expr` calls the value of a `when`.
+const WHEN_VALUE: &str = "the value of the `when`";
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -2481,11 +2484,13 @@ impl<'a> Parser<'a> {
         self.parse_expr_bp(0, true)
     }
 
-    /// Parses an expression before the `{ ... }` of an `if`, `while`, `for` or `when`. In `if a else b { ... }`, the
-    /// block belongs to the `if`, see `names_an_error`.
-    /// The condition of an `if` or a `while`, the value of a `when`, or what a `for` goes through, which is `what`. If the
-    /// next line starts with an operator, as in `if a > 1` and then `|| b {`, it was meant to go on there: says so, and
-    /// goes on as if the operator were at the end of the line.
+    /// Parses the condition of an `if` or a `while`, the value of a `when`, or what a `for` goes through, which is `what`:
+    /// the expression before the `{ ... }`. In `if a else b { ... }`, the block belongs to the `if`, see `names_an_error`.
+    ///
+    /// If the next line starts with an operator, as in `if a > 1` and then `|| b {`, it was meant to go on there: says so,
+    /// and goes on as if the operator were at the end of the line. But `-`, `*`, `&`, `|` and `||` can also begin a
+    /// statement of a block whose `{` was forgotten, as `*m = 3` after `if a > 1`. So after them, it has to be followed by
+    /// the `{`. And after a `when`, `-1 { ... }` can be the first arm.
     fn parse_cond_expr(&mut self, what: &str) -> Result<Expr, ()> {
         let mut cond = self.parse_expr_bp(0, false)?;
         while *self.peek_kind() == TokenKind::Newline {
@@ -2497,6 +2502,14 @@ impl<'a> Parser<'a> {
             let Some(end) = line_end.checked_sub(1).map(|end| &self.tokens[end]).filter(|_| goes_on) else {
                 break;
             };
+            let op = &self.tokens[at].kind;
+            let can_begin = matches!(
+                op,
+                TokenKind::Minus | TokenKind::Star | TokenKind::Amp | TokenKind::Pipe | TokenKind::PipePipe
+            );
+            if can_begin && (*op == TokenKind::Minus && what == WHEN_VALUE || !self.block_follows(at)) {
+                break;
+            }
             let shown = self.tokens[at].kind.describe();
             let found = Diagnostic::error(format!("{what} ends on the line before the {shown}"), self.tokens[at].span)
                 .with_primary_label(format!("a line can't start with {shown}"))
@@ -2509,6 +2522,39 @@ impl<'a> Parser<'a> {
             cond = self.parse_operators(cond, height, 0, false)?;
         }
         Ok(cond)
+    }
+
+    /// Whether the `{` of a block comes after the operator at `at` and what is behind it, as in `- b > 1 {`, also on a
+    /// later line that starts with an operator or with the `{`.
+    fn block_follows(&mut self, at: usize) -> bool {
+        let (here, mut brackets, mut i) = (self.pos, 0usize, at + 1);
+        let found = loop {
+            let Some(token) = self.tokens.get(i) else { break false };
+            self.pos = i;
+            match token.kind {
+                TokenKind::LParen | TokenKind::LBracket => brackets += 1,
+                TokenKind::RParen | TokenKind::RBracket if brackets == 0 => break false,
+                TokenKind::RParen | TokenKind::RBracket => brackets -= 1,
+                _ if brackets > 0 => {}
+                TokenKind::LBrace => break true,
+                TokenKind::RBrace | TokenKind::Semicolon | TokenKind::Eof => break false,
+                TokenKind::Newline => {
+                    i += self.tokens[i..].iter().take_while(|token| token.kind == TokenKind::Newline).count();
+                    self.pos = i;
+                    if *self.peek_kind() == TokenKind::LBrace {
+                        break true;
+                    }
+                    if self.peek_infix_binary().is_none() {
+                        break false;
+                    }
+                }
+                _ if self.peek_assign_op().is_some() => break false,
+                _ => {}
+            }
+            i += 1;
+        };
+        self.pos = here;
+        found
     }
 
     /// True for the `err { ... }` of `x else err { ... }`. In front of a block, as in `if a else b { ... }`, that would be
@@ -3428,7 +3474,7 @@ impl<'a> Parser<'a> {
 
     fn parse_when_expr(&mut self) -> Result<Expr, ()> {
         let start = self.expect(&TokenKind::When, "`when`")?.span;
-        let scrutinee = self.parse_cond_expr("the value of the `when`")?;
+        let scrutinee = self.parse_cond_expr(WHEN_VALUE)?;
         let mut max_h = self.expr_height;
         self.skip_newlines();
         let open = self.pos;
@@ -4765,6 +4811,9 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             ("if a > 1\n    || b {\n    }", "the condition", "||", "if a > 1 ||\n    b {\n    }"),
             ("if a > 1\n    && b\n    && c {\n    }", "the condition", "&&", "if a > 1 &&\n    b\n    && c {\n    }"),
             ("while a\n    - b > 1 {\n    }", "the condition", "-", "while a -\n    b > 1 {\n    }"),
+            ("if a\n    - b > 1 {\n    }", "the condition", "-", "if a -\n    b > 1 {\n    }"),
+            ("if a\n    * b > (c\n    - 1) {\n    }", "the condition", "*", "if a *\n    b > (c\n    - 1) {\n    }"),
+            ("if a\n    & b == 1 {\n    }", "the condition", "&", "if a &\n    b == 1 {\n    }"),
             ("for x in xs\n    + ys {\n    }", "what the `for` goes through", "+", "for x in xs +\n    ys {\n    }"),
             ("when a\n    + 1 {\n        2 { }\n    }", "the value of the `when`", "+", "when a +\n    1 {\n        2 { }\n    }"),
         ] {
@@ -4773,6 +4822,22 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             assert_eq!(help, format!("to go on with the line before, put the `{op}` at its end"), "{lines}");
             assert_eq!(out, format!("fn main() {{\n{after}\n}}"), "{lines}");
             assert_eq!(count, 1 + usize::from(lines.contains("&& c")), "{lines}");
+        }
+        // `-`, `*`, `&`, `|` and `||` can also begin a statement of a block whose `{` was forgotten. Without a `{` after what
+        // follows them, and for `-1 { ... }` after a `when`, the error stays the one about the `{`.
+        for lines in [
+            "if a > 1\n    *m = 3\n    }",
+            "if a > 1\n    *m += 1\n    }",
+            "if b {\n    } else if a > 1\n    *m = 3\n    }",
+            "for x in &mut ys\n    *x += 1\n    }",
+            "while a\n    -b.go()\n    }",
+            "let y = if t\n    -1\n    } else { 2 }",
+            "when a\n    -1 { return 0 }\n    2 { return 3 }\n    }",
+            "if a\n    &b == c\n    print(a)\n    }",
+            "if a\n    || b == c\n    print(a)\n    }",
+        ] {
+            let error = first_error(&format!("fn main() {{\n{lines}\n}}"));
+            assert!(error.starts_with("expected `{`, found `"), "{lines}: {error}");
         }
         // A left-out line whose brackets don't match ends at the end of its first line.
         let (_, errors) = parse_with_recovery(&lexer::lex("fn main() {\nlet y = a\n    + (b\n}").expect("lexes"));
