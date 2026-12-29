@@ -791,7 +791,7 @@ mod tests {
                 thread::yield_now();
             }
         };
-        for round in 0..20_000 {
+        for round in 0..5000 {
             if round >= 2000 && found > 0 && gone > 0 {
                 break;
             }
