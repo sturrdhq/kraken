@@ -458,6 +458,22 @@ fn main() {
     assert_eq!((text(&ran.stdout), text(&ran.stderr)), ("20000 25000\n".to_string(), String::new()));
 }
 
+/// The messages if the last task crashes, and so many others after it because each one waits for the next.
+fn messages_of_chains(chains: &[usize]) -> Vec<&'static str> {
+    let mut messages = Vec::new();
+    for crashes in chains {
+        messages.push("kraken panic: list index out of bounds: index 7, len 2");
+        messages.extend(vec!["kraken panic: the task that this waits for has crashed"; *crashes.min(&7)]);
+        if *crashes > 7 {
+            messages.push(
+                "kraken panic: the task that this waits for has crashed. If others wait for this one, they crash as \
+                 well, without a message",
+            );
+        }
+    }
+    messages
+}
+
 /// If each task waits for the next one, all of them crash after the last one. The first message says why, so it must not
 /// be lost among thousands of others.
 #[test]
@@ -476,17 +492,7 @@ fn main() {
     print(chain(20))
 }
 "#;
-    let mut wanted = Vec::new();
-    for crashes in [7, 9, 3000, 1, 20] {
-        wanted.push("kraken panic: list index out of bounds: index 7, len 2");
-        wanted.extend(vec!["kraken panic: the task that this waits for has crashed"; crashes.min(7)]);
-        if crashes > 7 {
-            wanted.push(
-                "kraken panic: the task that this waits for has crashed. If others wait for this one, they crash as \
-                 well, without a message",
-            );
-        }
-    }
+    let wanted = messages_of_chains(&[7, 9, 3000, 1, 20]);
     // A large program is built in parts, and then the function that crashes without a message is in another one.
     let mut large = program.replace("print(\"the end\")", "print(\"the end\")\n    fine()");
     let mut calls = String::new();
@@ -503,4 +509,34 @@ fn main() {
         let messages: Vec<&str> = wrong.lines().filter(|line| line.starts_with("kraken panic: ")).collect();
         assert_eq!(messages, wanted, "{wrong}");
     }
+}
+
+/// The same if a task begins to wait only when the next one has crashed already, as on a busy computer.
+#[test]
+fn a_late_wait_in_a_chain_of_crashes_does_not_count_from_the_start() {
+    let program = r#"import "std/clock"
+import "std/sync"
+
+fn chain(left: int, late: int) -> int {
+    let xs = [1, 2]
+    if left == 0 { return xs[xs.len() + 5] }
+    let next = sync.spawn(|| chain(left - 1, late))
+    if left == late { clock.sleep_ms(30) }
+    return next.wait() + 1
+}
+
+fn show(left: int, late: int) { print(left, late, sync.catch_panic(|| chain(left, late)) else -1) }
+
+fn main() {
+    show(7, 2)
+    show(9, 2)
+    for late in [1, 7, 8, 9, 10, 40] { show(50, late) }
+}
+"#;
+    let ran = Source::new("late_wait", program).kraken(&["run"]);
+    let late = "50 1 -1\n50 7 -1\n50 8 -1\n50 9 -1\n50 10 -1\n50 40 -1\n";
+    assert_eq!(text(&ran.stdout), format!("7 2 -1\n9 2 -1\n{late}"));
+    let wrong = text(&ran.stderr);
+    let messages: Vec<&str> = wrong.lines().filter(|line| line.starts_with("kraken panic: ")).collect();
+    assert_eq!(messages, messages_of_chains(&[7, 9, 50, 50, 50, 50, 50, 50]), "{wrong}");
 }
