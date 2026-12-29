@@ -287,8 +287,9 @@ What a channel does, for every program, also one that the checker rejects:
   receiver, nothing is left over (`nothing_left`).
 - It never has more values in it than it has room for (`channels_have_room`).
 - `send` waits while it is full, and `recv` while it is empty (`send_waits`, `recv_waits`).
-- When no task has a sender any more, the receivers still get what is in it (`recv_gives`), and then `none` without waiting
-  (`last_sender`, `recv_ends`). A sender that is in a mutex, or on its way in a channel, still counts.
+- When no task has a sender any more, the receivers still get what is in it (`recv_gives`), and then `none` from `recv` and
+  `NoSender` from the other two, without waiting (`last_sender`, `recv_ends`). A sender that is in a mutex, or on its way
+  in a channel, still counts.
 - When no task has a receiver any more, nobody can put anything in. `send` doesn't wait, and the value comes back
   (`last_receiver`, `send_back`). It also comes back when the channel is full and the task doesn't want to wait, or its time
   is over (`full_back`, `late_back`).

@@ -1388,6 +1388,16 @@ impl Debug for Sender[T] {
     fn string(&self) -> str { return f"Sender(..)" }
 }
 
+/// Why `try_recv` or `recv_timeout` got no value.
+pub enum NotReceived {
+    /// There is nothing now. Only `try_recv` fails with this.
+    Empty
+    /// Nothing came before the time was over. Only `recv_timeout` fails with this.
+    TimedOut
+    /// All senders are gone and nothing is left, so nothing can come any more.
+    NoSender
+}
+
 /// The end of a channel that values come out of. Several tasks can have one, and each value goes to one of
 /// them. When the last one is gone, nothing can be sent any more, and the values that are left are dropped.
 pub struct Receiver[T] {
@@ -1400,15 +1410,15 @@ pub struct Receiver[T] {
         return none
     }
 
-    /// Takes the next value if there is one now. `has_ended` tells whether another one can come.
-    pub fn try_recv(&self) -> T? {
-        return none
+    /// Takes the next value if there is one now. If not, the error says why: see `NotReceived`.
+    pub fn try_recv(&self) -> T fails NotReceived {
+        while true {}
     }
 
-    /// Takes the next value, waiting up to `timeout_ms` (negative for no limit). Returns `none` if the time is
-    /// over, or if no other value can come. `has_ended` tells which.
-    pub fn recv_timeout(&self, timeout_ms: int) -> T? {
-        return none
+    /// Takes the next value, waiting up to `timeout_ms` (negative for no limit). If none comes, the error says
+    /// why: see `NotReceived`.
+    pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+        while true {}
     }
 
     /// Whether all senders are gone and nothing is left. Once this is true, it stays true.

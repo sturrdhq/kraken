@@ -1167,12 +1167,28 @@ impl<'a> FnChecker<'a> {
             Some(fit) => fit.on(found),
             None => found.with_help(help),
         };
+        let found = match name {
+            Some((name, _)) if self.is_not_received(err) => {
+                let now = match name {
+                    "try_recv" => "there is nothing now (`Empty`)",
+                    _ => "nothing came in time (`TimedOut`)",
+                };
+                let gone = "all senders are gone (`NoSender`)";
+                found.with_note(format!("`{name}` never gives `none`. Its error says why there is no value: {now}, or {gone}"))
+            }
+            _ => found,
+        };
         if places.error == Span::default() {
             return found;
         }
         found
             .with_label(places.error, format!("can fail with `{err}`"))
             .with_primary_label("error is not handled here")
+    }
+
+    /// True for the error of `try_recv` and `recv_timeout`.
+    pub(super) fn is_not_received(&self, err: &Type) -> bool {
+        matches!(err, Type::Enum(name) if self.registry.declared_name(name) == "std/sync::NotReceived")
     }
 
     /// True for a number, and for a variable that has one.
