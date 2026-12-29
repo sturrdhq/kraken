@@ -15,6 +15,11 @@ fn c_code(code: &str) -> String {
     text(&out.stdout)
 }
 
+/// The lines in the C code that begin a table.
+fn tables(c: &str) -> Vec<&str> {
+    c.lines().filter(|line| line.contains(" _kr_table_") && line.contains("static const")).collect()
+}
+
 #[test]
 fn a_list_is_the_same_at_every_call() {
     must_run(RUN, 12);
@@ -74,18 +79,18 @@ fn a_table_does_not_repeat_many_values() {
     };
     let local = format!("let {}", array.replace("BIG", "big"));
     let global = format!("const {array}");
-    for (code, want, is_kept) in [
-        (program(&global, "", "let rows = [BIG]", "rows[i - 1][i]"), "1\n", true),
-        (program(&global, "", "let rows = [BIG, BIG]", "rows[i][i]"), "1\n", false),
-        (program("", &local, "let rows = [big, big]", "rows[i][i]"), "1\n", true),
-        (program("", &local, "let rows = [big, big, big]", "rows[i][i]"), "1\n", false),
-        (program("", &local, "let rows = [[big], [big]]", "rows[i][0][i]"), "1\n", true),
-        (program("", &local, "let a = [big, big]\n    let b = [big, big]", "a[i][i] + b[i][i]"), "2\n", false),
+    for (code, want, kept) in [
+        (program(&global, "", "let rows = [BIG]", "rows[i - 1][i]"), "1\n", 1),
+        (program(&global, "", "let rows = [BIG, BIG]", "rows[i][i]"), "1\n", 0),
+        (program("", &local, "let rows = [big, big]", "rows[i][i]"), "1\n", 1),
+        (program("", &local, "let rows = [big, big, big]", "rows[i][i]"), "1\n", 0),
+        (program("", &local, "let rows = [[big], [big]]", "rows[i][0][i]"), "1\n", 3),
+        (program("", &local, "let a = [big, big]\n    let b = [big, big]", "a[i][i] + b[i][i]"), "2\n", 1),
     ] {
         let short = code.replace(&numbers.join(", "), "...");
         let out = Source::new("repeated", &code).kraken(&["run"]);
         assert_eq!(text(&out.stdout), want, "{short}{}", text(&out.stderr));
-        assert_eq!(c_code(&code).contains(" _kr_table_"), is_kept, "{short}");
+        assert_eq!(tables(&c_code(&code)).len(), kept, "{short}");
     }
 }
 
@@ -101,7 +106,7 @@ fn c_gets_a_list_of_its_own() {
     let line = "2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 4 6\n";
     assert_eq!(text(&out.stdout), line.repeat(2), "{}", text(&out.stderr));
     let c = c_code(C_WRITES);
-    let tables: Vec<&str> = c.lines().filter(|line| line.contains(" _kr_table_") && line.contains("static const")).collect();
+    let tables = tables(&c);
     // Only `only_read` has one, with two lists in it.
     assert_eq!(tables.len(), 3, "{tables:?}");
 }
