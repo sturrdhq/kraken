@@ -1002,7 +1002,7 @@ impl<'a> Printer<'a> {
         let body = self.fields_in_braces(s.fields.len(), &s.methods, |p, i| {
             let public = p.public(s.fields[i].is_pub);
             let name = p.name_colon();
-            concat(vec![public, name, p.type_expr(&s.fields[i].ty), p.default(s.fields[i].default.as_deref())])
+            concat(vec![public, name, p.type_expr(&s.fields[i].ty)])
         });
         concat(vec![head, body])
     }
@@ -1137,7 +1137,7 @@ impl<'a> Printer<'a> {
         concat(docs)
     }
 
-    /// Prints ` = 8080` after a parameter or a field, or nothing.
+    /// Prints ` = 8080` after a parameter, or nothing.
     fn default(&mut self, value: Option<&Expr>) -> Doc {
         match value {
             Some(value) => concat(vec![text(" "), self.tok(), text(" "), self.expr(value)]),

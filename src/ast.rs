@@ -234,9 +234,6 @@ pub struct Field {
     pub is_pub: bool,
     pub name: Ident,
     pub ty: TypeExpr,
-    /// `port: int = 8080`: what this is if nobody says it where the struct is made.
-    pub default: Option<Box<Expr>>,
-    /// Without the default value.
     pub span: Span,
 }
 

@@ -911,11 +911,7 @@ impl<'a> Parser<'a> {
                     let name = self.expect_c_name("field name")?;
                     self.expect(&TokenKind::Colon, "`:`")?;
                     let ty = self.parse_type()?;
-                    if let Some(value) = self.parse_default()? {
-                        let help = "C doesn't know them. Where the struct is made, `..` at the end gives 0 to all other fields";
-                        self.error_with_help("a struct of C has no default values", value.span, help);
-                    }
-                    fields.push(Field { is_pub: false, span: name.span.merge(ty.span), name, ty, default: None });
+                    fields.push(Field { is_pub: false, span: name.span.merge(ty.span), name, ty });
                 }
             }
             if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::Newline | TokenKind::Semicolon) {
@@ -1059,12 +1055,10 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::Colon, "`:`")?;
             let ty = self.parse_type()?;
             let span = public.unwrap_or(field_name.span).merge(ty.span);
-            let default = self.parse_default()?;
             fields.push(Field {
                 is_pub: public.is_some(),
                 name: field_name,
                 ty,
-                default,
                 span,
             });
 
@@ -1344,11 +1338,6 @@ impl<'a> Parser<'a> {
                             span,
                         }
                     };
-                    let sign = self.peek().span;
-                    if let Some(value) = self.parse_default()? {
-                        let problem = Diagnostic::error("a value of a variant can't have a default value", sign.merge(value.span));
-                        self.diagnostics.push(problem.with_help("only the parameters of a function and the fields of a struct can have one"));
-                    }
                     fields.push(field);
 
                     if !self.eat(&TokenKind::Comma) {
@@ -1706,7 +1695,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses an optional `= 8080` after a parameter or a field.
+    /// Parses an optional `= 8080` after a parameter.
     fn parse_default(&mut self) -> Result<Option<Box<Expr>>, ()> {
         if !self.eat(&TokenKind::Eq) {
             return Ok(None);

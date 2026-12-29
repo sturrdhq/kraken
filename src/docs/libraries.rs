@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::ast::{ExprKind, Field, FnDecl, Item};
+use crate::ast::{ExprKind, FnDecl, Item};
 use crate::diagnostics::shown;
 use crate::lexer::lex_with_recovery;
 use crate::lsp::comment_at_the_start;
@@ -65,7 +65,7 @@ fn page(name: &str, files: &[&LoadedFile]) -> String {
                 Item::Fn(f) if f.is_pub => plain.push_str(&text.function(f, None)),
                 Item::Struct(s) if s.is_pub => {
                     types.push_str(&entry("##", &s.name.name, &text.head(s.span), &text.comment(s.span)));
-                    let fields = s.fields.iter().filter(|field| field.is_pub).map(whole);
+                    let fields = s.fields.iter().filter(|field| field.is_pub).map(|field| field.span);
                     types.push_str(&text.table("Field", fields));
                     types.extend(s.methods.iter().filter(|f| f.is_pub).map(|f| text.function(f, Some(&s.name.name))));
                 }
@@ -91,11 +91,6 @@ fn page(name: &str, files: &[&LoadedFile]) -> String {
 fn entry(level: &str, name: &str, code: &str, about: &str) -> String {
     let gap = if about.is_empty() { "" } else { "\n\n" };
     format!("{level} {name}\n\n```api\n{code}\n```\n\n{about}{gap}")
-}
-
-/// The place of a field with its default value.
-fn whole(field: &Field) -> Span {
-    field.default.as_ref().map_or(field.span, |value| field.span.merge(value.span))
 }
 
 /// The text of a file, for what stands at a place in the program, and the values of the private constants of its module.

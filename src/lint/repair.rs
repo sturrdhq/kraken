@@ -238,8 +238,7 @@ impl<'a> Repair<'a> {
             .unwrap_or_default();
         let fields: Vec<(&str, Ty, bool)> = match made.kind {
             Kind::Struct => {
-                // The ones after it are given by their place, or they have names. So none of them moves.
-                let fields = self.analysis.members(id).filter(|f| f.default.is_none() || !args.is_empty() && args[0].name.is_none());
+                let fields = self.analysis.members(id);
                 let field =
                     |f: &'a Symbol| (&f.name[..], f.ty.fill(&types), self.analysis.is_visible(f));
                 fields.map(field).collect()
@@ -1526,7 +1525,7 @@ mod tests {
                 _ => Vec::new(),
             })
         };
-        let (repaired, failed) = repair_all(places, "` needs `", "Add the ");
+        let (repaired, failed) = repair_all(places, "missing field", "Add the ");
         assert!(repaired > 150, "{repaired}");
         // Where no value fits, the name of the field stands for one. A constructor of a `T` has no
         // fields that anyone knows.

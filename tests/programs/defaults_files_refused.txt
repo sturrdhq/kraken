@@ -1,7 +1,0 @@
-=== a_private_field_in_another_module
---- main.kr
-import "web"
-fn main() { print(web.Options().port) }
---- web.kr
-pub struct Options { pub port: int = 80, secret: int = 1 }
-//> main.kr:2:19 cannot construct `web.Options` here because field `secret` is private

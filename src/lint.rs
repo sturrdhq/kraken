@@ -1822,7 +1822,7 @@ fn all() -> int fails str {
     /// The same for a default value.
     #[test]
     fn a_default_value_uses_its_constants() {
-        for used in ["struct _S { a: int = N }\nfn main() {}", "fn show(a: [int] = [N * 2]) { print(a) }\nfn main() { show() }"] {
+        for used in ["fn show(a: int = N) { print(a) }\nfn main() { show() }", "fn show(a: [int] = [N * 2]) { print(a) }\nfn main() { show() }"] {
             assert_eq!(found(&format!("const N: int = 2\n{used}")), [], "{used}");
             let imported = format!("import \"sizes\"\n{}", used.replace('N', "sizes.N"));
             assert_eq!(unused_imports(&imported).0, [""; 0], "{imported}");

@@ -1135,9 +1135,6 @@ impl Names<'_> {
                 for field in &mut s.fields {
                     self.refuse_self(&field.name);
                     self.type_expr(&mut field.ty);
-                    if let Some(value) = &mut field.default {
-                        self.expr(value);
-                    }
                 }
                 s.methods.iter_mut().for_each(|m| self.function(m));
                 self.type_params.truncate(outer);
@@ -1996,7 +1993,6 @@ mod tests {
         all.extend(programs(include_str!("../tests/programs/try_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/self_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/c_modules_refused.txt")));
-        all.extend(programs(include_str!("../tests/programs/defaults_files_refused.txt")));
         assert!(all.len() > 120);
         for (name, src, want) in all {
             let project = project_in(&src);
