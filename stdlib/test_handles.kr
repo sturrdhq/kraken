@@ -242,7 +242,7 @@ fn report(conn: Connection, who: Who, reason: WakeReason) {
 
 /// Whether nobody wakes up for some time, although somebody still could.
 fn nobody_wakes(woken: &Receiver[Woken]) -> bool {
-    woken.recv_timeout(100) else err { return err == NotReceived.TimedOut }
+    let _kept = woken.recv_timeout(100) else err { return err == NotReceived.TimedOut }
     return false
 }
 
