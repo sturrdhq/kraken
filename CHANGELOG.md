@@ -15,7 +15,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- **JSON with a type called `parser`, `level` or `value`:** the compiler stopped with a bug message if a struct or an enum in the JSON had the same name as something in the code that the library makes. Now every name works.
+- **JSON with an enum called `parser`, `level` or `name`:** the compiler stopped with a bug message, because the code that the library makes for JSON uses these names too. Now every name works.
 
 ## 0.7.0
 
