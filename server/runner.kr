@@ -14,18 +14,12 @@ const RUN_TIMEOUT_MS: int = 5000
 
 const FMT_TIMEOUT_MS: int = 5000
 
-const SANDBOX_COMPILE_TIMEOUT_MS: int = 15000
-
-const SANDBOX_RUN_TIMEOUT_MS: int = 10000
-
-const SANDBOX_FMT_TIMEOUT_MS: int = 10000
-
-const SANDBOX_UID_BASE: int = 20000
-
-const SANDBOX_UID_SPAN: int = 10000
+/// The launcher has shorter limits and always answers before this: 2 s to read a request, 5 s until there is a place,
+/// 13 s to compile, 8 s to run, and the time to clean up.
+const LAUNCHER_TIMEOUT_MS: int = 30000
 
 /// How many programs can be compiled, run or formatted at the same time. In the sandbox, a compiler can use up
-/// to 1 GiB of memory.
+/// to 1 GiB of memory. The launcher has as many places, see PLACES in docker/sandbox/launcher.c.
 const MAX_JOBS: usize = 2
 
 /// How long a visitor waits for the others before the answer is `Trouble.Busy`.
@@ -44,7 +38,6 @@ const MOST_FROM_ONE: int = 2
 /// and the ones that answer all other requests stay free.
 pub struct Runner {
     tools: Tools
-    next_uid: Mutex[int]
     // Has a value for each job that is running.
     jobs: Channel[bool]
     here: Mutex[Here]
@@ -52,10 +45,8 @@ pub struct Runner {
     pub fn new(kraken_bin: &str, sandbox_bin: &str) -> Runner {
         let resolved_kraken = resolve_tool(kraken_bin)
         let resolved_sandbox = sandbox_bin.is_empty() ? str("") : resolve_tool(sandbox_bin)
-        let offset = ((clock.monotonic_ns() & 0x7FFF) % SANDBOX_UID_SPAN)
         return Runner(
             tools: Tools(kraken_bin: resolved_kraken, sandbox_bin: resolved_sandbox),
-            next_uid: sync.mutex(SANDBOX_UID_BASE + offset),
             jobs: sync.channel(MAX_JOBS),
             here: sync.mutex(Here(all: 0, from: [:])),
         )
@@ -66,7 +57,7 @@ pub struct Runner {
             return Ran(outcome: Outcome.CompileError, output: str(""), error: str(NO_C), cut: false)
         }
         try self.wait_for_turn(visitor)
-        let job = Job.Run(program: program.copy(), uid: self.take_user())
+        let job = Job.Run(program: program.copy())
         return when try self.finish(job, visitor) {
             Ran(ran) { ran }
             Formatted(_) { fail Trouble.Broken }
@@ -76,7 +67,7 @@ pub struct Runner {
 
     pub fn format_program(&self, program: &Program, visitor: &str) -> Formatted fails Trouble {
         try self.wait_for_turn(visitor)
-        let job = Job.Format(program: program.copy(), uid: self.take_user())
+        let job = Job.Format(program: program.copy())
         return when try self.finish(job, visitor) {
             Ran(_) { fail Trouble.Broken }
             Formatted(formatted) { formatted }
@@ -91,12 +82,6 @@ pub struct Runner {
             self.here.with_lock_with(str(visitor), leave)
             fail Trouble.Busy
         }
-    }
-
-    /// The user for a job in the sandbox. Call `wait_for_turn` first, so that no other job that is running can
-    /// have the same one.
-    fn take_user(&self) -> int {
-        return self.next_uid.with_lock(take_uid)
     }
 
     /// Does a job on a thread of its own, and lets the next one start. Call `wait_for_turn` first.
@@ -134,8 +119,8 @@ fn leave(here: &mut Here, visitor: str) -> int {
 }
 
 enum Job {
-    Run(program: Program, uid: int)
-    Format(program: Program, uid: int)
+    Run(program: Program)
+    Format(program: Program)
 }
 
 enum Done {
@@ -154,35 +139,23 @@ fn do_job(tools: Tools, job: Job, answer: Sender[Done]) {
 
 fn done_job(tools: &Tools, job: &Job) -> Done fails Trouble {
     return when job {
-        Run(program, uid) { Done.Ran(try tools.run_program(program, uid)) }
-        Format(program, uid) { Done.Formatted(try tools.format_program(program, uid)) }
+        Run(program) { Done.Ran(try tools.run_program(program)) }
+        Format(program) { Done.Formatted(try tools.format_program(program)) }
     }
 }
 
-/// Each job gets the next user, because the sandbox ends everything that the user of a job runs.
-fn take_uid(next: &mut int) -> int {
-    let uid = *next
-    *next = uid + 1 < SANDBOX_UID_BASE + SANDBOX_UID_SPAN ? uid + 1 : SANDBOX_UID_BASE
-    return uid
-}
-
-/// Does one job with either the Linux `sandbox` wrapper (`KRAKEN_SANDBOX`) or direct `kraken` invocation in an
-/// isolated temporary directory for local development.
+/// Does one job. On the website, `ask-launcher` (`KRAKEN_SANDBOX`) hands it to the launcher, because this server has no
+/// rights to set up a sandbox. Without it, for local development, `kraken` runs directly in a temporary folder.
 struct Tools {
     kraken_bin: str
     sandbox_bin: str
 
-    fn run_program(&self, program: &Program, uid: int) -> Ran fails Trouble {
-        let tmp = try make_folder()
-        if self.sandbox_bin.is_empty() {
-            let ran = self.run_direct(&tmp, program) else err {
-                remove_folder(&tmp)
-                fail err
-            }
-            remove_folder(&tmp)
-            return ran
+    fn run_program(&self, program: &Program) -> Ran fails Trouble {
+        if !self.sandbox_bin.is_empty() {
+            return try ran_in_sandbox(&(try self.ask_launcher("run", program)), program)
         }
-        let ran = self.run_sandboxed(&tmp, program, uid) else err {
+        let tmp = try make_folder()
+        let ran = self.run_direct(&tmp, program) else err {
             remove_folder(&tmp)
             fail err
         }
@@ -190,39 +163,33 @@ struct Tools {
         return ran
     }
 
-    fn format_program(&self, program: &Program, uid: int) -> Formatted fails Trouble {
-        if self.sandbox_bin.is_empty() {
-            let args = [str("fmt"), str("--stdin")]
-            return try formatted(
-                program,
-                &(try start(&self.kraken_bin, &args, &program.code, "", FMT_TIMEOUT_MS)),
-            )
+    fn format_program(&self, program: &Program) -> Formatted fails Trouble {
+        if !self.sandbox_bin.is_empty() {
+            let last = try self.ask_launcher("format", program)
+            return try formatted(program, &last.out)
         }
-        let tmp = try make_folder()
-        let out = self.format_sandboxed(&tmp, program, uid) else err {
-            remove_folder(&tmp)
-            fail err
-        }
-        remove_folder(&tmp)
-        return try formatted(program, &out)
+        let args = [str("fmt"), str("--stdin")]
+        return try formatted(
+            program,
+            &(try start(&self.kraken_bin, &args, &program.code, "", FMT_TIMEOUT_MS)),
+        )
     }
 
-    fn format_sandboxed(&self, tmp: &str, program: &Program, uid: int) -> Output fails Trouble {
-        try write_program(&path.join(tmp, "main.kr"), program)
-        let args = [str("format"), str(tmp), f"{uid}"]
-        return try self.start_sandbox(&args, SANDBOX_FMT_TIMEOUT_MS)
-    }
-
-    /// Runs one stage in the sandbox. If the sandbox itself does not work, the reason goes to the log of the server,
-    /// because it is not for visitors.
-    fn start_sandbox(&self, args: &[str], timeout_ms: int) -> Output fails Trouble {
-        let out = try start(&self.sandbox_bin, args, "", "", timeout_ms)
-        if out.code == 125 {
-            let reason = out.stderr.trim()
-            os.eprint(reason.is_empty() ? "sandbox: failed to start (exit 125)" : reason)
+    /// Gives a program to the launcher, and waits until the job has ended. If the launcher or the sandbox doesn't work,
+    /// the reason goes to the log of the server, because it is not for visitors.
+    fn ask_launcher(&self, job: &str, program: &Program) -> Stage fails Trouble {
+        let out = try start(&self.sandbox_bin, &[str(job)], &program.code, "", LAUNCHER_TIMEOUT_MS)
+        if out.timed_out {
+            os.eprint("the launcher gave no answer in time")
             fail Trouble.Broken
         }
-        return out
+        let last = last_stage(out)
+        if last.out.code == 125 {
+            let reason = last.out.stderr.trim()
+            os.eprint(reason.is_empty() ? "the launcher failed without a reason" : reason)
+            fail Trouble.Broken
+        }
+        return last
     }
 
     fn run_direct(&self, tmp: &str, program: &Program) -> Ran fails Trouble {
@@ -282,70 +249,66 @@ struct Tools {
             cut: executed.cut,
         )
     }
+}
 
-    fn run_sandboxed(&self, tmp: &str, program: &Program, uid: int) -> Ran fails Trouble {
-        // `docker/sandbox/sandbox.c` expects `DIR/main.kr` -> `DIR/main`.
-        let src_path = path.join(tmp, "main.kr")
-        try write_program(&src_path, program)
+/// The stage of a job that ended last.
+struct Stage {
+    /// `compile`, `run` or `format`. Anything else is a problem of the launcher.
+    name: str
+    out: Output
+}
 
-        let uid_str = f"{uid}"
+/// Takes the first line of the errors away. `ask-launcher` writes it, before anything that a program could have
+/// written, so no program can say that it was another stage.
+fn last_stage(out: Output) -> Stage {
+    let end = out.stderr.find("\n") else out.stderr.len()
+    let name = out.stderr[..end].copy()
+    let rest = end < out.stderr.len() ? out.stderr[end + 1..].copy() : str("")
+    return Stage(
+        name: name,
+        out: Output(
+            code: out.code,
+            stdout: out.stdout,
+            stderr: rest,
+            timed_out: out.timed_out,
+            cut: out.cut,
+        ),
+    )
+}
 
-        let compile_args = [str("compile"), str(tmp), uid_str.copy()]
-        let compiled = try self.start_sandbox(&compile_args, SANDBOX_COMPILE_TIMEOUT_MS)
-        if compiled.timed_out || compiled.code == 124 {
+/// What a visitor gets for the last stage of a program. The sandbox ends with 124 after its time limit, and with 123
+/// if there was too much output.
+fn ran_in_sandbox(last: &Stage, program: &Program) -> Ran fails Trouble {
+    let out = &last.out
+    if last.name == "compile" {
+        if out.code == 124 {
             return Ran(
                 outcome: Outcome.Timeout,
                 output: str(""),
                 error: str("compilation timed out"),
-                cut: compiled.cut,
+                cut: out.cut,
             )
         }
-        if compiled.code != 0 {
-            let raw_err = compile_error(&compiled)
-            let shown_err = program.file == "main.kr" ?
-                raw_err :
-                raw_err.replace("main.kr", &program.file)
-            return Ran(
-                outcome: Outcome.CompileError,
-                output: str(""),
-                error: shown_err,
-                cut: compiled.cut || compiled.code == 123,
-            )
-        }
-
-        let run_args = [str("run"), str(tmp), uid_str]
-        let executed = try self.start_sandbox(&run_args, SANDBOX_RUN_TIMEOUT_MS)
-        if executed.timed_out || executed.code == 124 {
-            return Ran(
-                outcome: Outcome.Timeout,
-                output: executed.stdout.copy(),
-                error: executed.stderr.copy(),
-                cut: executed.cut,
-            )
-        }
-        if executed.code == 123 {
-            return Ran(
-                outcome: Outcome.Finished,
-                output: executed.stdout.copy(),
-                error: str(""),
-                cut: true,
-            )
-        }
-        if executed.code != 0 {
-            return Ran(
-                outcome: Outcome.RuntimeError,
-                output: executed.stdout.copy(),
-                error: executed.stderr.copy(),
-                cut: executed.cut,
-            )
-        }
+        let said = compile_error(out)
         return Ran(
-            outcome: Outcome.Finished,
-            output: executed.stdout.copy(),
-            error: str(""),
-            cut: executed.cut,
+            outcome: Outcome.CompileError,
+            output: str(""),
+            error: program.file == "main.kr" ? said : said.replace("main.kr", &program.file),
+            cut: out.cut || out.code == 123,
         )
     }
+    if last.name != "run" {
+        os.eprint("the launcher has done another job")
+        fail Trouble.Broken
+    }
+    let finished = out.code == 0 || out.code == 123
+    let failed = out.code == 124 ? Outcome.Timeout : Outcome.RuntimeError
+    return Ran(
+        outcome: finished ? Outcome.Finished : failed,
+        output: out.stdout.copy(),
+        error: finished ? str("") : out.stderr.copy(),
+        cut: out.cut || out.code == 123,
+    )
 }
 
 const NO_C: &str = "error: the playground can't run programs with `extern`\n  = help: C functions only work in a program on your own computer\n"
@@ -454,18 +417,53 @@ fn non_empty_error(stderr: &str, stdout: &str) -> str {
     return str(stdout)
 }
 
-/// Deletes the folder of a job. The server is root here, and a compiler that was taken over could have put anything
-/// into the folder. So this deletes a link, and never what it leads to.
+/// Deletes the folder of a program, on a developer's own computer. It deletes a link, and never what it leads to.
 fn remove_folder(dir: &str) {
     fs.remove_all(dir) else err { os.eprint(f"could not delete the folder of a job: {err}") }
 }
 
-test "each job gets the next sandbox user, and the first one again after the last" {
-    let next = sync.mutex(SANDBOX_UID_BASE + SANDBOX_UID_SPAN - 2)
-    assert(next.with_lock(take_uid) == 29998)
-    assert(next.with_lock(take_uid) == 29999)
-    assert(next.with_lock(take_uid) == 20000)
-    assert(next.with_lock(take_uid) == 20001)
+/// For the tests below: what `ask-launcher` has written.
+fn said(code: int, stdout: &str, stderr: &str) -> Output {
+    return Output(
+        code: code,
+        stdout: str(stdout),
+        stderr: str(stderr),
+        timed_out: false,
+        cut: false,
+    )
+}
+
+/// For the test below: what a visitor gets, in one line.
+fn told(out: Output) -> str {
+    let program = Program(file: str("a.kr"), code: str(""))
+    let ran = ran_in_sandbox(&last_stage(out), &program) else _ { return str("broken") }
+    let what = when ran.outcome {
+        Finished { "finished" }
+        CompileError { "wrong" }
+        RuntimeError { "stopped" }
+        Timeout { "too long" }
+    }
+    return f"{what}|{ran.output}|{ran.error}|{ran.cut}"
+}
+
+test "each end of a job gives a visitor the right answer" {
+    assert(told(said(1, "", "compile\nmain.kr:1:1")) == "wrong||a.kr:1:1|false")
+    assert(told(said(123, "", "compile\nlong")) == "wrong||long|true")
+    assert(told(said(124, "", "compile\n")) == "too long||compilation timed out|false")
+    assert(told(said(0, "hi", "run\nwarned")) == "finished|hi||false")
+    assert(told(said(123, "hi", "run\n")) == "finished|hi||true")
+    assert(told(said(124, "hi", "run\nended")) == "too long|hi|ended|false")
+    assert(told(said(101, "hi", "run\npanic")) == "stopped|hi|panic|false")
+}
+
+test "a program can't say that it was another stage" {
+    let last = last_stage(said(1, "", "run\ncompile\nformat\n"))
+    assert(last.name == "run")
+    assert(last.out.stderr == "compile\nformat\n")
+    assert(last_stage(said(1, "", "run")).name == "run")
+    assert(last_stage(said(1, "", "")).name == "")
+    assert(told(said(0, "", "")) == "broken")
+    assert(told(said(0, "", "format\n")) == "broken")
 }
 
 /// For the test below: whether there is a place for one more program of this visitor.
@@ -572,7 +570,7 @@ test "a program with C functions doesn't run" {
     assert(ran.error.contains("can't run programs with `extern`"))
 }
 
-/// For the test below: makes the folder of a job with links to what is outside, and deletes it.
+/// For the test below: makes a folder with links to what is outside, and deletes it.
 fn delete_job_with_links(outside: &str) -> str fails str {
     let precious = path.join(outside, "precious")
     try fs.mkdir_all(&path.join(&precious, "sub"))

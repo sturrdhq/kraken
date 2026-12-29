@@ -16,7 +16,11 @@ RUN mkdir /tmp/libraries \
         /tmp/libraries/kraken/sqlite3-*.o /tmp/libraries/kraken/libawslc-*.a \
         /tmp/libraries/kraken/libdeflate-*.o \
     && rm -r /tmp/libraries
-RUN clang -std=c11 -O2 -Wall -Wextra -Werror -o /usr/local/bin/sandbox /opt/sandbox/sandbox.c
+RUN clang -std=c11 -O2 -Wall -Wextra -Werror -o /usr/local/bin/sandbox /opt/sandbox/sandbox.c \
+    && for name in launcher ask-launcher; do \
+        clang -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now \
+            -o /usr/local/bin/$name /opt/sandbox/$name.c || exit 1; \
+    done
 
 # Attacks the sandbox on the server, once. It has no website.
 FROM base AS probe
@@ -32,11 +36,12 @@ COPY site ./site
 COPY docs ./docs
 COPY download ./download
 ENV KRAKEN_HOST=0.0.0.0 \
-    KRAKEN_DB_PATH=/var/lib/kraken-site.db \
+    KRAKEN_DB_PATH=/var/lib/kraken-site/site.db \
     KRAKEN_BIN=/usr/local/bin/kraken \
     KRAKEN_DOWNLOAD_DIR=/app/download \
     KRAKEN_VISITOR_HEADER=x-forwarded-for \
-    KRAKEN_SANDBOX=/usr/local/bin/sandbox
+    KRAKEN_SANDBOX=/usr/local/bin/ask-launcher
 EXPOSE 8080
-# It has to start as root, because only root can give each playground job a user of its own.
-CMD ["/app/kraken-site"]
+# Only the launcher runs as root, because only root can give each playground job a user of its own. It starts the
+# website as a user without any rights.
+CMD ["/usr/local/bin/launcher", "/app/kraken-site"]
