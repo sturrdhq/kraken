@@ -347,7 +347,13 @@ fn main() {
     user.nick = view.copy()
     user.tags[1] = line[4..].copy()
     print(user.name, user.nick, user.tags, title(&user))
-    print(greet(view.copy()), greet(name: user.name.copy()), maybe(view.copy()), greet(CITY.copy()), user.name)
+    print(
+        greet(view.copy()),
+        greet(name: user.name.copy()),
+        maybe(view.copy()),
+        greet(CITY.copy()),
+        user.name,
+    )
     let named = Shape.Named(view.copy())
     let sized = Shape.Box(w: 2, label: CITY.copy())
     print(named, sized)
