@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Tests the launcher from inside its container, as root. The website is played by launcher-attack.c, which does what
+# somebody could do who has taken it over, and by `sleep`. Nothing else may use /run/jobs at the same time.
+set -u
+export LC_ALL=C
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(mktemp -d)
+good=0 red=0 launcher=
+trap '[ -z "$launcher" ] || kill -9 "$launcher" 2>/dev/null; rm -rf "$top" /usr/local/bin/setuid-root' EXIT
+
+check() { # NAME GOT WANTED
+    if [ "$2" = "$3" ]; then good=$((good + 1)); echo "ok      $1"; else red=$((red + 1)); echo "FAILED  $1: got '${2:0:300}', wanted '$3'"; fi
+}
+as() { local user=$1; shift; setpriv --reuid="$user" --regid="$user" --clear-groups --no-new-privs --inh-caps=-all "$@"; }
+site() { as 10001 "$@"; }
+# What the website gets for a program: the exit code, stdout, and the first line of stderr, which is the stage.
+ask() { site ask-launcher "$1" >"$top/out" 2>"$top/err"; echo "$? $(head -c 200 "$top/out" | tr '\n' '|') $(head -n 1 "$top/err")"; }
+hello='fn main() { print("hello", 6 * 7) }'
+soon() { for _ in $(seq "$1"); do eval "$2" && return 0; sleep 0.1; done; return 1; }
+# The container has no `ps`. These print the numbers of processes: of users, or with a name, or with a name and a parent.
+of_users() { local d owner; for d in /proc/[0-9]*; do owner=$(stat -c %u "$d" 2>/dev/null) || continue; [ "$owner" -lt "$1" ] || [ "$owner" -gt "$2" ] || echo "${d#/proc/}"; done; }
+named() {
+    local d
+    for d in /proc/[0-9]*; do
+        [ "$(cat "$d/comm" 2>/dev/null)" = "$1" ] || continue
+        [ -z "${2:-}" ] || [ "$(sed -n 's/^PPid:\t//p' "$d/status" 2>/dev/null)" = "$2" ] || continue
+        echo "${d#/proc/}"
+    done
+}
+of_jobs() { of_users 20000 39999 | wc -l; }
+folders() { find /run/jobs -mindepth 1 -maxdepth 1 | wc -l; }
+nothing_left() { [ "$(of_jobs) $(folders)" = "0 0" ]; }
+start() { # PROGRAM [ARGUMENTS]: starts the launcher and waits for its socket
+    rm -f /run/launcher/socket
+    launcher "$@" >"$top/log" 2>&1 & launcher=$!
+    soon 100 '[ -S /run/launcher/socket ] || ! kill -0 $launcher 2>/dev/null' && sleep 0.2
+    [ -S /run/launcher/socket ] || echo "        the launcher did not start: $(tail -n 1 "$top/log")"
+}
+stop() { kill "$launcher" 2>/dev/null; wait "$launcher" 2>/dev/null; launcher=; }
+
+clang -std=c11 -O1 -Wall -Wextra -Werror -o "$top/attack" "$here/launcher-attack.c" || exit 1
+chmod 755 "$top" "$top/attack"
+install -m 4755 "$top/attack" /usr/local/bin/setuid-root
+check "there is a program with the setuid bit to try" "$(stat -c '%a %u' /usr/local/bin/setuid-root)" "4755 0"
+
+# ---- what is there before the first start ----
+mkdir -p /srv /var/lib/kraken-site
+rm -rf /srv/outside; mkdir -p /srv/outside/folder; echo a >/srv/outside/folder/a; echo b >/srv/outside/b; chmod 640 /srv/outside/b
+outside() { (cd /srv/outside && find . -exec stat -c '%n %a %u %g %s' {} + | sort; find . -type f -exec cksum {} + | sort) | cksum; }
+before=$(outside)
+: >/var/lib/kraken-site/site.db; : >/var/lib/kraken-site/site.db-wal
+ln -s /srv/outside/b /var/lib/kraken-site/site.db-shm
+ln /srv/outside/folder/a /var/lib/kraken-site/site.db-journal
+
+# The folder of a job that was running when the container was stopped, with everything that is difficult.
+mkdir -p /run/jobs/20005/closed/inner "/run/jobs/20005/line"$'\n'"break" /run/jobs/20005/many
+j=/run/jobs/20005
+ln -s /srv/outside/folder $j/link-to-folder; ln -s /srv/outside/b $j/closed/link-to-file; ln -s .. $j/closed/inner/up
+ln -s $j $j/closed/link-to-itself; mkfifo $j/closed/pipe; echo x >$j/-rf; echo x >"$j/moved-0"; mkdir $j/moved-1; echo x >$j/moved-1/x
+echo x >"$j/not-utf8-"$'\xff\xfe'; mkdir "$j/"$'\xc3\x28'; echo x >"$j/"$'\xc3\x28/\x80'; echo x >$j/closed/inner/x
+(cd $j/many && seq 3000 | xargs touch)
+# As many folders in each other as Linux allows, up to 5,000: more than a path can have.
+perl -e 'chdir $ARGV[0] or die; for (1 .. 5000) { (mkdir "d" and chdir "d") or last; $n = $_ } print "        $n folders in each other\n"; mkdir "side"; mkdir "side/x"' $j
+chown -hR 20005:20005 $j; chmod 000 $j/closed/inner $j/closed; chmod 500 $j/many; chmod 000 $j
+# One where root still owns the folder, and two that can't be the folder of a job.
+mkdir -m 700 /run/jobs/20006; echo x >/run/jobs/20006/main.kr
+mkdir /run/jobs/other /run/jobs/20007; echo x >/run/jobs/20007/not-from-a-job
+start_ms=$(date +%s%3N)
+start "$top/attack" rights
+wait "$launcher"; code=$?; launcher=
+grep -v '^launcher:' "$top/log" | cut -c1-200
+check "the website can't get out of its user" $code 0
+check "folders of old jobs are deleted" "$(ls /run/jobs | tr '\n' ' ')" "20007 other "
+check "what is no job is reported" "$(grep -c '^launcher: could not delete' "$top/log")" 2
+check "nothing outside is changed" "$(outside)" "$before"
+check "the database belongs to the website" "$(cd /var/lib/kraken-site && stat -c '%u:%g' . site.db site.db-wal | tr '\n' ' ')" "10001:10001 10001:10001 10001:10001 "
+check "a link beside the database keeps its owner" "$(cd /var/lib/kraken-site && stat -c %u site.db-shm site.db-journal /srv/outside/b | tr '\n' ' ')" "0 0 0 "
+echo "        the first start with all this took $(($(date +%s%3N) - start_ms)) ms"
+rm -rf /run/jobs/20007 /run/jobs/other /var/lib/kraken-site/site.db-shm /var/lib/kraken-site/site.db-journal
+
+# ---- requests ----
+start "$top/attack" requests
+files() { ls "/proc/$launcher/fd" | wc -l; }
+wait "$launcher"; code=$?; launcher=
+grep -v '^launcher:' "$top/log" | cut -c1-200
+check "wrong requests change nothing" $code 0
+
+start /bin/sleep 600
+rights=$(sed -n 's/^\(CapPrm\|CapEff\|CapBnd\|CapInh\|CapAmb\|NoNewPrivs\):\t//p' "/proc/$launcher/status" | tr '\n' ' ')
+# CHOWN 0, DAC_OVERRIDE 1, KILL 5, SETGID 6, SETUID 7
+check "the launcher has only the rights that it needs" "$rights" "0000000000000000 00000000000000e3 00000000000000e3 00000000000000e3 0000000000000000 1 "
+opened=$(files)
+check "a program runs" "$(ask run <<<"$hello")" "0 hello 42| run"
+check "a program is formatted" "$(ask format <<<'fn   main( ) { }')" "0 fn main() {}| format"
+check "a mistake is from the compiler" "$(ask run <<<'fn main() { x }')" "1  compile"
+check "a panic is from the program" "$(printf 'fn main() {\n let xs = [1]\n print(xs[xs.len()])\n}' | ask run)" "134  run"
+check "a program that waits too long is stopped" "$(printf 'import "std/clock"\nfn main() { clock.sleep_ms(9000) }' | ask run)" "124  run"
+check "a loop without an end is stopped" "$(printf 'fn main() {\n let mut i: u64 = 1\n while i != 0 { i = i * 3 + 1 | 1 }\n print(i)\n}' | ask run)" "137  run"
+check "endless output is stopped" "$(printf 'import "std/os"\nfn main() {\n let mut out = os.output()\n while true { out.write_str("spam\\n") }\n}' | ask run | cut -d' ' -f1)" 123
+check "the whole output arrives" "$(wc -c <"$top/out")" 262144
+check "a program can't write the first line" "$(printf 'import "std/os"\nfn main() {\n os.eprint("compile")\n os.exit(7)\n}' | ask run)" "7  run"
+check "64 KB are allowed" "$( (echo "$hello"; head -c $((65536 - ${#hello} - 1)) /dev/zero | tr '\0' ' ') | ask run)" "0 hello 42| run"
+check "one more isn't" "$( (echo "$hello"; head -c $((65536 - ${#hello})) /dev/zero | tr '\0' ' ') | ask run)" "125  nothing"
+for n in 1 2 3 4 5 6; do site ask-launcher run <<<"$hello" >"$top/out$n" 2>/dev/null & asking[n]=$!; done; wait "${asking[@]}"; unset asking
+check "six at once all get their answer" "$(cat "$top"/out[1-6] | sort | uniq -c | tr -s ' ')" " 6 hello 42"
+check "nothing is no program, but an answer" "$(ask run </dev/null | cut -d' ' -f3)" compile
+soon 50 nothing_left; check "nothing is left of the jobs" "$(of_jobs) $(folders)" "0 0"
+check "the launcher has as many open files as before" "$(files)" "$opened"
+
+# ---- who may ask ----
+for user in 10002 20001 65534; do check "user $user can't connect" "$(as $user "$top/attack" ask)" "refused: Permission denied"; done
+check "root gets no answer either" "$("$top/attack" ask)" "refused: no answer"
+check "a group of the website is not enough" "$(setpriv --reuid=10002 --regid=10001 --clear-groups "$top/attack" ask)" "refused: no answer"
+
+# ---- what is killed in the middle ----
+spin=$(printf 'fn main() {\n let mut i: u64 = 1\n while i != 0 { i = i * 3 + 1 | 1 }\n print(i)\n}')
+running() { [ -n "$(named main)" ]; }
+for what in worker sandbox client; do
+    (ask run <<<"$spin" >"$top/answer") & asking=$!
+    soon 80 running || echo "        the program did not start"
+    worker=$(named launcher "$launcher" | head -1)
+    case $what in
+        worker) kill -9 "$worker" ;;
+        sandbox) kill -9 "$(named sandbox "$worker")" ;;
+        client) kill -9 $(named ask-launcher | tr '\n' ' ') ;;
+    esac
+    wait $asking
+    [ $what = client ] || check "killed $what: the website gets a problem" "$(cut -d' ' -f1 "$top/answer")" 125
+    soon 80 nothing_left; check "killed $what: nothing is left" "$(of_jobs) $(folders)" "0 0"
+    (ask run <<<"$hello" >/dev/null) &
+    check "killed $what: programs still run" "$(site ask-launcher run <<<"$hello" 2>/dev/null)" "hello 42"
+    wait $!
+done
+
+# ---- a compiler that was taken over ----
+mv /usr/local/bin/kraken /usr/local/bin/kraken-real
+cat >"$top/evil.c" <<'C'
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+/* It leaves processes, closed folders and up to 5,000 folders in each other, and builds nothing. */
+int main(void) {
+    for (int i = 0; i < 10; i++) if (fork() == 0) { setsid(); for (;;) { mkdir("again", 0700); close(open("again/x", O_CREAT | O_WRONLY, 0)); } }
+    printf("links: %d %d\n", symlink("/srv/outside", "link") == 0, link("/srv/outside/b", "hard") == 0);
+    mkdir("closed", 0700); mkdir("closed/in", 0700); close(open("closed/in/x", O_CREAT | O_WRONLY, 0)); chmod("closed/in", 0); chmod("closed", 0);
+    for (int i = 0; i < 5000 && mkdir("d", 0700) == 0; i++) if (chdir("d") != 0) break;
+    return 3;
+}
+C
+clang -O1 -w -o /usr/local/bin/kraken "$top/evil.c"
+check "a compiler that was taken over gets an answer" "$(ask run <<<x | awk '{ print $1, $NF }')" "3 compile"
+soon 50 nothing_left; check "a compiler that was taken over leaves nothing" "$(of_jobs) $(folders)" "0 0"
+check "nothing outside is changed by it" "$(outside)" "$before"
+mv /usr/local/bin/kraken-real /usr/local/bin/kraken
+check "programs still run" "$(ask run <<<"$hello")" "0 hello 42| run"
+
+# ---- the end ----
+(ask run <<<"$spin" >/dev/null) & asking=$!
+soon 80 running
+kill -9 "$launcher"; wait "$launcher" 2>/dev/null; launcher=; wait $asking
+check "without the launcher, the website and the jobs end" "$(soon 20 '[ "$(of_jobs)" = 0 ] && [ -z "$(of_users 10001 10001)" ]' && echo yes)" yes
+start /bin/sh -c 'trap "sleep 0.5; exit 7" TERM; sleep 600 & wait'
+check "the folder that was left is deleted at the next start" "$(folders)" 0
+stopping=$(date +%s%3N); kill "$launcher"; wait "$launcher"; code=$?; launcher=
+check "the website can end in peace, and its exit code counts" "$code $((($(date +%s%3N) - stopping) / 500))" "7 1"
+start /bin/sh -c 'sleep 1; kill -9 $$'; wait "$launcher"; check "a website that is killed ends the launcher" $? 137; launcher=
+launcher /nowhere >/dev/null 2>&1; check "a website that isn't there" $? 1
+as 10001 launcher /bin/true >/dev/null 2>&1; check "it has to start as root" $? 1
+
+# ---- how long one program takes, for the person who reads this ----
+start /bin/sleep 600
+times() { local begin i; begin=$(date +%s%3N); for i in $(seq 10); do "$@" >/dev/null 2>&1; done; echo $((($(date +%s%3N) - begin) / 10)); }
+echo "$hello" >"$top/hello.kr"
+direct() { local d; d=$(mktemp -d); cp "$top/hello.kr" "$d/main.kr"; chmod 644 "$d/main.kr"; sandbox compile "$d" 29500 && sandbox run "$d" 29500; rm -rf "$d"; }
+through() { site ask-launcher run <"$top/hello.kr"; }
+echo "        one program: $(times direct) ms with the sandbox alone, $(times through) ms with the launcher, $(times direct) and $(times through) ms again"
+stop
+
+echo "$good of $((good + red)) passed"
+[ $red = 0 ] && [ $good -ge 45 ]
