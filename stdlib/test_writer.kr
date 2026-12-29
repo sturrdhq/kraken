@@ -325,7 +325,7 @@ fn main() fails str {
     try it_waits_for_room_without_a_task()
     try it_can_end_it_for_all()
     for path in ["/writer", "/reader"] {
-        let out = try exec.run(&args[0], &[path], 60000)
+        let out = try exec.run(&args[0], &[path.copy()], 60000)
         print(f"{path} {out.stdout.trim()} exit {out.code}{out.stderr}")
     }
 }
