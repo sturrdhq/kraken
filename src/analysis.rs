@@ -1896,8 +1896,11 @@ pub struct Analysis {
     /// Each call of a function from the program, and where its name is written. There is no name when a
     /// loop calls `next` or `==` calls `equals`. Then it's what the loop goes over, or the comparison.
     pub called: Vec<(SymbolId, Span)>,
-    /// Each call of `os.exit`, which ends the program.
-    pub exits: Vec<Span>,
+    /// The functions that may end the program as far as this analysis can tell: `os.exit`, each function of C, the ones that
+    /// only a trait declares, and the ones of other files whose code isn't read. No other function of the library does it.
+    pub may_end: HashSet<SymbolId>,
+    /// Each call of a function value that could be any function.
+    pub any_called: Vec<Span>,
     /// The function that a variable stands for, if it can't be another one.
     pub held: HashMap<SymbolId, SymbolId>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
@@ -1995,6 +1998,7 @@ impl Analysis {
             walker.report_unused_imports(&open.program.imports);
         }
         walker.lints.sort_by_key(|l| (l.span.start, l.span.end));
+        let may_end = walker.may_end(files);
         Analysis {
             symbols: walker.symbols,
             lints: walker.lints,
@@ -2003,7 +2007,8 @@ impl Analysis {
             unresolved_args: walker.unresolved_args,
             loops: walker.loops,
             called: walker.called,
-            exits: walker.exits,
+            may_end,
+            any_called: walker.any_called,
             held: walker.held,
             filled: walker.filled,
             taken_over: walker.taken_over,
@@ -2884,7 +2889,7 @@ struct Walker {
     unresolved_args: Vec<(SymbolId, Ident)>,
     loops: Vec<(Option<SymbolId>, Span)>,
     called: Vec<(SymbolId, Span)>,
-    exits: Vec<Span>,
+    any_called: Vec<Span>,
     held: HashMap<SymbolId, SymbolId>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
@@ -3807,6 +3812,19 @@ impl Walker {
     fn is_from(&self, id: SymbolId, module: &str, name: &str) -> bool {
         let item = &self.symbols[id];
         item.name == name && self.paths.get(item.module).is_some_and(|m| m == module)
+    }
+
+    /// See `Analysis::may_end`.
+    fn may_end(&self, files: &[File]) -> HashSet<SymbolId> {
+        let is_library: Vec<bool> = self.paths.iter().map(|path| path.starts_with("std/")).collect();
+        let ends = |&id: &SymbolId| {
+            let function = &self.symbols[id];
+            let is_unread = !files.get(function.file).is_some_and(|file| file.has_bodies)
+                && !is_library.get(function.module).is_some_and(|&is_library| is_library);
+            let of_trait = function.parent.is_some_and(|parent| self.symbols[parent].kind == Kind::Trait);
+            function.is_function() && (function.is_c || is_unread || of_trait || self.is_from(id, "std/os", "exit"))
+        };
+        (0..self.symbols.len()).filter(ends).collect()
     }
 
     /// The function that a call really runs. If the first argument of `sync.catch_panic` is a function
@@ -5514,7 +5532,6 @@ impl Walker {
                 self.remember_call(callee, args, &ty);
                 if self.is_exit(callee) {
                     self.function.ends.push(expr.span);
-                    self.exits.push(expr.span);
                 }
                 ty
             }
@@ -7061,8 +7078,10 @@ impl Walker {
     /// The type of a call to a function value, such as `f(2)`, `route.handler(&req)` or
     /// `handlers[0](2)`. The arguments have been read already.
     fn value_call(&mut self, callee: &Expr, ty: &Ty, args: &[CallArg]) -> Ty {
-        let function = self.function_in(callee);
-        self.called.extend(function.map(|id| (id, callee.span)));
+        match self.function_in(callee) {
+            Some(id) => self.called.push((id, callee.span)),
+            None => self.any_called.push(callee.span),
+        }
         self.check_aliases(args);
         self.check_handled(callee, ty);
         let Ty::Fn(function) = ty.target() else {

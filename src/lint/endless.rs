@@ -1,7 +1,9 @@
 //! Advice for a function that calls itself on every way through it, so that it never returns.
 
+use std::collections::HashSet;
+
 use super::{Lint, Severity};
-use crate::analysis::Analysis;
+use crate::analysis::{Analysis, SymbolId};
 use crate::ast::{
     BinaryOp, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, Literal, Program, Stmt, StmtKind,
 };
@@ -18,7 +20,10 @@ fn found(function: &FnDecl, analysis: &Analysis) -> Option<Lint> {
     if calls.is_empty() {
         return None;
     }
-    let ways = Ways { calls, exits: &analysis.exits };
+    let mut ways = Ways { calls, ends: HashSet::new() };
+    let Way::Calls(_) = ways.block(&function.body) else { return None };
+    // Only now, because most programs never get here.
+    ways.ends = places_that_may_end(analysis, itself);
     let Way::Calls(span) = ways.block(&function.body) else { return None };
     Some(Lint {
         rule: "calls-itself",
@@ -37,6 +42,33 @@ fn found(function: &FnDecl, analysis: &Analysis) -> Option<Lint> {
         more: Vec::new(),
         unused: false,
     })
+}
+
+/// Where a name stands for a function that may end the program, also through others, or where any function could be called.
+/// `itself` isn't one of them: what it does first is the question here.
+fn places_that_may_end(analysis: &Analysis, itself: SymbolId) -> HashSet<Span> {
+    let symbols = &analysis.symbols;
+    let mut places: HashSet<Span> = analysis.any_called.iter().copied().collect();
+    let mut done: HashSet<SymbolId> = HashSet::from([itself]);
+    let mut new: Vec<SymbolId> = analysis.may_end.iter().copied().filter(|&id| id != itself).collect();
+    loop {
+        for &id in &new {
+            places.extend(&symbols[id].uses);
+            places.extend(analysis.called.iter().filter(|(called, _)| *called == id).map(|(_, at)| *at));
+        }
+        done.extend(new.drain(..));
+        new.extend((0..symbols.len()).filter(|id| !done.contains(id)).filter(|&id| {
+            let symbol = &symbols[id];
+            // An imported name does what its function does.
+            let target = symbol.origin.as_ref().and_then(|origin| origin.target);
+            let is_inside = |at: &Span| symbol.full.start <= at.start && at.end <= symbol.full.end;
+            target.is_some_and(|target| target != itself && done.contains(&target))
+                || symbol.is_function() && places.iter().any(is_inside)
+        }));
+        if new.is_empty() {
+            return places;
+        }
+    }
 }
 
 /// What happens first when some code runs.
@@ -66,14 +98,14 @@ impl Way {
     }
 }
 
-struct Ways<'a> {
+struct Ways {
     /// The names in the calls that go to the function itself.
     calls: Vec<Span>,
-    /// The calls that end the program.
-    exits: &'a [Span],
+    /// The places that may end the program.
+    ends: HashSet<Span>,
 }
 
-impl Ways<'_> {
+impl Ways {
     fn block(&self, block: &Block) -> Way {
         block.stmts.iter().fold(Way::GoesOn, |way, stmt| way.then(|| self.stmt(stmt)))
     }
@@ -100,9 +132,19 @@ impl Ways<'_> {
     }
 
     fn expr(&self, expr: &Expr) -> Way {
+        let place = if let ExprKind::Field { field, .. } = &expr.kind { field.span } else { expr.span };
+        self.inside(expr).then(|| if self.ends.contains(&place) { Way::Leaves } else { Way::GoesOn })
+    }
+
+    /// The same, but without what `expr` does itself.
+    fn inside(&self, expr: &Expr) -> Way {
         match &expr.kind {
-            // The code of a closure runs later, or never.
-            ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Closure(_) => Way::GoesOn,
+            ExprKind::Literal(_) | ExprKind::Ident(_) => Way::GoesOn,
+            // Its code runs later, or never, and what gets it may run it at once.
+            ExprKind::Closure(_) => {
+                let may_end = self.ends.iter().any(|at| expr.span.start <= at.start && at.end <= expr.span.end);
+                if may_end { Way::Leaves } else { Way::GoesOn }
+            }
             ExprKind::Unary { expr, .. }
             | ExprKind::Cast { expr, .. }
             | ExprKind::ArrayRepeat { value: expr, .. }
@@ -143,11 +185,7 @@ impl Ways<'_> {
             ExprKind::Block(block) => self.block(block),
             ExprKind::Call { callee, args } => {
                 self.expr(callee).then(|| self.all(args.iter().map(|arg| &arg.value))).then(|| {
-                    match self.name_of_itself(callee) {
-                        Some(name) => Way::Calls(name),
-                        None if self.exits.contains(&expr.span) => Way::Leaves,
-                        None => Way::GoesOn,
-                    }
+                    self.name_of_itself(callee).map_or(Way::GoesOn, Way::Calls)
                 })
             }
         }
@@ -225,6 +263,32 @@ mod tests {
             ));
         }
         check("fn load(n: int) -> int fails str { if n > 3 { fail \"no\" }; return n }\nfn deep(n: int) -> int fails str { return try deep(try load(n)) }\nfn main() { print(deep(1) else 0) }\n");
+    }
+
+    /// Somebody's first menu often calls itself again and ends the program in a small function.
+    #[test]
+    fn a_function_that_may_end_the_program_is_a_way_out() {
+        let quit = "import \"std/os\"\nfn quit() { print(\"bye\"); os.exit(0) }\nfn maybe(n: int) { if n == 0 { quit() } }\n";
+        for (more, body) in [
+            ("", "if n == 0 { quit() }; print(n); menu(n - 1)"),
+            ("", "maybe(n); menu(n - 1)"),
+            ("fn run(what: fn()) { what() }\n", "if n == 0 { run(quit) }; menu(n - 1)"),
+            ("", "let leave = || maybe(n); leave(); menu(n - 1)"),
+            ("", "[n].each(|x| maybe(x)); menu(n - 1)"),
+            ("struct Door { n: int\n fn shut(&self) { maybe(self.n) } }\n", "Door(n: n).shut(); menu(n - 1)"),
+            ("trait Step { fn go(&self) }\nfn all[T: Step](step: &T) { step.go() }\nstruct Last { n: int }\n\
+              impl Step for Last { fn go(&self) { maybe(self.n) } }\n", "all(&Last(n: n)); menu(n - 1)"),
+            ("extern \"C\" { fn exit(code: i32) }\n", "if n == 0 { exit(0) }; menu(n - 1)"),
+        ] {
+            check(&format!("{quit}{more}fn menu(n: int) {{ {body} }}\nfn main() {{ menu(3) }}\n"));
+        }
+        // These always come back.
+        let calm = "fn show(n: int) { print(n) }\nfn twice(n: int) { show(n); show(n) }\n";
+        for body in ["show(n); @menu(n - 1)", "twice(n); @menu(n - 1)", "let xs = [n].map(|x| x + 1); show(xs[0]); @menu(n - 1)"] {
+            check(&format!("{quit}{calm}fn menu(n: int) {{ {body} }}\nfn main() {{ menu(3); quit() }}\n"));
+        }
+        // What comes after the call doesn't count, and nor does a function that only gets to the end through this one.
+        check(&format!("{quit}fn menu(n: int) {{ @menu(n - 1); quit() }}\nfn main() {{ menu(3) }}\n"));
     }
 
     /// The most common way to get there: a method that should pass a call on, but calls itself.
