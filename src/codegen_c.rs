@@ -12175,6 +12175,26 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             .unwrap();
             return true;
         }
+        if template == "std/json::put" {
+            // On x86-64, the function gets the address of a value that is this large. See `param`.
+            let value = if self.is_given_by_address(&f.params[1].2) { format!("*p{}", p(1)) } else { format!("v{}", p(1)) };
+            writeln!(self.out, "{} {{ *v{} = {value}; }}\n", self.fn_sig_string(f), p(0)).unwrap();
+            return true;
+        }
+        if template == "std/json::give_back" {
+            let list = p(0);
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   if (v{list}->len == 0 || v{list}->len >= v{list}->cap || v{list}->cap > 32u) return;\n\
+                 \x20   v{list}->data = kr_xrealloc(v{list}->data, v{list}->cap * sizeof(*v{list}->data), v{list}->len * sizeof(*v{list}->data));\n\
+                 \x20   v{list}->cap = v{list}->len;\n\
+                 }}\n",
+                self.fn_sig_string(f)
+            )
+            .unwrap();
+            return true;
+        }
         if template == "std/json::take_copy" {
             let body = format!("KrStr made = kr_str_from_view(kr_str_as_view(v{0})); v{0}->len = 0; return made;", p(0));
             writeln!(self.out, "{} {{ {body} }}\n", self.fn_sig_string(f)).unwrap();
@@ -14132,12 +14152,23 @@ fn in_text_h(template: &str) -> Option<&'static str> {
     Some(match template {
         "std/json::nearest_float" => "return kr_float_of_digits",
         "std/json::plain_end" => "return kr_text_plain_end",
+        "std/json::add_text" => "return kr_json_add_text",
+        "std/json::add_name" => "kr_json_add_name",
+        "std/json::short_text" => "return kr_json_short",
+        "std/json::next_after_spaces" => "return kr_json_spaces_end",
         "std/json::write_text" => "kr_text_add_quoted",
         "std/csv::next_of" | "std/markdown::next_of" => "return kr_text_next_of",
         "std/csv::add_doubled" => "kr_text_add_doubled",
         "std/markdown::add_escaped" => "kr_text_add_html",
         _ => return None,
     })
+}
+
+/// Whether the body of this function of the library is only a line or two of C, mostly a call of a function in a header.
+pub(crate) fn is_a_line_of_c(name: &str) -> bool {
+    let template = name.split('[').next().unwrap_or(name);
+    in_text_h(template).is_some()
+        || matches!(template, "std/json::put" | "std/json::give_back" | "std/json::take_copy")
 }
 
 /// True for the names that C can't have: a version of something generic, such as `Stack[i64]`, or an

@@ -1,0 +1,212 @@
+// Texts with escapes in any value: at each distance from the start of the text and from the end of the whole JSON, because the
+// last bytes are read in another way. And the reader for any value inside of a struct.
+import { Json, Member, parse, stringify } from "std/json"
+
+struct Reply {
+    id: int
+    data: Json
+    more: [Json]
+}
+
+fn times(text: &str, count: usize) -> str {
+    let mut out = str("")
+    for _ in 0..count { out.push_str(text) }
+    return out
+}
+
+fn object_with(members: usize) -> str {
+    if members == 0 { return str("{}") }
+    return f"{{\"a\":1{times(",\"b\":\"x\"", members - 1)}}}"
+}
+
+/// What `parse` makes of `inside` as a text, followed by `after` spaces: the text, or the message.
+fn read(inside: &str, after: usize) -> str {
+    let value = parse(&f"\"{inside}\"{times(" ", after)}") else err { return err.to_text() }
+    return (value.as_str() else "not a text").copy()
+}
+
+fn right_everywhere(name: &str, written: &str, wanted: &str) {
+    let mut wrong = 0
+    for before in 0..70usize {
+        for after in 0..70usize {
+            let start = f"{times("é", before % 3)}{times("a", before)}"
+            let end = f"{times("b", after / 2)}{times("€", after % 4)}"
+            if read(&f"{start}{written}{end}", after) != f"{start}{wanted}{end}" { wrong += 1 }
+        }
+    }
+    print(f"{name}: wrong {wrong} times")
+}
+
+fn wrong_everywhere(written: &str, at: usize, message: &str) {
+    let mut wrong = 0
+    for before in 0..70usize {
+        for after in 0..70usize {
+            let got = read(&f"{times("a", before)}\\n{written}", after)
+            if got != f"line 1, column {before + 4 + at}: {message}" { wrong += 1 }
+        }
+    }
+    print(f"{message}: wrong {wrong} times")
+}
+
+/// Writes an object with two names of each length, with `letter` at each place.
+fn names(letter: &str, wanted: &str) {
+    let mut wrong = 0
+    for before in 0..40usize {
+        for after in 0..40usize {
+            let start = times("a", before)
+            let end = times("z", after)
+            let made = Json.Object([
+                Member(name: f"{start}{letter}{end}", value: Json.Null),
+                Member(name: f"{start}{end}", value: Json.Array([Json.Str(f"{end}{letter}")])),
+            ])
+            if stringify(&made) !=
+                f"{{\"{start}{wanted}{end}\":null,\"{start}{end}\":[\"{end}{wanted}\"]}}"
+            {
+                wrong += 1
+            }
+        }
+    }
+    print(f"{wanted}: wrong {wrong} times")
+}
+
+fn main() {
+    print("- escapes")
+    right_everywhere("one", "\\n", "\n")
+    right_everywhere("a letter itself", "\\\"\\\\\\/", "\"\\/")
+    right_everywhere("other letters", "\\b\\f\\r\\t", "\u{8}\u{c}\r\t")
+    right_everywhere("four digits", "\\u0041\\u00e9\\u20AC", "Aé€")
+    right_everywhere("two halves", "\\ud83d\\uDE00", "😀")
+    right_everywhere("many in a row", &times("\\n", 40), &times("\n", 40))
+    right_everywhere("a long text", &times("word \\u00e9 ", 500), &times("word é ", 500))
+
+    print("- mistakes")
+    wrong_everywhere("\\x", 1, "expected one of `\"\\/bfnrtu` after the backslash")
+    wrong_everywhere("\\u12g4", 4, "expected four digits or letters from `a` to `f` after `\\u`")
+    wrong_everywhere("\\ud83d.", 0, "this escape is only half of a character")
+    wrong_everywhere(
+        "\u{1}",
+        0,
+        "a control character in text has to be written as an escape such as `\\n`",
+    )
+
+    print("- names")
+    names("b", "b")
+    names("é€", "é€")
+    names("\"", "\\\"")
+    names("\\", "\\\\")
+    names("\u{1}", "\\u0001")
+    names("\u{0}", "\\u0000")
+    names("\u{7f}", "\u{7f}")
+
+    // Each object in a list first takes as much room as the one before it has members.
+    print("- objects of all sizes in a list")
+    let mut off = 0
+    for first in 0..40usize {
+        for second in 0..40usize {
+            let one = object_with(first)
+            let other = object_with(second)
+            let text = f"[{one},{other},{one},7,{other},[{one}],{other}]"
+            let value = parse(&text) else err {
+                print(err)
+                return
+            }
+            if value.to_text() != text { off += 1 }
+        }
+    }
+    print(f"wrong {off} times")
+
+    print("- a value alone, and the same in a list")
+    // One value alone has functions of its own.
+    let texts = [
+        "0", "-0", "7", "-7", "9223372036854775807", "-9223372036854775808", "-9223372036854775809",
+        "18446744073709551616", "1.5", "-0.0", "1e3", "12.99",
+        "0.1000000000000000055511151231257827", "true", "false", "null", "\"\"", "\"a\"",
+        "\"é\\n\"", "\"a text of thirty-two letters now\"", "{}", "[]", "{ }", "[ ]", "[[]]",
+        "[{}]",
+    ]
+    let mut wrong = 0
+    for text in &texts {
+        for before in 0..12usize {
+            let alone = parse(&f"{times(" ", before)}{text}{times("\n", before % 3)}") else err {
+                Json.Str(err.to_text())
+            }
+            let list = parse(&f"[{text}]") else err { Json.Str(err.to_text()) }
+            if f"[{stringify(&alone)}]" != stringify(&list) { wrong += 1 }
+        }
+    }
+    print(f"wrong {wrong} times")
+    for text in [
+        "", " ", "-", "01", "-01", "1.", "1.e", "1e", "1e+", "+1", ".5", "tru", "truE", "fals",
+        "nul", "nulll", "1 2", "\"a", "x", "]", "true,",
+    ] {
+        let value = parse(text) else err {
+            print(f"`{text}`: {err.to_text()}")
+            continue
+        }
+        print(f"`{text}`: a value {stringify(&value)}")
+    }
+
+    print("- inside of a struct")
+    let reply: Reply = parse(
+        "{\"id\": 7, \"data\": {\"a\\n\": [1, 2.5, \"x\\ty\"]}, \"more\": [null, {}, -0]}",
+    ) else err {
+        print(err)
+        return
+    }
+    print(reply.id, reply.data, reply.more)
+    let broken: Reply = parse("{\"id\": 7, \"data\": {\"a\": [1, 2.]}, \"more\": []}") else err {
+        print(err)
+        return
+    }
+    print(broken.id)
+}
+
+//> - escapes
+//> one: wrong 0 times
+//> a letter itself: wrong 0 times
+//> other letters: wrong 0 times
+//> four digits: wrong 0 times
+//> two halves: wrong 0 times
+//> many in a row: wrong 0 times
+//> a long text: wrong 0 times
+//> - mistakes
+//> expected one of `"\/bfnrtu` after the backslash: wrong 0 times
+//> expected four digits or letters from `a` to `f` after `\u`: wrong 0 times
+//> this escape is only half of a character: wrong 0 times
+//> a control character in text has to be written as an escape such as `\n`: wrong 0 times
+//> - names
+//> b: wrong 0 times
+//> é€: wrong 0 times
+//> \": wrong 0 times
+//> \\: wrong 0 times
+//> \u0001: wrong 0 times
+//> \u0000: wrong 0 times
+//> : wrong 0 times
+//> - objects of all sizes in a list
+//> wrong 0 times
+//> - a value alone, and the same in a list
+//> wrong 0 times
+//> ``: line 1, column 1: expected a value, but the text ended
+//> ` `: line 1, column 2: expected a value, but the text ended
+//> `-`: line 1, column 2: expected a digit, but the text ended
+//> `01`: line 1, column 2: a number can't start with `0`
+//> `-01`: line 1, column 3: a number can't start with `0`
+//> `1.`: line 1, column 3: expected a digit, but the text ended
+//> `1.e`: line 1, column 3: expected a digit
+//> `1e`: line 1, column 3: expected a digit, but the text ended
+//> `1e+`: line 1, column 4: expected a digit, but the text ended
+//> `+1`: line 1, column 1: expected a value
+//> `.5`: line 1, column 1: expected a value
+//> `tru`: line 1, column 1: expected a value
+//> `truE`: line 1, column 1: expected a value
+//> `fals`: line 1, column 1: expected a value
+//> `nul`: line 1, column 1: expected a value
+//> `nulll`: line 1, column 5: expected nothing after the value
+//> `1 2`: line 1, column 3: expected nothing after the value
+//> `"a`: line 1, column 3: expected `"`, but the text ended
+//> `x`: line 1, column 1: expected a value
+//> `]`: line 1, column 1: expected a value
+//> `true,`: line 1, column 5: expected nothing after the value
+//> - inside of a struct
+//> 7 Object([Member(name: "a\n", value: Array([Int(1), Num(2.5), Str("x\ty")]))]) [Null, Object([]), Num(-0)]
+//> line 1, column 31: expected a digit

@@ -3014,7 +3014,7 @@ pub static KRAKEN_WIDE_H: &str = include_str!("runtime/wide.h");
 
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
+pub static KRAKEN_TEXT_H: &str = concat!(include_str!("runtime/text.h"), include_str!("runtime/json.h"));
 
 /// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
 pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");

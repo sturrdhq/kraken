@@ -1,0 +1,364 @@
+// Reads any value into a `Json`. Mistakes are recorded as in parse.kr.
+//
+// The functions that read get the place where they start and return the one where they end, or 0 if the text is wrong. With `parser.at`
+// instead, each step has to wait until the one before has written it to memory. And each value goes to its place at once.
+
+/// Reads a value and the spaces before it. `level` is how many arrays and objects are around it.
+// lint: allow(unused-function)
+fn any_value(parser: &mut Parser, level: int) -> Json? {
+    let at = next_at(parser, parser.at)
+    let b = parser.text.byte(at) else 0u8
+    // Not with `value_at`: that function is large, and a text that is only one value would wait for all that it prepares.
+    if b != 91u8 && b != 123u8 { return single_value(parser, at, b) }
+    // The same for an empty list or object. Its end is two after its start in ASCII: `[` and `]`, `{` and `}`.
+    if level < 128 && (parser.text.byte(at + 1) else 0u8) == b + 2 {
+        parser.at = at + 2
+        return b == 91u8 ? Json.Array([]) : Json.Object([])
+    }
+    let mut out = Json.Null
+    let end = value_at(parser, at, level, 0, &mut out)
+    if end == 0 { return none }
+    parser.at = end
+    return out
+}
+
+/// Reads a value that is no array and no object. `b` is its first byte.
+fn single_value(parser: &mut Parser, at: usize, b: u8) -> Json? {
+    parser.at = at
+    when b {
+        34u8 {
+            let mut text = str("")
+            let end = text_at(parser, at, &mut text)
+            if end == 0 { return none }
+            parser.at = end
+            return Json.Str(text)
+        }
+        116u8 { return parser.word4(114u8, 117u8, 101u8) ? Json.Bool(true) : none }
+        102u8 { return parser.word_false() ? Json.Bool(false) : none }
+        110u8 { return parser.word4(117u8, 108u8, 108u8) ? Json.Null : none }
+        _ {
+            if b != 45u8 && (b < 48u8 || b > 57u8) {
+                parser.record_error(at, 2u8)
+                return none
+            }
+            return single_number(parser, at, b)
+        }
+    }
+}
+
+/// The same as `number_at`, but it returns the number. If a number that is the whole text went through a place in memory, the processor
+/// would have to wait for it.
+fn single_number(parser: &mut Parser, start: usize, first_byte: u8) -> Json? {
+    let text = parser.text
+    let mut i = start
+    let neg = first_byte == 45u8
+    let first = if neg {
+        i += 1
+        text.byte(i) else {
+            parser.record_error(i, 12u8)
+            return none
+        }
+    } else {
+        first_byte
+    }
+    // This wraps around after 19 digits, so it only counts for numbers with up to 19.
+    let mut acc = 0u64
+    let digits_at = i
+    if first == 48u8 {
+        i += 1
+        let next = text.byte(i) else 0u8
+        if next >= 48u8 && next <= 57u8 {
+            parser.record_error(i, 11u8)
+            return none
+        }
+    } else if first >= 49u8 && first <= 57u8 {
+        acc = (first - 48u8) as u64
+        i += 1
+        while true {
+            let b = text.byte(i) else { break }
+            if b < 48u8 || b > 57u8 { break }
+            acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8) as u64)
+            i += 1
+        }
+    } else {
+        parser.record_error(i, 12u8)
+        return none
+    }
+    let digits = i - digits_at
+    let b = text.byte(i) else 0u8
+    if b != 46u8 && b != 101u8 && b != 69u8 {
+        parser.at = i
+        if digits <= 19 && acc <= 9223372036854775807u64 {
+            let whole = acc as int
+            if !neg { return Json.Int(whole) }
+            // An `int` has no `-0`.
+            return whole == 0 ? Json.Num(-0.0) : Json.Int(-whole)
+        }
+        if neg && digits == 19 && acc == 9223372036854775808u64 { return Json.Int(int.min) }
+        return Json.BigInt(BigInt(digits: text[start..i].copy()))
+    }
+    let v = parser.rest_of_float(start, i, acc, digits) else { return none }
+    return Json.Num(v)
+}
+
+/// Reads any value, with places. If it is an object, it takes room for `size` members at once.
+fn value_at(parser: &mut Parser, before: usize, level: int, size: usize, out: &mut Json) -> usize {
+    let at = next_at(parser, before)
+    let b = parser.text.byte(at) else 0u8
+    when b {
+        34u8 {
+            let mut text = str("")
+            let end = text_at(parser, at, &mut text)
+            put(out, Json.Str(text))
+            return end
+        }
+        91u8 { return items_at(parser, at, level + 1, out) }
+        123u8 { return members_at(parser, at, level + 1, size, out) }
+        116u8 {
+            parser.at = at
+            if !parser.word4(114u8, 117u8, 101u8) { return 0 }
+            put(out, Json.Bool(true))
+            return at + 4
+        }
+        102u8 {
+            parser.at = at
+            if !parser.word_false() { return 0 }
+            put(out, Json.Bool(false))
+            return at + 5
+        }
+        110u8 {
+            parser.at = at
+            if !parser.word4(117u8, 108u8, 108u8) { return 0 }
+            put(out, Json.Null)
+            return at + 4
+        }
+        _ {
+            if b != 45u8 && (b < 48u8 || b > 57u8) {
+                parser.record_error(at, 2u8)
+                return 0
+            }
+            return number_at(parser, at, b, out)
+        }
+    }
+}
+
+fn items_at(parser: &mut Parser, open: usize, level: int, out: &mut Json) -> usize {
+    if level > 128 {
+        parser.record_error(open, 7u8)
+        return 0
+    }
+    let mut items: [Json] = []
+    // The objects in a list are often alike, so each one takes as much room as the one before it has members.
+    let mut size = 0usize
+    let mut at = next_at(parser, open + 1)
+    if (parser.text.byte(at) else 0u8) != 93u8 {
+        while true {
+            items.push(Json.Null)
+            let last = items.len() - 1
+            at = value_at(parser, at, level, size, &mut items[last])
+            if at == 0 { return 0 }
+            size = when &items[last] {
+                Object(members) { members.len() }
+                _ { 0 }
+            }
+            at = next_at(parser, at)
+            let b = parser.text.byte(at) else 0u8
+            if b == 93u8 { break }
+            if b != 44u8 {
+                parser.record_error(at, 3u8)
+                return 0
+            }
+            at += 1
+        }
+    }
+    put(out, Json.Array(items))
+    return at + 1
+}
+
+fn members_at(parser: &mut Parser, open: usize, level: int, size: usize, out: &mut Json) -> usize {
+    if level > 128 {
+        parser.record_error(open, 7u8)
+        return 0
+    }
+    let mut members: [Member] = []
+    let mut at = next_at(parser, open + 1)
+    if (parser.text.byte(at) else 0u8) != 125u8 {
+        // Not for many, because this one may only have one.
+        if size > 0 && size <= 32 { members.reserve(size) }
+        while true {
+            if (parser.text.byte(at) else 0u8) != 34u8 {
+                parser.record_error(at, 4u8)
+                return 0
+            }
+            members.push(Member(name: str(""), value: Json.Null))
+            let last = members.len() - 1
+            at = text_at(parser, at, &mut members[last].name)
+            if at == 0 { return 0 }
+            at = next_at(parser, at)
+            if (parser.text.byte(at) else 0u8) != 58u8 {
+                parser.record_error(at, 5u8)
+                return 0
+            }
+            at = value_at(parser, at + 1, level, 0, &mut members[last].value)
+            if at == 0 { return 0 }
+            at = next_at(parser, at)
+            let b = parser.text.byte(at) else 0u8
+            if b == 125u8 { break }
+            if b != 44u8 {
+                parser.record_error(at, 6u8)
+                return 0
+            }
+            at = next_at(parser, at + 1)
+        }
+    }
+    // It had fewer than half as many as the one before it.
+    if size > members.len() * 2 { give_back(&mut members) }
+    put(out, Json.Object(members))
+    return at + 1
+}
+
+fn number_at(parser: &mut Parser, start: usize, first_byte: u8, out: &mut Json) -> usize {
+    let text = parser.text
+    let mut i = start
+    let neg = first_byte == 45u8
+    let first = if neg {
+        i += 1
+        text.byte(i) else {
+            parser.record_error(i, 12u8)
+            return 0
+        }
+    } else {
+        first_byte
+    }
+    // This wraps around after 19 digits, so it only counts for numbers with up to 19.
+    let mut acc = 0u64
+    let digits_at = i
+    if first == 48u8 {
+        i += 1
+        let next = text.byte(i) else 0u8
+        if next >= 48u8 && next <= 57u8 {
+            parser.record_error(i, 11u8)
+            return 0
+        }
+    } else if first >= 49u8 && first <= 57u8 {
+        acc = (first - 48u8) as u64
+        i += 1
+        while true {
+            let b = text.byte(i) else { break }
+            if b < 48u8 || b > 57u8 { break }
+            acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8) as u64)
+            i += 1
+        }
+    } else {
+        parser.record_error(i, 12u8)
+        return 0
+    }
+    let digits = i - digits_at
+    let b = text.byte(i) else 0u8
+    if b != 46u8 && b != 101u8 && b != 69u8 {
+        if digits <= 19 && acc <= 9223372036854775807u64 {
+            let whole = acc as int
+            // An `int` has no `-0`.
+            put(out, neg && whole == 0 ? Json.Num(-0.0) : Json.Int(neg ? -whole : whole))
+        } else if neg && digits == 19 && acc == 9223372036854775808u64 {
+            put(out, Json.Int(int.min))
+        } else {
+            put(out, Json.BigInt(BigInt(digits: text[start..i].copy())))
+        }
+        return i
+    }
+    let v = parser.rest_of_float(start, i, acc, digits) else { return 0 }
+    put(out, Json.Num(v))
+    return parser.at
+}
+
+/// Reads text in double quotes into `out`, which is empty. `quote` is the place of the first one.
+fn text_at(parser: &mut Parser, quote: usize, out: &mut str) -> usize {
+    let text = parser.text
+    let start = quote + 1
+    let short = short_text(text, start, out)
+    if short > 0 { return short }
+    let end = plain_end(text, start)
+    let b = text.byte(end) else {
+        parser.record_error(end, 14u8)
+        return 0
+    }
+    if b == 34u8 {
+        *out = text[start..end].copy()
+        return end + 1
+    }
+    if b == 92u8 { return escaped_at(parser, start, end, out) }
+    parser.record_error(end, 15u8)
+    return 0
+}
+
+/// Reads a text that ends soon and has no escapes, and returns the place after it. 0 if this is no such text. The body is C code
+/// of the compiler.
+fn short_text(_text: &str, _start: usize, _out: &mut str) -> usize { return 0 }
+
+/// Reads text with escapes. It starts at `start`, after the quote, and the first escape is at `escape`.
+fn escaped_at(parser: &mut Parser, start: usize, escape: usize, out: &mut str) -> usize {
+    let text = parser.text
+    // The text is made in one that is used again, so the result only gets as much memory as it has bytes.
+    let mut made = parser.spare.pop() else str("")
+    made.push_str(text[start..escape])
+    let mut at = escape
+    while true {
+        at = add_text(text, at, &mut made)
+        let b = text.byte(at) else {
+            parser.record_error(at, 14u8)
+            return 0
+        }
+        if b == 34u8 { break }
+        if b < 32u8 {
+            parser.record_error(at, 15u8)
+            return 0
+        }
+        if b == 92u8 {
+            parser.at = at
+            let ch = parser.escape() else { return 0 }
+            made.push(ch)
+            at = parser.at
+        } else {
+            // Close to the end of the whole text.
+            let end = plain_end(text, at)
+            made.push_str(text[at..end])
+            at = end
+        }
+    }
+    // A long one isn't copied, because that needs the memory twice.
+    if made.len() > 4096 {
+        *out = made
+    } else {
+        *out = take_copy(&mut made)
+        parser.spare.push(made)
+    }
+    return at + 1
+}
+
+/// Adds text from `at` on to `made`, with a character for each escape, and returns where it stops: at the closing quote, before
+/// something rare or wrong, or close to the end of the text. It may stop at once. The body is C code of the compiler.
+fn add_text(_text: &str, at: usize, _made: &mut str) -> usize { return at }
+
+/// Writes a value to a place that still has the `Json.Null` from the start. So nothing has to be dropped there, and `*out = value`
+/// would look for that each time. The body is C code of the compiler.
+fn put(out: &mut Json, value: Json) { *out = value }
+
+/// Gives back the room that a list doesn't need, if it has room for at most 32 items. The body is C code of the compiler.
+fn give_back[T](_list: &mut [T]) {}
+
+/// The place of the next byte from `at` on that is no space, or the end of the text.
+fn next_at(parser: &Parser, at: usize) -> usize {
+    if (parser.text.byte(at) else 33u8) > 32u8 { return at }
+    return next_after_spaces(parser.text, at)
+}
+
+/// The same for a place where a space can be. The body is C code of the compiler.
+fn next_after_spaces(text: &str, at: usize) -> usize {
+    let mut i = at
+    while true {
+        let b = text.byte(i) else 0u8
+        if b != 32u8 && b != 10u8 && b != 13u8 && b != 9u8 { return i }
+        i += 1
+    }
+}
