@@ -49,10 +49,11 @@ fn in_many_calls(n: int, left: int) -> int {
 }
 
 /// Ends the program while `main` waits for this.
-fn end_it() {
-    sync.sleep_ms(50)
+fn end_it(ms: int) -> int {
+    sync.sleep_ms(ms)
     print("the end, and nothing is lost")
-    os.exit(0)
+    if ms > 0 { os.exit(0) }
+    return ms
 }
 
 fn main() {
@@ -65,8 +66,7 @@ fn main() {
     let mut b = Box(text: "main".copy(), items: [1])
     change(&mut b)
     print(b.items.len(), "in main")
-    sync.spawn(end_it).wait()
-    print("too late", b.text)
+    print(sync.spawn(|| end_it(50)).wait(), b.text)
 }
 
 //> 2 in main
