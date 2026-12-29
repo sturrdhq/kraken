@@ -193,7 +193,8 @@ fn follow(
     let mut at = 0;
     while at < found.len() && found.len() < most {
         let next = ways.get(&found[at]).into_iter().flatten();
-        found.extend(next.filter(|id| seen.insert(**id)));
+        let room = most - found.len();
+        found.extend(next.filter(|id| seen.insert(**id)).take(room));
         at += 1;
     }
     found

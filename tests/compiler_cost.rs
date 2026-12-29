@@ -72,6 +72,7 @@ fn divisions(count: usize) -> String {
         writeln!(s, "    a = n / (a * a + {})", i + 1).unwrap();
         writeln!(s, "    a = n / (a * a + by[{place}]) + a % by[{place}]").unwrap();
         writeln!(s, "    a = part(n, a * a + {})", i + 1).unwrap();
+        writeln!(s, "    a = a / by[(n + {i}) as usize % 3] + 1000").unwrap();
     }
     s + "    return a\n}\n\nfn main() { print(run(7)) }\n"
 }
