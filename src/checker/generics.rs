@@ -18,6 +18,7 @@ use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::taken::TakenAlong;
 use super::traits::type_named;
+use super::written::Edits;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
 use crate::token::IntSuffix;
 use crate::types::{ConstArm, ImplDef, NOTHING, TASK, TEXT_OF, version_name};
@@ -182,8 +183,8 @@ pub(super) struct Findings {
     pub(super) text_copies: HashSet<Span>,
     /// Every `word.copy()` as a key for `get_or_insert`, and whether the map can make it itself, only if the key is new.
     pub(super) late_copies: HashMap<Span, bool>,
-    /// Every `str` that is given away as the key in `m.get_or_insert(name, 0)`.
-    pub(super) given_keys: HashSet<Span>,
+    /// Every `str` that is given away as the key in `m.get_or_insert(name, 0)`, and how to write `name.copy()` instead.
+    pub(super) given_keys: HashMap<Span, Edits>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
