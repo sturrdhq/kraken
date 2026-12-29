@@ -70,6 +70,7 @@ impl<'a> FnChecker<'a> {
     // Calls, constructors, built-ins, and methods
     // -------------------------------------------------------------------------
 
+    #[inline(never)]
     pub(super) fn check_call(
         &mut self,
         callee: &'a Expr,
@@ -447,7 +448,8 @@ impl<'a> FnChecker<'a> {
         let mut cond_info = self.check_expr(&args[0].value, Some(&Type::Bool));
         self.needs_value(&mut cond_info, &args[0].value);
         if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
-            self.report(self.wrong_condition("`assert` condition", &cond_info.ty, &args[0].value).with_code("operand-type"));
+            let found = self.condition_error("`assert` condition", &cond_info.ty, &args[0].value);
+            self.report(found.with_code("operand-type"));
         }
         if let Some(msg_arg) = args.get(1) {
             let base_len = self.vars.len();
@@ -605,6 +607,7 @@ impl<'a> FnChecker<'a> {
 
     /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
     /// to it where a `&str` is wanted: `log(f"...")` is short for `log(&f"...")`.
+    #[inline(never)]
     pub(super) fn check_format(&mut self, parts: &'a [FormatPart], expected: Option<&Type>, all: Span) -> ExprInfo {
         let lock_start = self.held();
         for part in parts {
@@ -749,6 +752,26 @@ impl<'a> FnChecker<'a> {
         ExprInfo::error()
     }
 
+    /// Checks a call of a built-in `method` that only reads its object, which is in `place`, and takes no `args`.
+    #[inline(never)]
+    fn reads_alone(&mut self, method: &Ident, args: &[CallArg], place: Option<&PlaceInfo>, object: Span, span: Span) {
+        if !args.is_empty() {
+            self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
+        }
+        if let Some(place) = place {
+            self.check_place_not_locked(place, false, "use", object);
+        }
+    }
+
+    /// Reports that `object` has no `method`.
+    #[cold]
+    #[inline(never)]
+    fn has_no_method(&mut self, value: &ExprInfo, object: &Expr, method: &Ident) -> ExprInfo {
+        let found = self.no_method(value, object, method);
+        self.report(found);
+        ExprInfo::error()
+    }
+
     /// Reports a name that is neither a variable nor a type. Returns false for anything else.
     pub(super) fn unknown_name(&mut self, expr: &Expr) -> bool {
         let ExprKind::Ident(name) = &expr.kind else {
@@ -849,13 +872,15 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let self_count = usize::from(receiver.is_some());
         if args.len() + self_count != sig.params.len() {
-            let takes = count(sig.params.len() - self_count, "argument");
             let start = receiver.as_ref().map_or(span.start, |(object, _)| object.span.end);
-            let name = self.as_called(sig, start..args.first().map_or(span.end, |arg| arg.span.start));
-            let message = format!("`{name}` takes {takes}, found {}", args.len());
-            let found = Diagnostic::error(message, span).with_code("argument-count");
-            let place = sig.places.name;
-            self.report(if place == Span::default() { found } else { found.with_label(place, "defined here") });
+            self.report_made(|this| {
+                let takes = count(sig.params.len() - self_count, "argument");
+                let name = this.as_called(sig, start..args.first().map_or(span.end, |arg| arg.span.start));
+                let message = format!("`{name}` takes {takes}, found {}", args.len());
+                let found = Diagnostic::error(message, span).with_code("argument-count");
+                let place = sig.places.name;
+                if place == Span::default() { found } else { found.with_label(place, "defined here") }
+            });
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -2801,53 +2826,31 @@ impl<'a> FnChecker<'a> {
         }
 
         if LetterOp::is_for(&base_ty) && LetterOp::method(&method.name).is_some() {
-            if !args.is_empty() {
-                self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
-            }
-            if let Some(p) = &deref_place {
-                self.check_place_not_locked(p, false, "use", object.span);
-            }
+            self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
             return ExprInfo::primitive(Type::Bool);
         }
 
         match base_ty {
             Type::Float(_) => match method.name.as_str() {
                 "is_nan" | "is_inf" | "is_finite" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Bool)
                 }
                 "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(base_ty)
                 }
                 "min" | "max" | "clamp" => {
                     self.check_number_args(&base_ty, method, (object, &recv, deref_place.as_ref()), args, span)
                 }
                 _ => {
-                    let found = self.no_method(&recv, object, method);
-                    self.report(found);
-                    ExprInfo::error()
+                    self.has_no_method(&recv, object, method)
                 }
             },
 
             Type::Int(it) => match method.name.as_str() {
                 "abs" if it.is_signed() => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.abs()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(base_ty)
                 }
                 "min"
@@ -2870,38 +2873,21 @@ impl<'a> FnChecker<'a> {
                     found
                 }
                 _ => {
-                    let found = self.no_method(&recv, object, method);
-                    self.report(found);
-                    ExprInfo::error()
+                    self.has_no_method(&recv, object, method)
                 }
             },
 
             Type::Str | Type::StrView => match method.name.as_str() {
                 "len" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.len()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Int(IntType::Usize))
                 }
                 "is_empty" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.is_empty()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Bool)
                 }
                 "trim" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.trim()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, true, span);
                     ExprInfo {
@@ -2912,12 +2898,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 "lines" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.lines()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, true, span);
                     ExprInfo {
@@ -2946,7 +2927,7 @@ impl<'a> FnChecker<'a> {
                         let mut ai = self.check_index_value(&a.value);
                         self.needs_value(&mut ai, &a.value);
                         if !ai.ty.is_error() && !ai.ty.is_int() {
-                            self.report(self.wrong_index(&format!("`.{}`", method.name), &ai.ty, &a.value));
+                            self.wrong_index(&format!("`.{}`", method.name), &ai.ty, &a.value);
                         }
                     }
                     self.unlock_to(lock_start);
@@ -2963,29 +2944,17 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 _ => {
-                    let found = self.no_method(&recv, object, method);
-                    self.report(found);
-                    ExprInfo::error()
+                    self.has_no_method(&recv, object, method)
                 }
             },
 
             Type::List(elem_ty) => match method.name.as_str() {
                 "len" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.len()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Int(IntType::Usize))
                 }
                 "is_empty" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.is_empty()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Bool)
                 }
                 "contains" | "index_of" => self.check_search(
@@ -3118,29 +3087,17 @@ impl<'a> FnChecker<'a> {
                     self.item_or_none(&recv, &deref_place, *elem_ty, span)
                 }
                 _ => {
-                    let found = self.no_method(&recv, object, method);
-                    self.report(found);
-                    ExprInfo::error()
+                    self.has_no_method(&recv, object, method)
                 }
             },
 
             Type::Array(elem_ty, len) => match method.name.as_str() {
                 "len" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.len()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Int(IntType::Usize))
                 }
                 "is_empty" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.is_empty()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Bool)
                 }
                 "contains" | "index_of" => self.check_search(
@@ -3223,21 +3180,11 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 "len" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.len()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Int(IntType::Usize))
                 }
                 "is_empty" => {
-                    if !args.is_empty() {
-                        self.mistake("argument-form", "`.is_empty()` takes no arguments", span);
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(Type::Bool)
                 }
                 "contains" => {
@@ -3287,9 +3234,7 @@ impl<'a> FnChecker<'a> {
                     self.taken_out(recv, deref_place.as_ref(), *v_ty)
                 }
                 _ => {
-                    let found = self.no_method(&recv, object, method);
-                    self.report(found);
-                    ExprInfo::error()
+                    self.has_no_method(&recv, object, method)
                 }
             },
 

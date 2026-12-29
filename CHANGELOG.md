@@ -8,7 +8,27 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+## 0.7.0
+
+Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.
+
 ### Changes that break programs
+
+**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form. In a project whose `kraken.toml` names a Kraken before 0.7, `kraken lint` shows each place that means something else now, also where the pointers are inside other values: `a.next == b.next`, two lists of the type `[&User]`, or `all.contains(&user)`.
+Before:
+```kraken old
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
+}
+```
+Now:
+```kraken
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return same_place(self, other) || self.id == other.id }
+}
+```
 
 **A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. That also goes for `&&`, `+`, `==` and the other operators that can't begin a value, where the message was "expected expression" before. In a test, the help says to write `assert`.
 
@@ -33,6 +53,60 @@ fn main() {
 }
 //> true
 ```
+
+**`try_recv` and `recv_timeout` say why no value came.** Before, both gave `none` when nothing had come yet, and also when all senders were gone. So a loop with `recv_timeout(100) else { break }` ended at the first pause, and what came after it was lost without a message. Now both fail with `NotReceived`: `Empty` if there is nothing now (only `try_recv`), `TimedOut` if nothing came in time (only `recv_timeout`), and `NoSender` if all senders are gone and nothing is left. `recv` still gives `none` at the end. Lines with `else { break }`, `else { return }` or `else 0` build as before and do the same, so look at each loop that ends at a pause. `if let`, `== none` and `is_none()` need the value first, and the error says what to write. In a channel of optional values, such as `Channel[int?]`, write `else _ { .. }`.
+
+Before:
+```kraken old
+import "std/sync"
+
+fn count(out: sync.Sender[int]) {
+    for i in 1..4 {
+        sync.sleep_ms(30)
+        let _ = out.send(i)
+    }
+}
+
+fn main() {
+    let numbers = sync.channel[int](4)
+    sync.spawn1(count, numbers.sender)
+    while true {
+        let n = numbers.receiver.recv_timeout(10)
+        if n == none && numbers.receiver.has_ended() { break }
+        if let n = n { print(n) }
+    }
+}
+```
+Now:
+```kraken
+import "std/sync"
+
+fn count(out: sync.Sender[int]) {
+    for i in 1..4 {
+        sync.sleep_ms(30)
+        let _ = out.send(i)
+    }
+}
+
+fn main() {
+    let numbers = sync.channel[int](4)
+    sync.spawn1(count, numbers.sender)
+    while true {
+        let n = numbers.receiver.recv_timeout(10) else err {
+            when err {
+                NoSender { break }
+                _ { continue }
+            }
+        }
+        print(n)
+    }
+}
+//> 1
+//> 2
+//> 3
+```
+
+- **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 64 levels deep still closes in the old order. Each value closes once, however deep it is.
 
 ### New
 
@@ -59,25 +133,24 @@ fn main() {
 - **`parse_int` is faster for long numbers**, because it reads up to 8 digits at once. On Linux with x86-64, a number with 13 digits takes about 45% less time, and one with 19 digits 60% less. On ARM, that is 50% and 80% less. A number with 3 digits takes about 8% more on x86-64.
 - **`join` is faster with short words**: on Linux, 1,000 words of up to 12 letters take about 65% less time with x86-64, and 35% less with ARM. Joining only two texts takes about 17% more time on ARM.
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about 65% less time, and `checked_add` 35% less.
-- **Writing CSV with short values in quotes is faster**, such as `4"` or `a, b`. Values in quotes with 9 to 15 letters take slightly longer than before.
-- **Dropping a value that contains itself is faster**, such as a tree or a `Json`. So reading a JSON text of an unknown shape takes less time too, above all for short messages and for files with many numbers.
+- **Writing CSV with short values in quotes is faster**: values of up to 8 bytes, such as `4"` or `a, b`, take about 35% less time on x86-64, and 20% less on a Mac. Values in quotes with 9 to 15 letters take up to 5% more.
+- **Freeing a value that contains itself is faster**, such as a tree or a `Json`. On Linux with x86-64, freeing a tree of structs with lists takes 25 to 50% less time, and one with maps 40 to 65% less. Making and freeing it takes 5 to 25% less in all. So reading a JSON text of an unknown shape takes 5 to 15% less time too, but 3% more if very large and very small objects take turns. Freeing a chain of 100,000 levels takes about 10% longer, and a program gets about 2% larger.
 - **`/` and `%` of `u128` and `i128` are faster if the divisor is written in the program**, as in `a * b % 1000000007`, with the same results: up to 35% less time on Linux with x86-64, and up to 75% less on ARM. On ARM, most divisions by other numbers take 20 to 50% less time too, but with a divisor that only the running program knows, an `i128` can take 15% more, and a `u128` about 5% more if both numbers are large. On x86-64, calculating a gcd can take 3% more. `checked_mul` takes 40 to 55% less time on x86-64. The first build of a program with many different calculations of this kind takes about 10% longer.
 - **Reading JSON with long decimal numbers is faster**: a list of numbers with 16 to 19 digits, such as `0.30000000000000004`, takes about 10% less time on Linux with x86-64 and on a Mac.
 - Comparing two arrays of numbers with `==` is one step and no longer a loop, and two structs of more than 64 bytes are compared where they are, without a copy.
+- **Maps with one or four entries need less memory and time.** The first entry gets a table with room for one, and not for four, and the next one has room for four. All of its places can be used, not only three. And when a map with up to four entries grows, its keys are not hashed again. On Linux with x86-64, making many maps with one entry takes about 40% less time, and they need about 40 to 45% less memory. With four entries, both are about 30% less. This helps trees most, where each node has a map of its children. With two or three entries, making a map takes up to 10% longer, and 10 to 30% longer if it is given back right away. Maps with small entries, such as from `i32` to `i32`, still start with room for four.
+- **A loop that fills a list and empties it when it is full can be faster**: `if xs.len() >= 100 { xs.clear() }` with an `xs.push(x)`, and the same with `truncate`. On Linux with x86-64 it takes about 35 to 60% less time, and on a Mac about 40 to 60% less. A loop that also reads the full list before it empties it takes as long as before.
 
 ### Repaired
 
+- **A loop up to the largest number of its type**, such as `for b in 0 as u8..=255`, stopped with "integer overflow" after its last round in a `--debug` build and with `--overflow=check`.
 - **If `clang` reaches a limit** for processor time, memory or the size of a file, as in the playground or with `ulimit`, the message says which one, and that a smaller program helps. Before, it said to close other programs, which made no difference there.
 - **Memory after many tasks have waited at once**: for each task that sleeps or waits with a time limit, a program needs a little memory in a list. These lists never got smaller. Now a large one is freed when it has been empty for a second after its last limit. On Linux the memory goes back to the system. On macOS the program keeps it and can use it again for something else.
 - **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
 - **A busy program could say "timed out" although everything had come in time**: bytes, a new connection or a message that came before the limit, while the program was held up for a moment. Now it looks once more after the limit before it gives up. This holds for `std/net`, for servers and calls of `std/http`, and for encrypted connections. An encrypted message of 16 KB or more could also be missed when a program only asked whether something is there, without waiting.
 - **A program whose tasks all wait for each other ends with a message.** At most 65,536 tasks can be open at the same time (16,384 on many Linux systems), or as many as `sync.set_task_limit` allows. If all of them waited for the end of another one, or to start one more, as in a recursion that starts a task at each level, the program stood still without a word. Now that is a panic with the line that wanted to start one more, and `sync.catch_panic` can catch it: `too many tasks: 65536 are open, and each of them waits for another one to end. Start fewer at the same time, or allow more with sync.set_task_limit`. As long as one of them can go on, because it calculates, sleeps, or waits for a channel, a lock or a connection, nothing changes: whoever wants to start one more waits until a place is free.
-- **With a new cache on a busy computer, a program could be built without the list of functions that a crash shows, and a large program could fail to build with `could not write`.** If the list can't be made for another reason, such as a full disk, the build now says so and why.
 - **A crash in a long chain of tasks keeps its message visible.** If each task waits for the next one and the last one crashes, all of them crash. Now only the first 8 of them say `the task that this waits for has crashed`, and the last of those says that the others do so without a message. Before, 1,000 tasks printed that line 1,000 times after the message that says why.
-
-### Changes that break programs
-
-- **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 24 levels deep still closes in the old order. Each value closes once, however deep it is.
+- **A type that contains itself in a map with a struct, an enum, an optional or an array as its key**, such as `struct Room { doors: [Place: Room] }`, made C that `clang` refused, because `==` for it passed the key in the wrong way. 0.6.0 has this mistake.
 
 ## 0.6.1
 

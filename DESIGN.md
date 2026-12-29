@@ -1327,7 +1327,9 @@ fn main() {
 - **When the last receiver is gone**, nothing can be sent any more, also by a task that already waits for room. What is still inside closes at once.
 - **`send`** waits while there is no room. It gives `false`, and drops the value, if nobody receives any more.
 - **`try_send`** doesn't wait, and **`send_timeout`** waits only for some time. Both `fails NotSent[T]`, which is `Full`, `TimedOut` or `NoReceiver`, and `value()` gives the value back. `send_timeout(value, -1)` waits like `send`, and gives the value back too.
-- **`recv`** waits for a value, `try_recv` doesn't, and `recv_timeout` waits for some time. All three give a `T?`. After a `none`, `has_ended()` says whether more can come. Once it is `true`, it stays `true`.
+- **`recv`** waits for a value and gives a `T?`: its `none` means that nothing can come any more.
+- **`try_recv`** doesn't wait, and **`recv_timeout`** waits only for some time. Both `fails NotReceived`, which is `Empty` (only `try_recv`), `TimedOut` (only `recv_timeout`) or `NoSender`. So a loop can go on after a pause and still end. `NoSender` comes only when everything that was sent has been taken out. The reason comes from the same look at the channel as the value, so nothing can come in between.
+- `has_ended()` says whether nothing more can come, without taking a value. Once it is `true`, it stays `true`.
 - A value in a channel can't have a pointer to something else, as for every value that goes to another task.
 
 ### Who loses something when the web server is full (`std/http`)

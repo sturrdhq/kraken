@@ -45,6 +45,8 @@ INIT='''    let mut mi: [str: int] = [mk(0): 1, mk(1): 2, mk(2): 3]
     let u = mku(2)
     let ks = [mk(0), mk(2)]
 '''
+def cp(x): return f'({x}).copy()' if x[0]=='&' else f'{x}.copy()'   # `&a.copy()` is a pointer to the copy
+def own(x): return x if re.fullmatch(r'"[^"]*"|k|j|u\.name|mk\(\d\)',x) else cp(x)   # a new key of a map, or a `str` to give away
 def gen(sd):
     r=random.Random(sd)
     def lit(): return r.choice(['"alpha-key-alpha"','"beta-key-beta-b"','"gamma-key-gamma"'])
@@ -58,9 +60,9 @@ def gen(sd):
         o=[lambda:str(r.randint(0,9)),lambda:'eat(k)',lambda:'eat(j)',lambda:'eatu(u)',lambda:'ln(&k)',lambda:'k.len() as int',lambda:'grow(&mut mi, 3)']
         if d:o+=[lambda:f'mi[{key(d-1)}]',lambda:f'(mi.get({key(d-1)}) else 0)',lambda:f'(mi.remove({key(d-1)}) else 7)',lambda:f'mu[{key(d-1)}].n',lambda:f'eat(ms.remove({key(d-1)}) else mk(1))',lambda:f'ln(&ms[{key(d-1)}])',lambda:f'ml[{key(d-1)}].len() as int']
         return r.choice(o)()
-    def S(d=2): return r.choice([lambda:'k',lambda:'j',lambda:f'mk({I(1)})',lambda:f'echo({key(1)})',lambda:f'ms[{key(1)}].copy()',lambda:f'(ms.remove({key(1)}) else mk(2))',lambda:f'(ml[{key(1)}].pop() else mk(0))',lambda:f'{key(1)}.copy()',lambda:'u.name'])()
+    def S(d=2): return r.choice([lambda:'k',lambda:'j',lambda:f'mk({I(1)})',lambda:f'echo({own(key(1))})',lambda:f'ms[{key(1)}].copy()',lambda:f'(ms.remove({key(1)}) else mk(2))',lambda:f'(ml[{key(1)}].pop() else mk(0))',lambda:cp(key(1)),lambda:'u.name'])()
     def st(d=1):
-        c=[lambda:f'print({r.choice(["k","j","u.name","ks[0]",key()])}, {I()}, {I()})',lambda:f'print({r.choice(["k","j","u.name"])} {r.choice(["==","!=","<",">="])} {S()})',lambda:f'print(ks == [{S()}, {S()}], ml[{key()}] == [{S()}, {S()}])',lambda:f'print({view(1)} == view(&{r.choice(["k","j"])}), ms[{key()}] == {S()})',lambda:f'mi[{key()}] += {I()}',lambda:f'mi[{S()}] = {I()}',lambda:f'mu[{key()}].name = {S()}',lambda:f'mu[{key()}].n += {I()}',lambda:f'mu[{key()}].nick = {r.choice(["none",S()])}',lambda:f'mu[{key()}].tags[0] = {S()}',lambda:f'mu[{key()}].tags = [{S()}, {S()}]',lambda:f'ml[{key()}].push({S()})',lambda:f'ml[{key()}][{r.randint(0,1)}] = {S()}',lambda:f'ml[{key()}] = [{S()}, {S()}]',lambda:f'ms[{S()}] = {S()}',lambda:f'add(&mut mi[{key()}], {I()})',lambda:f'setn(&mut ms[{key()}], {view(1)})',lambda:f'print({key()}, {I()})',lambda:f'print(mi.contains({key()}), &mi[{key()}], {I()})',lambda:f'k = {S()}',lambda:f'mu[mk({r.randint(0,5)})] = mku({I()})']
+        c=[lambda:f'print({r.choice(["k","j","u.name","ks[0]",key()])}, {I()}, {I()})',lambda:f'print({r.choice(["k","j","u.name"])} {r.choice(["==","!=","<",">="])} {S()})',lambda:f'print(ks == [{S()}, {S()}], ml[{key()}] == [{S()}, {S()}])',lambda:f'print({view(1)} == view(&{r.choice(["k","j"])}), ms[{key()}] == {S()})',lambda:f'mi[{key()}] += {I()}',lambda:f'mi[{S()}] = {I()}',lambda:f'mu[{key()}].name = {S()}',lambda:f'mu[{key()}].n += {I()}',lambda:f'mu[{key()}].nick = {r.choice(["none",S()])}',lambda:f'mu[{key()}].tags[0] = {S()}',lambda:f'mu[{key()}].tags = [{S()}, {S()}]',lambda:f'ml[{key()}].push({S()})',lambda:f'ml[{key()}][{r.randint(0,1)}] = {S()}',lambda:f'ml[{own(key())}] = [{S()}, {S()}]',lambda:f'ms[{S()}] = {S()}',lambda:f'add(&mut mi[{key()}], {I()})',lambda:f'setn(&mut ms[{key()}], {view(1)})',lambda:f'print({key()}, {I()})',lambda:f'print(mi.contains({key()}), &mi[{key()}], {I()})',lambda:f'k = {S()}',lambda:f'mu[mk({r.randint(0,5)})] = mku({I()})']
         if d and r.random()<.15: return f'if {cond(1)} {{ {st(0)} }}'
         if d and r.random()<.1: return f'for i in 0..3 {{ {st(0)} }}'
         return r.choice(c)()

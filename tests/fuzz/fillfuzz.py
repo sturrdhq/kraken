@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ['-std=c11', '-fwrapv', '-fexceptions', '-Wall', '-Wextra', '-Werror', '-Wno-tautological-compare']
 MODULES = [
     ('std/collections', ['BTreeMap', 'BTreeIter', 'Deque', 'DequeIter', 'Entry', 'Handle', 'Pool', 'PoolIter', 'Set', 'binary_search', 'is_sorted', 'sort', 'sort_by']),
-    ('std/sync', ['Channel', 'Mutex', 'NotSent', 'Receiver', 'Sender', 'Shared']),
+    ('std/sync', ['Channel', 'Mutex', 'NotReceived', 'NotSent', 'Receiver', 'Sender', 'Shared']),
     ('std/http', ['Match', 'Method', 'Request', 'Response', 'Router', 'ServerWith', 'Status']),
     ('std/net', ['TcpListener', 'TcpStream', 'UnixStream', 'WakeReason']),
     ('std/tls', ['TlsStream']),
@@ -35,6 +35,8 @@ HELPERS = {
     'tried': 'fn tried[T](s: &Sender[T], x: T) -> NotSent[T]? {\n    s.try_send(x) else no { return no }\n    return none\n}',
     'waited': 'fn waited[T](s: &Sender[T], x: T, limit: int) -> NotSent[T]? {\n    s.send_timeout(x, limit) else no { return no }\n    return none\n}',
     'back': 'fn back[T](s: &Sender[T], x: T) -> T? {\n    s.try_send(x) else no { return no.value() }\n    return none\n}',
+    'came': 'fn came[T](r: &Receiver[T]) -> NotReceived? {\n    r.try_recv() else no { return no }\n    return none\n}',
+    'came_in': 'fn came_in[T](r: &Receiver[T], limit: int) -> NotReceived? {\n    r.recv_timeout(limit) else no { return no }\n    return none\n}',
     'wrong': 'fn wrong(place: int) { print("WRONG", place) }',
 }
 
@@ -365,9 +367,16 @@ def use_channel(f):
             if fits: m.append(k)
             k += 1
         elif way == 'recv' and outs:
-            op = r.choice(['recv()', 'try_recv()', 'recv_timeout(0)', 'recv_timeout(1)'])
+            op = r.choice(['recv()', 'try_recv()', 'recv_timeout(0)', 'recv_timeout(1)']); at = r.choice(outs)
             if not m and ins and op == 'recv()': continue
-            f.step(); v = f.var(); f.add(f'let {v} = {r.choice(outs)}.{op}'); f.use_opt(v, t, m.pop(0) if m else None)
+            why = 'NoSender' if not ins else 'Empty' if op == 'try_recv()' else 'TimedOut'
+            f.step(); v = f.var()
+            if op == 'recv()': f.add(f'let {v} = {at}.{op}'); f.use_opt(v, t, m.pop(0) if m else None)
+            elif r.random() < .4:   # only the reason
+                f.add(f'let {v} = ' + (f'came(&{at})' if op == 'try_recv()' else f'came_in(&{at}, {op[-2]})')); f.use_opt(v, Ty('NotReceived', lambda f, k: f'NotReceived.{why}'), None if m else 0); m = m[1:]
+            elif m:
+                f.add(f'let {v} = {at}.{op} else {r.choice(["no", "_"])} {{ wrong({f.i}); return }}'); f.use(v, t, m.pop(0))
+            else: f.add(f'{at}.{op} else no {{ if no != NotReceived.{why} {{ wrong({f.i}) }} }}')
         elif way == 'ended' and outs: f.look(); f.add(f'if {r.choice(outs)}.has_ended() != {"false" if m or ins else "true"} {{ wrong({f.i}) }}')
         elif way in ('close', 'clone') and (ends := r.choice([x for x in (ins, outs) if x] or [None])):
             f.step(); e = r.choice(ends)

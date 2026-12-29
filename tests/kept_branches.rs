@@ -1,5 +1,5 @@
-//! An `if` in an interpreter that sets the place of the next instruction stays a branch in the machine code, and no other
-//! `if` does. The line for it changes nothing in what a program does.
+//! An `if` in an interpreter that sets the place of the next instruction stays a branch in the machine code, and so does
+//! one that empties a list when it is full. No other `if` does. The line for it changes nothing in what a program does.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,7 @@ const PROGRAMS: &[Program] = &[
     program!("vm_self", &["1000", "2"], 2, "168 37432\n"),
     program!("vm_ways", &["1000", "2"], 2, "168 37432\n"),
     program!("vm_value", &[], 1, "30\n3\n"),
+    program!("clear", &[], 8, "1050 1100 1050 [21, 22, 23, 24] [12] 50\n14\n3 114 4 4\n3 2 1 1050\n"),
     // A branch in a binary search makes it slower.
     program!("search", &["1000", "1000", "0"], 0, "488345\n"),
     program!("pick", &["1000", "2", "0"], 0, "511474\n"),
@@ -73,7 +74,7 @@ fn kraken(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn only_an_interpreter_keeps_its_branches() {
+fn only_an_interpreter_and_a_full_list_keep_their_branches() {
     for Program { name, source, kept, .. } in PROGRAMS {
         let dir = &TempDir::new(&format!("{name}_c")).0;
         fs::write(dir.join("main.kr"), source).unwrap();

@@ -141,6 +141,7 @@ USUAL = {
     "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "keyfuzz": (SOME, 1, 1),
+    "latekeyfuzz": (SOME, 1, 1),
     "rustfuzz": (SOME, 25, 0.9),
     "canstore": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
     # In the long run, the compiler is too careful with some of the generated programs.
@@ -840,6 +841,11 @@ def main():
         (
             "keyfuzz",
             [py, os.path.join(FUZZ_DIR, "keyfuzz.py"), kraken, os.path.join(tmp, "key"), str(seed), str(cnt(60, 12))],
+            lambda out: [],
+        ),
+        (
+            "latekeyfuzz",
+            [py, os.path.join(FUZZ_DIR, "latekeyfuzz.py"), kraken, os.path.join(tmp, "late"), str(seed), str(cnt(60, 8))],
             lambda out: [],
         ),
         (
