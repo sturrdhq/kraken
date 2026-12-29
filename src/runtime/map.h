@@ -137,7 +137,9 @@ KR_UNUSED KR_NOINLINE static void kr_map_count(KrAllocState* st, size_t entry) {
 KR_UNUSED KR_NOINLINE static void kr_map_count_grown(size_t entry) {
     unsigned grew = KR_MAP_GET(grew, entry) + 512u;
     KR_MAP_SET(grew, entry, (uint16_t)(grew < 65535u ? grew : 65535u));
-    if (grew >= 49152u) KR_MAP_SET(first, entry, KR_MAP_GET(needed, entry));
+    /* All threads read `first` for each new map, so it is only written if it changes. */
+    unsigned char needed = KR_MAP_GET(needed, entry);
+    if (grew >= 49152u && KR_MAP_GET(first, entry) != needed) KR_MAP_SET(first, entry, needed);
 }
 
 /* How many slots come after 1 or 2: 2, or 4 if a map with entries of this size has already needed more than 2. */

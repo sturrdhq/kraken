@@ -656,9 +656,12 @@ fn main() {
 fn a_table_with_two_slots_is_only_for_maps_that_stay_small() {
     let dir = TempDir::new("few");
     let old = "    uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));\n    uint64_t marks = ~0ULL;\n";
-    let code = c_code(&dir.0, FEW);
-    assert_eq!(code.matches(old).count(), 1);
-    let code = code.replace(old, &format!("    printf(\"%zu \", cap);\n{old}"));
+    let first = "    uint8_t* entries = (uint8_t*)kr_xmalloc_on(st, kr_map_bytes(cap, entry));\n";
+    let mut code = c_code(&dir.0, FEW);
+    for place in [first, old] {
+        assert_eq!(code.matches(place).count(), 1);
+        code = code.replace(place, &format!("    printf(\"%zu \", cap);\n{place}"));
+    }
     let slots = "1 2 1 2 1 2 4 1 4 1 4 1 2 1 2 4 8 1 4 4 8 ";
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
     assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), slots);

@@ -779,7 +779,9 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 #define KR_BATCH_MAX ((size_t)256)
 /* How many lists with a gap a thread looks at before it asks the system for memory: of one size, and of all. */
 #define KR_CUT_TRIES 2u
-#define KR_CUT_GAPS 4u
+#define KR_CUT_GAPS ((size_t)4)
+/* With large requests it is one list for each 128 KB that it is about to ask for. */
+#define KR_CUT_LOOK ((size_t)(128 * 1024))
 
 /* All zero is a valid start: with no blocks and no room, both the first
  * allocation and the first free of a thread take the slow path. */
@@ -1114,6 +1116,8 @@ KR_UNUSED static size_t kr_list_run(void* list, size_t c, uint8_t** low) {
 KR_UNUSED static bool kr_slab_from_lists(KrAllocState* st) {
     KrPlace* p = st->place;
     size_t own = (size_t)1 << (p - kr_places);
+    size_t looks = st->slab_next / KR_CUT_LOOK;
+    if (looks < KR_CUT_GAPS) looks = KR_CUT_GAPS;
     size_t gaps = 0;
     for (size_t i = 1; i < KR_CLASSES; i++) {
         size_t c = st->cut_class + 1u;
@@ -1129,7 +1133,7 @@ KR_UNUSED static bool kr_slab_from_lists(KrAllocState* st) {
                     /* A list with a gap goes to the other end, so that it isn't in the way of the next ones. */
                     kr_place_link(p, c, kr_place_unlink(p, c, false));
                     gaps++;
-                    if (++tries == KR_CUT_TRIES || gaps == KR_CUT_GAPS) break;
+                    if (++tries == KR_CUT_TRIES || gaps == looks) break;
                     continue;
                 }
                 if (size > 0 && low + more != start && start + size != low) break;
@@ -1145,7 +1149,7 @@ KR_UNUSED static bool kr_slab_from_lists(KrAllocState* st) {
             }
         }
         st->cut_class = (st->cut_class + 1u) % (KR_CLASSES - 1u);
-        if (gaps == KR_CUT_GAPS) break;
+        if (gaps == looks) break;
     }
     return false;
 }
