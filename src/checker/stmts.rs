@@ -273,13 +273,13 @@ impl<'a> FnChecker<'a> {
             StmtKind::Assign { target, op, value } => self.check_assign_stmt(target, *op, value, stmt.span),
 
             StmtKind::Return(value) => {
-                self.check_return(value.as_ref(), stmt.span);
+                self.check_return(value.as_ref(), stmt.span, false);
                 true
             }
 
             // After a line that leaves, the last line of a closure is no value of it, but a line that nobody uses.
             StmtKind::Expr { expr, has_semi: false } if self.is_result_of_closure(stmt) && !self.line.has_left() => {
-                if self.check_return(Some(expr), stmt.span) {
+                if self.check_return(Some(expr), stmt.span, true) {
                     self.check_is_returned(expr, stmt.span);
                 }
                 true
@@ -400,7 +400,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks a `return`, or the value at the end of a closure. True if there is a value, and it gets there.
-    fn check_return(&mut self, value: Option<&'a Expr>, span: Span) -> bool {
+    fn check_return(&mut self, value: Option<&'a Expr>, span: Span, is_last_line: bool) -> bool {
         let expected = self.return_type.clone();
         let Some(expr) = value else {
             if self.gives_nothing_yet() {
@@ -442,6 +442,12 @@ impl<'a> FnChecker<'a> {
             let found = self.returns_nothing(expr.span);
             self.report(found);
             self.leave_with(&[], span);
+            return false;
+        }
+        // Without a `return`, this line doesn't have to give anything: the value of the closure is missing after it.
+        if is_last_line && info.ty == Type::Void && self.closures.last().is_some_and(|c| c.block.is_some_and(|b| !b.is_hidden())) {
+            let found = closure_return::has_to_give(&expected, expr.span);
+            self.report(found);
             return false;
         }
         self.needs_value(&mut info, expr);

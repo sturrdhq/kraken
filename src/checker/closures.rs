@@ -463,15 +463,8 @@ impl<'a> FnChecker<'a> {
         let (_, diverges) = self.check_block(body, None, false);
         if !diverges {
             if wanted.return_type != Type::Void {
-                let message = match &wanted.return_type {
-                    Type::Unknown => "this closure has to give a value".to_string(),
-                    ty => format!("this closure has to give a `{ty}`"),
-                };
                 let at = body.stmts.last().map_or(body.span, |stmt| stmt.span);
-                let found = Diagnostic::error(message, at)
-                    .with_code("missing-return")
-                    .with_help("write `return` and the value at the end");
-                self.report(found);
+                self.report(closure_return::has_to_give(&wanted.return_type, at));
             }
             self.leave(first_var, &[], Way::End, body.span);
         }

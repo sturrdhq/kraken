@@ -69,6 +69,17 @@ impl<'a> FnChecker<'a> {
     }
 }
 
+/// The error for a closure that gets to its end, at the line `at`, without the value of the type `wanted`.
+#[cold]
+#[inline(never)]
+pub(super) fn has_to_give(wanted: &Type, at: Span) -> Diagnostic {
+    let message = match wanted {
+        Type::Unknown => "this closure has to give a value".to_string(),
+        ty => format!("this closure has to give a `{ty}`"),
+    };
+    Diagnostic::error(message, at).with_code("missing-return").with_help("write `return` and the value at the end")
+}
+
 /// The error for a value at the end of the block `body` that has no `return`.
 #[cold]
 #[inline(never)]

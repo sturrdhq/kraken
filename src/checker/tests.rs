@@ -133,7 +133,7 @@ fn a_closure_in_brackets_needs_a_return() {
         ("fail and value", "let f = |x: int| {\n        if x > 1 { fail \"big\" }\n        x + 1\n    }\n    print(f(1) else 0)", NOT),
         ("panic at the end", "print(pick(1, |x| {\n        print(x)\n        os.exit(1)\n    }))", ""),
         ("return, then panic", "print(pick(1, |x| {\n        if x > 0 { return 5 }\n        os.exit(1)\n    }))", ""),
-        ("return, then nothing", "print(pick(1, |x| {\n        if x > 0 { return 5 }\n        print(x)\n    }))", "`print` does not return a value"),
+        ("return, then nothing", "print(pick(1, |x| {\n        if x > 0 { return 5 }\n        print(x)\n    }))", "this closure has to give a `int`"),
         ("nested, inner one", "print(pick(1, |x| {\n        return pick(x, |y| {\n            print(y)\n            y + 1\n        })\n    }))", NOT),
         ("nested, both", "print(pick(1, |x| {\n        print(x)\n        pick(x, |y| {\n            print(y)\n            y + 1\n        })\n    }))", NOT),
         ("empty", "spawn(|| {})", ""),

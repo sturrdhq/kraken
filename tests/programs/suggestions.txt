@@ -5365,3 +5365,27 @@ fn main() {
     let quiet = |n: int| { let _ = save(n) }
     quiet(1)
 }
+
+=== a closure with a way that gives nothing
+fn main() {
+    let half = |x: int| {
+        if x % 2 == 0 { return x / 2 }
+        print("odd")
+    }
+    print(half(4))
+}
+//> error: this closure has to give a value
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         print("odd")
+//>   |         ^^^^^^^^^^^^
+//>   = help: write `return` and the value at the end
+//=
+fn main() {
+    let half = |x: int| {
+        if x % 2 == 0 { return x / 2 }
+        print("odd")
+        return 0
+    }
+    print(half(4))
+}
