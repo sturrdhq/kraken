@@ -293,8 +293,9 @@ impl<'a> FnChecker<'a> {
         let all: Vec<String> = given.chain(missing.iter().map(|(field, _)| format!("{field}: ..."))).collect();
         let line = format!("{name}({})", all.join(", "));
         let them = if missing.len() == 1 { "it" } else { "them" };
-        // The types of `Stack[int]` belong to the version, and may not be written there.
-        let is_short = line.len() < 100 && !name.contains('[');
+        // The types of `Stack[int]` belong to the version, and may not be written there. A wrong name has a message of its own.
+        let is_wrong = |arg: &CallArg| arg.name.as_ref().is_some_and(|name| !fields.iter().any(|(field, ..)| *field == name.name));
+        let is_short = line.len() < 100 && !name.contains('[') && !args.iter().any(is_wrong);
         Some(found.with_some_help(is_short.then(|| format!("write {them} too: `{line}`"))))
     }
 
