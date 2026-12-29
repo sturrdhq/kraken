@@ -1365,7 +1365,12 @@ impl<'a> FnChecker<'a> {
             self.read_unwrapped(wanted, &mut info);
         }
         let ty = match &annotated {
-            Some(wanted) if is_right => self.check_value_type(wanted, &mut info, value),
+            Some(wanted) if is_right => {
+                let (first, given) = (self.diagnostics.len(), info.ty.clone());
+                let found = self.check_value_type(wanted, &mut info, value);
+                self.convert_in_block(first, name, &given, wanted);
+                found
+            }
             Some(wanted) => wanted.clone(),
             None if is_right => self.finalize_inferred_type(&info.ty, value.span),
             None => Type::Error,
