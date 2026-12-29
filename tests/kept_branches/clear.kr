@@ -1,0 +1,193 @@
+// A list that is emptied or cut when it is full. The first eight keep the branch, the others don't.
+struct Batch {
+    rows: [int]
+    most: usize
+
+    /// It asks in each call.
+    fn add(&mut self, row: int) {
+        if self.rows.len() >= self.most { self.rows.clear() }
+        self.rows.push(row)
+    }
+}
+
+fn full(n: int) -> int {
+    let mut xs: [int] = []
+    for k in 0..n {
+        if xs.len() >= 100 { xs.clear() }
+        xs.push(k)
+    }
+    return xs.len() as int + xs[0]
+}
+
+fn cut(n: int) -> int {
+    let mut xs: [int] = []
+    for k in 0..n {
+        if xs.len() == 100 { xs.truncate(50) }
+        xs.push(k)
+    }
+    return xs.len() as int + xs[50]
+}
+
+fn turned(n: int, most: int) -> int {
+    let mut xs: [int] = []
+    for k in 0..n {
+        if most < xs.len() as int { xs.clear() }
+        xs.push(k)
+    }
+    return xs.len() as int + xs[0]
+}
+
+fn named(xs: &mut [int], n: int) {
+    let most = 20 as usize
+    for k in 0..n {
+        let full = xs.len() > most
+        if full { xs.clear() }
+        xs.push(k)
+    }
+}
+
+fn field(batch: &mut Batch, n: int) {
+    for k in 0..n {
+        if batch.rows.len() >= batch.most { batch.rows.clear() }
+        batch.rows.push(k)
+    }
+}
+
+fn texts(n: int) -> int {
+    let mut xs: [str] = []
+    for k in 0..n {
+        if xs.len() >= 100 { xs.clear() }
+        xs.push(f"text {k}")
+    }
+    return xs.len() as int
+}
+
+fn inner_loop(lines: &[str]) -> usize {
+    let mut letters: [char] = []
+    for line in lines {
+        for c in line {
+            if letters.len() >= 16 { letters.clear() }
+            letters.push(c)
+        }
+    }
+    return letters.len()
+}
+
+// Nobody can guess when a word ends.
+fn longest_word(text: &str) -> usize {
+    let mut word: [char] = []
+    let mut most = word.len()
+    for c in text {
+        if c == ' ' {
+            if word.len() > most { most = word.len() }
+            word.clear()
+        } else {
+            word.push(c)
+        }
+    }
+    return most
+}
+
+fn words(text: &str) -> usize {
+    let mut word: [char] = []
+    let mut count = 0 as usize
+    for c in text {
+        if c == ' ' {
+            if word.len() >= 16 {
+                count += 1
+                word.clear()
+            }
+        }
+        word.push(c)
+    }
+    return count * 100 + word.len()
+}
+
+// The same with a way back to the start in the middle.
+fn turns(numbers: &[int]) -> usize {
+    let mut some: [int] = []
+    let mut i = 0 as usize
+    while true {
+        if i == numbers.len() { break }
+        i += 1
+        if numbers[i - 1] % 7 == 3 {
+            if some.len() >= 16 { some.clear() }
+            continue
+        }
+        some.push(i as int)
+    }
+    return some.len()
+}
+
+fn small(n: int) -> usize {
+    let mut xs: [int] = []
+    for k in 0..n {
+        if xs.len() >= 8 { xs.clear() }
+        xs.push(k)
+    }
+    return xs.len()
+}
+
+fn runs(xs: &[int]) -> usize {
+    let mut run: [int] = []
+    let mut last = 0
+    for x in xs {
+        if x != last {
+            run.clear()
+            last = x
+        }
+        run.push(x)
+    }
+    return run.len()
+}
+
+// The limit is another one in each round.
+fn levels(depths: &[usize]) -> usize {
+    let mut open: [int] = []
+    for depth in depths {
+        if open.len() > depth { open.truncate(depth) }
+        open.push(1)
+    }
+    return open.len()
+}
+
+// The length of another list says nothing about this one.
+fn two(n: int) -> usize {
+    let mut xs: [int] = []
+    let mut ys: [int] = []
+    for k in 0..n {
+        if ys.len() >= 3 { xs.clear() }
+        xs.push(k)
+        ys.push(k)
+    }
+    return xs.len()
+}
+
+fn each(n: int) -> int {
+    let mut xs: [int] = []
+    let mut sum = 0
+    for k in 0..n {
+        xs.clear()
+        xs.push(k)
+        sum += xs.len() as int
+    }
+    return sum
+}
+
+fn main() {
+    let mut xs: [int] = []
+    named(&mut xs, 25)
+    let mut batch = Batch(rows: [], most: 4)
+    field(&mut batch, 11)
+    batch.add(11)
+    batch.add(12)
+    print(full(1050), cut(1050), turned(1050, 99), xs, batch.rows, texts(1050))
+    print(inner_loop(&[str("a line with letters"), "another one"]))
+    print(
+        longest_word("a few words"),
+        words("the words of a line, and some more"),
+        turns(&[1, 2, 3, 4, 5]),
+        small(20),
+    )
+    print(runs(&[1, 1, 2, 2, 2]), levels(&[1, 2, 0, 1]), two(9), each(1050))
+}

@@ -10939,7 +10939,10 @@ impl<'a> CGenerator<'a> {
                 }
             }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                // Without a place in the program, the compiler has made it, and the result is right or nobody uses it: a loop
+                // over `250..=u8.max` counts on once more after its last round.
                 if self.check_overflow
+                    && at != Span::default()
                     && let Type::Int(it) = lty
                 {
                     let suf = it.as_str();
