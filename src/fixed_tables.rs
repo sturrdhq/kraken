@@ -21,6 +21,10 @@ use crate::types::{ConstVal, IntType, Type, TypeRegistry};
 /// So many values in values are looked at. It only stops the search in code that never runs.
 const DEPTH: usize = 32;
 
+/// So many values of a table can be in the program a second time, because the source has only a name for them: a `const`,
+/// or an array that is used more than once. With more of them, the program would get much larger than its source.
+const REPEATED: usize = 1000;
+
 pub struct FixedTables<'a> {
     registry: &'a TypeRegistry,
     consts: HashMap<String, ConstVal>,
@@ -95,7 +99,7 @@ struct Found<'a> {
     f: &'a IrFunction,
     /// The only instruction that gives a variable its value. `None` if there are several.
     set_by: HashMap<LocalId, Option<&'a IrInst>>,
-    /// The variables that something changes in place.
+    /// The variables that something changes in place, or that C could change.
     changed: HashSet<LocalId>,
     /// The variables that own memory and share a list, each with another one of the same group.
     group: Vec<LocalId>,
@@ -105,6 +109,8 @@ struct Found<'a> {
     values: HashMap<LocalId, Vec<IrConst>>,
     /// The variables whose value is in a table now.
     used: HashSet<LocalId>,
+    /// The list that has the values which a variable gets from the source.
+    written_in: HashMap<LocalId, LocalId>,
 }
 
 impl<'a> Found<'a> {
@@ -118,13 +124,16 @@ impl<'a> Found<'a> {
             own: HashSet::new(),
             values: HashMap::new(),
             used: HashSet::new(),
+            written_in: HashMap::new(),
         };
+        let has_c = !all.registry.c_functions.is_empty();
         for inst in f.blocks.iter().flat_map(|block| &block.insts) {
             visit_inst_defs(inst, &mut |id| {
                 found.set_by.entry(id).and_modify(|by| *by = None).or_insert(Some(inst));
             });
+            // C may write behind any address that it gets, also into an array that is part of a table later.
             if let Some(place) = place_of(inst)
-                && changes(inst)
+                && (changes(inst) || has_c && matches!(inst, IrInst::AddrOf { .. }))
             {
                 found.changed.extend(root(place));
             }
@@ -214,11 +223,11 @@ impl<'a> Found<'a> {
             IrInst::ListInit { dst, elems, .. } => {
                 let mut used = HashSet::new();
                 match self.all_values(elems, 0, &mut used) {
-                    Some(values) => {
+                    Some(values) if !self.repeats(*dst, &values, &used) => {
                         self.values.insert(*dst, values);
                         self.used.extend(used);
                     }
-                    None => self.needs_own(*dst),
+                    _ => self.needs_own(*dst),
                 }
                 self.in_one(*dst, elems);
             }
@@ -256,6 +265,24 @@ impl<'a> Found<'a> {
                 visit_inst_reads(inst, &mut |id| self.needs_own(id));
             }
         }
+    }
+
+    /// Whether a table with these `values` in the list `dst` has too many that are in the program already. `used` are the
+    /// variables that the values come from.
+    fn repeats(&mut self, dst: LocalId, values: &[IrConst], used: &HashSet<LocalId>) -> bool {
+        let mut in_source = 0;
+        for id in used {
+            let new = match self.set_by.get(id) {
+                Some(Some(IrInst::Const { .. })) => 1,
+                Some(Some(IrInst::ListConst { values, .. } | IrInst::ArrayConst { values, .. })) => count(values),
+                _ => continue,
+            };
+            // A list in this one had them before, and is a part of it now. Any other list has them for itself.
+            if self.written_in.insert(*id, dst).is_none_or(|list| used.contains(&list)) {
+                in_source += new;
+            }
+        }
+        count(values).saturating_sub(in_source) > REPEATED
     }
 
     /// `dst` takes over what `parts` own.
@@ -425,6 +452,15 @@ fn changes(inst: &IrInst) -> bool {
 /// Whether this can be in a table, without an address in it that only a function knows.
 fn is_plain(value: &IrConst) -> bool {
     !matches!(value, IrConst::Function(_) | IrConst::StrViewPlace(_))
+}
+
+/// How many single values these are.
+fn count(values: &[IrConst]) -> usize {
+    let one = |value: &IrConst| match value {
+        IrConst::List(values) | IrConst::Array(values) | IrConst::Struct(values) => count(values),
+        _ => 1,
+    };
+    values.iter().map(one).sum()
 }
 
 /// A whole number, if it fits in this type.

@@ -64,6 +64,31 @@ fn main() { print(sum(|x| x + 1), sum(|x| x * 2)) }
     assert!(functions.contains(" _kr_table_") && !functions.contains("malloc("), "{functions}");
 }
 
+/// The source has a name for the values and writes them once. A table has them once for each place of the name.
+#[test]
+fn a_table_does_not_repeat_many_values() {
+    let numbers: Vec<String> = (0..600).map(|n| n.to_string()).collect();
+    let array = format!("BIG: [int; 600] = [{}]", numbers.join(", "));
+    let program = |top: &str, first: &str, lists: &str, value: &str| {
+        format!("{top}\nfn go(i: usize) -> int {{\n    {first}\n    {lists}\n    return {value}\n}}\n\nfn main() {{ print(go(1)) }}\n")
+    };
+    let local = format!("let {}", array.replace("BIG", "big"));
+    let global = format!("const {array}");
+    for (code, want, is_kept) in [
+        (program(&global, "", "let rows = [BIG]", "rows[i - 1][i]"), "1\n", true),
+        (program(&global, "", "let rows = [BIG, BIG]", "rows[i][i]"), "1\n", false),
+        (program("", &local, "let rows = [big, big]", "rows[i][i]"), "1\n", true),
+        (program("", &local, "let rows = [big, big, big]", "rows[i][i]"), "1\n", false),
+        (program("", &local, "let rows = [[big], [big]]", "rows[i][0][i]"), "1\n", true),
+        (program("", &local, "let a = [big, big]\n    let b = [big, big]", "a[i][i] + b[i][i]"), "2\n", false),
+    ] {
+        let short = code.replace(&numbers.join(", "), "...");
+        let out = Source::new("repeated", &code).kraken(&["run"]);
+        assert_eq!(text(&out.stdout), want, "{short}{}", text(&out.stderr));
+        assert_eq!(c_code(&code).contains(" _kr_table_"), is_kept, "{short}");
+    }
+}
+
 #[test]
 fn an_address_in_a_kept_list_ends_with_it() {
     must_be_refused(include_str!("programs/fixed_tables_refused.txt"), 2);
@@ -73,7 +98,7 @@ fn an_address_in_a_kept_list_ends_with_it() {
 #[test]
 fn c_gets_a_list_of_its_own() {
     let out = Source::new("in_c", C_WRITES).kraken(&["run"]);
-    let line = "2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 4 6\n";
+    let line = "2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 2 9 4 6\n";
     assert_eq!(text(&out.stdout), line.repeat(2), "{}", text(&out.stderr));
     let c = c_code(C_WRITES);
     let tables: Vec<&str> = c.lines().filter(|line| line.contains(" _kr_table_") && line.contains("static const")).collect();
