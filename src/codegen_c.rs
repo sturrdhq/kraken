@@ -6321,10 +6321,11 @@ impl<'a> CGenerator<'a> {
                 }
                 false => ("_got == NULL".to_string(), "_got".to_string()),
             };
-            let lookup_key = if *k == Type::Str {
-                "kr_str_as_view(&_ma->entries[_idx].key)"
-            } else {
-                "_ma->entries[_idx].key"
+            // As in the `==` of other maps: `_get` takes a text as a view, and a key that is made of others by its address.
+            let lookup_key = match k {
+                Type::Str => "kr_str_as_view(&_ma->entries[_idx].key)",
+                k if k.is_made_of_keys() => "&_ma->entries[_idx].key",
+                _ => "_ma->entries[_idx].key",
             };
             writeln!(
                 self.out,
