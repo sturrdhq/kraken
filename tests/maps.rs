@@ -468,7 +468,7 @@ fn a_map_takes_one_byte_for_each_slot() {
     let program = build(&dir.0, "counted", &counted(&c_code(&dir.0, COUNTED)), &["-O2"]);
     // Up to 7 of 8 slots can be full, and all of a table with fewer. Each has a key and a value of 8 bytes, and its mark.
     // 8 marks are the fewest.
-    for (n, slots) in [(1, 1), (2, 4), (4, 4), (5, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
+    for (n, slots) in [(1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
         let out = run(&program, &["nothing", &n.to_string()]);
         // A large table also has a number of 8 bytes.
         let bytes = slots * 16 + slots.max(8) + if slots < 1024 { 0 } else { 8 };

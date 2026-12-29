@@ -98,16 +98,17 @@ KR_UNUSED KR_NOINLINE static uint64_t kr_map_new_salt(void) {
 
 KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + kr_map_marks(cap); }
 
-/* Whether a map with entries of this size, in units of 8 bytes, has got more than two. Larger ones share the last place. */
-KR_UNUSED static _Atomic unsigned char kr_map_past_two[33];
+/* Whether a map with entries of this size, in units of 8 bytes, has got more than two. Larger ones share the last
+ * place. Several tasks can read and write it at once, so that is always done with atomic operations. */
+KR_UNUSED static unsigned char kr_map_past_two[33];
 
 /* How many slots a table with 1 or 2 slots gets next. In a program where all maps of a kind have at most two entries, 2 slots
  * need half the memory of 4. In others, a table with 2 slots would only be one more step for each map on the way to 4. */
 KR_UNUSED static inline size_t kr_map_after_few(size_t cap, size_t entry) {
-    _Atomic unsigned char* past = &kr_map_past_two[entry < 256u ? entry >> 3 : 32u];
-    if (atomic_load_explicit(past, memory_order_relaxed) != 0) return 4u;
+    unsigned char* past = &kr_map_past_two[entry < 256u ? entry >> 3 : 32u];
+    if (__atomic_load_n(past, __ATOMIC_RELAXED) != 0) return 4u;
     if (cap == 1u) return 2u;
-    atomic_store_explicit(past, 1u, memory_order_relaxed);
+    __atomic_store_n(past, 1u, __ATOMIC_RELAXED);
     return 4u;
 }
 
