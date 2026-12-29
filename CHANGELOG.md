@@ -8,6 +8,12 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Easier to write
+
+- **A program that stops says more clearly why.** `xs[i]` with an `i` of -1 now says `index -1` and not `index 18446744073709551615`. A part of a text says whether it is out of bounds, the wrong way round, or cuts a character in two, with its numbers: "text part 0..2 ends in the middle of `é` (bytes 1..3)". `xs[2..1]` says that it starts at 2, but ends at 1. And `assert(a > 3)` shows its condition: `assertion failed: a > 3`. A part with `..=` is shown as you wrote it, as in `0..=-1`. For a part of a text with `..=`, a release build leaves the numbers out, because they would make the loop around it slower. Everything else costs nothing while a program runs right, except for parts of texts with `..`: a loop on a Mac that does little else takes about 4% more time.
+- **`kraken lint` finds a function that always calls itself**, as in `fn len(&self) -> usize { return self.len() }`. Such a function never returns, and a release build could run forever without a word.
+
+
 ## 0.7.1
 
 A loop can read a channel to its end, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.

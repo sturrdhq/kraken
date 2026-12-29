@@ -1190,7 +1190,9 @@ typedef enum KrParse {
 typedef struct KrAt {
     const char* file;
     unsigned line;
-    unsigned col;
+    unsigned col : 29;
+    unsigned below : 2;
+    unsigned with_last : 1;
 } KrAt;
 
 /* Runtime symbols defined once in cached runtime.o */
@@ -1204,6 +1206,8 @@ KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_array_oob(size_
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_text_part(KrStrView s, size_t from, size_t to, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_text_last(KrStrView s, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
 KR_CALM extern bool kr_rt_can_have(size_t bytes);
 KR_NOINLINE extern size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at);
@@ -1297,6 +1301,8 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_panic_bytes kr_rt_panic_bytes
 #define kr_panic_assert kr_rt_panic_assert
 #define kr_panic_part kr_rt_panic_part
+#define kr_panic_text_part kr_rt_panic_text_part
+#define kr_panic_text_last kr_rt_panic_text_last
 #define kr_panic_room kr_rt_panic_room
 #define kr_can_have kr_rt_can_have
 #define kr_room kr_rt_room
@@ -1562,7 +1568,19 @@ KR_UNUSED static inline KrOpt_strview kr_strview_slice_opt(KrStrView s, size_t s
 KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t start, size_t end, const KrAt* at) {
     KrOpt_strview o = kr_strview_slice_opt(s, start, end);
     if (o.val.len == SIZE_MAX) {
-        kr_panic_at("string slice out of bounds or not on UTF-8 character boundary", at);
+        kr_panic_text_part(s, start, end, at);
+    }
+    return o.val;
+}
+/* See runtime.rs. */
+KR_UNUSED static inline KrStrView kr_strview_slice_last(KrStrView s, size_t start, size_t end, const KrAt* at) {
+    KrOpt_strview o = kr_strview_slice_opt(s, start, end);
+    if (o.val.len == SIZE_MAX) {
+#if defined(__OPTIMIZE__)
+        kr_panic_text_last(s, at);
+#else
+        kr_panic_text_part(s, start, end, at);
+#endif
     }
     return o.val;
 }
@@ -1905,6 +1923,8 @@ _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { k
 _Noreturn void kr_rt_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at) { kr_panic_bytes(of, bytes, idx, below, len, at); }
 _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at) { kr_panic_assert(msg, at); }
 _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at) { kr_panic_part(from, to, len, at); }
+_Noreturn void kr_rt_panic_text_part(KrStrView s, size_t from, size_t to, const KrAt* at) { kr_panic_text_part(s, from, to, at); }
+_Noreturn void kr_rt_panic_text_last(KrStrView s, const KrAt* at) { kr_panic_text_last(s, at); }
 _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at) { kr_panic_room(more, one, many, at); }
 bool kr_rt_can_have(size_t bytes) { return kr_can_have(bytes); }
 size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at) { return kr_room(len, cap, more, size, one, many, at); }
