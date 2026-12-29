@@ -21,9 +21,10 @@
  * "removed" there, because the group always has an empty mark.
  *
  * Most maps in a tree have one entry, so a table with large entries starts with 1 slot. The
- * next one has 2, or 4 if a map with entries of this size has already got more than two. Up to
- * 8 slots, all tables have the same salt and one group. So when such a table grows, every entry
- * keeps its slot and its mark, and no key is hashed again.
+ * next one has 2, or 4 if a map with entries of this size has already got more than two. If
+ * nearly all maps grow, new ones begin with 2 or 4 slots at once, see kr_map_few. Up to 8 slots,
+ * all tables have the same salt and one group. So when such a table grows, every entry keeps its
+ * slot and its mark, and no key is hashed again.
  *
  * The keys of two tables must not lie in the same order. If they do, a loop that puts the
  * entries of a large map into a small one fills one end of the small one first, and takes
@@ -244,21 +245,26 @@ KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, ui
     return KR_LIKELY(open != 0) ? at + kr_map_first(open) : kr_map_place_more(marks, cap, hash);
 }
 
-/* Writes the mark of a slot that is taken now. The next search reads all 8 marks of its group at once, and a processor with
- * x86-64 waits for a byte that was just written by itself, longest if the table is in new memory. So there, a table with one
- * group gets all 8 marks together. ARM processors don't wait, and then the byte alone is faster. */
+/* Writes the mark of a slot that is taken now. The next search reads all 8 marks of its group at once, and most processors wait
+ * for a byte that was just written by itself, longest if the table is in new memory. So a table with one group gets all 8 marks
+ * together. Only the processors of Apple are faster with the byte alone. */
 KR_UNUSED static inline void kr_map_mark(uint8_t* marks, size_t cap, size_t slot, uint64_t hash) {
-#if defined(__x86_64__)
-    if (cap <= 8u) {
-        size_t at = slot * 8u;
-        uint64_t group = (kr_map_group(marks, 0) & ~(0xffULL << at)) | hash >> 57 << at;
-        memcpy(marks, &group, 8u);
+#if defined(__APPLE__) && defined(__aarch64__)
+    bool together = false;
+    (void)cap;
+#else
+    bool together = cap <= 8u;
+#endif
+    if (!together) {
+        marks[slot] = (uint8_t)(hash >> 57);
         return;
     }
-#else
-    (void)cap;
+    size_t at = slot * 8u;
+    uint64_t group = (kr_map_group(marks, 0) & ~(0xffULL << at)) | hash >> 57 << at;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    group = __builtin_bswap64(group);
 #endif
-    marks[slot] = (uint8_t)(hash >> 57);
+    memcpy(marks, &group, 8u);
 }
 
 /* Finds a place and marks it as full. If the table has to grow first, it gives KR_MAP_NOWHERE. */
