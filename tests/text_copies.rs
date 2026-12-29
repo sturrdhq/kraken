@@ -65,7 +65,7 @@ fn old_programs_get_their_copies() {
             "struct User {{ name: str, nick: str? }}\n\nfn greet(name: {greet}) -> str {{ return f\"hi {{name}}\" }}\n\n\
              fn keep(name: str) -> User {{ return User(name: name, nick: none) }}\n\n\
              fn main() {{\n    let word = \"Ada\"\n    let own = str(\"Bob\")\n    let names = [str(\"x\"), str(\"y\")]\n    \
-             let mut m: [str: int] = [:]\n    {lines}\n    print(word, own, names, m.len())\n}}\n"
+             let mut m: [str: int] = [:]\n    m[\"start\"] = 1\n    {lines}\n    print(word, own, names, m.len())\n}}\n"
         )
     };
     for (old, new) in [
@@ -80,7 +80,10 @@ fn old_programs_get_their_copies() {
         ("for _ in 0..2 { *m.get_or_insert(own, 0) += 1 }", "for _ in 0..2 { *m.get_or_insert(own.copy(), 0) += 1 }"),
         ("let p = &own; *m.get_or_insert(*p, 0) += 1", "let p = &own; *m.get_or_insert((*p).copy(), 0) += 1"),
         ("*m.get_or_insert(names[0], 0) += 1", "*m.get_or_insert(names[0].copy(), 0) += 1"),
-        ("let part = own[..1]; *m.get_or_insert(own, 0) += 1; print(part)", "let part = own[..1]; *m.get_or_insert(own.copy(), 0) += 1; print(part)"),
+        (
+            "let part = own[..1]; *m.get_or_insert(own, 0) += 1; print(part)",
+            "let part = own[..1]; *m.get_or_insert(own.copy(), 0) += 1; print(part)",
+        ),
         ("let one: str = names.get(0) else \"n\"; print(one)", "let one: str = names.get(0).copy() else \"n\"; print(one)"),
         ("let one: str = names.get(0) else word; print(one)", "let one: str = (names.get(0) else word).copy(); print(one)"),
         ("let one: str = own.is_empty() ? \"n\" : word; print(one)", "let one: str = own.is_empty() ? \"n\" : word.copy(); print(one)"),
