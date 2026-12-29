@@ -1,0 +1,111 @@
+extern "C" from "string.h" {
+    fn memchr(place: *u8, value: i32, count: usize) -> *mut u8?
+    fn memset(place: *mut u8, value: i32, count: usize) -> *mut u8
+}
+
+struct Holder { bytes: &[u8] }
+
+/// C gives back a pointer that it can write to, into a list that Kraken only reads.
+fn change(bytes: &[u8]) {
+    if let place = memchr(bytes, 2, bytes.len()) { memset(place, 9, 1) }
+}
+
+fn change_all(rows: &[[u8]]) { for row in rows { change(row) } }
+
+fn in_holder(h: &Holder) { change(h.bytes) }
+
+fn run(f: &fn()) { f() }
+
+fn direct() -> str {
+    let bytes = [1u8, 2, 3]
+    let before = bytes[1]
+    if let place = memchr(&bytes, 2, bytes.len()) { memset(place, 9, 1) }
+    return f"{before} {bytes[1]}"
+}
+
+fn through() -> str {
+    let bytes = [1u8, 2, 3]
+    let before = bytes[1]
+    change(&bytes)
+    return f"{before} {bytes[1]}"
+}
+
+fn part() -> str {
+    let bytes = [1u8, 2, 3]
+    let before = bytes[1]
+    let some = bytes[1..]
+    change(some)
+    return f"{before} {bytes[1]}"
+}
+
+fn rows() -> str {
+    let rows = [[1u8, 2], [2, 2]]
+    let before = rows[1][0]
+    change_all(&rows)
+    return f"{before} {rows[1][0]}"
+}
+
+fn row() -> str {
+    let rows = [[1u8, 2], [2, 2]]
+    let before = rows[1][0]
+    for r in rows { change(r) }
+    return f"{before} {rows[1][0]}"
+}
+
+fn holder() -> str {
+    let bytes = [1u8, 2, 3]
+    let before = bytes[1]
+    let h = Holder(bytes: &bytes)
+    in_holder(&h)
+    return f"{before} {bytes[1]}"
+}
+
+fn closure() -> str {
+    let bytes = [1u8, 2, 3]
+    let before = bytes[1]
+    run(|| change(&bytes))
+    return f"{before} {bytes[1]}"
+}
+
+fn function() -> str {
+    let bytes = [1u8, 2, 3]
+    let before = bytes[1]
+    let f = change
+    f(&bytes)
+    return f"{before} {bytes[1]}"
+}
+
+fn keep(h: &mut Holder from bytes, bytes: &[u8]) { h.bytes = bytes }
+
+fn kept() -> str {
+    let none_yet: [u8] = []
+    let bytes = [1u8, 2, 3]
+    let before = bytes[1]
+    let mut h = Holder(bytes: &none_yet)
+    keep(&mut h, &bytes)
+    in_holder(&h)
+    return f"{before} {bytes[1]}"
+}
+
+fn only_read(i: usize) -> int {
+    let all = [[4, 5], [6]]
+    return all[i][0]
+}
+
+fn main() {
+    for _ in 0..2 {
+        print(
+            direct(),
+            through(),
+            part(),
+            rows(),
+            row(),
+            holder(),
+            closure(),
+            function(),
+            kept(),
+            only_read(0),
+            only_read(1),
+        )
+    }
+}

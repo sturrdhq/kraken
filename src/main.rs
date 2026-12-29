@@ -18,6 +18,7 @@ mod dependencies;
 mod diagnostics;
 mod docs;
 mod doctor;
+mod fixed_tables;
 mod format;
 mod git;
 mod handed_on;

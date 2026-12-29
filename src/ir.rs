@@ -4,6 +4,7 @@ use std::fmt::Write;
 use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
+use crate::fixed_tables::FixedTables;
 use crate::joined::join;
 use crate::checker::{BUILTIN_ASSERT, block_reads, copied_by, index_has_parts, is_key_to_read, only_reads, reads, stmts_read, wants_view};
 use crate::handed_on::hand_on;
@@ -230,6 +231,11 @@ pub enum IrConst {
     FloatNan(FloatType),
     /// A function as a value, by its full name.
     Function(String),
+    /// These three are only in a table that stays in the program, see `fixed_tables`.
+    List(Vec<IrConst>),
+    Array(Vec<IrConst>),
+    /// With a value for each field.
+    Struct(Vec<IrConst>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,6 +564,8 @@ pub enum IrInst {
         dst: LocalId,
         elem_ty: Type,
         values: Vec<IrConst>,
+        /// True if the list is the same table in the program at each call, see `fixed_tables`. Then nothing closes it.
+        fixed: bool,
     },
     ListInit {
         dst: LocalId,
@@ -1127,6 +1135,9 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         hand_on(f);
         join(f, registry);
     });
+    let tables = FixedTables::new(registry, &consts, &functions);
+    let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
+    all.for_each(|f| tables.keep(f));
 
     if RESULT_BY_ADDRESS {
         let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
@@ -1829,16 +1840,18 @@ fn fmt_inst(inst: &IrInst) -> String {
             dst,
             elem_ty,
             values,
+            fixed,
         } => {
+            let kind = if *fixed { "fixed_list" } else { "list_const" };
             if values.len() <= 8 {
                 let vs: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
                 format!(
-                    "%{dst} = list_const<{elem_ty}; {}>([{}])",
+                    "%{dst} = {kind}<{elem_ty}; {}>([{}])",
                     values.len(),
                     vs.join(", ")
                 )
             } else {
-                format!("%{dst} = list_const<{elem_ty}; {}>([...])", values.len())
+                format!("%{dst} = {kind}<{elem_ty}; {}>([...])", values.len())
             }
         }
         IrInst::ListInit {
@@ -5547,6 +5560,7 @@ impl<'a> FnLowerer<'a> {
                 dst,
                 elem_ty: ety,
                 values,
+                fixed: false,
             });
             self.register_temp(dst);
             return Some(dst);
