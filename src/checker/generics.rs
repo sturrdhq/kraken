@@ -3273,8 +3273,8 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Handles a loop over a type with its own `next`, or over the receiver of a channel. True if there is nothing more to check in it
-    /// now, because it gets written out as a `while` loop first, or because of a mistake.
+    /// Handles a loop over a type with its own `next`, or over the receiver of a channel. True if there is nothing more to
+    /// check in it now, because it gets written out as a `while` loop first, or because of a mistake.
     pub(super) fn has_own_loop(&mut self, iter: &ExprInfo, names: &[&Ident], span: Span) -> bool {
         let (pointer, ty) = match &iter.ty {
             Type::Ref { mutable, inner } => (Some(*mutable), &**inner),

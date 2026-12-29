@@ -822,13 +822,13 @@ fn main() {
     let one = sync.spawn(|| {
         let mut n = 0
         for x in from { n += x }
-        n
+        return n
     })
     let other = h.receiver.share()
     let two = sync.spawn(|| {
         let mut n = 0
         for x in other { n += x }
-        n
+        return n
     })
     for i in 0..=1000 { h.sender.send(i) }
     h.sender.close()
