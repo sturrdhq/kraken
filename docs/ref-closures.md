@@ -36,12 +36,12 @@ fn main() {
 | `\|x\| x * 2` | One parameter, and the result |
 | `\|a, b\| a + b` | Two parameters |
 | `\|\| load()` | None |
-| `\|x\| { ... }` | A block with several lines. `return` gives its result |
+| `\|x\| { ... }` | A block with several lines. Only `return` gives its result |
 | `\|x: int\| x * 2` | With a type, which is only needed if nothing else says it |
 
 `return` ends this one call of the closure, and not the function around it. `break` and `continue` can't leave it.
 
-A closure with several lines gives its result with `return`, like a function:
+A closure with `{ }` gives its result only with `return`, like a function:
 
 ```kraken body
 let half = |n: int| {
@@ -51,6 +51,24 @@ let half = |n: int| {
 print(half(8), half(7))
 //> 4 0
 ```
+
+Without the word, it is an error:
+
+```kraken error
+fn main() {
+    let next = |n: int| {
+        print("called")
+        n + 1
+    }
+    print(next(1))
+}
+```
+
+```text
+error: this value isn't returned
+```
+
+A last line without a value, such as `print(x)`, needs no `return`. If it calls a function whose result may be meant or not, say which one: `return work()` or `let _ = work()`. A call such as `sync.spawn(|| { work() })`, whose task nobody uses, needs neither.
 
 ## What it may do
 

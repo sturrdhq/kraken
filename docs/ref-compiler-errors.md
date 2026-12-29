@@ -707,6 +707,39 @@ error: `sign` can finish without returning a value
 
 **Fix:** Write `return` before the value, or add a `return` at the end.
 
+A closure with `{ }` needs one too:
+
+```kraken error
+fn main() {
+    let double = |x: int| { x * 2 }
+    print(double(4))
+}
+```
+
+```text
+error: this value isn't returned
+  = help: a closure with `{ }` only gives back a value with `return`. For one value alone, leave out the `{ }`
+```
+
+If the last line of a closure is a call, and something uses the closure, the compiler can't know whether you want the result of that call:
+
+```kraken error
+import "std/sync"
+
+fn work() -> int { return 1 }
+
+fn main() {
+    let task = sync.spawn(|| { work() })
+    task.wait()
+}
+```
+
+```text
+error: this closure doesn't say whether it gives back the value of its last line
+```
+
+**Fix:** Write `return work()` to get the result, or `let _ = work()` if nobody needs it. `kraken lint --fix` writes the `return` in older programs, because that is what they did before.
+
 ### missing-return-value
 
 The function needs a result, but the `return` has none.
