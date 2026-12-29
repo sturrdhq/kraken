@@ -143,9 +143,17 @@ impl Rewrite for Defaults<'_> {
     }
 }
 
-/// How the value of `arg` is written, or `...` if that is too long.
-fn text_of(arg: &CallArg) -> String {
-    arg.value.text_with(None).unwrap_or("...".to_string())
+/// How `value` is written, or `...` if that is too long.
+fn text_of(value: &Expr) -> String {
+    // `value_text` leaves out the module of a name, so the line would be wrong with one of another module.
+    let with_operators = || {
+        let mut has_module = false;
+        in_expr(value, &mut |node| {
+            has_module |= matches!(node, Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if name.contains("::"));
+        });
+        Some(value_text(value)).filter(|text| !has_module && text.chars().count() <= 70)
+    };
+    value.text_with(None).or_else(with_operators).unwrap_or("...".to_string())
 }
 
 /// How `ty` is written where it is known without its module.
@@ -206,9 +214,9 @@ fn left_out(
                     let mut in_order: Vec<&str> = args.iter().filter_map(|arg| Some(arg.name.as_ref()?.name.as_str())).collect();
                     let place = |name: &str| params.iter().position(|(param, _)| is_name_of(name, param));
                     in_order.sort_by_key(|name| place(name));
-                    let value_of = |name: &str| args.iter().find(|arg| arg.name.as_ref().is_some_and(|own| own.name == name)).map_or("...".to_string(), text_of);
+                    let value_of = |name: &str| args.iter().find(|arg| arg.name.as_ref().is_some_and(|own| own.name == name)).map_or("...".to_string(), |arg| text_of(&arg.value));
                     let named: Vec<String> = in_order.iter().map(|name| format!("{name}: {}", value_of(name))).collect();
-                    let before = args.iter().take_while(|arg| arg.name.is_none()).map(text_of);
+                    let before = args.iter().take_while(|arg| arg.name.is_none()).map(|arg| text_of(&arg.value));
                     let call: Vec<String> = before.chain(named).collect();
                     let found = wrong(format!("`{}` comes before `{later}`", name.name), name.span);
                     return Err(Box::new(found.with_help(format!("the arguments have the same order as the parameters: `{function}({})`", call.join(", ")))));
@@ -244,15 +252,16 @@ fn left_out(
 }
 
 impl<'a> FnChecker<'a> {
+    /// Whether one of these parameters has a default value. Nearly every function has none, so this comes first in every call.
+    pub(super) fn has_default(&self, params: &[(String, Type, Span)]) -> bool {
+        let defaults = &self.registry.defaults;
+        !defaults.is_empty() && params.iter().any(|(.., place)| defaults.contains_key(place))
+    }
+
     /// Looks for the parameters that a call leaves out. True if the call can't be checked as it is: the default values
     /// have to be put in first, or there is a mistake, which is reported here. The arguments are checked then.
     pub(super) fn leaves_out_params(&mut self, function: &str, params: &[(&str, Span)], args: &'a [CallArg], call: Span) -> bool {
-        let defaults = &self.registry.defaults;
-        // Nearly every program has none, and nearly every call is complete.
-        if defaults.is_empty() || !params.iter().any(|(_, place)| defaults.contains_key(place)) {
-            return false;
-        }
-        match left_out(function, params, args, call, defaults) {
+        match left_out(function, params, args, call, &self.registry.defaults) {
             Ok(all) if all.is_empty() => return false,
             Ok(all) => self.complete(call, all),
             Err(found) => self.report(*found),
@@ -314,12 +323,13 @@ impl<'a> FnChecker<'a> {
         if self.registry.c_layouts.contains_key(name) {
             return Some(found.with_help(ZERO_REST));
         }
-        let given = given.iter().zip(args).filter(|(_, arg)| !is_put_in(arg.value.span)).map(|(field, arg)| format!("{field}: {}", text_of(arg)));
+        let given = given.iter().zip(args).filter(|(_, arg)| !is_put_in(arg.value.span)).map(|(field, arg)| format!("{field}: {}", text_of(&arg.value)));
         let all: Vec<String> = given.chain(missing.iter().map(|(field, _)| format!("{field}: ..."))).collect();
         let line = format!("{name}({})", all.join(", "));
         let them = if missing.len() == 1 { "it" } else { "them" };
-        // The types of `Stack[int]` belong to the version, and may not be written there.
-        let is_short = line.len() < 100 && !name.contains('[');
+        // The types of `Stack[int]` belong to the version, and may not be written there. A wrong name has a message of its own.
+        let is_wrong = |arg: &CallArg| arg.name.as_ref().is_some_and(|name| !fields.iter().any(|(field, ..)| *field == name.name));
+        let is_short = line.len() < 100 && !name.contains('[') && !args.iter().any(is_wrong);
         Some(found.with_some_help(is_short.then(|| format!("write {them} too: `{line}`"))))
     }
 
@@ -622,7 +632,7 @@ impl<'p> ProgramChecker<'p> {
             TypeKind::Optional(_) => text_of_type(one.ty),
             _ => text_of_type(&TypeExpr { kind: TypeKind::Optional(Box::new(one.ty.clone())), span: one.ty.span }),
         };
-        let value = one.value.text_with(None).unwrap_or("...".to_string());
+        let value = text_of(one.value);
         format!("use an optional, `{name}: {ty} = none`, and {does} in the function: `let {name} = {name} else {value}`")
     }
 
