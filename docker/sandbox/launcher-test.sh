@@ -29,8 +29,13 @@ named() {
     done
 }
 of_jobs() { of_users 20000 39999 | wc -l; }
-# Who still runs as a user of a job or of the website, with names.
-left() { local p; for p in $(of_users 10001 39999); do echo "$(stat -c %u "/proc/$p" 2>/dev/null) $(cat "/proc/$p/comm" 2>/dev/null);"; done | tr '\n' ' '; }
+# Who still runs as a user of a job or of the website: the name, the user, and who has started it.
+left() {
+    local p
+    for p in $(of_users 10001 39999); do
+        awk -v user="$(stat -c %u "/proc/$p" 2>/dev/null)" '/^Name:/ { n = $2 } /^PPid:/ { print n, "of user", user, "started by", $2 ";" }' "/proc/$p/status" 2>/dev/null
+    done | tr '\n' ' '
+}
 folders() { find /run/jobs -mindepth 1 -maxdepth 1 | wc -l; }
 nothing_left() { [ "$(of_jobs) $(folders)" = "0 0" ]; }
 # A door that has a job: a child of the launcher that has a child itself. After a killed door, it can also be the process
@@ -165,8 +170,10 @@ site "$top/attack" stuck >/dev/null 2>&1 &
 sleep 2
 kill -9 "$(named sleep "$launcher" | head -1)"; ending=$(date +%s%3N); wait "$launcher"; code=$?; launcher=
 check "the launcher ends with the website, also with files that can't be closed in peace" "$code $((($(date +%s%3N) - ending) / 1000))" "137 0"
-# The attacker isn't a child of the launcher, so it is still there.
-kill -9 $(of_users "$site_user" "$site_user") 2>/dev/null; soon 20 '[ -z "$(left)" ]'; check "nobody is left after that" "$(left)" ""
+# The attacker isn't a child of the launcher, so it is still there. Nobody else may be.
+sleep 2; echo "        still there 2 s later: $(left)"
+check "only the attacker is still there" "$(left | tr ';' '\n' | awk 'NF && $1 != "attack"')" ""
+kill -9 $(named attack) 2>/dev/null; soon 20 '[ -z "$(left)" ]'; check "nobody is there without the attacker" "$(left)" ""
 
 # ---- a log that nobody reads, and that the website has filled ----
 mkfifo "$top/pipe"; exec 9<>"$top/pipe"
@@ -227,4 +234,4 @@ echo "        one program: $(times direct) ms with the sandbox alone, $(times th
 stop
 
 echo "$good of $((good + red)) passed"
-[ $red = 0 ] && [ $good -ge 58 ]
+[ $red = 0 ] && [ $good -ge 59 ]
