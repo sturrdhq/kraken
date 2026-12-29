@@ -112,7 +112,7 @@ struct Writer {
             }
         }
         if slug.is_empty() { slug = str("section") }
-        let used = self.slugs.get_or_insert(&slug, -1)
+        let used = self.slugs.get_or_insert(slug.copy(), -1)
         if *used < 0 {
             *used = 0
             return slug
@@ -121,7 +121,7 @@ struct Writer {
         while true {
             number += 1
             let numbered = f"{slug}-{number}"
-            let used = self.slugs.get_or_insert(&numbered, -1)
+            let used = self.slugs.get_or_insert(numbered.copy(), -1)
             if *used < 0 {
                 *used = 0
                 self.slugs[slug] = number

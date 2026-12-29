@@ -5,7 +5,7 @@ use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
 use crate::joined::join;
-use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, only_reads, reads, stmts_read, wants_view};
+use crate::checker::{BUILTIN_ASSERT, block_reads, copied_by, index_has_parts, only_reads, reads, stmts_read, wants_view};
 use crate::handed_on::hand_on;
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
@@ -4764,10 +4764,13 @@ impl<'a> FnLowerer<'a> {
         in_value_pos: bool,
         move_ident: bool,
     ) -> Option<LocalId> {
+        // The map makes this copy itself, and only for a new key.
+        let is_late = self.registry.late_copies.get(&self.key).is_some_and(|copies| copies.contains(&expr.span));
+        let expr = copied_by(expr).filter(|_| is_late).unwrap_or(expr);
         if let Some(value) = self.already_lowered(expr) {
             return Some(value);
         }
-        if self.is_copied_text(expr) {
+        if self.is_text_copy(expr) {
             let text = self.lower_expr_uncopied(expr, None, true, false)?;
             let view = self.value_to_compare(text);
             return Some(self.lower_own_text(view));
@@ -4775,8 +4778,8 @@ impl<'a> FnLowerer<'a> {
         self.lower_expr_uncopied(expr, expected, in_value_pos, move_ident)
     }
 
-    /// Whether the text of `expr` is copied, because a `str` is needed there. `word` is `str(word)` then.
-    fn is_copied_text(&self, expr: &Expr) -> bool {
+    /// Whether `expr` is a `word.copy()` that gives a `str`, although `word` is a pointer to a `&str` or a `&mut str`.
+    fn is_text_copy(&self, expr: &Expr) -> bool {
         self.registry.text_copies.get(&self.key).is_some_and(|copies| copies.contains(&expr.span))
     }
 
@@ -5310,7 +5313,7 @@ impl<'a> FnLowerer<'a> {
         expr: &Expr,
         expected: Option<&Type>,
     ) -> Option<(Type, IrConst)> {
-        if self.already_lowered(expr).is_some() || self.is_copied_text(expr) {
+        if self.already_lowered(expr).is_some() || self.is_text_copy(expr) {
             return None;
         }
         let of_branches = match expected {
@@ -8345,6 +8348,10 @@ impl<'a> FnLowerer<'a> {
                 self.emit(IrInst::CopyLocal { dst, src: recv });
                 return Some(dst);
             }
+            // `lower_expr_inner` makes a `str` of it.
+            if matches!(recv_ty, Type::Ref { mutable: true, .. }) && recv_ty.behind_pointers().is_text() {
+                return Some(self.value_to_compare(recv));
+            }
             let dst_ty = recv_ty.copied();
             if let (Type::Optional(pointer), true) = (&recv_ty, dst_ty != recv_ty) {
                 return Some(self.lower_copy_behind_optional(recv, pointer, dst_ty));
@@ -10210,7 +10217,8 @@ fn can_copy(from: &Type, to: &Type) -> bool {
 fn like_the_left<'t>(left: &'t Type, right: &Expr) -> Option<&'t Type> {
     let is_text = matches!(left, Type::Str | Type::StrView);
     let has_branches = matches!(right.kind, ExprKind::Ternary { .. } | ExprKind::If { .. } | ExprKind::When { .. });
-    Some(left).filter(|_| !(is_text && has_branches))
+    let has_else = matches!(right.kind, ExprKind::ElseValue { .. } | ExprKind::ElseBlock { .. });
+    Some(left).filter(|_| !is_text || !has_branches && !has_else)
 }
 
 fn is_const_scalar_elem_ty(ty: &Type) -> bool {
