@@ -1302,7 +1302,7 @@ impl<'a> FnChecker<'a> {
             None => None,
         };
         let branch_exp = if expect_value && !then_div {
-            first_known(expected, &then_info.ty, other)
+            first_known(expected, &then_info.ty, other).filter(|ty| expected.is_some() || !is_gone_after_block(ty, other))
         } else {
             expected
         };
@@ -1771,7 +1771,9 @@ impl<'a> FnChecker<'a> {
                 }
             }
 
-            let arm_exp = expected.or(merged_info.as_ref().and_then(|m| known_so_far(&m.ty, value_of(&arm.body))));
+            let value = value_of(&arm.body);
+            let known = merged_info.as_ref().and_then(|m| known_so_far(&m.ty, value));
+            let arm_exp = expected.or(known.filter(|ty| !is_gone_after_block(ty, value)));
             self.skip_spans.push(span);
             let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
             // The names in the pattern are in a scope around the block, and go away with it. A new value that

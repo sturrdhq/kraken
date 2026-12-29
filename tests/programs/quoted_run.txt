@@ -568,15 +568,25 @@ fn main() {
 //> 1 "two, which is long enough too" one text that is long enough
 
 === formatted_text_follows_a_later_value
-fn own(n: int) -> str { return str(n * 2) }
+fn own(n: int) -> str { return f"{n * 2}" }
 
 fn name(n: int) -> str {
-    let made = when n { 0 { "none" } 1 { f"a{n}" } _ { own(n) } }
+    let made = when n {
+        0 { "none" }
+        1 { f"a{n}" }
+        _ { own(n) }
+    }
+    return made
+}
+
+/// Without a `str` in another branch, formatted text at the end of a block is one too.
+fn short(n: int) -> str {
+    let made = if n == 0 { "none" } else { f"b{n}" }
     return made
 }
 
 fn main() {
-    for n in 0..3 { print(name(n)) }
+    for n in 0..3 { print(name(n), short(n)) }
     let n = 4
     let mut all = ["x", f"y{n}", own(n)]
     all[1].push('!')
@@ -587,9 +597,9 @@ fn main() {
     let by_name = ["a": f"{n}", "b": own(n)]
     print(by_name["a"], by_name["b"])
 }
-//> none
-//> a1
-//> 4
+//> none none
+//> a1 b1
+//> 4 b2
 //> ["x", "y4!", "8"]
 //> about 4.
 //> 4 8

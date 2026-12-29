@@ -120,6 +120,12 @@ pub(super) fn known_so_far<'t>(ty: &'t Type, next: Option<&Expr>) -> Option<&'t 
     Some(ty).filter(|ty| **ty != Type::StrView || !next.is_some_and(is_open))
 }
 
+/// Whether `next` is formatted text at the end of a block and would be a `&str` because the values so far are a `ty`. It would
+/// be gone after the block, so it is a `str` instead, and the others are one too.
+pub(super) fn is_gone_after_block(ty: &Type, next: Option<&Expr>) -> bool {
+    *ty == Type::StrView && next.is_some_and(|next| matches!(next.kind, ExprKind::Format(_)))
+}
+
 /// The type to expect of a value that is only read. In `name == (found else "none")`, `found` says what `"none"` is.
 fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
     let has_else = matches!(expr.kind, ExprKind::ElseValue { .. } | ExprKind::ElseBlock { .. });
