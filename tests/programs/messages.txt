@@ -3863,3 +3863,28 @@ fn main() { print(may_enter(20, "Bo")) }
 //>   = help: to go on with the line before, put the `||` at its end:
 //>               let ok = age > 18 ||
 //>                   name == "Ada"
+
+=== an if let with the block of the error on the next line
+fn load(n: int) -> int fails str { return n }
+
+fn main() {
+    if let x = load(1) { print(x) } else err
+    { print(err) }
+}
+//> error: expected `{`, found `err`
+//>  --> main.kr:4:42
+//>   |
+//> 4 |     if let x = load(1) { print(x) } else err
+//>   |                                          ^^^
+
+=== an if let with two names for the error
+fn load(n: int) -> int fails str { return n }
+
+fn main() {
+    if let x = load(1) { print(x) } else a, b { print(a) }
+}
+//> error: expected `{`, found `a`
+//>  --> main.kr:4:42
+//>   |
+//> 4 |     if let x = load(1) { print(x) } else a, b { print(a) }
+//>   |                                          ^

@@ -375,19 +375,6 @@ fn main() {
     print(s)
 }
 //> `s` may have already been moved
-=== no_block_after_the_name
-fn load(n: int) -> int fails str { return n }
-fn main() {
-    if let x = load(1) { print(x) } else err
-    { print(err) }
-}
-//> expected `{`, found `err`
-=== two_names_for_the_error
-fn load(n: int) -> int fails str { return n }
-fn main() {
-    if let x = load(1) { print(x) } else a, b { print(a) }
-}
-//> expected `{`, found `a`
 === an_error_of_a_condition
 fn main() {
     let x = 3
