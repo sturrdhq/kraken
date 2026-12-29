@@ -224,6 +224,59 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks `xs.sum()`, `xs.min()` and `xs.max()`.
+    pub(super) fn check_total(
+        &mut self,
+        (op, method): (TotalOp, Span),
+        (object, recv): (&'a Expr, &ExprInfo),
+        place: &Option<PlaceInfo>,
+        item: Type,
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        let name = op.name();
+        if !args.is_empty() {
+            let found = Diagnostic::error(format!("`.{name}()` of a list takes no arguments"), span).with_code("argument-form");
+            self.report(match op {
+                TotalOp::Sum => found,
+                _ => found.with_help(format!(
+                    "`xs.{name}()` is the {} item of the list. For two numbers, it is `a.{name}(b)`",
+                    if op == TotalOp::Min { "smallest" } else { "largest" }
+                )),
+            });
+            self.check_args(args);
+        }
+        if let Some(p) = place {
+            self.check_place_not_locked(p, false, "use", object.span);
+        }
+        // In generic code, the result is a pointer for every type.
+        let copies = self.copies_item(&item, method.hidden(0));
+        let fits = match op {
+            _ if item.is_error() => return ExprInfo::error(),
+            TotalOp::Sum => item.is_numeric(),
+            _ => item.is_numeric() || item == Type::Char || item.is_text() || item == bytes_view(),
+        };
+        if !fits {
+            let found = match op {
+                TotalOp::Sum => {
+                    let found = Diagnostic::error(format!("`.sum()` adds up numbers, and the items of this list are `{item}`"), span);
+                    match item.is_text() {
+                        true => found.with_help("to put texts together, use `.join(\"\")`"),
+                        false => found,
+                    }
+                }
+                _ => Diagnostic::error(format!("`.{name}()` needs items with an order, and `{item}` has no `<`"), span)
+                    .with_help("write a loop that keeps the best item so far, or use `.sort_by(|a, b| ..)`, which takes the order from you"),
+            };
+            self.report(found.with_code("cannot-apply"));
+            return ExprInfo::error();
+        }
+        match op.result(&item, copies) {
+            Type::Optional(inner) if *inner != item => self.item_or_none(recv, place, item, span),
+            ty => ExprInfo::primitive(ty),
+        }
+    }
+
     /// `xs[-1]`, which counts from the end in other languages. True if `index` is such a number.
     pub(super) fn refuse_negative_position(&mut self, object: &Expr, index: &Expr) -> bool {
         let ExprKind::Unary { op: UnaryOp::Neg, expr } = &index.kind else { return false };

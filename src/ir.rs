@@ -11,7 +11,7 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE, SAME_PLACE, RESULT_BY_ADDRESS,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE, SAME_PLACE, RESULT_BY_ADDRESS, TotalOp,
     SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, has_unknown_ty, is_bytes, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
@@ -614,6 +614,16 @@ pub enum IrInst {
         last: bool,
         elem_ty: Type,
         is_ref: bool,
+    },
+    /// `list.sum()`, `list.min()` or `list.max()`. For an array, `list` is a pointer to it, and `array` is how many items it has.
+    ListTotal {
+        dst: LocalId,
+        op: TotalOp,
+        list: LocalId,
+        array: Option<usize>,
+        elem_ty: Type,
+        is_ref: bool,
+        at: Span,
     },
     /// `list.contains(val)`, or `list.index_of(val)` if `position` is true.
     ListContains {
@@ -1333,6 +1343,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     }
                     | IrInst::ListLen { dst, list: src, .. }
                     | IrInst::ListEnd { dst, list: src, .. }
+                    | IrInst::ListTotal { dst, list: src, .. }
                     | IrInst::MapLen { dst, map: src, .. }
                     | IrInst::StrFromView { dst, view: src }
                     | IrInst::ViewAsStr { dst, view: src }
@@ -1862,6 +1873,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             let name = if *last { "last" } else { "first" };
             format!("%{dst} = list_{name}(%{list})")
         }
+        IrInst::ListTotal { dst, op, list, .. } => format!("%{dst} = list_{}(%{list})", op.name()),
         IrInst::ListGet {
             dst, list, index, ..
         } => format!("%{dst} = list_get(%{list}, %{index})"),
@@ -8387,9 +8399,9 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        // Place-based read methods (`.get`, `.first`, `.last`, `.slice`, `.len`, `.is_empty`) on fixed arrays must borrow the
+        // Place-based read methods (`.get`, `.first`, `.last`, `.slice`, `.len`, `.is_empty`, `.sum`, `.min`, `.max`) on fixed arrays must borrow the
         // original storage directly (never copy a stack array by value before taking `&arr->data[i]`).
-        if matches!(method.name.as_str(), "get" | "first" | "last" | "slice" | "len" | "is_empty")
+        if matches!(method.name.as_str(), "get" | "first" | "last" | "slice" | "len" | "is_empty" | "sum" | "min" | "max")
             && is_place_expr(object)
             && let Some((place, pty, _)) = self.lower_place_with_ty(object)
         {
@@ -8446,7 +8458,7 @@ impl<'a> FnLowerer<'a> {
                         return Some(dst);
                     }
                     "slice" => return self.lower_slice(place, pty, args),
-                    "get" | "first" | "last" => {
+                    "get" | "first" | "last" | "sum" | "min" | "max" => {
                         let arr_ptr = if ref_depth == 0 {
                             let p = self.new_local(
                                 "_arr_ptr",
@@ -8478,6 +8490,9 @@ impl<'a> FnLowerer<'a> {
                             }
                             cur
                         };
+                        if let Some(op) = TotalOp::method(&method.name) {
+                            return Some(self.lower_total(op, method, arr_ptr, Some(len), *elem_ty, true));
+                        }
                         let idx = self.lower_position_in_array(method, args, len)?;
                         let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                         let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
@@ -8528,6 +8543,22 @@ impl<'a> FnLowerer<'a> {
         self.terminate(IrTerm::Jump(done_bb));
         self.switch_to(done_bb);
         self.register_temp(dst);
+        dst
+    }
+
+    /// `xs.sum()`, `xs.min()` or `xs.max()`, for a list or for a pointer to an array of `array` items.
+    fn lower_total(
+        &mut self,
+        op: TotalOp,
+        method: &Ident,
+        list: LocalId,
+        array: Option<usize>,
+        elem_ty: Type,
+        is_ref: bool,
+    ) -> LocalId {
+        let copies = self.registry.copies_item(&elem_ty, method.span.hidden(0));
+        let dst = self.new_local("_total", op.result(&elem_ty, copies));
+        self.emit(IrInst::ListTotal { dst, op, list, array, elem_ty, is_ref, at: method.span });
         dst
     }
 
@@ -8896,6 +8927,10 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
+                name if TotalOp::method(name).is_some() => {
+                    let op = TotalOp::method(name).expect("asked just now");
+                    Some(self.lower_total(op, method, recv, None, *elem_ty, is_ref))
+                }
                 "contains" | "index_of" => {
                     let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
                     let position = method.name == "index_of";
@@ -8947,7 +8982,7 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
-                "get" | "first" | "last" => {
+                "get" | "first" | "last" | "sum" | "min" | "max" => {
                     let arr_ptr = if is_ref {
                         recv
                     } else {
@@ -8965,6 +9000,9 @@ impl<'a> FnLowerer<'a> {
                         });
                         p
                     };
+                    if let Some(op) = TotalOp::method(&method.name) {
+                        return Some(self.lower_total(op, method, arr_ptr, Some(len), *elem_ty, true));
+                    }
                     let idx = self.lower_position_in_array(method, args, len)?;
                     let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                     let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
@@ -10588,7 +10626,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
                 matches!(
                     name,
                     "len" | "is_empty" | "get" | "first" | "last" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
-                        | "text"
+                        | "text" | "sum" | "min" | "max"
                 ) || NumberOp::method(name).is_some()
             };
             if let ExprKind::Field { object, field } = &callee.kind

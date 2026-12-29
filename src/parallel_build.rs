@@ -1731,10 +1731,39 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
         memcpy(&a, &x, sizeof(a));                                            \
         return a;                                                             \
     }
+/* `xs.min()` and `xs.max()` for floats, with at least one item: the same as `x.min(y)` for one item after the other.
+ * ARM has that as one instruction, and clang makes a fast loop of it. x86-64 needs several, so `k` items go side by side
+ * there: `x < m ? x : m` is one instruction, and keeps `m` if `x` is a nan. The last `k` items can be in it twice. It
+ * can't tell -0.0 from 0.0, and `worst` is also what is left if all are nan, so these go the simple way again. */
+#if defined(__aarch64__)
+#define KR_SIDE_BY_SIDE false
+#else
+#define KR_SIDE_BY_SIDE true
+#endif
+#define KR_MIN_MAX_OF(name, type, k, sign, worst, one)                        \
+    KR_UNUSED static type name(const type* xs, size_t n) {                    \
+        if (KR_SIDE_BY_SIDE && n >= 2 * k) {                                  \
+            type m[k];                                                        \
+            for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
+            for (size_t i = k; i < n; i += k) {                               \
+                const type* x = xs + (n - i >= k ? i : n - k);                \
+                for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
+            }                                                                 \
+            for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0]; \
+            if (m[0] != 0 && m[0] != worst) return m[0];                      \
+        }                                                                     \
+        type best = xs[0];                                                    \
+        for (size_t i = 1; i < n; i++) best = one(best, xs[i]);               \
+        return best;                                                          \
+    }
 KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
 KR_MIN_MAX(kr_max_f32, float, uint32_t, &, fmaxf)
 KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
 KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
+KR_MIN_MAX_OF(kr_min_of_f32, float, 16, <, INFINITY, kr_min_f32)
+KR_MIN_MAX_OF(kr_max_of_f32, float, 16, >, -INFINITY, kr_max_f32)
+KR_MIN_MAX_OF(kr_min_of_f64, double, 8, <, INFINITY, kr_min_f64)
+KR_MIN_MAX_OF(kr_max_of_f64, double, 8, >, -INFINITY, kr_max_f64)
 KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
     if (v >= 0) return kr_fmt_u64((uint64_t)v, out);
     out[0] = '-';
@@ -2028,8 +2057,8 @@ mod tests {
         assert!(!rt.contains("static KrHashKeys kr_hash_keys;"));
     }
 
-    /// The functions in C code, by name, as words and signs without comments. `KR_MIN_MAX(kr_min_f32, ..)` makes
-    /// one too.
+    /// The functions in C code, by name, as words and signs without comments. `KR_MIN_MAX(kr_min_f32, ..)` and
+    /// `KR_MIN_MAX_OF(..)` make one too.
     fn c_functions(c: &str) -> HashMap<String, Vec<String>> {
         let mut code = String::new();
         let mut rest = c;
@@ -2058,7 +2087,8 @@ mod tests {
         for line in code.split_inclusive('\n') {
             let start = at;
             at += line.len();
-            if let Some(name) = line.strip_prefix("KR_MIN_MAX(").and_then(|args| args.split(',').next()) {
+            let args = ["KR_MIN_MAX(", "KR_MIN_MAX_OF("].iter().find_map(|name| line.strip_prefix(name));
+            if let Some(name) = args.and_then(|args| args.split(',').next()) {
                 found.insert(name.to_string(), words(line));
                 continue;
             }
@@ -2083,7 +2113,7 @@ mod tests {
     /// The header for the parts of a large program is written by hand. It needs each function of the runtime that
     /// the generated code can call, and its copies have to do the same as the ones in small programs.
     ///
-    /// This doesn't see a function that is made by another macro than `KR_MIN_MAX`, a new `#define` that the generated
+    /// This doesn't see a function that is made by another macro than `KR_MIN_MAX` and `KR_MIN_MAX_OF`, a new `#define` that the generated
     /// code writes, and names that begin with a piece, such as `kr_{op}_f64`.
     #[test]
     fn the_shared_header_has_what_large_programs_need() {

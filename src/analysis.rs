@@ -65,6 +65,12 @@ pub enum On {
     Text,
     List,
     TextList,
+    /// A list or an array of numbers.
+    Numbers,
+    /// A list or an array of numbers or `char`.
+    Ordered,
+    /// A list or an array of `str` or `&str`.
+    Texts,
     /// A list or an array of `u8`.
     Bytes,
     Array,
@@ -345,6 +351,11 @@ pub const METHODS: &[Method] = &[
         false,
         "How many items `f` says yes to.",
     ),
+    method(On::Numbers, "sum", "sum() -> T", false, "All items added up, with `+`. 0 if there are none."),
+    method(On::Ordered, "min", "min() -> T?", false, "The smallest item, or `none` if there are no items. A `nan` doesn't count."),
+    method(On::Ordered, "max", "max() -> T?", false, "The largest item, or `none` if there are no items. A `nan` doesn't count."),
+    method(On::Texts, "min", "min() -> &T?", false, "Borrows the first text in the order of `<`, or `none` if there are no items."),
+    method(On::Texts, "max", "max() -> &T?", false, "Borrows the last text in the order of `<`, or `none` if there are no items."),
     method(
         On::List,
         "retain",
@@ -1004,18 +1015,33 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
                 )
     );
     let is_bytes = is_bytes(ty.target());
+    let item = match ty.target() {
+        Ty::List(item) | Ty::Array(item, _) => Some(&**item),
+        _ => None,
+    };
+    let has_numbers = item.is_some_and(is_number);
+    let has_letters = item.is_some_and(|item| matches!(item, Ty::Named(name) if name == "char"));
+    let has_texts = item.is_some_and(|item| matches!(item, Ty::Named(_) | Ty::Ref { mutable: false, .. }) && item.receiver() == On::Text);
     let is_letter = matches!(ty.target(), Ty::Named(name) if name == "char" || name == "u8");
     let fits = move |m: &&Method| {
         Some(m.on) == on
             || (is_bytes && m.on == On::Bytes)
             || (is_letter && m.on == On::Letter)
             || (is_text_list && m.on == On::TextList)
+            || (has_numbers && matches!(m.on, On::Numbers | On::Ordered))
+            || (has_letters && m.on == On::Ordered)
+            || (has_texts && m.on == On::Texts)
             || (is_value && m.on == On::Any)
             || (is_value && m.on == On::Value && on != Some(On::Optional))
             || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
             || (m.on == On::Items && matches!(on, Some(On::List | On::Array)))
     };
     METHODS.iter().filter(fits)
+}
+
+/// True for a number itself, and not for a pointer to one.
+fn is_number(ty: &Ty) -> bool {
+    !matches!(ty, Ty::Ref { .. }) && matches!(ty.receiver(), On::Float | On::SignedInt | On::UnsignedInt)
 }
 
 /// True for `[u8]` and `[u8; N]`.
@@ -7590,6 +7616,11 @@ impl Walker {
             | ("first" | "last", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, *item))
             }
+            ("sum", Ty::List(item) | Ty::Array(item, _)) => item.settled(),
+            ("min" | "max", Ty::List(item) | Ty::Array(item, _)) if is_number(&item) || *item == Ty::named("char") => {
+                Ty::opt(item.settled())
+            }
+            ("min" | "max", Ty::List(item) | Ty::Array(item, _)) => Ty::opt(Ty::reference(false, *item)),
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
             ("get_or_insert", Ty::Map(_, value)) => Ty::reference(true, *value),
             ("take", target @ Ty::Opt(_)) => target,

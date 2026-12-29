@@ -768,3 +768,61 @@ fn main() {
 fn main() { let ages = ["Ada": 36]
 print(ages.last()) }
 //> `[&str: int]` has no method `last`
+
+=== sum_of_items_that_are_no_numbers
+struct User { age: int }
+fn main() {
+    print(["a", "b"].sum())
+    print([true, false].sum())
+    print([User(age: 1)].sum())
+}
+//> `.sum()` adds up numbers, and the items of this list are `&str`
+//> `.sum()` adds up numbers, and the items of this list are `bool`
+//> `.sum()` adds up numbers, and the items of this list are `User`
+
+=== largest_of_items_without_an_order
+struct User { age: int }
+fn main() {
+    let users = [User(age: 1)]
+    print(users.max())
+    print([true].min())
+}
+//> `.max()` needs items with an order, and `User` has no `<`
+//> `.min()` needs items with an order, and `bool` has no `<`
+
+=== largest_of_a_list_and_a_number
+fn main() {
+    let xs = [1, 2]
+    print(xs.max(5))
+    print(xs.sum(0))
+}
+//> `.max()` of a list takes no arguments
+//> `.sum()` of a list takes no arguments
+
+=== largest_text_while_the_list_changes
+fn main() {
+    let mut names = [str("a"), str("b")]
+    let last = names.max()
+    names.clear()
+    print(last)
+}
+//> cannot clear `names` while it is borrowed
+
+=== largest_text_of_a_list_that_is_gone
+fn top() -> &str? {
+    let names = [str("a")]
+    return names.max()
+}
+fn main() { print(top()) }
+//> cannot return a borrow of local variable `names`
+
+=== largest_in_generic_code_without_an_order
+struct User { age: int }
+fn largest[T](xs: &[T]) -> &T? { return xs.max() }
+fn main() { print(largest(&[User(age: 1)]) == none) }
+//> `.max()` needs items with an order, and `User` has no `<`
+
+=== largest_of_a_map
+fn main() { let ages = ["Ada": 36]
+print(ages.max()) }
+//> `[&str: int]` has no method `max`

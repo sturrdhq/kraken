@@ -43,7 +43,7 @@ use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
 use crate::types::{
     ARGUMENT_BY_ADDRESS, CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp,
-    RESULT_BY_ADDRESS, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, is_nullable_pointer, is_shown_in_steps, is_view,
+    RESULT_BY_ADDRESS, TEXT_OF, TextOp, TotalOp, Type, TypeRegistry, bytes_view, is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
 mod made_keys;
@@ -1680,6 +1680,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListLen { elem_ty, .. }
             | IrInst::ListGet { elem_ty, .. }
             | IrInst::ListEnd { elem_ty, .. }
+            | IrInst::ListTotal { elem_ty, array: None, .. }
             | IrInst::ListContains { elem_ty, .. }
             | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
@@ -1702,6 +1703,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::ArrayRepeat { elem_ty, len, .. }
             | IrInst::ArrayGet { elem_ty, len, .. }
             | IrInst::ArrayContains { elem_ty, len, .. }
+            | IrInst::ListTotal { elem_ty, array: Some(len), .. }
             | IrInst::ArraySwap { elem_ty, len, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), *len));
             }
@@ -3482,6 +3484,69 @@ impl<'a> CGenerator<'a> {
             format!("v{dst} = {found} != SIZE_MAX;")
         };
         writeln!(self.out, "    {code}").unwrap();
+    }
+
+    /// Writes `xs.sum()`, `xs.min()` or `xs.max()` as a loop at its place, for the `len` items at `data`.
+    fn emit_total(&mut self, dst: LocalId, op: TotalOp, (data, len): (&str, &str), item: &Type, at: Span) {
+        let ct = self.c_type(item);
+        let items = format!("const {ct}* _xs = {data}; size_t _n = {len};");
+        if op == TotalOp::Sum {
+            let next = match item {
+                Type::Int(it) if self.check_overflow => format!("kr_add_{}(_sum, _xs[_i], {})", it.as_str(), self.at(at)),
+                _ => format!("({ct})(_sum + _xs[_i])"),
+            };
+            writeln!(self.out, "    {{ {items} {ct} _sum = 0; for (size_t _i = 0; _i < _n; _i++) _sum = {next}; v{dst} = _sum; }}").unwrap();
+            return;
+        }
+        let (name, sign) = if op == TotalOp::Min { ("min", "<") } else { ("max", ">") };
+        // Where the best item so far is, for a value that isn't a number: these are compared by a function.
+        let is_better = match item {
+            Type::Str => Some(format!("kr_str_cmp(_xs[_i], *_best) {sign} 0")),
+            Type::StrView => Some(format!("kr_strview_cmp(_xs[_i], *_best) {sign} 0")),
+            ty if *ty == bytes_view() => {
+                let text = |bytes: &str| format!("(KrStrView){{ {bytes}.data, {bytes}.len }}");
+                Some(format!("kr_strview_cmp({}, {}) {sign} 0", text("_xs[_i]"), text("(*_best)")))
+            }
+            _ => None,
+        };
+        let opt = self.local_type(dst).clone();
+        let place = format!("v{dst}");
+        // In generic code, a number comes as a pointer too.
+        let by_value = opt == Type::Optional(Box::new(item.clone()));
+        let is_better = is_better.or_else(|| (!by_value).then(|| match item {
+            // As `kr_max_f64`: a number is better than a nan, and 0.0 is larger than -0.0.
+            Type::Float(_) => {
+                let (minus, plus) = if op == TotalOp::Min { ("_xs[_i]", "*_best") } else { ("*_best", "_xs[_i]") };
+                let is_better_zero = format!("_xs[_i] == *_best && signbit({minus}) && !signbit({plus})");
+                format!("_xs[_i] {sign} *_best || (*_best != *_best && _xs[_i] == _xs[_i]) || ({is_better_zero})")
+            }
+            _ => format!("_xs[_i] {sign} *_best"),
+        }));
+        let (best, some) = match (&is_better, item) {
+            (Some(is_better), _) => {
+                let some = if is_nullable_pointer(&opt) {
+                    format!("{place} = _best;")
+                } else {
+                    let value = if *item == Type::Str { "kr_str_as_view(_best)".to_string() } else { self.ref_to(item, "*_best") };
+                    self.put_some(&opt, &place, &value)
+                };
+                (format!("const {ct}* _best = &_xs[0]; for (size_t _i = 1; _i < _n; _i++) if ({is_better}) _best = &_xs[_i];"), some)
+            }
+            (None, Type::Float(ty)) => {
+                (format!("{ct} _best = kr_{name}_of_{}(_xs, _n);", ty.as_str()), self.put_some(&opt, &place, "_best"))
+            }
+            (None, _) => {
+                let next = format!("_best = _xs[_i] {sign} _best ? _xs[_i] : _best;");
+                let some = self.put_some(&opt, &place, "_best");
+                (format!("{ct} _best = _xs[0]; for (size_t _i = 1; _i < _n; _i++) {next}"), some)
+            }
+        };
+        let none = match &opt {
+            opt if is_nullable_pointer(opt) => format!("{place} = NULL;"),
+            opt if *item == Type::Str => format!("{place}.val.ptr = NULL; {}", self.put_none(opt, &place)),
+            opt => self.put_none(opt, &place),
+        };
+        writeln!(self.out, "    {{ {items} if (_n > 0) {{ {best} {some} }} else {{ {none} }} }}").unwrap();
     }
 
     fn emit_list_join(&mut self, elem: &Type) {
@@ -10059,6 +10124,18 @@ impl<'a> CGenerator<'a> {
                 };
                 writeln!(self.out, "    if ({len} > 0) {{ {some} }} else {{ {none} }}").unwrap();
             }
+            IrInst::ListTotal { dst, op, list, array, elem_ty, is_ref, at } => {
+                let hoisted = self.func.hoisted_bufs.get(list).filter(|hb| array.is_none() && !hb.is_str && hb.is_ref == *is_ref);
+                let (data, len) = match (array, hoisted) {
+                    (Some(len), _) => (format!("v{list}->data"), format!("(size_t){len}")),
+                    (None, Some(hb)) => (hb.ptr_name.clone(), hb.len_name.clone()),
+                    (None, None) => {
+                        let list = self.fields_of(*list, *is_ref);
+                        (format!("{list}data"), format!("{list}len"))
+                    }
+                };
+                self.emit_total(*dst, *op, (&data, &len), elem_ty, *at);
+            }
             IrInst::ListContains {
                 dst,
                 position,
@@ -15980,6 +16057,22 @@ fn classify_inst_for_hoist(
                 tracker.disqualify(root);
             }
         }
+        IrInst::ListTotal { dst, list, array: None, is_ref, .. } => {
+            disq!(*dst);
+            let root = resolve_alias(*list, alias_to_root);
+            if shapes
+                .get(&root)
+                .is_some_and(|&(_, s_ref, _, is_str)| !is_str && s_ref == *is_ref)
+            {
+                tracker.mark_access(root, false);
+            } else {
+                tracker.disqualify(root);
+            }
+        }
+        IrInst::ListTotal { dst, list, array: Some(_), .. } => {
+            disq!(*dst);
+            disq!(*list);
+        }
         IrInst::ListGet {
             dst,
             list,
@@ -16460,6 +16553,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ListLen { dst, .. }
         | IrInst::ListGet { dst, .. }
         | IrInst::ListEnd { dst, .. }
+        | IrInst::ListTotal { dst, .. }
         | IrInst::ListContains { dst, .. }
         | IrInst::ListJoin { dst, .. }
         | IrInst::ArrayInit { dst, .. }
@@ -17754,7 +17848,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             visit_place_reads(object, on_read);
             on_read(*more);
         }
-        IrInst::ListLen { list, .. } | IrInst::ListEnd { list, .. } => on_read(*list),
+        IrInst::ListLen { list, .. } | IrInst::ListEnd { list, .. } | IrInst::ListTotal { list, .. } => on_read(*list),
         IrInst::ListGet { list, index, .. } => {
             on_read(*list);
             on_read(*index);

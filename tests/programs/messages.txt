@@ -3877,3 +3877,13 @@ fn main() {
 //> 10 |     let m = c.receiver.recv_timeout(100) else { return }
 //>    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 //>    = help: handle the error first with `else err { ... }`
+=== the largest of a list, and of a number and another
+struct User { age: int }
+
+fn main() {
+    let xs = [1, 2]
+    print(xs.max(5))
+    print(["a", "b"].sum())
+    print([User(age: 1)].min() == none)
+}
+//> 
