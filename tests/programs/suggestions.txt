@@ -5264,3 +5264,104 @@ fn main() {
 //>   |           ^^^^^ expected `&mut User`, found `User`
 //>   = help: the `*` reads the value, and a pointer to it is needed here, so leave out the `*`:
 //>               older(user)
+
+=== a closure in one line without return
+fn main() {
+    let doubled = [1, 2].map(|x| { x * 2 })
+    print(doubled)
+}
+//> error: this value isn't returned
+//>  --> main.kr:2:36
+//>   |
+//> 2 |     let doubled = [1, 2].map(|x| { x * 2 })
+//>   |                                    ^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`. For one value alone, leave out the `{ }`:
+//>               let doubled = [1, 2].map(|x| x * 2)
+
+=== a closure with two lines without return
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        double + 1
+    })
+    print(sums)
+}
+//> error: this value isn't returned
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         double + 1
+//>   |         ^^^^^^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`, so write it before the value:
+//>               return double + 1
+
+=== a closure that returns in one branch only
+fn main() {
+    let names = [1, 2].map(|x| {
+        print(x)
+        if x > 1 { return "many" } else { "one" }
+    })
+    print(names)
+}
+//> error: this value isn't returned
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         if x > 1 { return "many" } else { "one" }
+//>   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`, so write it before the value:
+//>               if x > 1 { return "many" } else { return "one" }
+
+=== a task that ends with a call
+import "std/sync"
+
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let task = sync.spawn(|| { save(1) })
+    task.wait()
+}
+//> error: this closure doesn't say whether it gives back the value of its last line
+//>  --> main.kr:6:32
+//>   |
+//> 6 |     let task = sync.spawn(|| { save(1) })
+//>   |                                ^^^^^^^
+//>   = help: to give it back, write `return` before it. If nobody needs it, write `let _ =` before it
+//=
+import "std/sync"
+
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let task = sync.spawn(|| { return save(1) })
+    print(task.wait())
+    let quiet = sync.spawn(|| { let _ = save(1) })
+    quiet.wait()
+}
+
+=== a closure with a name that ends with a call
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let twice = |n: int| {
+        print(n)
+        save(n * 2)
+    }
+    print(twice(1))
+}
+//> error: this closure doesn't say whether it gives back the value of its last line
+//>  --> main.kr:6:9
+//>   |
+//> 6 |         save(n * 2)
+//>   |         ^^^^^^^^^^^
+//>   = help: to give it back, write `return` before it. If nobody needs it, write `let _ =` before it
+//=
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let twice = |n: int| {
+        print(n)
+        return save(n * 2)
+    }
+    print(twice(1))
+    let quiet = |n: int| { let _ = save(n) }
+    quiet(1)
+}
