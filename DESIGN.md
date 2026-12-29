@@ -347,6 +347,32 @@ fn main() {
 - **Where the text is only read, it needs no copy:** `name == "Ada"`, `ages[word]`, `ages[word] += 1`, `names.contains(word)` and `when &name { "Ada" { .. } }` use the text where it is. Only `names == ["Ada"]` makes the list first. `ages[word.copy()] = 1` needs one, because the key can be new.
 - **A text in quotes works as a `&&str` too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
 
+### A Pointer to a Number Where a Number Is Needed
+Where a number, a `bool` or a `char` is needed, a pointer to one is enough. There, `r` means `*r`, and the program is the same as the one with the `*`: reading a number costs no more than reading the pointer.
+
+```kraken
+fn next(r: &int) -> int { return r + 1 }
+
+fn above(low: &int) -> fn(int) -> bool { return |x| x > low }
+
+fn main() {
+    let ages = ["ada": 36]
+    let mut age = ages.get("ada") else 0
+    let is_older = above(&age)
+    age += 1
+    print(age, next(&age), is_older(37), is_older(36)) // 37 38 true false
+}
+```
+
+- **Where:** arguments, fields, enum values, `let x: int = r` and other assignments, `return`, the items of a list, the keys and values of a map; both sides of an operator, `-r` and `!r`; the condition of `if`, `while` and `? :`; an index, a range and `r as float`. An `int?` works too. A `&mut int` is only read there, and it stays usable.
+- **Next to a number, a pointer to one is a number:** `ages.get("ada") else 0`, `known ? r : 0`, `[r, 0]` and `first(r, 0)` with `fn first[T](a: T, b: T)`.
+- **Where nothing needs a number, it stays a pointer:** `let a = r`, `[r, s]`, `known ? r : s` and `first(r, s)`.
+- **`a == b` compares the values** of two pointers anyway. For the place, there is `same_place(a, b)`.
+- **To change the number, the `*` has to be written:** `*n += 1` with `n: &mut int`. It shows that something changes which belongs to somebody else.
+- **A closure that is kept takes the number along,** as with `*low`. If the number changes later, the closure has the old one.
+- **What stays an error:** a `&int?` where an `int?` is needed (write `.copy()`), a `[&int]` for a `[int]`, another type of number (write `r as float`), and a `&` in front of a number: with `fn half(x: int)`, `half(&count)` has one sign too many.
+- In generic code, `return a` with `a: &T` and the result `T` is right for a number, and for all other types an error that names the type.
+
 ### Text Over Several Lines (`"""`)
 ```kraken
 let page = """
