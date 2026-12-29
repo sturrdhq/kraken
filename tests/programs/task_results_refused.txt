@@ -361,3 +361,137 @@ fn main() {
     print(twice(|| task.wait()))
 }
 //> this closure can't give `task` away
+
+=== loop_over_a_channel
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for x in c { print(x) }
+}
+//> cannot iterate over `std/sync.Channel[int]`
+//> write `c.receiver`
+
+=== loop_over_a_pointer_to_a_channel
+import "std/sync"
+import { Channel } from "std/sync"
+
+struct Work { jobs: Channel[int] }
+
+fn all(work: &Work) { for x in &work.jobs { print(x) } }
+
+fn main() { all(&Work(jobs: sync.channel[int](4))) }
+//> cannot iterate over `&std/sync.Channel[int]`
+//> write `work.jobs.receiver`
+
+=== loop_over_a_sender
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for x in c.sender { print(x) }
+}
+//> cannot iterate over `std/sync.Sender[int]`
+//> write `c.receiver`
+
+=== loop_closes_its_receiver
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for x in c.receiver { if x == 3 { c.receiver.close() } }
+}
+//> cannot move `c.receiver` while it is borrowed
+
+=== loop_changes_its_variable
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for x in c.receiver { x += 1 }
+}
+//> cannot change `x`, because it was not made with `let mut`
+//> make a variable from it first: `let mut x = x`
+
+=== loop_over_a_receiver_with_a_key_and_a_value
+import "std/sync"
+
+struct Entry {
+    key: str
+    value: int
+}
+
+fn main() {
+    let c = sync.channel[Entry](4)
+    for a, b in c.receiver { print(a, b.value) }
+}
+//> each round gives one `Entry`, with a `key` and a `value`
+//> write `for entry in`, and then `entry.key` and `entry.value`
+
+=== loop_over_a_pointer_to_a_new_receiver
+import "std/sync"
+import { Receiver } from "std/sync"
+
+fn three() -> Receiver[int] { return sync.channel[int](4).receiver }
+
+fn main() { for x in &three() { print(x) } }
+//> this value is gone before the loop starts
+//> keep the value in a variable first:
+
+=== loop_calls_a_method_that_can_change_everything
+import "std/sync"
+import { Receiver } from "std/sync"
+
+struct Pool {
+    jobs: Receiver[int]
+    done: int
+
+    fn add(&mut self, job: int) { self.done += job }
+
+    fn count(&mut self) { for job in self.jobs { self.add(job) } }
+}
+
+fn main() {
+    let mut pool = Pool(jobs: sync.channel[int](4).receiver, done: 0)
+    pool.count()
+    print(pool.done)
+}
+//> cannot mutably borrow `self` while it is borrowed
+//> the loop keeps `self.jobs` borrowed until it ends. Give it a receiver of its own:
+
+=== loop_over_a_receiver_with_one_name_twice
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for a, a in c.receiver { print(a) }
+}
+//> both variables of this `for` are called `a`
+
+=== loop_over_a_receiver_in_a_new_list
+import "std/sync"
+import { Receiver } from "std/sync"
+
+struct Pool { jobs: Receiver[int] }
+
+fn pools() -> [Pool] { return [Pool(jobs: sync.channel[int](4).receiver)] }
+
+fn main() { for x in pools()[0].jobs { print(x) } }
+//> this value is gone before the loop starts
+//> keep the value in a variable first:
+
+=== loop_over_a_receiver_in_a_new_value_that_closes_itself
+import "std/sync"
+import { Receiver } from "std/sync"
+
+struct Pool {
+    jobs: Receiver[int]
+
+    auto fn close(self) { print("closes") }
+}
+
+fn pool() -> Pool { return Pool(jobs: sync.channel[int](4).receiver) }
+
+fn main() { for x in pool().jobs { print(x) } }
+//> this value is gone before the loop starts
+//> keep the value in a variable first:

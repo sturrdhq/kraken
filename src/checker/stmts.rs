@@ -1,4 +1,5 @@
 use super::*;
+use crate::types::{CHANNEL, SENDER};
 
 /// What one name of a `for` loop holds.
 struct LoopItem {
@@ -970,14 +971,10 @@ impl<'a> FnChecker<'a> {
         if names.len() == 1 {
             self.goes_over_chain(iter.span);
         }
-        if let [a, b] = names
-            && a.name == b.name
-            && a.name != "_"
-        {
-            let found = Diagnostic::error(format!("both variables of this `for` are called `{}`", a.name), b.span)
-                .with_code("loop-names")
-                .with_label(a.span, "first defined here");
+        self.has_name_twice(names);
+        if let Some(found) = self.loop_over_wrong_end(&iter_info, iter) {
             self.report(found);
+            iter_info.ty = Type::Error;
         }
         let (items, loop_locks) = self.resolve_for_iter(names, &iter_info, loop_depth, iter.span);
         if let Some(item) = names.last()
@@ -1127,6 +1124,40 @@ impl<'a> FnChecker<'a> {
             }
             var.stored.places.retain(|(_, entries)| !entries.is_empty());
         }
+    }
+
+    /// The mistake in a loop over a whole channel, or over the end that values go into.
+    fn loop_over_wrong_end(&self, info: &ExprInfo, iter: &Expr) -> Option<Diagnostic> {
+        let (Type::Struct(owner) | Type::Enum(owner)) = info.ty.behind_pointers() else { return None };
+        let text = iter.behind_ref().unwrap_or(iter).text_before_dot();
+        let (note, of) = match self.registry.instances.get(owner)?.0.as_str() {
+            CHANNEL => ("a channel has two ends, and values come out of its `receiver`", text),
+            SENDER => {
+                let of = text.as_deref().and_then(|text| text.strip_suffix(".sender")).map(str::to_string);
+                ("values go into a `sender`, and come out of the `receiver` of the same channel", of)
+            }
+            _ => return None,
+        };
+        let found = Diagnostic::error(format!("cannot iterate over `{}`", info.ty), iter.span)
+            .with_code("no-next")
+            .with_note(note);
+        Some(match of {
+            Some(of) => found.with_help(format!("write `{of}.receiver`")),
+            None => found,
+        })
+    }
+
+    /// Reports `for a, a in`. True if it is one.
+    pub(super) fn has_name_twice(&mut self, names: &[&Ident]) -> bool {
+        let [a, b] = names else { return false };
+        let is_twice = a.name == b.name && a.name != "_";
+        if is_twice {
+            let found = Diagnostic::error(format!("both variables of this `for` are called `{}`", a.name), b.span)
+                .with_code("loop-names")
+                .with_label(a.span, "first defined here");
+            self.report(found);
+        }
+        is_twice
     }
 
     /// Works out what each name of a `for` loop holds, and what stays locked while the loop runs.

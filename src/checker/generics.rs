@@ -22,7 +22,7 @@ use super::traits::type_named;
 use super::written::Edits;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
 use crate::token::IntSuffix;
-use crate::types::{ConstArm, ImplDef, NOTHING, TASK, TEXT_OF, version_name};
+use crate::types::{ConstArm, ImplDef, NOTHING, RECEIVER, TASK, TEXT_OF, version_name};
 use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, and how long its name can get. Generics that would expand
@@ -584,25 +584,40 @@ impl Rewrite for TypesInUse<'_> {
     }
 }
 
-/// The type parameters of a struct or enum.
-/// How a loop over a type with its own `next` holds the iterator.
+/// How a loop holds the iterator that has a `next` of its own, or the receiver of a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hold {
     /// `for x in walk`, `for x in &mut walk`: the loop keeps the value that is written there.
     AsWritten,
     /// `for x in r`, where `r` is a `&mut Walk` that can be used again after the loop.
     Through,
+    /// `for x in c.receiver.share()`, `for x in work().lines`: the loop keeps the receiver that is written there, and
+    /// closes it at the end.
+    Receiver,
+    /// `for x in c.receiver`: the loop only reads it, and it can be used again after the loop.
+    ReceiverAt,
+    /// `for x in r`, where `r` is a pointer to a receiver.
+    ReceiverThrough,
+}
+
+impl Hold {
+    fn is_receiver(self) -> bool {
+        matches!(self, Hold::Receiver | Hold::ReceiverAt | Hold::ReceiverThrough)
+    }
 }
 
 /// The variable that holds the iterator. No name in a program can have spaces in it.
 pub(super) const ITERATOR: &str = "the iterator of this loop";
+/// The variable that holds the receiver of a channel, or a pointer to it.
+pub(super) const RECEIVER_HELD: &str = "the receiver of this loop";
 /// The variable with the number of the next round.
 const COUNT: &str = "the number of the next round";
 
-/// Whether `value` is what a loop over an iterator gives to its own variables, and nothing that the program says.
+/// Whether `value` is what a loop over an iterator or a receiver gives to its own variables, and nothing that the
+/// program says.
 pub(super) fn is_from_iterator(value: &Expr) -> bool {
     match &value.kind {
-        ExprKind::Ident(name) => name == ITERATOR || name == COUNT,
+        ExprKind::Ident(name) => [ITERATOR, RECEIVER_HELD, COUNT].contains(&name.as_str()),
         ExprKind::ElseBlock { expr, .. } => is_from_iterator(expr),
         ExprKind::Call { callee, .. } => is_from_iterator(callee),
         ExprKind::Field { object, .. } => is_from_iterator(object),
@@ -615,6 +630,10 @@ pub(super) fn is_from_iterator(value: &Expr) -> bool {
 /// ```text
 /// for x in walk { ... }
 /// { let mut it = walk; while true { let x = it.next() else { break }; ... } }
+/// ```
+/// A loop over the receiver of a channel is the one with `recv`, which only reads the receiver:
+/// ```text
+/// { let it = &c.receiver; while true { let x = it.recv() else { break }; ... } }
 /// ```
 /// With `for i, x in walk`, there is `let mut count = 0usize` in front of the loop, and `let i = count; count += 1` after `x`.
 struct OwnLoops(HashMap<Span, Hold>);
@@ -644,14 +663,17 @@ impl Rewrite for OwnLoops {
             span: from,
         };
         let held = match hold {
-            Hold::AsWritten => iter,
+            Hold::AsWritten | Hold::Receiver => iter,
             Hold::Through => through(UnaryOp::RefMut, through(UnaryOp::Deref, iter)),
+            Hold::ReceiverAt => through(UnaryOp::Ref, iter),
+            Hold::ReceiverThrough => through(UnaryOp::Ref, through(UnaryOp::Deref, iter)),
         };
+        let (holder, takes) = if hold.is_receiver() { (RECEIVER_HELD, "recv") } else { (ITERATOR, "next") };
         let next = expr(ExprKind::Call {
             callee: Box::new(expr(ExprKind::Field {
-                object: Box::new(expr(ExprKind::Ident(ITERATOR.to_string()))),
+                object: Box::new(expr(ExprKind::Ident(holder.to_string()))),
                 field: Ident {
-                    name: "next".to_string(),
+                    name: takes.to_string(),
                     span,
                 },
             })),
@@ -685,11 +707,11 @@ impl Rewrite for OwnLoops {
         }
         round.extend(body.stmts);
         let iterator = Ident {
-            name: ITERATOR.to_string(),
+            name: holder.to_string(),
             span: from,
         };
         stmts.extend([
-            let_(true, iterator, held),
+            let_(!hold.is_receiver(), iterator, held),
             statement(StmtKind::While {
                 cond: expr(ExprKind::Literal(Literal::Bool(true))),
                 body: Block {
@@ -708,16 +730,46 @@ impl Rewrite for OwnLoops {
     }
 }
 
-/// Mistakes in a loop that calls `next` can be about the variable that `OwnLoops` adds.
-fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
-    let quoted = format!("`{ITERATOR}`");
-    if !d.mentions(&quoted) {
-        return d;
+/// `x` or `i, x`, if `stmt` is what `OwnLoops` has made of `for x in` or `for i, x in` with what is at `over`.
+pub(super) fn names_of_loop(stmt: &Stmt, over: Span) -> Option<String> {
+    let StmtKind::While { cond, body } = &stmt.kind else { return None };
+    if cond.span.end != over.end || cond.span.start >= over.start {
+        return None;
     }
+    let StmtKind::Let { name: item, .. } = &body.stmts.first()?.kind else { return None };
+    let number = body.stmts.get(1).and_then(|stmt| match &stmt.kind {
+        StmtKind::Let { name, value, .. } => {
+            let is_number = matches!(&value.kind, ExprKind::Ident(of) if of == COUNT);
+            is_number.then_some(&name.name)
+        }
+        _ => None,
+    });
+    Some(match number {
+        Some(number) => format!("{number}, {}", item.name),
+        None => item.name.clone(),
+    })
+}
+
+/// What the program says that a loop goes over, without the pointer that `OwnLoops` puts around it.
+pub(super) fn as_written(held: &Expr) -> &Expr {
+    match &held.kind {
+        ExprKind::Unary { expr, .. } if expr.span == held.span => as_written(expr),
+        _ => held,
+    }
+}
+
+/// Mistakes in a loop that calls `next` or `recv` can be about the variable that `OwnLoops` adds.
+fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
+    let calls_next = d.mentions(&format!("`{ITERATOR}`"));
     let labels = d.labels.iter_mut().map(|label| &mut label.message);
     let texts = std::iter::once(&mut d.message).chain(labels).chain(&mut d.notes).chain(&mut d.help);
-    texts.for_each(|text| *text = text.replace(&quoted, ITERATOR));
-    if d.notes.is_empty() {
+    // With one loop in another, it can be about both.
+    texts.for_each(|text| {
+        for name in [ITERATOR, RECEIVER_HELD] {
+            *text = text.replace(&format!("`{name}`"), name);
+        }
+    });
+    if d.notes.is_empty() && calls_next {
         d.notes.push(
             "the loop calls `next` for each item. To keep an item longer than one round, `next` has to say with `from` what it borrows"
                 .to_string(),
@@ -726,6 +778,7 @@ fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
     d
 }
 
+/// The type parameters of a struct or enum.
 pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
@@ -812,6 +865,10 @@ struct NamesInside<'a>(&'a HashMap<Span, String>);
 
 impl Rewrite for NamesInside<'_> {
     fn expr(&mut self, expr: &mut Expr) {
+        // The `&` that `OwnLoops` adds is written nowhere, so it has the place of what it points to.
+        if matches!(&expr.kind, ExprKind::Unary { expr: inner, .. } if inner.span == expr.span) {
+            return;
+        }
         if let Some(name) = self.0.get(&expr.span) {
             expr.kind = ExprKind::Ident(name.clone());
         }
@@ -3284,8 +3341,8 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Handles a loop over a type with its own `next`. True if there is nothing more to check in it
-    /// now, because it gets written out as a `while` loop first, or because of a mistake.
+    /// Handles a loop over a type with its own `next`, or over the receiver of a channel. True if there is nothing more to
+    /// check in it now, because it gets written out as a `while` loop first, or because of a mistake.
     pub(super) fn has_own_loop(&mut self, iter: &ExprInfo, names: &[&Ident], span: Span) -> bool {
         let (pointer, ty) = match &iter.ty {
             Type::Ref { mutable, inner } => (Some(*mutable), &**inner),
@@ -3294,6 +3351,28 @@ impl<'a> FnChecker<'a> {
         let (Type::Struct(owner) | Type::Enum(owner)) = ty else {
             return false;
         };
+        if let Some((RECEIVER, args)) = self.registry.instances.get(owner).map(|(of, args)| (of.as_str(), args)) {
+            let item = args.first().filter(|item| names.len() > 1 && self.is_pair(item));
+            if let Some(item) = item {
+                self.wants_one_name(names, &item.to_string(), span);
+            }
+            // Nobody else has the value in `for x in work().lines`, so the loop keeps that part of it. Nothing can be
+            // taken out of a list or a value that closes itself. There, the error for a pointer says what to write.
+            let can_take = |place: &PlaceInfo| {
+                let is_part = place.kind == PlaceKind::ThroughField && place.root.is_none();
+                is_part && !place.through_ref && place.closer.is_none()
+            };
+            let stays = iter.place.as_ref().is_some_and(|place| !can_take(place));
+            let hold = match (stays, pointer.is_some()) {
+                (false, _) => Hold::Receiver,
+                (true, false) => Hold::ReceiverAt,
+                (true, true) => Hold::ReceiverThrough,
+            };
+            if item.is_none() {
+                self.write_out(names, span, hold);
+            }
+            return true;
+        }
         let Some(fits) = self.has_next(owner) else {
             return false;
         };
@@ -3313,20 +3392,40 @@ impl<'a> FnChecker<'a> {
                 .with_help("borrow it mutably with `&mut` because `next` modifies the iterator");
             self.report(found);
         } else if let (true, Some(item)) = (names.len() > 1, self.pair_of_next(owner)) {
-            let message = format!("each round gives one `{item}`, with a `key` and a `value`");
-            let found = Diagnostic::error(message, span)
-                .with_code("loop-names")
-                .with_label(names[0].span.merge(names[1].span), "so there is one variable here")
-                .with_help("write `for entry in`, and then `entry.key` and `entry.value`");
-            self.report(found);
+            self.wants_one_name(names, &item, span);
         } else {
             let hold = match pointer.is_some() && iter.place.is_some() {
                 true => Hold::Through,
                 false => Hold::AsWritten,
             };
-            self.findings.own_loops.insert(span, hold);
+            self.write_out(names, span, hold);
         }
         true
+    }
+
+    /// Notes that the loop over what is at `span` has to be written out, see `OwnLoops`.
+    fn write_out(&mut self, names: &[&Ident], span: Span, hold: Hold) {
+        // Written out, the second one would just hide the first.
+        if !self.has_name_twice(names) {
+            self.findings.own_loops.insert(span, hold);
+        }
+    }
+
+    /// Reports `for a, b in` over values that have a `key` and a `value`.
+    fn wants_one_name(&mut self, names: &[&Ident], item: &str, span: Span) {
+        let message = format!("each round gives one `{item}`, with a `key` and a `value`");
+        let found = Diagnostic::error(message, span)
+            .with_code("loop-names")
+            .with_label(names[0].span.merge(names[1].span), "so there is one variable here")
+            .with_help("write `for entry in`, and then `entry.key` and `entry.value`");
+        self.report(found);
+    }
+
+    /// Whether the struct `item` has a `key` and a `value`, see `pair_of_next`.
+    fn is_pair(&self, item: &Type) -> bool {
+        let Type::Struct(name) = item.behind_pointers() else { return false };
+        let has = |field: &str| self.registry.structs.get(name).is_some_and(|def| def.fields.iter().any(|(name, ..)| name == field));
+        has("key") && has("value")
     }
 
     /// Whether a `for` loop can use the `next` of the type `owner`, if it has one.

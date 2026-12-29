@@ -742,6 +742,18 @@ fn loops_are_checked() {
     }
 }
 
+/// The help shows the loop as the program has it, and not the variable that the compiler adds.
+#[test]
+fn a_loop_over_something_that_is_gone_shows_what_to_write() {
+    let walk = "struct Walk { of: &[int]\n fn next(&mut self) -> int? { return none } }\nfn walk(of: &[int]) -> Walk { return Walk(of: of) }\nfn make() -> [int] { return [1, 2] }";
+    for names in ["x", "i, x"] {
+        let errs = refused(&format!("{walk}\nfn main() {{ for {names} in walk(&make()) {{ print(x) }} }}"));
+        let want = format!("keep the value in a variable first:\nlet list = make()\nfor {names} in walk(&list) {{ .. }}");
+        assert_eq!(errs[0].help.as_deref(), Some(&want[..]), "{errs:?}");
+        assert!(errs[0].notes.is_empty() && errs.len() == 1, "{errs:?}");
+    }
+}
+
 /// These have no error with other names for the fields, so they aren't among the programs where a test gives everything
 /// another name.
 #[test]

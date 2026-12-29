@@ -235,6 +235,10 @@ pub enum Type {
 
 /// The type of a started task. It is the only one that can stand for `void`, and for something that fails.
 pub const TASK: &str = "std/sync::Task";
+/// A channel, and its two ends.
+pub const CHANNEL: &str = "std/sync::Channel";
+pub const SENDER: &str = "std/sync::Sender";
+pub const RECEIVER: &str = "std/sync::Receiver";
 
 /// True for `&[T]`: in C it is a pointer to the first item and the length, so that it can also be a part
 /// of a list. A `&mut [T]` is a pointer to the list, because the list can grow.

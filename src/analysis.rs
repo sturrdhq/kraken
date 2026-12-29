@@ -1890,8 +1890,8 @@ pub struct Analysis {
     pub unresolved: Vec<Ident>,
     /// The same for names of arguments, with a parameter that each one could mean.
     pub unresolved_args: Vec<(SymbolId, Ident)>,
-    /// Each `next` that a loop calls by itself, and what that loop goes over. None if it can be any
-    /// `next`, because the type isn't known.
+    /// Each `next` that a loop calls by itself, or `recv` for a receiver, and what that loop goes over. None if it can
+    /// be any `next`, because the type isn't known.
     pub loops: Vec<(Option<SymbolId>, Span)>,
     /// Each call of a function from the program, and where its name is written. There is no name when a
     /// loop calls `next` or `==` calls `equals`. Then it's what the loop goes over, or the comparison.
@@ -4608,6 +4608,18 @@ impl Walker {
             let all = self.symbols.iter_mut().filter(|s| s.is_next());
             all.for_each(|s| s.reads += 1);
             self.loops.push((None, iter.span));
+        }
+        // A loop over the receiver of a channel calls `recv`.
+        if let Some(id) = self.method_of(ty, "recv")
+            && self.symbols[id].parent.is_some_and(|owner| self.is_from(owner, "std/sync", "Receiver"))
+        {
+            self.symbols[id].reads += 1;
+            self.loops.push((Some(id), iter.span));
+            self.called.push((id, iter.span));
+            return match &self.symbols[id].ty {
+                Ty::Opt(item) => item.fill(&self.types_in(ty)),
+                _ => Ty::Unknown,
+            };
         }
         let Some(id) = self.method_of(ty, "next") else {
             return Ty::Unknown;
@@ -10386,6 +10398,20 @@ fn up() -> Up { return Up(n: 1) }
                 }
                 None => {}
             }
+        }
+        // It knows a `Receiver` by its name, too. So a loop over one is written with `recv()`.
+        let is_recv = |id: &Option<SymbolId>| id.is_some_and(|id| symbols[id].name == "recv");
+        for at in analysis.loops.iter().filter(|(id, _)| is_recv(id)).map(|(_, at)| *at) {
+            let is_here =
+                |file: &&modules::LoadedFile| (file.start..=file.start + file.source.src.len()).contains(&at.start);
+            let file = project.files.iter().find(is_here).expect("a loop is in a file");
+            let (before, after) = (&file.source.src[..at.start - file.start], &file.source.src[at.end - file.start..]);
+            let start = before.rfind("for ").expect("a loop has a `for`");
+            let name = before[start + 4..].trim_end().strip_suffix(" in").expect("a name, and `in`");
+            assert!(!name.contains(','), "a loop that counts the values of a channel can't be put in one text yet");
+            let body = after.find('{').expect("a loop has a body");
+            edits.push((Span::new(file.start + start, at.start), format!("while true {{ let {name} = (")));
+            edits.push((Span::new(at.end, at.end + body + 1), ").recv() else { break }\n".to_string()));
         }
         // In one text, nothing is from the library any more, so the old name of a function means nothing.
         let renamed = symbols.iter().filter(|s| s.old_name.is_some());
