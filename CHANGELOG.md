@@ -8,7 +8,7 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- **A map literal gets the table for all its entries at once**, so `["a": 1, "b": 2]` doesn't grow while it is filled. On Linux with x86-64, one with 8 or more entries takes about 40 to 60% less time, and one with two entries up to 25% less. With three or four, it takes between 15% less and 7% more.
+- **A map literal gets the table for all its entries at once**, so `["a": 1, "b": 2]` doesn't grow while it is filled. On Linux with x86-64, one with 8 or more entries takes about 40 to 60% less time. One with two entries takes up to 25% less time and about 25 to 40% less memory, and with three or four entries, a literal with texts as keys takes about 15% less time if it is given back right away. What got worse: a literal with 3 entries that stays in memory takes up to 7% more time.
 
 ## 0.7.0
 
