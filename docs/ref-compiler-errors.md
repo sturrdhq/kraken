@@ -194,6 +194,29 @@ error: type mismatch: expected `int`, found `&str`
 
 **Fix:** Change one of the two, or [convert](ref-conversions.md) the value.
 
+### missing-copy
+
+A `str` is needed, but the text is a `&str`, which only points at a text. Only [text in quotes](ref-text.md#where-a-str-is-needed) becomes a `str` by itself.
+
+```kraken error
+struct User { name: str }
+
+fn main() {
+    let line = "Ada admin"
+    let user = User(name: line[0..3])
+    print(user.name)
+}
+```
+
+```text
+error: type mismatch: expected `str`, found `&str`
+  = note: a `str` has a text of its own, and a `&str` only points to one
+  = help: copy the text:
+              let user = User(name: line[0..3].copy())
+```
+
+**Fix:** Copy the text, as the message shows. `kraken lint --fix` does it in the whole program. If the function or the struct only reads the text, it can also take a `&str`.
+
 ### cannot-apply
 
 The operator doesn't work for these types. Two number types never mix by themselves.

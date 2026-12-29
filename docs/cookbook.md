@@ -33,7 +33,7 @@ fn main() {
     let mut counts: BTreeMap[str, int] = BTreeMap.new()
     for word in text.split(" ") {
         let before = counts.get(word).copy() else 0
-        let _ = counts.insert(word, before + 1)
+        let _ = counts.insert(word.copy(), before + 1)
     }
     for entry in counts.iter() { print(entry.key, entry.value) }
 }

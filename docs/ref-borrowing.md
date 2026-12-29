@@ -128,7 +128,7 @@ A struct can hold several pointers, also with `&mut`. A function can take it, ch
 struct Out { lines: &mut [str], count: &mut int }
 
 fn add(out: &mut Out, line: &str) {
-    out.lines.push(line)
+    out.lines.push(line.copy())
     *out.count += 1
 }
 
