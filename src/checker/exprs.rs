@@ -2765,15 +2765,15 @@ impl<'a> FnChecker<'a> {
         }
 
         let fb_expected = if !unwrapped.ty.is_error() {
-            Some(&unwrapped.ty)
+            Some(unwrapped.ty.clone())
         } else {
-            expected
+            expected.cloned()
         };
         let fb = self.check_sometimes(|me| {
             if let Some((id, var)) = empty {
                 me.vars[id] = var;
             }
-            let mut fb = me.check_expr(fallback, fb_expected);
+            let mut fb = me.check_expr(fallback, fb_expected.as_ref());
             me.reject_unhandled_fallible(&fb.ty, fallback);
             me.follow_fallback(&mut unwrapped, &fb.ty, span);
             let wanted = if is_one_with_dot(inner) { Wanted::Else(inner.span.end) } else { Wanted::Here };

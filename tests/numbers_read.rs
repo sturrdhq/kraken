@@ -54,7 +54,7 @@ fn the_program_is_the_same_as_with_the_signs() {
 
 #[test]
 fn where_a_number_is_not_enough_the_error_says_what_to_write() {
-    must_be_refused(include_str!("programs/numbers_read_refused.txt"), 15);
+    must_be_refused(include_str!("programs/numbers_read_refused.txt"), 16);
 }
 
 /// The program with the lines from the comments.
@@ -70,6 +70,10 @@ fn with_signs(code: &str) -> String {
 
 /// The same C code, where a place in the program such as `main.kr:4:12` has only its line: a `*` moves what comes after it.
 fn without_columns(code: &str) -> String {
+    // The list of all places has them as `{"main.kr", 4, 12},`.
+    let place = |line: &str| Some(format!("line {}", line.trim_start().strip_prefix("{\"main.kr\", ")?.split_once(", ")?.0));
+    let code: Vec<_> = code.lines().map(|line| place(line).unwrap_or_else(|| line.to_string())).collect();
+    let code = code.join("\n");
     let mut parts = code.split("main.kr:");
     let mut out = parts.next().unwrap_or_default().to_string();
     for part in parts {

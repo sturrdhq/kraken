@@ -13,7 +13,7 @@ fn show(r: &int) { print(wide(r)) }
 
 fn main() { show(&4) }
 //> type mismatch: expected `float`, found `&int`
-//> write `r as float`
+//> numbers of different types never mix by themselves, so convert it with `as float`:
 === a_smaller_number_is_converted
 fn show(r: &int) {
     let a: i32 = r
@@ -22,19 +22,25 @@ fn show(r: &int) {
 
 fn main() { show(&4) }
 //> type mismatch: expected `i32`, found `&int`
-//> write `r as i32`
+//> numbers of different types never mix by themselves, so convert it with `as i32`. A number that doesn't fit becomes another one:
 === two_kinds_of_numbers
 fn show(r: &int, f: &float) { print(r + f) }
 
 fn main() { show(&4, &1.5) }
 //> cannot apply `+` to `int` and `float`
-//> convert one side explicitly with `as`
+//> numbers of different types never mix by themselves, so convert it with `as float`:
 === a_number_that_can_be_missing
 fn find(m: &[str: int]) -> int? { return m.get("a") }
 
 fn main() { print(find(&["a": 1])) }
 //> type mismatch: expected `int?`, found `&int?`
-//> the number can be missing, so it isn't copied by itself: use `m.get("a").copy()`
+//> the number can be missing, so it isn't copied by itself, and `.copy()` copies it if it is there:
+=== a_number_can_be_missing_where_one_is_needed
+fn find(m: &[str: int]) -> int { return m.get("a") }
+
+fn main() { print(find(&["a": 1])) }
+//> type mismatch: expected `int`, found `&int?`
+//> `m.get("a")` can be `none`, so say what to use then:
 === a_bool_that_can_be_missing
 fn find(m: &[str: bool]) -> bool? {
     let on = m.get("a")
@@ -43,7 +49,7 @@ fn find(m: &[str: bool]) -> bool? {
 
 fn main() { print(find(&["a": true])) }
 //> type mismatch: expected `bool?`, found `&bool?`
-//> the value can be missing, so it isn't copied by itself: use `on.copy()`
+//> the value can be missing, so it isn't copied by itself, and `.copy()` copies it if it is there:
 === a_list_of_pointers_is_no_list_of_numbers
 fn sum(xs: &[int]) -> int { return xs.len() as int }
 

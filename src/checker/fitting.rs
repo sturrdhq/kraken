@@ -1,5 +1,6 @@
 //! What to write where a value has another type than the one that is needed: why, and the changed line.
 
+use super::numbers::number_behind;
 use super::written::{Edits, around, at, behind, has_brackets, is_one, is_one_with_dot};
 use super::*;
 use crate::types::IntType;
@@ -276,7 +277,7 @@ impl FnChecker<'_> {
                 Some(Fit::new("a `u8` is the number of a letter, and `as char` gives the letter", behind(value, "", " as char")))
             }
             (Type::Bool, _) => self.as_condition(actual, value),
-            (_, Type::Optional(inner)) if **inner == *expected => {
+            (_, Type::Optional(inner)) if **inner == *expected || number_behind(inner) == Some(expected) => {
                 let help = format!("{} can be `none`, so say what to use then", name_of(value));
                 Some(Fit::new(help, around(value, "", &format!(" else {}", nothing(expected)?))))
             }

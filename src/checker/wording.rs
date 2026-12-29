@@ -1342,6 +1342,13 @@ impl<'a> FnChecker<'a> {
                 });
             }
         }
+        if let (Type::Optional(wanted), Type::Optional(pointer), Some(value)) = (expected, &actual.ty, value)
+            && number_behind(pointer) == Some(&**wanted)
+        {
+            let what = if wanted.is_numeric() { "number" } else { "value" };
+            let help = format!("the {what} can be missing, so it isn't copied by itself, and `.copy()` copies it if it is there");
+            return with(found, (help, copied(value)));
+        }
         if let Some(help) = self.conversion(expected, actual, value, wanted) {
             return found.with_help(help);
         }
@@ -1349,8 +1356,9 @@ impl<'a> FnChecker<'a> {
             return with(found, fit);
         }
         // In generic code, other versions have other types.
-        let convert = || (expected.is_numeric() && actual.ty.is_numeric()).then(|| format!("convert it with `as {expected}`"));
-        match value.and_then(|value| self.to_fit(expected, &actual.ty, value, wanted)) {
+        let given = number_behind(&actual.ty).unwrap_or(&actual.ty);
+        let convert = || (expected.is_numeric() && given.is_numeric()).then(|| format!("convert it with `as {expected}`"));
+        match value.and_then(|value| self.to_fit(expected, given, value, wanted)) {
             Some(fit) => fit.on(found),
             None => found.with_some_help(convert()),
         }
@@ -1440,21 +1448,6 @@ impl<'a> FnChecker<'a> {
         {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
             return Some(format!("copy the text, if there is one: `{text}.copy()`"));
-        }
-        if let (Type::Optional(wanted), Type::Optional(pointer)) = (expected, &actual.ty)
-            && number_behind(pointer) == Some(&**wanted)
-        {
-            let what = if wanted.is_numeric() { "number" } else { "value" };
-            let form = value.and_then(Expr::text_before_dot).map_or("`.copy()`".to_string(), |text| format!("`{text}.copy()`"));
-            return Some(format!("the {what} can be missing, so it isn't copied by itself: use {form}"));
-        }
-        // A `&int` where a `float` is needed.
-        if let Some(number) = number_behind(&actual.ty)
-            && number.is_numeric()
-            && expected.is_numeric()
-        {
-            let text = value.map(|value| value.behind_ref().unwrap_or(value)).and_then(Expr::text_before_dot);
-            return Some(text.map_or(format!("convert it with `as {expected}`"), |text| format!("write `{text} as {expected}`")));
         }
         if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here | Wanted::Else(_))) {
             return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());

@@ -270,7 +270,7 @@ fn main() {
 //> none
 //> 3 6 8 7 8
 //> 8 true 5
-//> Problem.Missing
+//> Missing
 //> 7 -9
 //> 4 0
 //> true false z
