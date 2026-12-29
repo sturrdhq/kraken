@@ -64,6 +64,7 @@ fn main() {
 - **`/` and `%` of `u128` and `i128` are faster if the divisor is written in the program**, as in `a * b % 1000000007`, with the same results: up to 35% less time on Linux with x86-64, and up to 75% less on ARM. On ARM, most divisions by other numbers take 20 to 50% less time too, but with a divisor that only the running program knows, an `i128` can take 15% more, and a `u128` about 5% more if both numbers are large. On x86-64, calculating a gcd can take 3% more. `checked_mul` takes 40 to 55% less time on x86-64. The first build of a program with many different calculations of this kind takes about 10% longer.
 - **Reading JSON with long decimal numbers is faster**: a list of numbers with 16 to 19 digits, such as `0.30000000000000004`, takes about 10% less time on Linux with x86-64 and on a Mac.
 - Comparing two arrays of numbers with `==` is one step and no longer a loop, and two structs of more than 64 bytes are compared where they are, without a copy.
+- **Maps with one or four entries need less memory and time.** The first entry gets a table with room for one, and not for four, and the next one has room for four. All of its places can be used, not only three. And when a map with up to four entries grows, its keys are not hashed again. On Linux with x86-64, making many maps with one entry takes about 40% less time, and they need about 40 to 45% less memory. With four entries, both are about 30% less. This helps trees most, where each node has a map of its children. With two or three entries, making a map takes up to 10% longer, and 10 to 30% longer if it is given back right away. Maps with small entries, such as from `i32` to `i32`, still start with room for four.
 
 ### Repaired
 
@@ -78,7 +79,7 @@ fn main() {
 
 ### Changes that break programs
 
-- **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 24 levels deep still closes in the old order. Each value closes once, however deep it is.
+- **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 64 levels deep still closes in the old order. Each value closes once, however deep it is.
 
 ## 0.6.0
 
