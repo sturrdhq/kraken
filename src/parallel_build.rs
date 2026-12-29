@@ -1833,37 +1833,47 @@ KR_MIN_MAX_OF(kr_min_of_f64, double, 2, "2d", "d", "fminnm", "fminnmp")
 KR_MIN_MAX_OF(kr_max_of_f64, double, 2, "2d", "d", "fmaxnm", "fmaxnmp")
 #else
 /* x86-64 needs several instructions for it, so it uses `x < m ? x : m`, which is one and keeps `m` if `x` is a nan. It can't
- * tell -0.0 from 0.0, and `worst` is also what is left if all are nan. For these two results, one more loop finds out which one
- * it is, several items at once like the loop before it. */
-#define KR_MIN_MAX_OF(name, type, bits, k, sign, worst, one)                  \
-    KR_UNUSED static type name(const type* xs, size_t n) {                    \
-        type m[k];                                                            \
-        if (n < 2 * k) {                                                      \
-            m[0] = worst;                                                     \
-            for (size_t i = 0; i < n; i++) m[0] = xs[i] sign m[0] ? xs[i] : m[0]; \
-        } else {                                                              \
-            for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
-            for (size_t i = k; i < n; i += k) {                               \
-                const type* x = xs + (n - i >= k ? i : n - k);                \
-                for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
-            }                                                                 \
-            for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0]; \
-        }                                                                     \
-        if (m[0] != 0 && m[0] != worst) return m[0];                          \
-        bool any = false;                                                     \
-        if (m[0] == 0) {                                                      \
-            const type zero = one((type)0.0, (type)-0.0);                     \
-            bits want;                                                        \
-            memcpy(&want, &zero, sizeof(want));                               \
-            for (size_t i = 0; i < n; i++) {                                  \
-                bits x;                                                       \
-                memcpy(&x, &xs[i], sizeof(x));                                \
-                any |= x == want;                                             \
-            }                                                                 \
-            return any ? zero : -zero;                                        \
-        }                                                                     \
-        for (size_t i = 0; i < n; i++) any |= xs[i] == worst;                 \
-        return any ? worst : xs[0];                                           \
+ * tell -0.0 from 0.0, and `worst` is also what is left if all are nan. For these two results, `_zero` and `_worst` look at all
+ * items once more, several at once. The empty `__asm__` keeps the two questions apart: clang makes one test with 20
+ * instructions out of them, which took longer than a list with 3 items. A short list has its loop at the place of the call. */
+#define KR_MIN_MAX_OF(name, type, bits, k, sign, worst, one)                 \
+    KR_UNUSED static __attribute__((noinline)) type name##_zero(const type* xs, size_t n) { \
+        const type zero = one((type)0.0, (type)-0.0);                        \
+        bits want;                                                           \
+        bool any = false;                                                    \
+        memcpy(&want, &zero, sizeof(want));                                  \
+        for (size_t i = 0; i < n; i++) {                                     \
+            bits x;                                                          \
+            memcpy(&x, &xs[i], sizeof(x));                                   \
+            any |= x == want;                                                \
+        }                                                                    \
+        return any ? zero : -zero;                                           \
+    }                                                                        \
+    KR_UNUSED static __attribute__((noinline)) type name##_worst(const type* xs, size_t n) { \
+        bool none = true;                                                    \
+        for (size_t i = 0; i < n; i++) none &= xs[i] != worst;               \
+        return none ? xs[0] : worst;                                         \
+    }                                                                        \
+    KR_UNUSED static inline type name##_sure(const type* xs, size_t n, type best) { \
+        if (best == 0) return name##_zero(xs, n);                            \
+        __asm__("" : "+x"(best));                                            \
+        return best == worst ? name##_worst(xs, n) : best;                   \
+    }                                                                        \
+    KR_UNUSED static __attribute__((noinline)) type name##_wide(const type* xs, size_t n) { \
+        type m[k];                                                           \
+        for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
+        for (size_t i = k; i < n; i += k) {                                  \
+            const type* x = xs + (n - i >= k ? i : n - k);                   \
+            for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
+        }                                                                    \
+        for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0];  \
+        return name##_sure(xs, n, m[0]);                                     \
+    }                                                                        \
+    KR_UNUSED static inline type name(const type* xs, size_t n) {            \
+        if (n >= 2 * k) return name##_wide(xs, n);                           \
+        type best = worst;                                                   \
+        for (size_t i = 0; i < n; i++) best = xs[i] sign best ? xs[i] : best; \
+        return name##_sure(xs, n, best);                                     \
     }
 KR_MIN_MAX_OF(kr_min_of_f32, float, uint32_t, 16, <, INFINITY, kr_min_f32)
 KR_MIN_MAX_OF(kr_max_of_f32, float, uint32_t, 16, >, -INFINITY, kr_max_f32)
