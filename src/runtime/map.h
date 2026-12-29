@@ -102,14 +102,47 @@ KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return c
  * place. Several tasks can read and write it at once, so that is always done with atomic operations. */
 KR_UNUSED static unsigned char kr_map_past_two[33];
 
-/* How many slots a table with 1 or 2 slots gets next. In a program where all maps of a kind have at most two entries, 2 slots
- * need half the memory of 4. In others, a table with 2 slots would only be one more step for each map on the way to 4. */
-KR_UNUSED static inline size_t kr_map_after_few(size_t cap, size_t entry) {
-    unsigned char* past = &kr_map_past_two[entry < 256u ? entry >> 3 : 32u];
-    if (__atomic_load_n(past, __ATOMIC_RELAXED) != 0) return 4u;
-    if (cap == 1u) return 2u;
-    __atomic_store_n(past, 1u, __ATOMIC_RELAXED);
-    return 4u;
+/* What a thread has seen of the maps with entries of one size. */
+typedef struct KrMapStart {
+    uint16_t grew; /* the share of maps that needed more than 1 slot, where 65,536 is all of them */
+    bool more;     /* whether new maps begin with more than 1 slot */
+    uint8_t turn;
+} KrMapStart;
+
+typedef struct KrMapStarts {
+    KrMapStart of[33];
+} KrMapStarts;
+
+static _Thread_local KrMapStarts kr_map_starts;
+#if defined(KR_TASKS)
+KR_THREAD_DATA(KrMapStarts, kr_map_starts_here, &kr_map_starts)
+#else
+#define kr_map_starts_here() (&kr_map_starts)
+#endif
+
+/* How many slots a table with less than 4 slots gets next.
+ *
+ * In a program where most maps have one entry, 1 slot needs a third of the memory of 4. In one where most have more, it is a
+ * table that each map makes and gives back for nothing. So each thread counts: if 9 of 10 maps grew, new ones begin with 2
+ * or 4 slots. They do that until less than 6 of 10 grow. To notice that, every 16th map still begins with 1 slot. */
+KR_UNUSED KR_NOINLINE static size_t kr_map_few(size_t cap, size_t entry) {
+    size_t size = entry < 256u ? entry >> 3 : 32u;
+    if (cap == 2u) {
+        __atomic_store_n(&kr_map_past_two[size], 1u, __ATOMIC_RELAXED);
+        return 4u;
+    }
+    KrMapStart* start = &kr_map_starts_here()->of[size];
+    size_t more = __atomic_load_n(&kr_map_past_two[size], __ATOMIC_RELAXED) != 0 ? 4u : 2u;
+    if (cap == 1u) {
+        unsigned grew = start->grew + 1024u;
+        start->grew = (uint16_t)(grew < 65535u ? grew : 65535u);
+        if (grew >= 58982u) start->more = true;
+        return more;
+    }
+    if (start->more && (++start->turn & 15u) != 0) return more;
+    start->grew = (uint16_t)(start->grew - (start->grew >> 6));
+    if (start->grew < 39321u) start->more = false;
+    return 1u;
 }
 
 /* How many slots the next table gets. If many slots are only removed and not full, the same number is enough. */
@@ -117,10 +150,13 @@ KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len, size_t entry
     if (cap < 4u) {
         /* With small entries, 4 slots need hardly more memory than 1. */
         if (entry < 16u) return 4u;
-        return cap == 0 ? 1u : kr_map_after_few(cap, entry);
+        return kr_map_few(cap, entry);
     }
     return len >= kr_map_room(cap) / 2u ? cap * 2u : cap;
 }
+
+/* The slots of the first table, if nothing else is known about the map. */
+KR_UNUSED static inline size_t kr_map_first_slots(size_t entry) { return entry < 16u ? 4u : 1u; }
 
 /* How many slots a map gets that needs room for `more` entries. */
 KR_UNUSED KR_NOINLINE static size_t kr_map_cap_for(const KrMapAny* m, size_t entry, size_t more, const KrAt* at) {
@@ -200,20 +236,21 @@ KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, ui
     return KR_LIKELY(open != 0) ? at + kr_map_first(open) : kr_map_place_more(marks, cap, hash);
 }
 
-/* Writes the mark of a slot that is taken now. The next search reads all 8 marks of its group at once, and a processor
- * waits for a byte that was just written by itself, longest if the table is in new memory. So in a table with one group,
- * all 8 marks are written together. */
+/* Writes the mark of a slot that is taken now. The next search reads all 8 marks of its group at once, and a processor with
+ * x86-64 waits for a byte that was just written by itself, longest if the table is in new memory. So there, a table with one
+ * group gets all 8 marks together. ARM processors don't wait, and then the byte alone is faster. */
 KR_UNUSED static inline void kr_map_mark(uint8_t* marks, size_t cap, size_t slot, uint64_t hash) {
-    if (cap > 8u) {
-        marks[slot] = (uint8_t)(hash >> 57);
+#if defined(__x86_64__)
+    if (cap <= 8u) {
+        size_t at = slot * 8u;
+        uint64_t group = (kr_map_group(marks, 0) & ~(0xffULL << at)) | hash >> 57 << at;
+        memcpy(marks, &group, 8u);
         return;
     }
-    size_t at = slot * 8u;
-    uint64_t group = (kr_map_group(marks, 0) & ~(0xffULL << at)) | hash >> 57 << at;
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    group = __builtin_bswap64(group);
+#else
+    (void)cap;
 #endif
-    memcpy(marks, &group, 8u);
+    marks[slot] = (uint8_t)(hash >> 57);
 }
 
 /* Finds a place and marks it as full. If the table has to grow first, it gives KR_MAP_NOWHERE. */
@@ -282,7 +319,7 @@ KR_UNUSED KR_NOINLINE static uint8_t* kr_map_widen(void* map, size_t entry, size
 
 /* Gives an empty map the table that it has after `count` entries, so that a map literal makes only one. */
 KR_UNUSED KR_NOINLINE static void kr_map_make_room(void* map, size_t entry, size_t count) {
-    size_t cap = kr_map_grown(0, 0, entry);
+    size_t cap = kr_map_first_slots(entry);
     while (kr_map_room(cap) < count) cap *= 2u;
     void* entries = kr_map_table(cap, entry);
     memcpy(map, &entries, sizeof(entries));
@@ -292,7 +329,7 @@ KR_UNUSED KR_NOINLINE static void kr_map_make_room(void* map, size_t entry, size
 
 /* The same, if the table that comes with the first entry is too small. Both sizes are known in the program. */
 KR_UNUSED static inline void kr_map_with_room(void* map, size_t entry, size_t count) {
-    if (count > kr_map_room(kr_map_grown(0, 0, entry))) kr_map_make_room(map, entry, count);
+    if (count > kr_map_room(kr_map_first_slots(entry))) kr_map_make_room(map, entry, count);
 }
 
 /* The full slots of a group, as 8 bits, in the order in which this run goes through a group.
