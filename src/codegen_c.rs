@@ -622,6 +622,9 @@ const MANY_TO_CLOSE: usize = 16;
 /// level takes about 100 bytes of the C stack.
 const NEAR: usize = 64;
 
+/// A value that contains itself is freed at once if it holds no other of its kind. It looks at up to so many places for that.
+const LEAF_PARTS: usize = 8;
+
 /// How many parts the loop for the deeper levels can remember without memory of its own.
 const ON_STACK: usize = 16;
 
@@ -5102,6 +5105,18 @@ impl<'a> CGenerator<'a> {
             .unwrap();
         }
 
+        let enums = members.iter().filter(|name| self.enums_by_name.contains_key(*name));
+        let enums: Vec<(String, String)> = enums
+            .map(|name| (name.clone(), Type::Enum(name.clone())))
+            .map(|(name, ty)| (name, format!("kr_scc{scc_id}_leaf_{}({} const* v)", self.mangle(&ty), self.c_type(&ty))))
+            .collect();
+        for (_, head) in &enums {
+            writeln!(self.out, "KR_UNUSED static inline bool {head};").unwrap();
+        }
+        for (name, _) in &enums {
+            self.emit_scc_leaf(scc_id, name);
+        }
+
         // One function for each kind of box, list and map: it drops the value and all that it owns. The first levels are calls in
         // calls. That is fast, and the fields close in their order. The last of these levels runs the loop below, which needs no
         // more of the C stack, however deep the value is. It also ends there, so a wide value never leaves much on `stk`.
@@ -5450,32 +5465,65 @@ impl<'a> CGenerator<'a> {
     /// a tree without children, only its other fields are freed, in their order. The rest of the function is for values in values
     /// and prepares a list for them, which took longer than all of this.
     fn scc_leaf_exit(&self, scc_id: usize, ty: &Type) -> String {
-        let mut exit = String::new();
-        let (mut empty, mut others) = (Vec::new(), Vec::new());
         if let Type::Enum(name) = ty {
             let mut cases = String::new();
-            for (i, variant) in self.enums_by_name[name].variants.iter().enumerate() {
-                let contains = |ty: &Type| self.direct_scc_of(ty) == Some(scc_id) || self.registry.is_boxed_enum_field(name, ty);
-                if variant.fields.iter().any(|(_, ty)| contains(ty)) {
-                    write!(cases, "        case {i}: break;\n").unwrap();
+            for i in 0..self.enums_by_name[name].variants.len() {
+                let Some((empty, others)) = self.scc_variant_parts(scc_id, name, i, "v") else {
+                    writeln!(cases, "        case {i}: break;").unwrap();
+                    continue;
+                };
+                if empty.is_empty() && others.is_empty() {
                     continue;
                 }
-                let drops = variant.fields.iter().enumerate().filter_map(|(f, (_, ty))| self.emit_drop_call(ty, &format!("(&v->u.c{i}.f{f})")));
-                let drops: Vec<String> = drops.collect();
-                if !drops.is_empty() {
-                    write!(cases, "        case {i}: {}; return;\n", drops.join("; ")).unwrap();
-                }
+                let goes_on = if empty.is_empty() { String::new() } else { format!("if (!({})) break; ", empty.join(" && ")) };
+                let others: String = others.iter().map(|drop| format!("{drop}; ")).collect();
+                writeln!(cases, "        case {i}: {goes_on}{others}return;").unwrap();
             }
-            write!(exit, "    switch ({}) {{\n{cases}        default: return;\n    }}\n", self.tag(name, "(*v)")).unwrap();
-        } else if self.scc_parts(scc_id, ty, "v", &mut empty, &mut others) {
-            let others: String = others.iter().map(|drop| format!("        {drop};\n")).collect();
-            write!(exit, "    if ({}) {{\n{others}        return;\n    }}\n", empty.join(" && ")).unwrap();
+            return format!("    switch ({}) {{\n{cases}        default: return;\n    }}\n", self.tag(name, "(*v)"));
         }
-        exit
+        let (mut empty, mut others) = (Vec::new(), Vec::new());
+        if !self.scc_parts(scc_id, ty, "v", &mut empty, &mut others) || empty.is_empty() {
+            return String::new();
+        }
+        let others: String = others.iter().map(|drop| format!("        {drop};\n")).collect();
+        format!("    if ({}) {{\n{others}        return;\n    }}\n", empty.join(" && "))
+    }
+
+    /// `kr_scc0_leaf_E_Kind`: whether an enum contains no other value of its kind.
+    fn emit_scc_leaf(&mut self, scc_id: usize, name: &str) {
+        let ty = Type::Enum(name.to_string());
+        let mut cases = String::new();
+        for i in 0..self.enums_by_name[name].variants.len() {
+            match self.scc_variant_parts(scc_id, name, i, "v") {
+                Some((empty, _)) if empty.is_empty() => {}
+                Some((empty, _)) => writeln!(cases, "        case {i}: return {};", empty.join(" && ")).unwrap(),
+                None => writeln!(cases, "        case {i}: return false;").unwrap(),
+            }
+        }
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline bool kr_scc{scc_id}_leaf_{}({} const* v) {{\n    switch ({}) {{\n{cases}        default: return true;\n    }}\n}}",
+            self.mangle(&ty),
+            self.c_type(&ty),
+            self.tag(name, "(*v)")
+        )
+        .unwrap();
+    }
+
+    /// What `scc_parts` gives for the fields of one variant. `None` if it always contains another value of its kind, or if the
+    /// check would take too long.
+    fn scc_variant_parts(&self, scc_id: usize, name: &str, i: usize, at: &str) -> Option<(Vec<String>, Vec<String>)> {
+        let (mut empty, mut others) = (Vec::new(), Vec::new());
+        let mut fields = self.enums_by_name[name].variants[i].fields.iter().enumerate();
+        let fits = fields.all(|(f, (_, ty))| {
+            !self.registry.is_boxed_enum_field(name, ty)
+                && self.scc_parts(scc_id, ty, &format!("(&{at}->u.c{i}.f{f})"), &mut empty, &mut others)
+        });
+        fits.then_some((empty, others))
     }
 
     /// For `scc_leaf_exit`: what has to be true if the value contains no other of its kind, and what frees its other fields.
-    /// `false` for an array or an enum inside, whose check would take longer.
+    /// `false` if there is more to look at than `LEAF_PARTS`.
     fn scc_parts(&self, scc_id: usize, ty: &Type, at: &str, empty: &mut Vec<String>, others: &mut Vec<String>) -> bool {
         if self.direct_scc_of(ty) != Some(scc_id) {
             others.extend(self.emit_drop_call(ty, at));
@@ -5484,26 +5532,29 @@ impl<'a> CGenerator<'a> {
         match ty {
             Type::Struct(name) => {
                 let fields = &self.structs_by_name[name].fields;
-                fields.iter().all(|(field, ty)| self.scc_parts(scc_id, ty, &format!("(&{at}->f_{field})"), empty, others))
+                return fields.iter().all(|(field, ty)| self.scc_parts(scc_id, ty, &format!("(&{at}->f_{field})"), empty, others));
             }
-            Type::Optional(_) if self.is_opt_boxed(ty) => {
-                empty.push(format!("*{at} == NULL"));
-                true
+            Type::Array(item, len) => {
+                return *len <= LEAF_PARTS
+                    && (0..*len).all(|i| self.scc_parts(scc_id, item, &format!("(&{at}->data[{i}])"), empty, others));
             }
-            Type::Optional(_) => {
-                empty.push(format!("!({})", self.holds(ty, &format!("(*{at})"))));
-                true
+            Type::Enum(name) => {
+                let m = self.mangle(ty);
+                empty.push(format!("kr_scc{scc_id}_leaf_{m}({at})"));
+                let variants = 0..self.enums_by_name[name].variants.len();
+                let mut parts = variants.filter_map(|i| self.scc_variant_parts(scc_id, name, i, "v"));
+                if parts.any(|(_, others)| !others.is_empty()) {
+                    // It only needs the list for other values of its kind, and there are none.
+                    others.push(format!("kr_scc{scc_id}_dexp_{m}({at}, NULL)"));
+                }
             }
-            Type::List(_) => {
-                empty.push(format!("{at}->data == NULL"));
-                true
-            }
-            Type::Map(..) => {
-                empty.push(format!("{at}->entries == NULL"));
-                true
-            }
-            _ => false,
+            Type::Optional(_) if self.is_opt_boxed(ty) => empty.push(format!("*{at} == NULL")),
+            Type::Optional(_) => empty.push(format!("!({})", self.holds(ty, &format!("(*{at})")))),
+            Type::List(_) => empty.push(format!("{at}->data == NULL")),
+            Type::Map(..) => empty.push(format!("{at}->entries == NULL")),
+            _ => return false,
         }
+        empty.len() <= LEAF_PARTS
     }
 
     #[allow(clippy::too_many_arguments)]
