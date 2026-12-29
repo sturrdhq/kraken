@@ -2463,18 +2463,6 @@ KR_UNUSED static inline ptrdiff_t kr_rem_isize(ptrdiff_t a, ptrdiff_t b, const K
     return a % b;
 }
 
-KR_UNUSED static inline kr_i128 kr_div_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in division", at);
-    return a / b;
-}
-
-KR_UNUSED static inline kr_i128 kr_rem_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in remainder", at);
-    return a % b;
-}
-
 KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
     return a / b;
@@ -2483,33 +2471,6 @@ KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* 
 KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
     return a % b;
-}
-
-KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    return a / b;
-}
-
-KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    return a % b;
-}
-
-KR_UNUSED static inline bool kr_mul_ovf_u128(kr_u128 a, kr_u128 b, kr_u128* out) {
-    *out = a * b;
-    return a != 0 && b > KR_U128_MAX / a;
-}
-
-KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out) {
-    *out = (kr_i128)((kr_u128)a * (kr_u128)b);
-    if (a == 0 || b == 0) return false;
-    if (a == -1) return b == KR_I128_MIN;
-    if (b == -1) return a == KR_I128_MIN;
-    kr_u128 ua = a < 0 ? ((kr_u128)0 - (kr_u128)a) : (kr_u128)a;
-    kr_u128 ub = b < 0 ? ((kr_u128)0 - (kr_u128)b) : (kr_u128)b;
-    bool neg = (a < 0) != (b < 0);
-    kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
-    return ub > limit / ua;
 }
 
 /* `x as int` for a number with decimals: they are cut off, NaN becomes 0, and a number that doesn't fit becomes the nearest
@@ -3074,6 +3035,9 @@ typedef struct KrAt {
 } KrAt;
 ";
 
+/// Division and multiplication of 128-bit numbers. Comes after `KRAKEN_RUNTIME_H`, or what the files of a large program share.
+pub static KRAKEN_WIDE_H: &str = include_str!("runtime/wide.h");
+
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
@@ -3203,6 +3167,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
             for (name, code) in [
+                ("wide.h", KRAKEN_WIDE_H),
                 ("text.h", KRAKEN_TEXT_H),
                 ("map.h", KRAKEN_MAP_H),
                 ("random.h", KRAKEN_RANDOM_H),

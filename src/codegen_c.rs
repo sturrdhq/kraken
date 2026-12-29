@@ -37,7 +37,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc, sixteen_h,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WIDE_H, KRAKEN_WRITER_H, awslc, sixteen_h,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -1267,6 +1267,7 @@ impl<'a> CGenerator<'a> {
             self.emit_called_by_c();
         }
         self.out.push_str(runtime_header_prefix);
+        self.out.push_str(KRAKEN_WIDE_H);
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
@@ -1508,6 +1509,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(SHOWS);
         }
         self.out.push_str(KRAKEN_RUNTIME_H);
+        self.out.push_str(KRAKEN_WIDE_H);
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
@@ -10790,7 +10792,13 @@ impl<'a> CGenerator<'a> {
                         .or_else(|| self.func.fn_const_ints.get(&right))
                         && is_safe_const_divisor(*it, mag, neg)
                     {
-                        return format!("({ct})({l} {} {r})", op.as_str());
+                        // For 128 bits, clang would call a function. It needs none for a power of two.
+                        if !matches!(it, IntType::I128 | IntType::U128) || mag.is_power_of_two() {
+                            return format!("({ct})({l} {} {r})", op.as_str());
+                        }
+                        if let Ok(by) = u64::try_from(mag) {
+                            return wide_by_known(*it, is_div, &l, by, neg);
+                        }
                     }
                     match it {
                         IntType::I8 => {
@@ -14028,6 +14036,7 @@ const HIDDEN: [&str; 2] = ["std/crypto::hidden", "std/hash::hidden"];
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
     Some(match template {
+        "std/json::nearest_float" => "return kr_float_of_digits",
         "std/json::plain_end" => "return kr_text_plain_end",
         "std/json::write_text" => "kr_text_add_quoted",
         "std/csv::next_of" | "std/markdown::next_of" => "return kr_text_next_of",
@@ -15553,6 +15562,17 @@ fn analyze_pure_drop_flags(
 
 fn is_foldable_scalar(ty: &Type) -> bool {
     matches!(ty, Type::Int(_) | Type::Float(_) | Type::Char | Type::Bool)
+}
+
+/// `a / by` or `a % by` for a 128-bit `a`, see `runtime/wide.h`.
+fn wide_by_known(it: IntType, is_div: bool, a: &str, by: u64, negative: bool) -> String {
+    let turned = (u128::MAX / u128::from(by << by.leading_zeros())) as u64;
+    match (it == IntType::I128, is_div) {
+        (false, true) => format!("kr_div_u128_known({a}, {by}ULL, {turned}ULL)"),
+        (false, false) => format!("kr_rem_u128_known({a}, {by}ULL, {turned}ULL)"),
+        (true, true) => format!("kr_div_i128_known({a}, {by}ULL, {turned}ULL, {negative})"),
+        (true, false) => format!("kr_rem_i128_known({a}, {by}ULL, {turned}ULL)"),
+    }
 }
 
 fn is_safe_const_divisor(it: IntType, mag: u128, neg: bool) -> bool {

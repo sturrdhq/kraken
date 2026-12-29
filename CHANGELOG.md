@@ -12,6 +12,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
 - **A type can say when two of its values are equal**: `impl Equatable for User { fn equals(&self, other: &User) -> bool { return self.id == other.id } }`. `==`, `!=`, `contains` and `index_of` use it, also inside of lists and other structs. In generic code, `[T: Equatable]` takes every type that `==` can compare, and `a.equals(b)` compares two of them. A function `equals` that is written in the type itself works as before.
+- **Messages that say why, and show the line to write**: for a variable without `mut`, a type that doesn't fit, a `return` that is missing, a value that moved, a call that can fail and a value that can be `none`, the message has a reason and your own line with the change made. Words and signs from other languages are known too, such as `var x = 5`, `x++`, `elif`, `for (let i = 0; i < 3; i++)`, `len(xs)` and `text.toUpperCase()`: the message says what they are called in Kraken.
 
 ### Easier to write
 
@@ -37,6 +38,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about 65% less time, and `checked_add` 35% less.
 - **Writing CSV with short values in quotes is faster**, such as `4"` or `a, b`. Values in quotes with 9 to 15 letters take slightly longer than before.
 - **Dropping a value that contains itself is faster**, such as a tree or a `Json`. So reading a JSON text of an unknown shape takes less time too, above all for short messages and for files with many numbers.
+- **`/` and `%` of `u128` and `i128` are faster if the divisor is written in the program**, as in `a * b % 1000000007`, with the same results: up to 35% less time on Linux with x86-64, and up to 75% less on ARM. On ARM, most divisions by other numbers take 20 to 50% less time too, but with a divisor that only the running program knows, an `i128` can take 15% more, and a `u128` about 5% more if both numbers are large. On x86-64, calculating a gcd can take 3% more. `checked_mul` takes 40 to 55% less time on x86-64. The first build of a program with many different calculations of this kind takes about 10% longer.
+- **Reading JSON with long decimal numbers is faster**: a list of numbers with 16 to 19 digits, such as `0.30000000000000004`, takes about 10% less time on Linux with x86-64 and on a Mac.
 
 ### Repaired
 
@@ -51,7 +54,6 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Changes that break programs
 
 - **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 24 levels deep still closes in the old order. Each value closes once, however deep it is.
-
 
 ## 0.6.0
 

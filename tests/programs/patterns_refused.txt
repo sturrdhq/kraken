@@ -61,7 +61,7 @@ fn main() {
         _ {}
     }
 }
-//> duplicate `when` arm for `1`
+//> there are two arms for `1`
 === a_text_twice
 fn main() {
     when "a" {
@@ -69,7 +69,7 @@ fn main() {
         _ {}
     }
 }
-//> duplicate `when` arm for `"a"`
+//> there are two arms for `"a"`
 === a_variant_twice
 struct Log {
     name: str
@@ -87,7 +87,7 @@ fn f(e: &E) {
 }
 
 fn main() {}
-//> duplicate `when` arm for `A`
+//> there are two arms for `A`
 === a_missing_variant
 enum T { X, Y, Z }
 
@@ -476,7 +476,7 @@ fn main() {
         _ {}
     }
 }
-//> duplicate `when` arm: `FIRST` is `1`, and so is an earlier arm
+//> `FIRST` is `1`, and there is already an arm for that
 === a_number_after_its_constant
 const LEFT: int = 1
 
@@ -486,7 +486,7 @@ fn main() {
         _ {}
     }
 }
-//> duplicate `when` arm for `1`
+//> there are two arms for `1`
 === a_function_as_an_arm
 fn one() -> int { return 1 }
 

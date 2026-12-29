@@ -508,14 +508,14 @@ fn main() {
     let xs = [1, 2]
     xs.extend(&[3])
 }
-//> cannot call `.extend()` on `xs` because it is not mutable
+//> cannot change `xs` with `.extend()`, because `xs` was made without `mut`
 
 === extend a part
 fn main() {
     let mut xs = [1, 2]
     xs[..].extend(&[3])
 }
-//> cannot call `.extend()` through a read-only `&` borrow
+//> cannot change this with `.extend()`, because it is behind a `&`
 
 === extend a fixed array
 fn main() {
@@ -639,14 +639,14 @@ fn main() {
     let text = str("ab")
     text.bytes()[0] = 1
 }
-//> cannot assign through a read-only `&` borrow
+//> cannot change this, because it is behind a `&`
 
 === push to bytes
 fn main() {
     let mut text = str("ab")
     text.bytes().push(1)
 }
-//> cannot call `.push()` through a read-only `&` borrow
+//> cannot change this with `.push()`, because it is behind a `&`
 
 === bytes with an argument
 fn main() {
@@ -754,7 +754,7 @@ fn main() {
 fn main() {
     print([1, 2].index_of())
 }
-//> `.index_of(value)` expects 1 positional argument
+//> `.index_of(value)` takes 1 argument, found 0
 
 === index_of functions
 fn make() -> str { return str("made") }
@@ -983,7 +983,7 @@ fn main() {
     let data: [u8] = [1, 2, 3, 4]
     data.write_u32_le(0, 1)
 }
-//> cannot call `.write_u32_le()` on `data` because it is not mutable
+//> cannot change `data` with `.write_u32_le()`, because `data` was made without `mut`
 
 === a number through a read-only pointer
 fn main() {
@@ -991,7 +991,7 @@ fn main() {
     let view = &data
     view.write_u32_le(0, 1)
 }
-//> cannot call `.write_u32_le()` through a read-only `&` borrow
+//> cannot change what `view` points at with `.write_u32_le()`, because `view` is a `&`
 
 === a number into borrowed bytes
 fn main() {
@@ -1028,7 +1028,7 @@ fn main() {
     let data: [u8; 4] = [1, 2, 3, 4]
     print(data.read_u16_be())
 }
-//> `.read_u16_be(at)` expects 1 positional argument
+//> `.read_u16_be(at)` takes 1 argument, found 0
 
 === a number that goes past the end of an array
 fn main() {

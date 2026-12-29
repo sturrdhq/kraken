@@ -178,8 +178,8 @@ impl Seen {
 /// The error for a second arm with the same value. `name` is there if it is written in another way.
 fn duplicate_arm(value: &str, name: Option<&str>, span: Span, first: Span) -> Diagnostic {
     let message = match name {
-        Some(name) => format!("duplicate `when` arm: `{name}` is `{value}`, and so is an earlier arm"),
-        None => format!("duplicate `when` arm for `{value}`"),
+        Some(name) => format!("`{name}` is `{value}`, and there is already an arm for that"),
+        None => format!("there are two arms for `{value}`"),
     };
     Diagnostic::error(message, span).with_code("duplicate").with_label(first, "first arm here")
 }

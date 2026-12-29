@@ -281,7 +281,7 @@ struct D {
 
 fn for_loop(s: &[int]) {        //-
 fn for_loop(s: &mut [int]) {    //+
-    for x in &mut *s {          //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    for x in &mut *s {          //= E0596 cannot use `&mut` on what `s` points at, because `s` is a `&`
         *x += 1                 //+
     }
 }
@@ -911,7 +911,7 @@ fn main() {
     let mut p = &mut fancy          //+
     let fancy_ref = &p              //-
     let fancy_ref = &mut p          //+
-    fancy_ref.num = 6               //= E0594 cannot assign through a read-only `&` borrow
+    fancy_ref.num = 6               //= E0594 cannot change this, because it is behind a `&`
     print(fancy_ref.num)
 }
 //> 6
@@ -977,14 +977,14 @@ struct Struct {
     fn bar(&mut self) {
         self.n += 1
         if self.n > 5 { return }
-        let me = &mut self          //! E0596 cannot borrow `self` as `&mut` because it is not mutable
+        let me = &mut self          //! E0596 cannot use `&mut` on `self`, because it is a parameter
         let mut this = &mut *self   //+
         let me = &mut this          //+
         me.bar()
     }
 
     fn imm(self) {
-        self.bar()                  //! E0596 cannot call `.bar()` on `self` because it is not mutable
+        self.bar()                  //! E0596 cannot change `self` with `.bar()`, because `self` is a parameter
         let mut me = self           //+
         me.bar()                    //+
         print(me.n)                 //+
@@ -998,14 +998,14 @@ struct Struct {
 
     fn immref(&self) {              //-
     fn immref(&mut self) {          //+
-        let me = &mut self          //! E0596 cannot borrow `self` as `&mut` because it is not mutable
+        let me = &mut self          //! E0596 cannot use `&mut` on `self`, because it is a parameter
         let mut this = &mut *self   //+
         let me = &mut this          //+
-        me.bar()                    //= E0596 cannot call `.bar()` through a read-only `&` borrow
+        me.bar()                    //= E0596 cannot change this with `.bar()`, because it is behind a `&`
     }
 
     fn mtblref(&mut self) {
-        let me = &mut self          //! E0596 cannot borrow `self` as `&mut` because it is not mutable
+        let me = &mut self          //! E0596 cannot use `&mut` on `self`, because it is a parameter
         let mut this = &mut *self   //+
         let me = &mut this          //+
         me.bar()
@@ -1349,7 +1349,7 @@ fn main() {
 fn f(x: &int) {
     let g = &x
     print(**g)
-    *x = 0              //! E0594 cannot assign through a read-only `&` borrow
+    *x = 0              //! E0594 cannot change what `x` points at, because `x` is a `&`
 }
 
 fn main() {
