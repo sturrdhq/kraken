@@ -86,10 +86,29 @@ fn main() {
 If the call works, only the first block runs. If it fails, only the block after `else` runs. Then the program goes on after both.
 
 - `text` only exists in the first block, and `err` only in the second one.
-- If the reason doesn't matter, write `else _ { ... }`.
-- The `else` can't be left out, so no error is lost by accident.
+- If the reason doesn't matter, write `else _ { ... }`. A plain `else { ... }` only works if its block leaves, for example with `return`.
+- The `else` can't be left out, so no error is lost by accident. For the same reason, `else if` can't follow: write `else _ { if ... }`.
+- At the end of a chain, it works: `if ready { ... } else if let text = load(name) { ... } else err { ... }`.
+- A second condition goes into the block: `if let n = count(name) { if n > 5 { ... } } else err { ... }`.
 - It can give a value too: `let size = if let text = load(name) { text.len() } else _ { 0 }`.
 - To pass the error on to the caller, use [`try`](ref-errors.md#try) instead.
+
+If a call can fail and can also give `none`, handle the [error first](ref-optionals.md#an-optional-and-an-error), and then use `if let`:
+
+```kraken
+fn find(id: int) -> str? fails str {
+    if id < 0 { fail "bad id" }
+    return id == 1 ? "Ada" : none
+}
+
+fn main() {
+    let found = find(1) else err { print("error:", err); return }
+    if let name = found { print(name) } else { print("nobody") }
+}
+//> Ada
+```
+
+In a function that can fail with the same error, `if let name = try find(1) { ... }` does both.
 
 If the rest of the function needs the value, [`let text = load(name) else err { ... }`](ref-errors.md#else) is shorter.
 
@@ -116,4 +135,4 @@ print(size)
 //> 42
 ```
 
-A variable can be `let mut` and can have a type: `if let n: u8 = 250; n > 100 { ... }`.
+A variable can be `let mut` and can have a type: `if let n: u8 = 250; n > 100 { ... }`. The value can't be a call that can fail, because then there might be no `n` to use.
