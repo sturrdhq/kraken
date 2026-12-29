@@ -289,9 +289,12 @@ static void many(void) {
 #else
     const int n = 60000;
 #endif
-    /* ThreadSanitizer itself needed up to 32.5 MB more on a Mac. The other builds find memory that is lost. */
+    /* On a Mac, ThreadSanitizer itself needed up to 32.5 MB more, and AddressSanitizer up to 13 MB, more on a full
+     * computer. The other builds need less than 1 MB more, so they find memory that is lost. */
 #if defined(KR_TASKS_TSAN)
     const size_t more = (size_t)80 << 20;
+#elif defined(KR_SANITIZER_ACTIVE)
+    const size_t more = (size_t)40 << 20;
 #else
     const size_t more = (size_t)20 << 20;
 #endif
@@ -301,8 +304,10 @@ static void many(void) {
         for (int i = 0; i < n; i++) (i % 100 == 0 ? kr_spawn_os : kr_spawn)(crash_often, &i, sizeof(i));
         CHECK(kr_tasks_wait(120000), "all of them end");
         CHECK(atomic_exchange(&ended, 0) == n, "each one has cleaned up");
-        if (round == 0) before = most_memory();
-        else CHECK(most_memory() < before + more, "the memory is used again");
+        const size_t most = most_memory();
+        if (round == 0) before = most;
+        if (most >= before + more) fprintf(stderr, "%zu MB more in round %d\n", (most - before) >> 20, round);
+        CHECK(most < before + more, "the memory is used again");
     }
 }
 
