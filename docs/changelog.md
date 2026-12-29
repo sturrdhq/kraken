@@ -149,6 +149,7 @@ fn main() {
 
 ### Repaired
 
+- **A loop inside of another loop could give a wrong result.** It could happen if a variable is only used in the inner loop, but keeps its value from one round of the outer loop to the next, such as a number that counts something over all rows of a table. In a later round, the variable could start again with an old value, without a message. All versions since 0.2.0 have this mistake. If you have such a loop, build the program again with 0.7.0.
 - **A loop up to the largest number of its type**, such as `for b in 0 as u8..=255`, stopped with "integer overflow" after its last round in a `--debug` build and with `--overflow=check`.
 - **If `clang` reaches a limit** for processor time, memory or the size of a file, as in the playground or with `ulimit`, the message says which one, and that a smaller program helps. Before, it said to close other programs, which made no difference there.
 - **Memory after many tasks have waited at once**: for each task that sleeps or waits with a time limit, a program needs a little memory in a list. These lists never got smaller. Now a large one is freed when it has been empty for a second after its last limit. On Linux the memory goes back to the system. On macOS the program keeps it and can use it again for something else.
