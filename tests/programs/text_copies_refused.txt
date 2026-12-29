@@ -1,0 +1,52 @@
+=== copy_of_a_text_that_can_change
+fn both(text: &mut str) -> str {
+    let end = &mut *text
+    let start: str = text.copy()
+    end.push('!')
+    return start
+}
+
+fn main() {
+    let mut own = str("a")
+    print(both(&mut own))
+}
+//> cannot copy `text` while it is mutably borrowed
+
+=== key_that_is_used_later
+fn main() {
+    let mut ages: [str: int] = [:]
+    let name = str("Ada")
+    *ages.get_or_insert(name, 36) += 1
+    print(name)
+}
+//> `name` was already moved
+//> give the map a copy, which it only makes for a new key:
+
+=== key_that_is_borrowed
+fn main() {
+    let mut ages: [str: int] = [:]
+    let name = str("Ada")
+    let first = name[..1]
+    *ages.get_or_insert(name, 36) += 1
+    print(first)
+}
+//> cannot move `name` while it is borrowed
+//> give the map a copy, which it only makes for a new key:
+
+=== key_in_a_list
+fn main() {
+    let mut ages: [str: int] = [:]
+    let names = [str("Ada")]
+    *ages.get_or_insert(names[0], 36) += 1
+}
+//> cannot move `str` out of a container
+//> give the map a copy, which it only makes for a new key:
+
+=== key_that_only_points_to_a_text
+fn main() {
+    let mut ages: [str: int] = [:]
+    let name = str("Ada")
+    *ages.get_or_insert(&name, 36) += 1
+}
+//> type mismatch: expected `str`, found `&str`
+//> copy the text:

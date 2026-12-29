@@ -161,8 +161,8 @@ impl FnChecker<'_> {
             _ if is_there => ("", Vec::new()),
             Type::Ref { mutable: false, .. } if self.registry.is_auto_copy(given.behind_pointers()) => (" of both", in_front(value, "*")),
             Type::Ref { mutable: false, .. } => copy,
-            // A text that is only read becomes a `str` of its own.
-            Type::StrView => ("", Vec::new()),
+            Type::StrView if gives_only_quoted(value) => ("", Vec::new()),
+            Type::StrView => copy,
             _ if is_place(value) && !self.registry.is_auto_copy(given) && !self.is_last_use(value) => copy,
             _ => ("", Vec::new()),
         };

@@ -230,7 +230,7 @@ fn large_errors() fails str {
     try twenty("21 with a length", [f"{head}Content-Length: 21\r\n\r\n012345678901234567890"])
     try twenty("20 in chunks", [chunked.copy(), f"{ten}{ten}0\r\n\r\n"])
     try twenty("30 in chunks", [f"{chunked}{ten}{ten}{ten}0\r\n\r\n"])
-    try twenty("30 in chunks that come later", [chunked.copy(), f"{ten}{ten}{ten}0\r\n\r\n"])
+    try twenty("30 in chunks that come later", [chunked, f"{ten}{ten}{ten}0\r\n\r\n"])
     try twenty("20 without a length", [f"{head}\r\n01234567890123456789"])
     try twenty("21 without a length", [f"{head}\r\n012345678901234567890"])
     try twenty("21 later", [f"{head}\r\n0", str("12345678901234567890")])

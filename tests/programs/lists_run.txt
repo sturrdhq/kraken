@@ -723,7 +723,7 @@ fn main() {
 struct Counter {
     seen: [str: int]
 
-    fn add(&mut self, word: &str) { *self.seen.get_or_insert(word, 0) += 1 }
+    fn add(&mut self, word: &str) { *self.seen.get_or_insert(word.copy(), 0) += 1 }
 }
 
 struct Door {
@@ -757,12 +757,12 @@ fn leaves_early() -> usize {
 
 fn main() {
     let mut words: [str: int] = [:]
-    for word in "the cat the dog the end".split(" ") { *words.get_or_insert(word, 0) += 1 }
+    for word in "the cat the dog the end".split(" ") { *words.get_or_insert(word.copy(), 0) += 1 }
     print(words["the"], words["cat"], words.len())
 
     // The variable is still there afterwards.
     let owned = str("the")
-    *words.get_or_insert(owned, 0) += 10
+    *words.get_or_insert(owned.copy(), 0) += 10
     print(owned, words[owned])
 
     let mut groups: [str: [int]] = [:]
