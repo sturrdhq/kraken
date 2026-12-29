@@ -302,7 +302,7 @@ fn main() {
 //> one
 //>   two
 //>  0 77
-=== a view where a str is needed
+=== a copy of a view where a str is needed
 const CITY = "Lagos"
 
 struct User { name: str, nick: str?, tags: [str] }

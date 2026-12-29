@@ -24,7 +24,8 @@ fn programs() -> Vec<Program> {
             let line = |l: &'static str| l.strip_prefix(sign).map(|l| l.strip_prefix(' ').unwrap_or(l));
             body.trim_end().lines().filter_map(line).collect()
         };
-        let source: Vec<&str> = body.trim_end().lines().filter(|l| !l.starts_with("//!") && !l.starts_with("//>")).collect();
+        let is_code = |l: &&str| !l.starts_with("//!") && !l.starts_with("//>");
+        let source: Vec<&str> = body.trim_end().lines().filter(is_code).collect();
         Program { name, source: source.join("\n") + "\n", places: after("//!"), prints: after("//>") }
     };
     file.split("\n=== ").skip(1).map(program).collect()
@@ -69,7 +70,7 @@ fn places(checked: &Output) -> Vec<String> {
 #[test]
 fn every_other_text_needs_a_copy_and_the_fix_writes_it() {
     let all = programs();
-    assert!(all.len() > 6);
+    assert!(all.len() > 7);
     for (number, program) in all.iter().enumerate() {
         let Program { name, source, places: wanted, prints } = program;
         let folder = Folder::with(program, number);

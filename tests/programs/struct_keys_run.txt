@@ -60,7 +60,7 @@ struct User {
     id: int
 }
 
-fn user(name: &str, id: int) -> User { return User(name: name, id: id) }
+fn user(name: &str, id: int) -> User { return User(name: name.copy(), id: id) }
 
 fn main() {
     let mut points: [User: int] = [:]
@@ -183,7 +183,7 @@ struct Range {
 }
 
 fn range(from: u8, to: u8, last: bool, name: &str, c: char) -> Range {
-    return Range(from: from, to: Pair(a: to, b: last), place: Pair(a: name, b: c))
+    return Range(from: from, to: Pair(a: to, b: last), place: Pair(a: name.copy(), b: c))
 }
 
 struct Counter[K] {
