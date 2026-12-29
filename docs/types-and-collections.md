@@ -62,7 +62,7 @@ All details: [Integers](ref-integers.md), [Floats](ref-floats.md), [Conversions]
 There are two types of text:
 
 - `str` owns its text. It can grow, and it is freed together with its owner.
-- `&str` only looks at text that somebody else owns. Text in quotes, such as `"hi"`, is a `&str`. [Where a `str` is needed](ref-text.md#where-a-str-is-needed), a `&str` is copied by itself.
+- `&str` only looks at text that somebody else owns. Text in quotes, such as `"hi"`, is a `&str`. [Where a `str` is needed](ref-text.md#where-a-str-is-needed), it becomes one by itself. Any other `&str` needs a `.copy()` there.
 
 For a parameter that is only read, use `&str`. For a field that keeps the text, use `str`.
 

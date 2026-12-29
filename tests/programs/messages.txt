@@ -647,7 +647,7 @@ fn main() {
 //> ...
 //> 6 |     area(1, a)
 //>   |             ^ expected `str?`, found `&str?`
-//>   = help: the text can be missing, so it isn't copied by itself: use `a.copy()`
+//>   = help: copy the text, if there is one: `a.copy()`
 //>
 //> error: `area` takes 2 arguments, found 1
 //>  --> main.kr:7:5
@@ -657,6 +657,58 @@ fn main() {
 //> ...
 //> 7 |     area(1)
 //>   |     ^^^^^^^
+
+=== a text that is only pointed to
+fn add(names: &mut [str], line: &str) {
+    for word in line.split(" ") {
+        names.push(word)
+    }
+}
+
+fn main() {
+    let mut names: [str] = ["Ada"]
+    add(&mut names, "Bo Cleo")
+    print(names)
+}
+//> error: type mismatch: expected `str`, found `&str`
+//>  --> main.kr:3:20
+//>   |
+//> 3 |         names.push(word)
+//>   |                    ^^^^
+//>   = note: a `str` has a text of its own, and a `&str` only points to one
+//>   = help: copy the text:
+//>               names.push(word.copy())
+
+=== a text behind a sign
+struct User { name: str }
+
+fn title(user: &User) -> str { return &user.name }
+
+fn main() { print(title(&User(name: "Ada"))) }
+//> error: type mismatch: expected `str`, found `&str`
+//>  --> main.kr:3:39
+//>   |
+//> 3 | fn title(user: &User) -> str { return &user.name }
+//>   |                                       ^^^^^^^^^^
+//>   = note: a `str` has a text of its own, and a `&str` only points to one
+//>   = help: copy the text:
+//>               fn title(user: &User) -> str { return user.name.copy() }
+
+=== a text over several lines
+fn first(line: &str) -> str {
+    return line
+        .trim()
+}
+
+fn main() { print(first(" a ")) }
+//> error: type mismatch: expected `str`, found `&str`
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     return line
+//>   |            ^^^^
+//>   = note: a `str` has a text of its own, and a `&str` only points to one
+//>   = help: copy the text:
+//>               .trim().copy()
 
 === wrong result
 fn f(a: i32) -> i64 { return a }

@@ -44,7 +44,6 @@ fn main() {
 ### Faster
 
 - **Loops over tables of numbers take less time.** In `for j in 0..n { c[i][j] += x * b[k][j] }`, a program now looks up the rows `c[i]` and `b[k]` once before the loop and not again for each number. The same holds for lists in a struct, as in `self.weights[j]`. Short loops that only calculate gain the most: on an AMD EPYC, multiplying two tables with 512 rows takes about 75% less time that way, a step of a heat simulation that only calculates the new values about 70% less, and adding up a table about 55% less. Loops with more in them gain less or nothing: finding all shortest paths takes about 20% less, there and on a Mac with an M1 Pro. The results stay the same to the last digit, and so do the messages if a position is too large. A few very short loops take longer than before: on the AMD EPYC, one with four rounds took about 25% longer, and a sum with a single round about 90% longer.
-- `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be much faster.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. An example is a step of the game of life.
 - **Tasks that start other tasks and wait for them are much faster and need less memory.** A task that somebody waits for now goes before the other new ones, so a large tree of tasks no longer has thousands of them open at the same time. With 4 processors of an AMD EPYC, 20 trees of 8,191 tasks each need about 80% less processor time and 75% less memory. A sort of 3,000,000 numbers that splits its list in two, with a task for each half, needs about 25% less time and 35% less memory. 20,000 channels with a receiver that closes early need about 70% less time.
   - Requests to a server that start two tasks each wait less when it is busy: with 4 processors that are busy 95% of the time, 99 of 100 are done in about 55 to 60% less time.
@@ -68,7 +67,6 @@ fn main() {
 
 ### Repaired
 
-- **In a rare kind of loop, a program could read or write outside of a list**: when a method of your own changes a number that the loop uses as a position. 0.5.1 and 0.6.0 have this mistake.
 - **If `clang` reaches a limit** for processor time, memory or the size of a file, as in the playground or with `ulimit`, the message says which one, and that a smaller program helps. Before, it said to close other programs, which made no difference there.
 - **Memory after many tasks have waited at once**: for each task that sleeps or waits with a time limit, a program needs a little memory in a list. These lists never got smaller. Now a large one is freed when it has been empty for a second after its last limit. On Linux the memory goes back to the system. On macOS the program keeps it and can use it again for something else.
 - **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
@@ -80,6 +78,39 @@ fn main() {
 ### Changes that break programs
 
 - **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 64 levels deep still closes in the old order. Each value closes once, however deep it is.
+
+## 0.6.1
+
+This version changes one rule from 0.6.0 and repairs two mistakes. The rule breaks programs that copy texts without showing it, and `kraken lint --fix` puts the `.copy()` in.
+
+### Changes that break programs
+
+**Only text in quotes becomes a `str` by itself.** Any other `&str` needs a `.copy()` where a `str` is needed: a variable, a parameter, a field, a constant, a part such as `line[0..3]`, and the result of a call. So you can see in the code where text is copied. The error shows your line with the `.copy()` in it, and `kraken lint --fix` changes old programs. `m.get_or_insert(name, 0)` now takes a `str` of your own, as `m[name] = 0` does. If you still need `name`, write `m.get_or_insert(name.copy(), 0)`, which only makes a copy if the key is new.
+Before:
+```kraken old
+struct User { name: str, tags: [str] }
+fn main() {
+    let line = "Ada admin"
+    let mut user = User(name: line[0..3], tags: ["new"])
+    for word in line[4..].split(" ") { user.tags.push(word) }
+    print(user)
+}
+```
+Now:
+```kraken
+struct User { name: str, tags: [str] }
+fn main() {
+    let line = "Ada admin"
+    let mut user = User(name: line[0..3].copy(), tags: ["new"])
+    for word in line[4..].split(" ") { user.tags.push(word.copy()) }
+    print(user)
+}
+```
+
+### Repaired
+
+- **In a rare kind of loop, a program could read or write outside of a list**: when a method of your own changes a number that the loop uses as a position. 0.5.1 and 0.6.0 have this mistake.
+- **With a new cache on a busy computer**, a program could be built without the list of functions that a crash shows, and a large program could fail to build with `could not write`.
 
 ## 0.6.0
 
@@ -378,7 +409,7 @@ Repairs, two of them for security. A long text prints faster, and `print` loses 
 - `update` and `with_lock` of a `Mutex` take a closure, too, and it can use, change and give away what is around it: `users.update(|all| all.push(user))`. `update_with` and `with_lock_with` still work, but are hardly needed any more.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
 - A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. `get_or_insert` and `replace` take one too. Before, many safe programs got `cannot store a borrow of x into x itself`.
-- A `&str` works wherever a `str` is needed: `User(name: word)`, `names.push(word)`, `return line[1..]`. It is copied there, as with `str(word)`, which still works.
+- A `&str` works wherever a `str` is needed: `User(name: word)`, `names.push(word)`, `return line[1..]`. It is copied there, as with `str(word)`, which still works. Since 0.6.1, only text in quotes does this.
 - `kraken lint` says where a text is copied for nothing: if the function only reads it, or if nothing uses the text afterwards. `--fix` repairs both.
 - The folder with compiled parts, `~/.cache/kraken`, stays at about 1 GB. Before, it could grow to many times that. What no build has used for 5 days goes, then the oldest files. `kraken doctor` shows its size and where it is.
 - If the disk is full, a build says so.

@@ -60,7 +60,7 @@ struct User {
     id: int
 }
 
-fn user(name: &str, id: int) -> User { return User(name: name, id: id) }
+fn user(name: &str, id: int) -> User { return User(name: name.copy(), id: id) }
 
 fn main() {
     let mut points: [User: int] = [:]
@@ -183,7 +183,7 @@ struct Range {
 }
 
 fn range(from: u8, to: u8, last: bool, name: &str, c: char) -> Range {
-    return Range(from: from, to: Pair(a: to, b: last), place: Pair(a: name, b: c))
+    return Range(from: from, to: Pair(a: to, b: last), place: Pair(a: name.copy(), b: c))
 }
 
 struct Counter[K] {
@@ -577,13 +577,13 @@ struct Pair[A, B] {
     b: B
 }
 
-fn make(name: &str, n: u8) -> Pair[str, u8] { return Pair(a: name, b: n) }
+fn make(name: &str, n: u8) -> Pair[str, u8] { return Pair(a: name.copy(), b: n) }
 
 fn main() {
     let mut ages: [Pair[str, u8]: int] = [Pair(a: "ada", b: 1): 10]
     let name = f"{"bob"} the {"builder"}"
     for i in 0..3 {
-        if !ages.contains(&Pair(a: &name, b: i as u8)) { ages[make(&name, i as u8)] = i }
+        if !ages.contains(&Pair(a: name.copy(), b: i as u8)) { ages[make(&name, i as u8)] = i }
     }
     print(
         ages.contains(&Pair(a: "ada", b: 1)),
@@ -592,7 +592,7 @@ fn main() {
     )
     print(
         ages[&Pair(a: "ada", b: 1)],
-        ages.get(&Pair(a: &name, b: 2)).copy() else -1,
+        ages.get(&Pair(a: name.copy(), b: 2)).copy() else -1,
         ages.get(&Pair(a: "x", b: 2)) == none,
     )
     print(ages.remove(&Pair(a: "ada", b: 1)), ages.remove(&Pair(a: "ada", b: 1)), ages.len())
