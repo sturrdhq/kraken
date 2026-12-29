@@ -427,6 +427,75 @@ fn the_first_parts_of_several_maps_make_a_new_one_quickly() {
     assert!(bad > 40.0, "only {bad:.1}");
 }
 
+const FIRST_OF_SMALL: &str = r#"import "std/os"
+
+fn begin() { print("begin") }
+
+fn main() {
+    let args = os.args()
+    let from = args[1].parse_int() else 0
+    let to = args[2].parse_int() else 0
+    let wanted = to * 3 / 4
+    let mut next = 0
+    let mut keys: [int] = []
+    // The first ones of many maps with `from` slots. They are close to each other there.
+    while (keys.len() as int) < wanted {
+        let mut m: [int: int] = [:]
+        for _ in 0..from * 5 / 8 {
+            next += 1
+            m[next] = next
+        }
+        let mut left = from / 16
+        for k, _ in m {
+            if left == 0 || keys.len() as int == wanted { break }
+            keys.push(k)
+            left -= 1
+        }
+    }
+    begin()
+    let mut m: [int: int] = [:]
+    m.reserve(keys.len())
+    for k in keys { m[k] = k }
+    assert(m.len() == keys.len())
+}
+"#;
+
+/// The most groups that a new key reads, in the middle of five runs, for two different sizes below 1024 slots.
+fn most_for_two_sizes(program: &Path) -> f64 {
+    let sizes = [16, 32, 64, 128, 256, 512];
+    let pairs = sizes.iter().flat_map(|from| sizes.iter().map(move |to| (from, to))).filter(|(from, to)| from != to);
+    let middle = |(from, to): (&i32, &i32)| {
+        let mut groups: Vec<f64> = (0..5)
+            .map(|_| {
+                let out = run(program, &[&from.to_string(), &to.to_string()]);
+                out.split_whitespace().nth(1).and_then(|n| n.parse().ok()).expect("a number")
+            })
+            .collect();
+        groups.sort_by(f64::total_cmp);
+        groups[2] / f64::from(to * 3 / 4)
+    };
+    pairs.map(middle).fold(0.0, f64::max)
+}
+
+/// Tables with less than 1024 slots have no secret salt. So from 16 slots on, each size needs another one than the others.
+/// This sees two sizes with the same salt from 64 slots on. With 16 and 32 slots, a table has only 2 and 4 groups, and then
+/// the same order costs too little to tell it from chance.
+#[test]
+fn small_tables_of_two_sizes_have_another_order() {
+    let dir = TempDir::new("small");
+    let code = counted(&c_code(&dir.0, FIRST_OF_SMALL));
+    let (start, salt) = ("static void kr_fn_begin(void) {\n", "return cap >> 4;");
+    assert_eq!((code.matches(start).count(), code.matches(salt).count()), (1, 1));
+    let code = code.replace(start, &format!("{start}    kr_groups = 0;\n"));
+    let good = most_for_two_sizes(&build(&dir.0, "good", &code, &["-O2"]));
+    // The weakest mistake that this has to see: 64 slots have the salt of 32. With larger sizes it is 6 to 10 groups.
+    let same = code.replace(salt, "return cap == 64u ? 2u : cap >> 4;");
+    let bad = most_for_two_sizes(&build(&dir.0, "same", &same, &["-O2"]));
+    println!("small tables: {good:.2}, with the same salt for two sizes {bad:.2}");
+    assert!(good < 3.2, "{good:.2} groups for each key");
+    assert!(bad > 3.2, "only {bad:.2}");
+}
+
 #[test]
 fn a_map_takes_one_byte_for_each_slot() {
     let dir = TempDir::new("memory");
