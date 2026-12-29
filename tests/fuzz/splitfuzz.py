@@ -69,6 +69,13 @@ def one_file(D, imports, shared, programs):
     return write(D + '_one.kr', out + 'fn main() {\n' + ''.join(f'    print("@{i}")\n    go_{i}()\n' for i in programs) + '}\n'), starts
 
 
+def with_file(t, names):
+    """The program `t` with `shared.` before every name that comes from that file."""
+    # Not for a variant in an arm, `{ Two { .. } Three { .. } }`, which can have the name of a type.
+    # Not in a text that starts and ends in the same line, and not after a point (but after `..`) or as the name of an argument.
+    return re.sub(rf'(?<!\w)(?<!(?<!\.)\.)({"|".join(names)})\b(?!: |_)', lambda m: m[0] if t.startswith(' {', m.end()) and re.search(r'([{}] |^ *)$', t[:m.start()].split('\n')[-1]) else f'shared.{m[1]}', t)
+
+
 def project(D, r, imports, shared, programs, qualified):
     """Writes the project, and gives its main file and where each program starts."""
     shutil.rmtree(D, ignore_errors=True); os.makedirs(D + '/work'); names = re.findall(NAMES, shared, re.M); starts = {}; write(D + '/shared.kr', imports + public(shared))
@@ -77,9 +84,7 @@ def project(D, r, imports, shared, programs, qualified):
         q = qualified[file]; out = imports + ('import "shared"\n' if q else f'import {{ {", ".join(names)} }} from "shared"\n')
         for i in mine:
             t = re.sub(r'^fn go_', 'pub fn go_', programs[i], flags=re.M)
-            # Not for a variant in an arm, `{ Two { .. } Three { .. } }`, which can have the name of a type.
-            # Not in a text that starts and ends in the same line, and not after a point (but after `..`) or as the name of an argument.
-            if q: t = re.sub(rf'(?<!\w)(?<!(?<!\.)\.)({"|".join(names)})\b(?!: |_)', lambda m: m[0] if t.startswith(' {', m.end()) and re.search(r'([{}] |^ *)$', t[:m.start()].split('\n')[-1]) else f'shared.{m[1]}', t)
+            if q: t = with_file(t, names)
             starts[i] = file, out.count('\n') + 1; out += t
         write(f'{D}/work/{file}.kr', out)
     calls = ', '.join(f'go_{i}' for i in programs)
@@ -165,7 +170,8 @@ def one(K, D, seed):
             else: n['tests'] += len(both)
             write(g, t)
         # Without the `pub` of a name that a program uses: a type, a trait, a function and a constant.
-        used = [m for m in re.findall(NAMES.replace('?:pub )?(?:', '?:pub )?('), shared, re.M) if any(re.search(rf'(?<![\w."]){m[1]}\b', p) for p in both.values())]; s = f'{D}/shared.kr'; t = open(s).read()
+        named = re.findall(NAMES.replace('?:pub )?(?:', '?:pub )?('), shared, re.M); texts = [with_file(p, [m for _, m in named]) for p in both.values()]
+        used = [m for m in named if any(re.search(rf'\bshared\.{m[1]}\b', p) for p in texts)]; s = f'{D}/shared.kr'; t = open(s).read()
         for kind in ('struct', 'enum'), ('trait',), ('fn',), ('const',):
             names = [m for k, m in used if k in kind]
             if not names: continue
