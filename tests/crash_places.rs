@@ -374,7 +374,7 @@ const CRASHES: &[Crash] = &[
     },
     Crash {
         name: "removed_part_ends_below_zero",
-        helper: "fn removed_part_ends_below_zero(xs: &mut [int], i: int) { xs.@remove_range(1, i) }",
+        helper: "fn removed_part_ends_below_zero(xs: &mut [int], i: int) { xs.remove_range(@1, i) }",
         call: r#"let mut xs = [1, 2]
     removed_part_ends_below_zero(&mut xs, -1)"#,
         message: "list part out of bounds: 1..-1, len 2",
