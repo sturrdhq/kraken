@@ -8,6 +8,36 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Changes that break programs
+
+**A closure with a body in `{ }` needs `return` for its value**, as a function does. Until now, its last line was the value. Without the `{ }`, nothing changes: `|x| x * 2` still needs no `return`, and neither does `|x| if x > 0 { 1 } else { 2 }`. `kraken lint --fix` puts each missing `return` into your programs, so they do the same as before.
+
+Before:
+
+```kraken old
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        double + 1
+    })
+    print(sums)
+}
+```
+
+Now:
+
+```kraken
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        return double + 1
+    })
+    print(sums)
+}
+```
+
+If the last line is a call such as `save(x)`, and something uses the call that the closure is for, as in `let task = spawn(|| { save(x) })`, the message shows both ways: `return` to give the result back, and `let _ =` if nobody needs it.
+
 ## 0.7.0
 
 Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.

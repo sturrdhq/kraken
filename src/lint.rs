@@ -2306,6 +2306,65 @@ fn all() -> int fails str {
         expect(other, &[]);
     }
 
+    /// Until Kraken 0.7.0, the last line of a closure in `{ }` was its value. `--fix` writes the `return`, so that the program
+    /// does the same as before, also where the message shows both ways.
+    #[test]
+    fn a_closure_gets_its_return() {
+        let program = |body: &str| {
+            format!(
+                "fn pick(x: int, f: &fn(int) -> int) -> int {{\n    return f(x)\n}}\n\nfn work() -> int {{\n    return 1\n}}\n\nfn main() {{\n{body}}}\n"
+            )
+        };
+        for (before, after, count) in [
+            ("    print(pick(1, |x| { x * 2 }))\n", "    print(pick(1, |x| x * 2))\n", 1),
+            (
+                "    print(pick(1, |x| {\n        let y = x * 2\n        y + 1\n    }))\n",
+                "    print(pick(1, |x| {\n        let y = x * 2\n        return y + 1\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        // the next one\n        x +\n            1\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        // the next one\n        return x +\n            1\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        if x > 1 { 1 } else { 2 }\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        return if x > 1 { 1 } else { 2 }\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        if x > 3 { 3 } else if x > 1 { return 1 } else { 2 }\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        if x > 3 { return 3 } else if x > 1 { return 1 } else { return 2 }\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        when x {\n            1 { 5 }\n            _ { 6 }\n        }\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        return when x {\n            1 { 5 }\n            _ { 6 }\n        }\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        pick(x, |y| {\n            print(y)\n            y + 1\n        })\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        return pick(x, |y| {\n            print(y)\n            return y + 1\n        })\n    }))\n",
+                2,
+            ),
+            (
+                "    let f = |x: int| {\n        print(x)\n        work()\n    }\n    print(f(1))\n",
+                "    let f = |x: int| {\n        print(x)\n        return work()\n    }\n    print(f(1))\n",
+                1,
+            ),
+        ] {
+            let (before, after) = (program(before), program(after));
+            assert_eq!(fix_all(&before).expect("parses"), (after.clone(), count));
+            let errors = lints(&after).into_iter().filter(|lint| lint.severity == Severity::Error);
+            assert_eq!(errors.map(|lint| lint.message).collect::<Vec<_>>(), Vec::<String>::new(), "{after}");
+        }
+        // The editor offers both ways where only the author knows which one is meant.
+        let src = program("    let f = |x: int| {\n        print(x)\n        work()\n    }\n    print(f(1))\n");
+        let both = lints(&src).into_iter().find(|lint| lint.code == Some(CLOSURE_RETURN)).expect("an error");
+        let titles: Vec<String> = both.fix.iter().chain(&both.more).map(|fix| fix.title.clone()).collect();
+        assert_eq!(titles, ["Give it back with `return`", "Leave its value out with `let _ =`"]);
+    }
+
     /// `xs[1..]` is a pointer already.
     #[test]
     fn extra_reference_to_a_part() {
