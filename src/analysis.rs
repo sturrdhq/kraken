@@ -7254,6 +7254,7 @@ impl Walker {
         if args.len() < symbol.params.len() && (0..symbol.params.len()).all(|at| given.contains(&at) || has_default(at)) {
             return;
         }
+        let params = params.to_vec();
         self.error(
             "wrong-arguments",
             format!(
@@ -7264,11 +7265,10 @@ impl Walker {
             ),
             span,
         );
-        self.help(format!(
-            "it is declared as `{}({})`",
-            symbol.name,
-            params_text(&symbol.params)
-        ));
+        let default = |at: usize| params.get(at).map_or(String::new(), |&param| self.symbols[param].with_default());
+        let params = symbol.params.iter().enumerate();
+        let params: Vec<String> = params.map(|(at, param)| params_text(std::slice::from_ref(param)) + &default(at)).collect();
+        self.help(format!("it is declared as `{}({})`", symbol.name, params.join(", ")));
     }
 
     /// The type of each argument, and whether that is only a guess because of a literal.
@@ -7397,8 +7397,10 @@ impl Walker {
         // The rest is zero, in a struct of C. What such a struct needs otherwise is for the checker to say.
         let has_rest = args.last().is_some_and(CallArg::is_rest);
         let args = &args[..args.len() - usize::from(has_rest)];
+        let has_default = |f: &SymbolId| self.symbols[*f].default.is_some();
         if args.iter().any(|a| a.name.is_none()) {
-            if args.len() != fields.len() {
+            let can_end_here = fields.get(args.len()..).is_some_and(|rest| rest.iter().all(has_default));
+            if !can_end_here {
                 self.error(
                     "wrong-arguments",
                     format!(
@@ -7428,6 +7430,7 @@ impl Walker {
         }
         let missing: Vec<String> = fields
             .iter()
+            .filter(|&&f| self.symbols[f].default.is_none())
             .map(|&f| self.symbols[f].name.clone())
             .filter(|f| !seen.contains(&f.as_str()))
             .collect();

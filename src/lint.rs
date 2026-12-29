@@ -1829,6 +1829,26 @@ fn all() -> int fails str {
         }
     }
 
+    /// What is wrong with such a call is never the number of its values. For the others, the help shows what can be left out.
+    #[test]
+    fn a_call_can_leave_out_what_has_a_default_value() {
+        let all = |call: &str| {
+            let connect = "fn connect(host: &str, port: int = 8080, tls: bool = false) -> str { return f\"{host} {port} {tls}\" }";
+            lints(&format!("{connect}\nfn main() {{ let n: int = {call}; print(n) }}"))
+        };
+        for call in ["connect(\"a\")", "connect(\"a\", tls: true)"] {
+            let found: Vec<&str> = all(call).iter().map(|l| l.rule).collect();
+            assert_eq!(found, ["error"], "{call}");
+        }
+        for call in ["Options(\"a\")", "Options(host: \"a\")", "Options(tls: true, host: \"a\")"] {
+            let options = "struct Options { host: str, port: int = 8080, tls: bool = false }";
+            let found = lints(&format!("{options}\nfn main() {{ let n: int = {call}; print(n) }}"));
+            assert_eq!(found.iter().map(|l| l.rule).collect::<Vec<_>>(), ["error"], "{call}");
+        }
+        let help = all("connect()").iter().find_map(|l| l.help.clone());
+        assert_eq!(help.as_deref(), Some("it is declared as `connect(host: &str, port: int = 8080, tls: bool = false)`"));
+    }
+
     /// A default value is a text that the function gets, too.
     #[test]
     fn a_default_value_can_have_a_character_to_cut() {

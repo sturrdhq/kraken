@@ -2209,6 +2209,10 @@ impl<'a> FnChecker<'a> {
 
         if all_positional {
             if args.len() != def.fields.len() {
+                if let Some(found) = self.needs_fields(name, args.len(), span) {
+                    self.report(found.with_code("field-count"));
+                    return ExprInfo::error();
+                }
                 let message = format!("`{name}` has {}, found {}", count(def.fields.len(), "field"), args.len());
                 self.report(Diagnostic::error(message, span).with_code("field-count"));
                 return ExprInfo::error();

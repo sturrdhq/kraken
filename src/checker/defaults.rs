@@ -269,6 +269,18 @@ impl<'a> FnChecker<'a> {
         true
     }
 
+    /// The message for a struct that gets only its first `given` fields. Without default values, their number says enough.
+    pub(super) fn needs_fields(&self, name: &str, given: usize, call: Span) -> Option<Diagnostic> {
+        let fields = &self.registry.structs[name].fields;
+        let has_default = |place: &Span| self.registry.defaults.contains_key(place);
+        if !fields.iter().any(|(.., place)| has_default(place)) {
+            return None;
+        }
+        let missing = fields.get(given..)?.iter().filter(|(.., place)| !has_default(place));
+        let missing: Vec<(&str, Span)> = missing.map(|(field, _, place)| (field.as_str(), *place)).collect();
+        (!missing.is_empty()).then(|| needs(name, &missing, call))
+    }
+
     /// The message for a function that is used as a value, where the type `wanted` has only the parameters without default
     /// values. Whoever calls the value can't know them.
     pub(super) fn takes_fewer(&self, sig: &FnSig, wanted: &Type, own: &Type, span: Span) -> Option<Diagnostic> {
