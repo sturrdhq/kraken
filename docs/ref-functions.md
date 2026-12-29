@@ -81,7 +81,7 @@ fn main() {
 - After one that is left out, the others need their names, as `tls: true` above.
 - Each call gets a new value. So a function can change the list from `tags: [str] = []`, and the next call still starts with an empty one.
 
-The value can be a number, a text, a `bool`, a `char`, `none` or a [constant](ref-variables.md#const), and a list, a map, a struct or a variant made of these. It can't call a function or use another parameter. Use `none` for that, and calculate the value in the function:
+The value can be a number, a text, a `bool`, a `char`, `none` or a [constant](ref-variables.md#const), and a list, a map, a struct or a variant made of these. It can't use another parameter, and it can't call a function. The one exception is the copy of a constant text for a `str`: `host: str = HOST.copy()`. For everything else, use `none`, and calculate the value in the function:
 
 ```kraken
 fn read(size: int, limit: int? = none) -> int {
