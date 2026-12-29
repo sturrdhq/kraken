@@ -600,3 +600,69 @@ fn main() {
 //> true false true
 //> 10 2 true
 //> 10 none 3
+
+=== rooms_with_keys_made_of_others
+// A type that contains itself in maps with a struct, an enum and an array as keys: `==` finds each key in the other map by its address.
+struct Place {
+    name: str
+}
+
+enum Side { North, South(n: int) }
+
+struct Room {
+    doors: [Place: Room]
+    sides: [Side: Room]
+    spots: [[int; 2]: Room]
+}
+
+struct Hall {
+    rooms: [Place: Room]
+    halls: [int: Hall]
+}
+
+fn room() -> Room { return Room(doors: [:], sides: [:], spots: [:]) }
+
+fn main() {
+    let mut a = room()
+    a.doors[Place(name: "east")] = room()
+    a.sides[Side.South(n: 2)] = room()
+    a.spots[[1, 2]] = room()
+    let mut b = room()
+    b.doors[Place(name: "east")] = room()
+    b.sides[Side.South(n: 2)] = room()
+    b.spots[[1, 2]] = room()
+    print(a == b)
+    b.doors[Place(name: "east")].doors[Place(name: "west")] = room()
+    print(a == b)
+    let mut c = room()
+    c.sides[Side.North] = room()
+    print(a == c, a.doors.len(), a.sides.len(), a.spots.len())
+    let mut hall = Hall(rooms: [Place(name: "x"): a], halls: [:])
+    hall.halls[1] = Hall(rooms: [Place(name: "y"): b], halls: [:])
+    let other = Hall(rooms: [Place(name: "x"): room()], halls: [:])
+    print(hall == other, hall.halls.len(), hall.halls[1].rooms.len())
+}
+//> true
+//> false
+//> false 1 1 1
+//> false 1 1
+
+=== rooms_with_an_optional_as_key
+// The same with an optional as the key, also `none`.
+struct Room {
+    rooms: [int?: Room]
+}
+
+fn main() {
+    let mut a = Room(rooms: [:])
+    a.rooms[none] = Room(rooms: [:])
+    a.rooms[3] = Room(rooms: [:])
+    let mut b = Room(rooms: [:])
+    b.rooms[3] = Room(rooms: [:])
+    b.rooms[none] = Room(rooms: [:])
+    print(a == b)
+    b.rooms[none].rooms[1] = Room(rooms: [:])
+    print(a == b)
+}
+//> true
+//> false
