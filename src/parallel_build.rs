@@ -2162,6 +2162,7 @@ mod tests {
             "kr_shown_here",
             "kr_show_is_open",
             "kr_crash",
+            "kr_text_add_quoted_here",
         ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.

@@ -1,4 +1,7 @@
 
+#ifndef KR_STD_JSON
+#define KR_STD_JSON
+
 /* ---- std/json: texts with escapes, and names ---- */
 
 /* What a letter after a backslash stands for in JSON. 0 for `u`, and for one that is wrong. */
@@ -154,3 +157,5 @@ KR_UNUSED static size_t kr_json_spaces_end(KrStrView s, size_t at) {
     }
     return at;
 }
+
+#endif
