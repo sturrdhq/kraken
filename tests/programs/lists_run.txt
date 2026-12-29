@@ -1268,6 +1268,51 @@ fn main() {
 //> 0 -0 2 nan
 //> -0 -0
 //> 0 -0 0
+=== the_two_zeros_in_every_order_with_nan_between
+/// 0 for 0.0, 1 for -0.0, and 2 for anything else.
+fn which(x: f64?) -> int {
+    let x = x else { return 2 }
+    if x != 0.0 { return 2 }
+    return if 1.0 / x > 0.0 { 0 } else { 1 }
+}
+
+fn wide(x: f32?) -> f64? {
+    let x = x else { return none }
+    return x as f64
+}
+
+fn main() {
+    let zeros = [0.0, -0.0]
+    let mut wrong = 0
+    let mut tried = 0
+    // Up to 16 of an `f32` and 8 of an `f64` go side by side, so 50 are three rounds and a rest.
+    for len in [1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 50] {
+        for at in 0..len {
+            for one in 0..2 {
+                for nans in 0..3 {
+                    // One zero is at `at`. The others are the other zero, half of them nan, or all of them.
+                    let mut xs = [zeros[1 - one]; 50]
+                    for i in 0..len {
+                        if nans == 2 || nans == 1 && i % 2 == 0 { xs[i] = f64.nan }
+                    }
+                    xs[at] = zeros[one]
+                    let list = xs[..len]
+                    let both = len > 1 && (nans == 0 || nans == 1 && (len > 2 || at == 0))
+                    let least = if both { 1 } else { one }
+                    let most = if both { 0 } else { one }
+                    let small = list.map(|x| x as f32)
+                    tried += 1
+                    if which(list.min()) != least || which(list.max()) != most { wrong += 1 }
+                    if which(wide(small.min())) != least || which(wide(small.max())) != most {
+                        wrong += 1
+                    }
+                }
+            }
+        }
+    }
+    print(tried, wrong)
+}
+//> 1326 0
 === the_first_and_the_last_text
 struct Team { names: [str], points: [int; 3] }
 
