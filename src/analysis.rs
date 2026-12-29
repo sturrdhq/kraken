@@ -4616,8 +4616,10 @@ impl Walker {
             self.symbols[id].reads += 1;
             self.loops.push((Some(id), iter.span));
             self.called.push((id, iter.span));
-            let Ty::Opt(item) = &self.symbols[id].ty else { return Ty::Unknown };
-            return item.fill(&self.types_in(ty));
+            return match &self.symbols[id].ty {
+                Ty::Opt(item) => item.fill(&self.types_in(ty)),
+                _ => Ty::Unknown,
+            };
         }
         let Some(id) = self.method_of(ty, "next") else {
             return Ty::Unknown;

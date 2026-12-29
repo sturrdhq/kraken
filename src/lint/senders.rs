@@ -100,18 +100,16 @@ impl<'a> Code<'a> {
             ExprKind::Field { object, field } if field.name == "receiver" => {
                 self.uses.entry(object.span).or_insert(Use::Receiver);
             }
-            ExprKind::Call { callee, args } => match &callee.kind {
-                ExprKind::Field { object, field } => {
-                    let does = match field.name.as_str() {
-                        "send" | "try_send" | "send_timeout" => Use::Keeps,
-                        "share" if args.is_empty() => Use::Keeps,
-                        "close" if args.is_empty() => Use::Closes,
-                        _ => return,
-                    };
-                    self.uses.entry(holder(object).span).or_insert(does);
-                }
-                _ => {}
-            },
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Field { object, field } = &callee.kind else { return };
+                let does = match field.name.as_str() {
+                    "send" | "try_send" | "send_timeout" => Use::Keeps,
+                    "share" if args.is_empty() => Use::Keeps,
+                    "close" if args.is_empty() => Use::Closes,
+                    _ => return,
+                };
+                self.uses.entry(holder(object).span).or_insert(does);
+            }
             _ => {}
         }
     }
