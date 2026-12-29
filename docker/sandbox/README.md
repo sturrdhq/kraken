@@ -19,6 +19,8 @@ scripts/sandbox-test.sh
 This builds the three programs and attacks them in local Docker, with the same container
 settings that Pier gives an app. `test.sh` attacks the sandbox from the place of a job, and
 `launcher-test.sh` attacks the launcher from the place of the website.
+Never start `launcher-test.sh` on the real server, also not in a preview: it makes a thousand
+connections at once and uses up all processes, and other apps share that server.
 
 ## How it works
 

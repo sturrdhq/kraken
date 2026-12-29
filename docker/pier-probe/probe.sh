@@ -110,10 +110,7 @@ suite() {
     start=$(date +%s%N)
     AT_ONCE=4 timeout -k 5 240 /opt/sandbox/test.sh 2>&1 | cut -c1-400
     echo "took $(ms "$start") ms, exit ${PIPESTATUS[0]}"
-    echo "== launcher tests"
-    start=$(date +%s%N)
-    timeout -k 5 400 /opt/sandbox/launcher-test.sh 2>&1 | cut -c1-400
-    echo "took $(ms "$start") ms, exit ${PIPESTATUS[0]}"
+    # Not launcher-test.sh: it makes a thousand connections at once and uses up all processes, and others share this server.
 }
 
 if mkdir /var/probe-started 2>/dev/null; then
