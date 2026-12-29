@@ -10224,10 +10224,13 @@ impl<'a> CGenerator<'a> {
                 dst,
                 key_ty,
                 val_ty,
+                entries,
             } => {
-                let km = self.mangle(key_ty);
-                let vm = self.mangle(val_ty);
-                writeln!(self.out, "    v{dst} = kr_map_{km}__{vm}_new();").unwrap();
+                let map = self.map_names(key_ty, val_ty);
+                writeln!(self.out, "    v{dst} = {}_new();", map.prefix).unwrap();
+                if *entries > 1 {
+                    writeln!(self.out, "    kr_map_with_room(&v{dst}, sizeof({}), {entries}u);", map.entry).unwrap();
+                }
             }
             IrInst::MapSet {
                 map,

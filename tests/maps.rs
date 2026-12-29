@@ -209,7 +209,41 @@ fn small_NAME() {
     }
     print("small NAME", entries)
 }
+
+/// A map literal makes the table for all its entries at once. The map has to be the same as one that grew.
+fn same_NAME(from: [KEY: VAL], keys: &[int]) -> usize {
+    let mut m = from
+    let mut pairs: [Pair_NAME] = []
+    for i in 0..keys.len() + 9 {
+        let n = if i < keys.len() { keys[i] } else { 20 + i as int }
+        if i >= keys.len() { m[key_NAME(n)] = val_NAME(i as int) }
+        let pair = Pair_NAME(k: key_NAME(n), v: val_NAME(i as int))
+        let at = find_NAME(&pairs, &key_NAME(n))
+        if at.is_some() { pairs[at else 0] = pair } else { pairs.push(pair) }
+        if i + 1 >= keys.len() { check_NAME(&m, &pairs) }
+    }
+    return m.len()
+}
+
+fn literals_NAME() {
+    let mut entries = 0usize
+LITERALS    print("literals NAME", entries)
+}
 "#;
+
+/// Literals of many lengths, one of each without a key that comes twice, and one with some.
+fn literals(name: &str) -> String {
+    let mut lines = String::new();
+    for len in [1, 2, 3, 4, 5, 7, 8, 9, 14, 15, 17, 28, 29, 40] {
+        for different in [len, len / 2 + 1] {
+            let keys: Vec<String> = (0..len).map(|i| (i % different).to_string()).collect();
+            let pairs: Vec<String> =
+                keys.iter().enumerate().map(|(i, n)| format!("key_{name}({n}): val_{name}({i})")).collect();
+            lines += &format!("    entries += same_{name}([{}], &[{}])\n", pairs.join(", "), keys.join(", "));
+        }
+    }
+    lines
+}
 
 #[test]
 fn maps_do_the_same_as_a_plain_list() {
@@ -231,6 +265,7 @@ fn maps_do_the_same_as_a_plain_list() {
         program += &KIND
             .replace("MAKE_KEY", make_key)
             .replace("MAKE_VAL", make_val)
+            .replace("LITERALS", &literals(name))
             .replace("NAME", name)
             .replace("KEY", key)
             .replace("VSTAR", if val_is_small { "" } else { "*" })
@@ -239,7 +274,7 @@ fn maps_do_the_same_as_a_plain_list() {
             .replace("KCOPY", if key_is_text { "k.copy()" } else { "k" })
             .replace("VCOPY", if val_is_small { "v" } else { "v.copy()" })
             .replace("AMP", if key_is_text { "&" } else { "" });
-        main += &format!("    test_{name}({keys})\n    small_{name}()\n");
+        main += &format!("    test_{name}({keys})\n    small_{name}()\n    literals_{name}()\n");
     }
     let dir = TempDir::new("list");
     let code = c_code(&dir.0, &(program + &main + "}\n"));
@@ -247,7 +282,7 @@ fn maps_do_the_same_as_a_plain_list() {
     // These maps are small. In the second program, all tables with 16 slots or more have a salt, as large ones do.
     for code in [&code, &with_salts_from(&code, "16")] {
         let out = run_checked(&build(&dir.0, "checked", code, &checks));
-        assert_eq!(out.lines().count(), kinds.len() * 2, "{out}");
+        assert_eq!(out.lines().count(), kinds.len() * 3, "{out}");
     }
 }
 

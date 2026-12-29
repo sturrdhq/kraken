@@ -710,6 +710,8 @@ pub enum IrInst {
         dst: LocalId,
         key_ty: Type,
         val_ty: Type,
+        /// How many entries the literal has. The map gets a table for all of them at once.
+        entries: usize,
     },
     MapSet {
         map: IrPlace,
@@ -1931,7 +1933,8 @@ fn fmt_inst(inst: &IrInst) -> String {
             dst,
             key_ty,
             val_ty,
-        } => format!("%{dst} = map_new<{key_ty}: {val_ty}>()"),
+            entries,
+        } => format!("%{dst} = map_new<{key_ty}: {val_ty}>({entries})"),
         IrInst::MapSet { map, key, val, .. } => {
             format!("map_set({}, %{key}, %{val})", fmt_place(map))
         }
@@ -5685,6 +5688,7 @@ impl<'a> FnLowerer<'a> {
             dst,
             key_ty: kt.clone(),
             val_ty: vt.clone(),
+            entries: lowered.len(),
         });
         // Adding an entry can crash in a `key`. Then the map and the entries that aren't in it yet still have to be closed.
         self.register_temp(dst);

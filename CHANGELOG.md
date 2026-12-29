@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **A map literal gets the table for all its entries at once**, so `["a": 1, "b": 2]` doesn't grow while it is filled. On Linux with x86-64, one with 8 or more entries takes about 40 to 60% less time. One with two entries takes up to 25% less time and about 25 to 40% less memory, and with three or four entries, a literal with texts as keys takes about 15% less time if it is given back right away. What got worse: a literal with 3 entries that stays in memory takes up to 7% more time.
+
 ## 0.7.0
 
 Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.
