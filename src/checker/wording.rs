@@ -1407,6 +1407,23 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// `wrong_type` shows how to convert a number on the spot. After `if let x: float =`, the value can still be missing there, so
+    /// only `x` can be converted. `first` is the place of its error in the list, if there is one.
+    pub(super) fn convert_in_block(&mut self, first: usize, name: &Ident, given: &Type, wanted: &Type) {
+        let given = number_behind(given).unwrap_or(given);
+        let made = match wanted {
+            Type::Str => format!("f\"{{{}}}\"", name.name),
+            _ if wanted.is_numeric() => format!("{} as {wanted}", name.name),
+            _ => return,
+        };
+        let is_number = given.is_numeric() || matches!(given, Type::Bool | Type::Char);
+        let Some(ty) = self.with_type.get(&name.span).filter(|_| is_number).copied() else { return };
+        if let Some(found) = self.diagnostics.get_mut(first).filter(|found| !found.change.is_empty()) {
+            found.help = Some(format!("the value can be missing here, so leave out the type, and write `{made}` in the block"));
+            found.change = vec![(Span::new(name.span.end, ty.end), String::new())];
+        }
+    }
+
     /// The help where a task stands in the place of what it gives. `after` comes behind it if it can fail, and a `try` in
     /// front of it if that is empty.
     pub(super) fn wait_first(&self, task: &Type, value: Option<&Expr>, after: &str) -> Option<String> {

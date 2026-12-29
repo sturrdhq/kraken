@@ -200,6 +200,20 @@ fn main() {
 }
 //> cannot apply `+=` to `&int` and `int`
 //> `best` only points at a value. For a value of its own, give `best` the type `int`:
+=== another_kind_of_number_that_can_be_missing
+fn main() {
+    let xs = [3, 1]
+    if let x: float = xs.get(0) { print(x) }
+}
+//> type mismatch: expected `float`, found `&int`
+//> the value can be missing here, so leave out the type, and write `x as float` in the block:
+=== a_text_of_a_number_that_can_be_missing
+fn main() {
+    let xs = [3, 1]
+    if let x: str = xs.get(0) { print(x) }
+}
+//> type mismatch: expected `str`, found `&int`
+//> the value can be missing here, so leave out the type, and write `f"{x}"` in the block:
 === a_pointer_that_changes_before_a_number
 fn show(n: &mut int) { print([n, 0]) }
 

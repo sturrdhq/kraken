@@ -42,7 +42,7 @@ fn the_program_is_the_same_as_with_the_signs() {
 
 #[test]
 fn where_a_number_is_not_enough_the_error_says_what_to_write() {
-    must_be_refused(include_str!("programs/numbers_read_refused.txt"), 22);
+    must_be_refused(include_str!("programs/numbers_read_refused.txt"), 24);
 }
 
 /// Each line that a help shows is right: with it in the place of the wrong one, the program runs.
@@ -60,6 +60,8 @@ fn the_line_in_the_help_is_right() {
         ("let xs = [3]", "let mut best: &int = &xs[0]", "best = 7; print(best)", "let mut best: int = xs[0]", "7\n"),
         ("let xs = [3]", "let mut best = xs.get(0) else { return }", "best += 1; print(best)", "let mut best: int = xs.get(0) else { return }", "4\n"),
         ("let xs = [3]", "if let mut best = xs.get(0) {", "best += 1; print(best) }", "if let mut best: int = xs.get(0) {", "4\n"),
+        ("let xs = [3]", "if let best: float = xs.get(0) {", "print(best as float) }", "if let best = xs.get(0) {", "3\n"),
+        ("let xs = [\"3\"]", "if let best: i32 = xs[0].parse_int() {", "print(best as i32) }", "if let best = xs[0].parse_int() {", "3\n"),
         ("let mut a = 1", "let n = &mut a", "print(if a_is_on() { n } else if a_is_on() { 4 } else { 0 })", "print(if a_is_on() { *n } else if a_is_on() { 4 } else { 0 })", "1\n"),
         ("let xs = [3]", "let mut best = a_is_on() ? &xs[0] : &xs[1]", "best += 1; print(best)", "let mut best: int = a_is_on() ? xs[0] : xs[1]", "4\n"),
         ("let xs = [3]", "let mut best = first(&xs, |x| x > 1)", "best += 1; print(best)", "let mut best: int = first(&xs, |x| x > 1)", "4\n"),
@@ -73,7 +75,7 @@ fn the_line_in_the_help_is_right() {
             return Some(format!("not the line `{right}`: {said}"));
         }
         // The help is for the last line, or for the one where the variable is made.
-        let of_second = right.contains("let mut best") || third.is_empty();
+        let of_second = right.contains("best") || third.is_empty();
         let repaired = if of_second { [*first, *right, *third] } else { [*first, *second, *right] };
         let ran = Source::new("help", &program(repaired)).kraken(&["run"]);
         (text(&ran.stdout) != *output).then(|| format!("`{right}`: {}{}", text(&ran.stdout), text(&ran.stderr)))
