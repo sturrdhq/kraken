@@ -130,7 +130,7 @@ fn test_NAME(keys: u64) {
             let i = at else pairs.len()
             if at.is_none() { pairs.push(Pair_NAME(k: key_NAME(n), v: val_NAME(n + step))) }
             if (x >> 13) % 2 == 0 {
-                *m.get_or_insert(k, val_NAME(0)) = val_NAME(step)
+                *m.get_or_insert(KCOPY, val_NAME(0)) = val_NAME(step)
                 pairs[i].v = val_NAME(step)
             }
             // First it mostly fills, then it mostly empties, and so on.
