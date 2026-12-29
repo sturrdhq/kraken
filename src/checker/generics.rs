@@ -182,6 +182,8 @@ pub(super) struct Findings {
     pub(super) text_copies: HashSet<Span>,
     /// Every `word.copy()` as a key for `get_or_insert`, and whether the map can make it itself, only if the key is new.
     pub(super) late_copies: HashMap<Span, bool>,
+    /// Every `str` that is given away as the key in `m.get_or_insert(name, 0)`.
+    pub(super) given_keys: HashSet<Span>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
