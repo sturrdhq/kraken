@@ -335,7 +335,7 @@ fn moved_fields_are_checked() {
 #[test]
 fn pointers_that_move_between_fields_are_checked() {
     let all = programs(include_str!("../../tests/programs/pointer_fields_refused.txt"));
-    assert!(all.len() > 58);
+    assert!(all.len() > 63);
     for (name, src, want) in all {
         let errs = refused(&src);
         assert_eq!(errs[0].message, want, "{name}:\n{src}");
