@@ -101,8 +101,8 @@ CHANS = [L, I, P, LL, STR, E, K, own(P), opt(L), CY, chan(L)]   # what is sent
 SYNC = [*map(ends, [L] * 5 + CHANS), *map(chan, [L, L, *CHANS]), *map(recv, [L, L, *CHANS]), *map(shared, WITH), shared(mutex(L)), mutex(L), mutex(L), *map(mutex, WITH), own(chan(L)), own(recv(L)), opt(shared(P)), CL, CL, CR, CR, CS, CS, CM, CM, CY]
 IMPORTS = ['import "std/sync"', 'import { Channel, Mutex, Receiver, Sender, Shared } from "std/sync"',   # methodfuzz.py needs them too
     # In the proof, all three ways to receive give a `T?`.
-    'fn taken_now[T](from: &Receiver[T]) -> T? { return from.try_recv() else _ { return none } }',
-    'fn taken_soon[T](from: &Receiver[T]) -> T? { return from.recv_timeout(1) else _ { return none } }']
+    'fn taken_now[Any](from: &Receiver[Any]) -> Any? { return from.try_recv() else _ { return none } }',
+    'fn taken_soon[Any](from: &Receiver[Any]) -> Any? { return from.recv_timeout(1) else _ { return none } }']
 LEAKY = [chan(RL), chan(R), recv(ML), recv(own(RL)), shared(RL), shared(R), shared(V), mutex(RL), mutex(ML), mutex(X), chan(opt(RL)), recv(M)]
 CHANS += [u for w, u in LEAKY if w in 'cn']
 CAN = [*'PQRSMTHWOUGDBFFF', 'PR', 'FQ', 'MO', 'FM', 'FM', 'FG']    # the structs that can get an `auto fn close(self)`. Closing an `F` can store its pointer in its list
