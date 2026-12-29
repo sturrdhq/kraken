@@ -159,6 +159,8 @@ USUAL = {
     "callfuzz": (SOME, 100, 0.9),
     "resultfuzz": (SOME, 30, 0.1),
     "nestfuzz": (SOME, 30, 0.9),
+    "roundfuzz": (SOME, 30, 1),
+    "givefuzz": (SOME, 30, 1),
     "arrfuzz3_na": (SOME, 1, 0.05),
     "fuzz2_na": (SOME, 1, 0.04),
     "mapfuzz3_na": (SOME, 1, 0.1),
@@ -927,6 +929,16 @@ def main():
         (
             "nestfuzz",
             [py, os.path.join(FUZZ_DIR, "nestfuzz.py"), kraken, os.path.join(tmp, "nest"), str(seed), str(cnt(80, 20))],
+            check_tried,
+        ),
+        (
+            "roundfuzz",
+            [py, os.path.join(FUZZ_DIR, "roundfuzz.py"), kraken, os.path.join(tmp, "round"), str(seed), str(cnt(60, 15))],
+            check_tried,
+        ),
+        (
+            "givefuzz",
+            [py, os.path.join(FUZZ_DIR, "givefuzz.py"), kraken, os.path.join(tmp, "give"), str(seed), str(cnt(60, 15))],
             check_tried,
         ),
         (
