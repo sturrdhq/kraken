@@ -801,7 +801,9 @@ int main(int argc, char** argv) {
             short what = all[2 + i].fd == a->fd ? all[2 + i].revents : 0;
             if (!a->whole && what != 0) read_more(a);
             else if (a->whole && (what & (POLLHUP | POLLERR)) != 0) leave(a);
-            if (a->fd >= 0 && now_ms() >= a->until) refuse(a, a->whole ? "there was no place in time" : "the request took too long");
+            if (a->fd >= 0 && now_ms() >= a->until) {
+                refuse(a, a->whole ? "there was no place in time" : "the request took too long");
+            }
         }
         if ((all[1].revents & POLLIN) != 0) take_visitor(listening);
     }

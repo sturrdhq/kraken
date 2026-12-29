@@ -1,10 +1,11 @@
 /* Takes the place of the website, as if somebody had taken it over and could run any machine code in it.
  *
  *   launcher-attack rights      runs as the program of the launcher, and tries to get out of its user
- *   launcher-attack requests    sends broken, half, silent and huge requests, and a thousand at once
+ *   launcher-attack requests    sends broken, half, silent and huge requests, and a thousand at once. For the user of
+ *                               the website, while the launcher runs
  *   launcher-attack ask         connects once. For users that must not be able to. Ends with 0 if it got an answer.
  *
- * Prints "ESCAPED" for everything that should have been refused, and "FAILED" for everything that should have worked. */
+ * Prints "ESCAPED" for everything that should have been refused, and "FAILED" for what should have worked. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -93,7 +94,8 @@ static int ends_as(const char* program) {
 }
 
 static void rights(void) {
-    works("the user is the one of the website", getuid() == SITE && geteuid() == SITE && getgid() == SITE && getegid() == SITE);
+    works("the user is the one of the website", getuid() == SITE && geteuid() == SITE);
+    works("the group is the one of the website", getgid() == SITE && getegid() == SITE);
     gid_t groups[8];
     works("there are no more groups", getgroups(8, groups) == 0);
     static const char* const NONE[] = {"CapInh", "CapPrm", "CapEff", "CapAmb"};
@@ -219,11 +221,14 @@ static bool normal_job(void) {
     put_length(head + 5, sizeof(PROGRAM) - 1);
     int fd = connect_to(0);
     if (fd < 0) return false;
-    bool sent = send_all(fd, head, sizeof(head)) && send_all(fd, PROGRAM, sizeof(PROGRAM) - 1) && shutdown(fd, SHUT_WR) == 0;
+    bool sent = send_all(fd, head, sizeof(head)) && send_all(fd, PROGRAM, sizeof(PROGRAM) - 1);
+    sent = sent && shutdown(fd, SHUT_WR) == 0;
     ssize_t n = sent ? answer_of(fd, got, sizeof(got), 25) : -1;
     close(fd);
     bool good = n >= ANSWER_HEAD + 9 && got[4] == RAN && got[5] == 0 && memcmp(got + ANSWER_HEAD, "hello 42\n", 9) == 0;
-    if (!good && n > ANSWER_HEAD) printf("the answer was stage %c, code %d: %.*s\n", got[4], got[5], (int)n - ANSWER_HEAD, got + ANSWER_HEAD);
+    if (!good && n > ANSWER_HEAD) {
+        printf("the answer was stage %c, code %d: %.*s\n", got[4], got[5], (int)n - ANSWER_HEAD, got + ANSWER_HEAD);
+    }
     return good;
 }
 

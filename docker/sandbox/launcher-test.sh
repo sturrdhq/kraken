@@ -79,17 +79,16 @@ echo "        the first start with all this took $(($(date +%s%3N) - start_ms)) 
 rm -rf /run/jobs/20007 /run/jobs/other /var/lib/kraken-site/site.db-shm /var/lib/kraken-site/site.db-journal
 
 # ---- requests ----
-start "$top/attack" requests
 files() { ls "/proc/$launcher/fd" | wc -l; }
-wait "$launcher"; code=$?; launcher=
-grep -v '^launcher:' "$top/log" | cut -c1-200
-check "wrong requests change nothing" $code 0
-
 start /bin/sleep 600
 rights=$(sed -n 's/^\(CapPrm\|CapEff\|CapBnd\|CapInh\|CapAmb\|NoNewPrivs\):\t//p' "/proc/$launcher/status" | tr '\n' ' ')
 # CHOWN 0, DAC_OVERRIDE 1, KILL 5, SETGID 6, SETUID 7
 check "the launcher has only the rights that it needs" "$rights" "0000000000000000 00000000000000e3 00000000000000e3 00000000000000e3 0000000000000000 1 "
 opened=$(files)
+site "$top/attack" requests >"$top/requests"; code=$?
+cut -c1-200 "$top/requests"
+check "wrong requests change nothing" $code 0
+soon 50 nothing_left; check "the launcher keeps no file that somebody has sent along" "$(files)" "$opened"
 check "a program runs" "$(ask run <<<"$hello")" "0 hello 42| run"
 check "a program is formatted" "$(ask format <<<'fn   main( ) { }')" "0 fn main() {}| format"
 check "a mistake is from the compiler" "$(ask run <<<'fn main() { x }')" "1  compile"
