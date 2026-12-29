@@ -48,7 +48,7 @@ fn the_help_shows_the_right_line() {
 #[test]
 fn the_help_knows_the_names_of_other_modules() {
     let net = "pub enum Kind { Plain, Safe }\n\npub struct Box[T] { pub item: T }\n\npub struct Opts { pub port: int = 1, pub host: str }\n\npub fn connect(host: &str, port: int = 8080) -> int { return port + host.len() as int }\n";
-    let imports = "import \"net\"\nimport { connect, connect as dial, Opts, Opts as Settings } from \"net\"\n\n";
+    let imports = "import \"net\"\nimport \"net\" as web\nimport { connect, connect as dial, connect as contact, Opts, Opts as Settings, Opts as Conf } from \"net\"\n\n";
     let check = |code: &str, command: &str| {
         let source = Source::new("the_help_knows_the_names", &format!("{imports}{code}\n"));
         std::fs::write(source.0.join("net.kr"), net).expect("the module");
@@ -74,6 +74,17 @@ fn the_help_knows_the_names_of_other_modules() {
         let found = check(&format!("{wrong}\n\nfn main() {{ work() }}"), "check").1;
         assert!(found.contains(help), "{help}\n{found}");
     }
-    let found = check("fn main() { print(Settings(port: 2)) }", "check").1;
-    assert!(found.contains("needs `host`") && !found.contains("write it too"), "{found}");
+    // Another name from an `as` can be as long as the real one.
+    for (wrong, message) in [
+        ("print(Settings(port: 2))", "needs `host`"),
+        ("print(Conf(port: 2))", "needs `host`"),
+        ("print(web.Opts(port: 2))", "needs `host`"),
+        ("print(contact(port: 2, host: \"a\"))", "the arguments have the same order as the parameters\n"),
+        ("print(web.connect(port: 2, host: \"a\"))", "the arguments have the same order as the parameters\n"),
+    ] {
+        let found = check(&format!("fn main() {{ {wrong} }}"), "check").1;
+        assert!(found.contains(message) && !found.contains("write it too"), "{found}");
+    }
+    let found = check("fn work(o: Conf = made()) {}\n\nfn made() -> Conf { return Conf(host: \"a\") }\n\nfn main() { work() }", "check").1;
+    assert!(found.contains("help:") && !found.contains("Opts"), "{found}");
 }

@@ -1941,6 +1941,7 @@ impl<'p> ProgramChecker<'p> {
             items,
             lengths: Vec::new(),
             file_starts: Vec::new(),
+            renamed: HashSet::new(),
         });
     }
 

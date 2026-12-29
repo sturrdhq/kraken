@@ -1617,6 +1617,8 @@ pub struct TypeRegistry {
     pub wrong_consts: HashSet<String>,
     /// Where each file of the program starts. The full name of something in C has the number of its file.
     pub file_starts: Vec<usize>,
+    /// See `Program::renamed`.
+    pub renamed: HashSet<usize>,
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
     pub c_arms: Vec<Vec<ConstArm>>,

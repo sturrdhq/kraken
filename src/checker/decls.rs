@@ -111,6 +111,7 @@ impl<'p> ProgramChecker<'p> {
 
     pub(super) fn check_program(&mut self, program: &'p Program) {
         self.registry.file_starts.clone_from(&program.file_starts);
+        self.registry.renamed.clone_from(&program.renamed);
         self.collect_type_names(program);
         // The types below can have a constant as the length of an array.
         self.collect_consts(program);
