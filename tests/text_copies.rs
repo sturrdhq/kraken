@@ -2,13 +2,18 @@
 
 mod common;
 
-use common::{Source, blocks_left, must_run, programs, text, wrong_ones};
+use common::{Source, blocks_left, must_be_refused, must_run, programs, text, wrong_ones};
 
 const RUN: &str = include_str!("programs/text_copies_run.txt");
 
 #[test]
 fn copies_of_texts_give_the_right_values() {
     must_run(RUN, 3);
+}
+
+#[test]
+fn a_text_needs_its_copy() {
+    must_be_refused(include_str!("programs/text_copies_refused.txt"), 4);
 }
 
 #[test]
