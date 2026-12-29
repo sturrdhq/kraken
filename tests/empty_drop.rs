@@ -43,3 +43,19 @@ fn an_empty_value_needs_no_list() {
     });
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// Each enum is only looked at once, however many ways lead to it. With 24 levels, two ways each took 45 seconds.
+#[test]
+fn enums_in_enums_take_no_time() {
+    for (levels, ways) in [(40, 2), (12, 10)] {
+        let level = |i: usize| {
+            let ways: String = (0..ways).map(|way| format!("    V{way}(E{})\n", i + 1)).collect();
+            format!("enum E{i} {{\n    None{i}\n{ways}}}\n\n")
+        };
+        let all: String = (0..levels).map(level).collect();
+        let main = "fn gone[T](_: T) {}\n\nfn main() {\n    gone(E0.None0)\n    let all: [E0] = []\n    gone(all)\n    print(\"end\")\n}\n";
+        let code = format!("{all}enum E{levels} {{\n    End\n    List([E0])\n}}\n\n{main}");
+        let out = Source::new("enums_in_enums", &code).kraken(&["run"]);
+        assert_eq!(text(&out.stdout), "end\n", "{levels} levels: {}", text(&out.stderr));
+    }
+}

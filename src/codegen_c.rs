@@ -809,6 +809,9 @@ struct CGenerator<'a> {
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
     only_numbers: RefCell<HashMap<Type, bool>>,
+    /// Whether an enum that contains itself has anything else to free. Without it, enums in enums take twice as long for each
+    /// level. See `scc_parts`.
+    has_others: RefCell<HashMap<Type, bool>>,
     gaps: RefCell<HashMap<Type, bool>>,
     tags: RefCell<HashMap<String, Rc<Tag>>>,
     check_overflow: bool,
@@ -978,6 +981,7 @@ impl<'a> CGenerator<'a> {
             waits_in_c,
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
+            has_others: RefCell::default(),
             gaps: RefCell::default(),
             tags: RefCell::default(),
             check_overflow,
@@ -5541,9 +5545,11 @@ impl<'a> CGenerator<'a> {
             Type::Enum(name) => {
                 let m = self.mangle(ty);
                 empty.push(format!("kr_scc{scc_id}_leaf_{m}({at})"));
-                let variants = 0..self.enums_by_name[name].variants.len();
-                let mut parts = variants.filter_map(|i| self.scc_variant_parts(scc_id, name, i, "v"));
-                if parts.any(|(_, others)| !others.is_empty()) {
+                let has_others = || {
+                    let mut variants = 0..self.enums_by_name[name].variants.len();
+                    variants.any(|i| self.scc_variant_parts(scc_id, name, i, "v").is_some_and(|(_, others)| !others.is_empty()))
+                };
+                if once_for_each_type(&self.has_others, ty, has_others) {
                     // It only needs the list for other values of its kind, and there are none.
                     others.push(format!("kr_scc{scc_id}_dexp_{m}({at}, NULL)"));
                 }
