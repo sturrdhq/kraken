@@ -1732,11 +1732,15 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
         return a;                                                             \
     }
 /* In front of the loop that looks for the smallest or largest number of 64 bits. x86-64 can't compare two of them side by
- * side in one instruction, but clang does it with several, which takes 5 times as long as one number after the other. */
+ * side in one instruction, but clang does it with several, which takes 5 times as long as one number after the other.
+ * `KR_FIRST` is where that loop starts. Item 0 is the best one already. With an even length, ARM takes it again, so that no
+ * item is left over behind the loop: that saves up to half the time. On x86-64 it would take up to 4 times as long. */
 #if defined(__x86_64__)
 #define KR_ONE_BY_ONE _Pragma("clang loop vectorize(disable)")
+#define KR_FIRST(n) 1
 #else
 #define KR_ONE_BY_ONE
+#define KR_FIRST(n) ((n) & 1)
 #endif
 /* `xs.min()` and `xs.max()` for floats, with at least one item: the same as `x.min(y)` for one item after the other.
  * ARM has that as one instruction, and clang makes a fast loop of it. x86-64 needs several, so it uses `x < m ? x : m`
@@ -1766,7 +1770,7 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
             if (m[0] != 0 && m[0] != worst) return m[0];                      \
         }                                                                     \
         type best = xs[0];                                                    \
-        for (size_t i = n & 1; i < n; i++) best = one(best, xs[i]);           \
+        for (size_t i = KR_FIRST(n); i < n; i++) best = one(best, xs[i]);     \
         return best;                                                          \
     }
 KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)

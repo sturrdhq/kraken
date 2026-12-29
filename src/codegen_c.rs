@@ -3543,8 +3543,7 @@ impl<'a> CGenerator<'a> {
                 let next = format!("_best = _xs[_i] {sign} _best ? _xs[_i] : _best;");
                 let some = self.put_some(&opt, &place, "_best");
                 let one_by_one = if ct == "int64_t" || ct == "uint64_t" || ct == "size_t" { "KR_ONE_BY_ONE " } else { "" };
-                // Item 0 is `_best` already. With an even length the loop still takes it, so that none is left over at the end.
-                (format!("{ct} _best = _xs[0]; {one_by_one}for (size_t _i = _n & 1; _i < _n; _i++) {next}"), some)
+                (format!("{ct} _best = _xs[0]; {one_by_one}for (size_t _i = KR_FIRST(_n); _i < _n; _i++) {next}"), some)
             }
         };
         let none = match &opt {

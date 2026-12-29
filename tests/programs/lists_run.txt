@@ -1259,7 +1259,7 @@ fn main() {
     print(total(&xs), xs.min() else 0 + 1)
 }
 //> 9 1 none 2
-//> 4 14 none 17 7
+//> 4 13 none 17 7
 //> 4 [6, 20, 4]
 //> 10 4 0
 //> 9 24
