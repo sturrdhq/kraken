@@ -10740,7 +10740,9 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 1546);
+        // 6 of them are like `when n { 0 { view() } 1 { f"a{n}" } _ { own() } }`. 0.6.0 refused them without saying what to
+        // write, and now the compiler asks for the `.copy()` that makes them right.
+        assert_eq!(checked, 1552);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
