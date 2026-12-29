@@ -8,15 +8,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-### Easier to write
-
-- **A program that stops says more clearly why.** `xs[i]` with an `i` of -1 now says `index -1` and not `index 18446744073709551615`. A part of a text says whether it is out of bounds, the wrong way round, or cuts a character in two, with its numbers: "text part 0..2 ends in the middle of `é` (bytes 1..3)". `xs[2..1]` says that it starts at 2, but ends at 1. And `assert(a > 3)` shows its condition: `assertion failed: a > 3`. A part with `..=` is shown as you wrote it, as in `0..=-1`. For a part of a text with `..=`, a release build leaves the numbers out, because they would make the loop around it slower. Everything else costs nothing while a program runs right, except for parts of texts with `..`: a loop on a Mac that does little else takes about 4% more time.
-- **`kraken lint` finds a function that always calls itself**, as in `fn len(&self) -> usize { return self.len() }`. Such a function never returns, and a release build could run forever without a word.
-
-
 ## 0.7.1
 
-A loop can read a channel to its end, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.
+A loop can read a channel to its end, a program that stops says more clearly why, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.
 
 ### New
 
@@ -24,10 +18,15 @@ A loop can read a channel to its end, small maps are faster again, and freed mem
 - **`for x in c.receiver` reads a channel to its end.** The loop ends when all senders are closed and everything is read, as `while true` with `recv() else { break }` does. The receiver can still be used after the loop.
   - `kraken lint` says so if such a loop waits forever, because the same function still has a sender itself, and shows the line that closes it. It only does if that is certain.
 
+### Easier to write
+
+- **A program that stops says more clearly why.** `xs[i]` with an `i` of -1 now says `index -1` and not `index 18446744073709551615`. A part of a text says whether it is out of bounds, the wrong way round, or cuts a character in two, with its numbers: "text part 0..2 ends in the middle of `é` (bytes 1..3)". `xs[2..1]` says that it starts at 2, but ends at 1. And `assert(a > 3)` shows its condition: `assertion failed: a > 3`. A part with `..=` is shown as you wrote it, as in `0..=-1`. For a part of a text with `..=`, a release build leaves the numbers out, because they would make the loop around it slower. Everything else costs nothing while a program runs right, except for parts of texts with `..`: a loop on a Mac that does little else takes about 4% more time.
+- **`kraken lint` finds a function that always calls itself**, as in `fn len(&self) -> usize { return self.len() }`. Such a function never returns, and a release build could run forever without a word.
+
 ### Faster, and with less memory
 
 - **A map literal gets the table for all its entries at once**, so `["a": 1, "b": 2]` doesn't grow while it is filled. On Linux with x86-64, one with 8 or more entries takes about 40 to 60% less time. One with two entries takes up to 25% less time and about 25 to 40% less memory, and with three or four entries, a literal with texts as keys takes about 15% less time if it is given back right away. What got worse: a literal with 3 entries that stays in memory takes up to 7% more time.
-- **Small maps take less time, and maps with two entries also less memory.** A map grows from one entry to two now, and not to four at once. If most maps with entries of the same size grow in a program, new ones begin with more room. On Linux with x86-64, building maps with two to four entries takes about 20 to 35% less time with numbers as keys, and about 5 to 30% less with texts. Maps with two entries take about 30% less memory, and trees whose nodes have two entries are looked up in up to 70% less time. What got worse: if most maps in a program have three entries and the others one, they take about 8 to 9% more memory, and about 10% less time. On Linux with x86-64, looking up trees with two or three entries in each node backwards takes about 10% more time. On a Mac, maps with one entry take about 6 to 8% more time in a program where other maps have grown. On Linux with x86-64, they take about 7% less.
+- **Small maps take less time, and maps with two entries also less memory.** A map grows from one entry to two now, and not to four at once. If most maps with entries of the same size grow in a program, new ones begin with more room. On Linux with x86-64, building maps with two to four entries takes about 20 to 35% less time with numbers as keys, and about 5 to 30% less with texts. Maps with two entries take about 30% less memory, and trees whose nodes have two entries are looked up in up to 70% less time. What got worse: if most maps in a program have three entries and the others one, they take about 8 to 10% more memory, and about 10% less time. On Linux with x86-64, looking up trees with two or three entries in each node backwards takes about 10% more time. On a Mac, maps with one entry take about 6 to 10% more time in a program where other maps have grown, and in larger programs, copied maps that grow and maps that grow on another thread take about 4 to 7% more. On Linux with x86-64, maps with one entry take about 2 to 7% less. On Linux with ARM, maps that grow on another thread take about 5% more in small programs.
 - **Freed memory is also used for values of another size.** The first time that many small maps grow in step, a program takes about 35 to 45% less memory for them. If it throws away many texts and then makes new ones of another length, it takes up to about 70% less memory.
 
 ### Repaired
