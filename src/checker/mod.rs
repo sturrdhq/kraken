@@ -929,8 +929,8 @@ struct FnChecker<'a> {
     vars: Vec<SharedVar>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
-    /// The names of the variables that were made with a type, as in `let n: int = 1`.
-    with_type: HashSet<Span>,
+    /// The names of the variables that were made with a type, as in `let n: int = 1`, and the place of that type.
+    with_type: HashMap<Span, Span>,
     /// The names of the variables that were compared with `none`, as in `if n != none`.
     asked_for_none: HashSet<Span>,
     /// The value in the last `if let` or in front of the last `else`.
@@ -1099,7 +1099,7 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
-            with_type: HashSet::new(),
+            with_type: HashMap::new(),
             asked_for_none: HashSet::new(),
             unwraps: None,
             sum: None,

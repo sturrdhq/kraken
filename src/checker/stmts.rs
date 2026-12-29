@@ -264,8 +264,8 @@ impl<'a> FnChecker<'a> {
 
                 self.define_var(name, final_ty, *mutable, val_info.value_depth, var_write_depth, holds);
                 self.first_values.insert(name.span, value);
-                if ty.is_some() {
-                    self.with_type.insert(name.span);
+                if let Some(ty) = ty {
+                    self.with_type.insert(name.span, ty.span);
                 }
                 val_info.diverges
             }
@@ -528,11 +528,11 @@ impl<'a> FnChecker<'a> {
             }
             return true;
         }
-        if let Some(help) = self.own_number(target, value, given) {
+        if let Some((help, change)) = self.own_number(target, value, given) {
             self.take_back(target.span, &["not-mutable"]);
             let types = format!("expected `{ty}`, found `{given}`");
             let found = Diagnostic::error(format!("type mismatch: {types}"), value.span).with_code("type-mismatch");
-            self.report(found.with_help(help));
+            self.report(Diagnostic { change, ..found.with_help(help) });
             return true;
         }
         is_explained || has_help && matches!(ty, Type::Ref { inner, .. } if **inner == *given)
@@ -1389,9 +1389,9 @@ impl<'a> FnChecker<'a> {
         if !valid {
             let message = format!("cannot apply `{}` to `{target_ty}` and `{}`", op.as_str(), val_info.ty);
             let found = Diagnostic::error(message, span).with_code("cannot-apply");
-            if let Some(help) = self.own_number(target, value, &val_info.ty) {
+            if let Some((help, change)) = self.own_number(target, value, &val_info.ty) {
                 self.take_back(target.span, &["not-mutable"]);
-                self.report(found.with_help(help));
+                self.report(Diagnostic { change, ..found.with_help(help) });
                 return val_info;
             }
             if matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric()) && self.is_meant_behind(target_ty, &val_info.ty, value) {

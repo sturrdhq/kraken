@@ -343,8 +343,18 @@ impl<'a> FnChecker<'a> {
         true
     }
 
-    /// The same for a value: a `str` of its own and a number don't point to anything.
-    pub(super) fn follow_as_value(&mut self, info: &mut ExprInfo, next: &Type, before: impl FnOnce() -> Values<'a>) {
+    /// The same for a value: a `str` of its own and a number don't point to anything. Where a `&mut int` is `expected`, the
+    /// number is what is wrong.
+    pub(super) fn follow_as_value(
+        &mut self,
+        info: &mut ExprInfo,
+        next: &Type,
+        expected: Option<&Type>,
+        before: impl FnOnce() -> Values<'a>,
+    ) {
+        if expected.is_some() && matches!(info.ty, Type::Ref { mutable: true, .. }) {
+            return;
+        }
         if self.follow_next(&mut info.ty, next, before) {
             *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(info.ty.clone()) };
         }

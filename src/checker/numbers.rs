@@ -13,7 +13,7 @@
 //! `coerce_if_needed` in ir.rs reads the number.
 
 use super::quoted::Values;
-use super::written::is_place;
+use super::written::{Edits, in_front, is_place, with_sign};
 use super::*;
 
 /// The place of the first of `count` `*` in front of what is at `span`, which is also the one of the whole expression.
@@ -45,6 +45,14 @@ fn is_number(ty: &Type) -> bool {
 /// Whether `expr` is written with a `&` or `&mut` in front.
 pub(super) fn is_lent(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, .. })
+}
+
+/// `r` for `&r` and `&&r`.
+pub(super) fn without_signs(expr: &Expr) -> &Expr {
+    match &expr.kind {
+        ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr } => without_signs(expr),
+        _ => expr,
+    }
 }
 
 /// Whether `ty` is a `&mut`. Such a pointer moves, and all others are copied.
@@ -99,9 +107,9 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Makes the values from `before` numbers if the one after them is a number, as in `known ? n : 0` and `[n, 0]`. `ty` is
-    /// their type so far. True if they did. A `&mut int` has moved away by then, so it stays a pointer.
+    /// their type so far. True if they did. A `&mut int` has moved away by then, so it needs a `*`.
     pub(super) fn follow_number(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values<'a>) -> bool {
-        let Some(number) = number_behind(ty).filter(|_| !can_change(ty)) else { return false };
+        let Some(number) = number_behind(ty) else { return false };
         if number != next.in_sum() {
             return false;
         }
@@ -110,12 +118,30 @@ impl<'a> FnChecker<'a> {
         if others.iter().any(|other| is_lent(other)) {
             return false;
         }
+        if can_change(ty) {
+            self.needs_star(ty, &number, &others);
+            *ty = number;
+            return true;
+        }
         self.findings.expr_types.extend(branches.into_iter().map(|place| (place, number.clone())));
         for other in others {
             self.findings.stars.insert(other.span, count);
         }
         *ty = number;
         true
+    }
+
+    /// Reports `[n, 0]` with a `n: &mut int`. `pointers` are all values before the number.
+    #[cold]
+    fn needs_star(&mut self, ty: &Type, number: &Type, pointers: &[&Expr]) {
+        let Some(first) = pointers.first() else { return };
+        let found = Diagnostic::error(format!("type mismatch: expected `{number}`, found `{ty}`"), first.span)
+            .with_code("type-mismatch")
+            .with_note(format!("the number after it can't make a number of a `{ty}`"))
+            .with_help("read the number with a `*`");
+        let stars = "*".repeat(count_pointers(ty));
+        let change = pointers.iter().flat_map(|pointer| in_front(pointer, &stars));
+        self.report(change.fold(found, |found, (place, text)| found.with_change(place, text)));
     }
 
     /// For `value else fallback` at `span`, where `value` is a pointer to a number and the fallback is a number: all of it is
@@ -130,9 +156,9 @@ impl<'a> FnChecker<'a> {
         *unwrapped = ExprInfo { diverges: unwrapped.diverges, ..ExprInfo::primitive(number) };
     }
 
-    /// The help for `best = 5` or `best += 1` after `let mut best = &xs[0]`: a `given` number goes where a pointer to one is.
-    /// The same for a parameter `best: &int`.
-    pub(super) fn own_number(&self, target: &Expr, value: &Expr, given: &Type) -> Option<String> {
+    /// Adds the help for `best = 5` or `best += 1` after `let mut best = &xs[0]`, where a `given` number goes where a pointer to
+    /// one is. The same for a parameter `best: &int`. None if this is something else.
+    pub(super) fn own_number(&self, target: &Expr, value: &Expr, given: &Type) -> Option<(String, Edits)> {
         let ExprKind::Ident(name) = &target.kind else { return None };
         let id = self.lookup_var(name)?;
         let var = &self.vars[id];
@@ -140,17 +166,28 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         if self.is_param(id) {
-            return Some(format!("`{name}` only points at a value. For a value of its own, write `let mut {name}: {given} = {name}` first"));
+            let help = format!("`{name}` only points at a value. For a value of its own, write `let mut {name}: {given} = {name}` first");
+            return Some((help, Vec::new()));
         }
-        let first = self.first_values.get(&var.decl_span)?;
-        let first = first.behind_ref().unwrap_or(first).text_before_dot()?;
-        let own = format!("`let mut {name}: {given} = {first}`");
-        Some(match value.text_before_dot().filter(|_| is_place(value)) {
-            Some(text) => {
-                format!("to let `{name}` point at `{text}`, write `&{text}`. For a number of its own, make it with {own}")
+        let first = *self.first_values.get(&var.decl_span)?;
+        let points = match value.text_before_dot().filter(|_| is_place(value)) {
+            Some(text) => format!("to let `{name}` point at `{text}`, write `&{text}`"),
+            None => format!("`{name}` only points at a value"),
+        };
+        // In generic code, other versions have other types.
+        if !self.env.is_empty() {
+            return Some((format!("{points}. For a value of its own, give it a type without a `&`"), Vec::new()));
+        }
+        let mut change = match self.with_type.get(&var.decl_span) {
+            Some(ty) => vec![(*ty, given.to_string())],
+            None => vec![(Span::new(var.decl_span.end, var.decl_span.end), format!(": {given}"))],
+        };
+        for other in Values::of([first]).others {
+            if let Some(inner) = other.behind_ref() {
+                change.extend(with_sign(other.span, inner, ""));
             }
-            None => format!("`{name}` only points at a value. For a value of its own, make it with {own}"),
-        })
+        }
+        Some((format!("{points}. For a value of its own, give `{name}` the type `{given}`"), change))
     }
 
     /// The help for `*n += 1` after `let old = n`, where `n` is a `&mut int` that moved into `old` at `moved_at`.
