@@ -865,6 +865,10 @@ struct NamesInside<'a>(&'a HashMap<Span, String>);
 
 impl Rewrite for NamesInside<'_> {
     fn expr(&mut self, expr: &mut Expr) {
+        // The `&` that `OwnLoops` adds is written nowhere, so it has the place of what it points to.
+        if matches!(&expr.kind, ExprKind::Unary { expr: inner, .. } if inner.span == expr.span) {
+            return;
+        }
         if let Some(name) = self.0.get(&expr.span) {
             expr.kind = ExprKind::Ident(name.clone());
         }

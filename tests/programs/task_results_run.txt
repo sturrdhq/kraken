@@ -834,6 +834,19 @@ fn main() {
     h.sender.close()
     print(one.wait() + two.wait())
 
+    // A task that takes only one field along, and a closure that runs twice.
+    let own = Pool(jobs: three_texts(), done: 0)
+    let first = sync.spawn(|| {
+        for i, job in own.jobs { if i == 1 { return job } }
+        return str("")
+    })
+    print(first.wait(), own.done)
+    let rest = three_texts()
+    print([1, 2].map(|_| {
+        for job in rest { return job }
+        return str("")
+    }), length(&rest))
+
     let k = sync.channel[Entry](1)
     k.sender.send(Entry(key: str("k"), value: 7))
     k.sender.close()
@@ -864,6 +877,8 @@ fn main() {
 //> after the loop
 //> closes three
 //> 500500
+//> long 0
+//> ["a", "long"] 2
 //> k 7
 
 === loops_over_receivers_in_other_values

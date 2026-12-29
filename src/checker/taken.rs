@@ -486,7 +486,11 @@ impl<'a> FnChecker<'a> {
             {
                 steps.push(inner);
             }
-            if let Some(root) = roots.remove(&steps.last().unwrap().span) {
+            // The `&` that a loop over a receiver adds has the place of the variable behind it, which comes next.
+            let first = steps.last().unwrap();
+            if !matches!(first.kind, ExprKind::Unary { .. })
+                && let Some(root) = roots.remove(&first.span)
+            {
                 steps.reverse();
                 uses.push(self.use_of(root, &steps, called.contains(&expr.span)));
             }
