@@ -11,6 +11,8 @@ kraken lint --fix    # repair what is safe to repair
 
 `--fix` only makes changes that keep the program the same, such as removing an import that isn't used. Editors show the same warnings while you type, and offer more repairs.
 
+It also repairs programs from before Kraken 0.6.1: it adds each [missing `.copy()`](ref-compiler-errors.md#missing-copy), so the program does what it did before. Because the program can't be built without them, they come first, and the other repairs come when none is missing any more.
+
 ## Turn a warning off
 
 Write its name in a comment on the same line, or on the line above:
@@ -83,11 +85,11 @@ A division by a literal zero.
 
 ### two-lookups
 
-`m[key] = (m.get(key).copy() else 0) + 1`, which searches the map twice. [`*m.get_or_insert(key, 0) += 1`](ref-maps.md#get_or_insert) searches once. `--fix` changes it.
+`m[key] = (m.get(key).copy() else 0) + 1`, which searches the map twice. [`*m.get_or_insert(key, 0) += 1`](ref-maps.md#get_or_insert) searches once. `--fix` changes it. For a text from a variable, that is `*m.get_or_insert(word.copy(), 0) += 1`, and the copy is only made for a new key.
 
 ### needless-copy
 
-A text that is [copied by itself](ref-text.md#where-a-str-is-needed), but for nothing: the function takes a `str` and only reads it, or nothing uses the text afterwards, as in `User(name: &word)`. `--fix` takes a `&str` in the function, or gives the text away: `User(name: word)`. A copy that you wrote yourself, such as `str(word)`, isn't reported.
+A `.copy()` of a text for a place that takes a `str`, but for nothing: the function only reads the text, as in `greet(name.copy())`, or nothing uses `word` afterwards, as in `User(name: word.copy())`. `--fix` takes a `&str` in the function, or gives the text away: `User(name: word)`. `str(word)` isn't reported.
 
 ### old-name
 

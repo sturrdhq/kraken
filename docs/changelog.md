@@ -6,7 +6,7 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 ## 0.6.1
 
-This version changes one rule from 0.6.0 and repairs a mistake. The rule breaks programs, although only the last number goes up, so that not many programs are written with the old one.
+This version changes one rule from 0.6.0 and repairs two mistakes. The rule breaks programs, although only the last number goes up, so that not many programs are written with the old one.
 
 ### Changes that break programs
 
@@ -35,6 +35,7 @@ fn main() {
 ### Repaired
 
 - **In a rare kind of loop, a program could read or write outside of a list**: when a method of your own changes a number that the loop uses as a position. 0.5.1 and 0.6.0 have this mistake.
+- **With a new cache on a busy computer**, a program could be built without the list of functions that a crash shows, and a large program could fail to build with `could not write`.
 
 ## 0.6.0
 

@@ -53,7 +53,7 @@ fn main() {
 ```
 
 - **Text in quotes** can be an argument, a field, an item of a list or map, the value after `return` or `else`, and the value of an `if` or `when`. It can also [stand on several lines](#over-several-lines).
-- **Everything else** needs the `.copy()`: a variable, a parameter, a field, a constant, a part such as `line[0..3]`, and the result of a call. Without it, you get [an error](ref-compiler-errors.md#type-mismatch) that shows your line with the `.copy()` in it.
+- **Everything else** needs the `.copy()`: a variable, a parameter, a field, a constant, a part such as `line[0..3]`, and the result of a call. Without it, you get [an error](ref-compiler-errors.md#missing-copy) that shows your line with the `.copy()` in it.
 - **To keep using a `str`,** also write `save(name.copy())`. `save(name)` gives it away.
 - **Without a type, text in quotes is a `&str`:** `let x = "a"` and `["a", "b"]`. For text that changes later, write `let mut out = str("")` or `let mut out: str = ""`. For a list, `let names: [str] = ["Ada", "Grace"]`.
 - **Text that is only read needs no copy,** as in `name == word`, `ages[word]`, `ages.get(word)` and `print(word)`, or for a parameter that is a `&str`.
