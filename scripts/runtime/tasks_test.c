@@ -1118,7 +1118,15 @@ static void below(void) {
         }
         wait_for(&arrived, n);
 #if defined(__linux__)
-        CHECK(SLOW || memory_now() < before + ((size_t)n << 15) + ((size_t)sysconf(_SC_NPROCESSORS_ONLN) << 23), "tasks stay small");
+        /* Each thread has used 4 MB of its own stack. On a busy computer there are more threads than processors,
+         * because the watcher starts one more for each task that gets no time for a while. */
+        size_t used = memory_now();
+        size_t threads = threads_now();
+        bool is_small = used < before + ((size_t)n << 15) + ((threads + 1u) * 5u << 20);
+        if (!SLOW && !is_small) {
+            fprintf(stderr, "%zu KB before, %zu KB now, %zu threads\n", before >> 10, used >> 10, threads);
+        }
+        CHECK(SLOW || is_small, "tasks stay small");
 #endif
         gate_open();
         all_end(n);
