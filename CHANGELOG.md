@@ -8,6 +8,32 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Changes that break programs
+
+**A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. That also goes for `&&`, `+`, `==` and the other operators that can't begin a value, where the message was "expected expression" before. In a test, the help says to write `assert`.
+
+Before:
+```kraken old
+fn small(x: int) -> bool { return x < 10 }
+
+fn main() {
+    let found = small(77)
+        || 77 == 77
+    print(found)
+}
+```
+Now:
+```kraken
+fn small(x: int) -> bool { return x < 10 }
+
+fn main() {
+    let found = small(77) ||
+        77 == 77
+    print(found)
+}
+//> true
+```
+
 ### New
 
 - **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.

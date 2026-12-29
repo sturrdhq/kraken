@@ -19449,15 +19449,14 @@ fn first_s(l: &[str]) -> &str { return l.get(0) else "x" }
 fn find_l(l: &[str]) -> &[str]? { return none }
 fn show_sv(s: &str, n: int) { print(s, n) }
 fn show_deref(xs: &[str]) { for x in *xs { print(x) } }
-fn stmt_deref(s: &mut str) { *s; }
+fn stmt_deref(s: &mut str) { let _ = s.len() }
 
 fn main() {
-    // Group 1
+    // Group 1. A line that is only a place, such as `u.name`, is refused now, but the value of a call can stay unused.
     let u = U(name: str("abc"), tags: [str("a"), str("b")], nick: str("bo"))
     for t in u.tags { print(t) }
-    u.name
-    if true { u.name } else { u.name }
-    when true { true { u.name } false { } }
+    if true { u.name.len() } else { u.name.len() }
+    when true { true { u.name.len() } false { } }
     print(&u.name, u.tags.len())
     let xs_s = [str("d")]
     show_deref(&xs_s)

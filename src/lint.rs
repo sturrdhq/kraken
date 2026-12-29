@@ -1693,10 +1693,10 @@ fn all() -> int fails str {
             "let a = if (all() else 1) > 1 { make(1) } else { make(2) }",
             "Box(val: 1)",
             "print(make(1).id)",
-            "let a = make(1)\n    a",
-            "let a = Holder(lock: make(1))\n    a.lock",
+            "let a = make(1)\n    let _ = a",
+            "let a = Holder(lock: make(1))\n    let _ = a.lock",
             // Both have been open for a while.
-            "let a = make(1)\n    let b = make(2)\n    a.id > 1 ? a : b",
+            "let a = make(1)\n    let b = make(2)\n    let _ = a.id > 1 ? a : b",
         ] {
             assert_eq!(with_closing(&format!("    {body}")), [], "{body}");
         }

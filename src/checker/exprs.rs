@@ -2830,7 +2830,15 @@ impl<'a> FnChecker<'a> {
             self.define_var(b, em.ty, false, em.depth, self.block_depth, em.borrows);
         }
         let wanted = Some(&unwrapped.ty).filter(|_| expect_value);
+        // A last line with `;` in a block that has to give a value gets the error of the block, and not one that nobody
+        // uses the line.
+        let last = match block.stmts.last() {
+            Some(Stmt { kind: StmtKind::Expr { expr, .. }, .. }) if expect_value => Some(expr.span),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.else_value_end, last);
         let (other, leaves) = self.check_block(block, wanted, expect_value);
+        self.else_value_end = outer;
         if !leaves {
             // The value can't point into the error either, which ends here.
             if expect_value && other.value_depth >= self.block_depth {

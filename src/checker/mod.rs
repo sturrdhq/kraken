@@ -41,6 +41,7 @@ mod stmts;
 mod taken;
 mod temporary;
 mod traits;
+mod unused_lines;
 mod uses;
 mod wording;
 mod written;
@@ -68,6 +69,7 @@ use quoted::{Values, becomes_str, known_so_far, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::has_only_quoted;
 pub(crate) use traits::is_name_of;
+pub(crate) use unused_lines::without_semicolon;
 pub(crate) use wording::only_reads;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
@@ -975,6 +977,13 @@ struct FnChecker<'a> {
     call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
     statement: Option<Span>,
+    /// Where in its block the statement stands that is checked now.
+    line: unused_lines::Line,
+    /// Lines that are only a value that the function could give back. They are reported only if the function can't get
+    /// to its end, because otherwise the error that a `return` is missing says it better.
+    kept_values: Vec<Diagnostic>,
+    /// The last line of an `else` block that has to give a value. If it ends with `;`, the block has an error of its own.
+    else_value_end: Option<Span>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -1107,6 +1116,9 @@ impl<'a> FnChecker<'a> {
             only_reads: false,
             call_before_else: None,
             statement: None,
+            line: unused_lines::Line::First,
+            kept_values: Vec::new(),
+            else_value_end: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
             body: None,
