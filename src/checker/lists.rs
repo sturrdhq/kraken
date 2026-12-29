@@ -254,6 +254,14 @@ impl<'a> FnChecker<'a> {
         let copies = self.copies_item(&item, method.hidden(0));
         let fits = match op {
             _ if item.is_error() => return ExprInfo::error(),
+            // An empty list without a type. The place that uses the `none` says so, as for `first()`.
+            TotalOp::Min | TotalOp::Max if item == Type::Unknown => return self.item_or_none(recv, place, item, span),
+            TotalOp::Sum if item == Type::Unknown => {
+                let found = Diagnostic::error("nothing says what type of number this list has", span)
+                    .with_help("give the list a name with a type first, such as `let xs: [int] = []`");
+                self.report(found.with_code("cannot-infer"));
+                return ExprInfo::error();
+            }
             TotalOp::Sum => item.is_numeric(),
             _ => item.is_numeric() || item == Type::Char || item.is_text() || item == bytes_view(),
         };

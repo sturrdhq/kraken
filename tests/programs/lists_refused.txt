@@ -801,7 +801,11 @@ fn main() { print([1, 2].sum(0)) }
 
 === largest_of_nothing
 fn main() { print([].max()) }
-//> ?
+//> nothing says what could be here instead of `none`
+
+=== sum_of_nothing
+fn main() { print([].sum()) }
+//> nothing says what type of number this list has
 
 === smallest_letter_as_a_pointer
 fn main() {
@@ -809,7 +813,7 @@ fn main() {
     let first: &char? = letters.min()
     print(first)
 }
-//> ?
+//> type mismatch: expected `&char?`, found `char?`
 
 === largest_text_while_the_list_changes
 fn main() {

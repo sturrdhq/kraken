@@ -1191,9 +1191,9 @@ fn main() {
     team.names.clear()
     print(first_name(&team), team.names.min() == none)
 }
-//> ada mo 9 16
+//> ada "mo" 9 16
 //> 3 0
-//> to to
+//> "be" to
 //> 2
 //> true true
 //> nobody true
