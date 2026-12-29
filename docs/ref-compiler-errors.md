@@ -557,11 +557,39 @@ fn main() { print(add(1)) }
 error: `add` takes 2 arguments, found 1
 ```
 
-**Fix:** Compare it with the signature.
+If the function has [default values](ref-functions.md#default-values), the message names the parameter that is missing:
+
+```kraken error
+fn connect(host: &str, port: int = 8080) { print(host, port) }
+
+fn main() { connect() }
+```
+
+```text
+error: `connect` needs `host`
+```
+
+**Fix:** Compare it with the signature. Only a parameter with a default value can be left out.
+
+### default-value
+
+This can't be a default value, or it can't stand here.
+
+```kraken error
+fn read(size: int, limit: int = size * 2) { print(size, limit) }
+
+fn main() { read(1) }
+```
+
+```text
+error: a default value can't use another parameter, here `size`
+```
+
+**Fix:** Use an optional, as in the help: `limit: int? = none`, and `let limit = limit else size * 2` in the function. For a field of a struct, leave the default value out, and calculate it in a function that makes the struct, such as `new`. See [Default values](ref-functions.md#default-values).
 
 ### missing-field
 
-A struct needs a value for every field.
+A struct needs a value for every field without a [default value](ref-structs.md#default-values).
 
 ```kraken error
 struct User { name: str, age: int }
@@ -570,7 +598,7 @@ fn main() { print(User(name: "Ada")) }
 ```
 
 ```text
-error: missing field `age` in `User` constructor
+error: `User` needs `age`
 ```
 
 **Fix:** Add it.
@@ -2225,7 +2253,7 @@ This type already has the trait, and there can't be a second rule.
 
 ```kraken error
 impl Equatable for int {
-    fn equals(&self, other: &int) -> bool { return *self % 10 == *other % 10 }
+    fn equals(&self, other: &int) -> bool { return self % 10 == other % 10 }
 }
 
 fn main() { print(1 == 11) }

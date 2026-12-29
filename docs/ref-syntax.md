@@ -83,6 +83,27 @@ error: this line does nothing
                   2
 ```
 
+It's the same for a condition:
+
+```kraken error
+fn may_enter(age: int, name: &str) -> bool {
+    if age > 18
+        || name == "Ada" {
+        return true
+    }
+    return false
+}
+
+fn main() { print(may_enter(20, "Bo")) }
+```
+
+```text
+error: the condition ends on the line before the `||`
+  = help: to go on with the line before, put the `||` at its end:
+              if age > 18 ||
+                  name == "Ada" {
+```
+
 ## Lines that do nothing
 
 A line that is only a value has to be used. `count == 1`, `x + 1` or a name on a line of its own is an error, because it does nothing. A call is fine, also with `try`, `else` or `? :` around it:

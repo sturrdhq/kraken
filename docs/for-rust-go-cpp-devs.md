@@ -12,6 +12,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `"hi".to_string()`, `"hi".into()` | [Nothing](ref-text.md#where-a-str-is-needed): text in quotes becomes a `str` where one is needed |
 | `name.to_string()`, `name.into()` | `name.copy()` |
 | `Vec<T>`, `&[T]` | `[T]`, `&[T]` |
+| `*r + 1`, `takes(*r)` for `r: &i32` | [`r + 1`, `takes(r)`](ref-borrowing.md#a-pointer-to-a-number) for `r: &int`. Only a change needs the `*`: `*n += 1` |
 | `HashMap<K, V>` | `[K: V]` |
 | `Option<T>` | `T?` |
 | `Result<T, E>` and `?` | `-> T fails E` and `try` |
@@ -22,6 +23,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `str::from_utf8(&data)` | [`data.text()`](ref-bytes.md#text-1) |
 | `match` | `when` |
 | `.clone()` | `.copy()` |
+| `impl Default` and `..Default::default()`, or a builder | [Default values](ref-structs.md#default-values) for fields and [parameters](ref-functions.md#default-values): `port: int = 8080` |
 | `Box<Node>` | Nothing: `next: Node?` just works |
 | `impl Display` and `impl Debug` | One trait for both: [`impl Debug`](ref-traits.md#debug) with `fn string(&self) -> str` |
 | `trait` and `impl Shape for Circle` | The same, also with `Self` and functions with code. See [Traits](ref-traits.md) |
@@ -74,6 +76,7 @@ fn main() {
 | `x := 1` | `let x = 1`, and `let mut x = 1` to change it |
 | `(T, error)` and `if err != nil` | `-> T fails E` and `try` |
 | `nil` | `none`, only for types with a `?` |
+| A struct with options, or `WithPort(443)` | [Default values](ref-functions.md#default-values): `fn serve(host: &str, port: int = 8080)` |
 | `[]T`, `map[K]V` | `[T]`, `[K: V]` |
 | `go f(x)` | `sync.spawn(\|\| f(x))` |
 | `make(chan T, 8)` | `sync.channel[T](8)`, with a sender and a receiver |
@@ -130,6 +133,7 @@ fn main() {
 | `operator<<` for a type | [`impl Debug`](ref-traits.md#debug) |
 | A class with virtual functions | A [trait](ref-traits.md), or an [enum](ref-enums.md) for different types in one list |
 | `static_cast<int>(x)` | `x as int` |
+| `void serve(std::string_view host, int port = 8080)` | `fn serve(host: &str, port: int = 8080)`. A call can [leave out one in the middle](ref-functions.md#default-values): `serve("a", tls: true)` |
 
 **Values move by default.** You can't use the old variable after that. The compiler says so.
 
