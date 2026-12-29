@@ -302,7 +302,7 @@ fn main() {
 //> one
 //>   two
 //>  0 77
-=== a view where a str is needed
+=== a copy of a view where a str is needed
 const CITY = "Lagos"
 
 struct User { name: str, nick: str?, tags: [str] }
@@ -319,12 +319,12 @@ fn greet(name: str) -> str { return f"hi {name}" }
 fn maybe(name: str?) -> str { return name else "nobody" }
 
 fn title(user: &User) -> str {
-    if user.tags.is_empty() { return CITY }
-    return &user.tags[0]
+    if user.tags.is_empty() { return CITY.copy() }
+    return user.tags[0].copy()
 }
 
 fn risky(line: &str) -> int fails str {
-    if line.contains(" ") { fail line.trim() }
+    if line.contains(" ") { fail line.trim().copy() }
     return 1
 }
 
@@ -340,31 +340,31 @@ fn first[T](a: T, _b: T) -> T { return a }
 fn main() {
     let line = str("Ada Bo")
     let view: &str = &line
-    let mut user = User(name: view, nick: line[..3], tags: [view, "x"])
-    for word in line.split(" ") { user.tags.push(word) }
+    let mut user = User(name: view.copy(), nick: line[..3].copy(), tags: [view.copy(), "x"])
+    for word in line.split(" ") { user.tags.push(word.copy()) }
     print(user.name, user.nick, user.tags)
-    user.name = CITY
-    user.nick = view
-    user.tags[1] = line[4..]
+    user.name = CITY.copy()
+    user.nick = view.copy()
+    user.tags[1] = line[4..].copy()
     print(user.name, user.nick, user.tags, title(&user))
-    print(greet(view), greet(name: &user.name), maybe(view), greet(CITY), user.name)
-    let named = Shape.Named(view)
-    let sized = Shape.Box(w: 2, label: CITY)
+    print(greet(view.copy()), greet(name: user.name.copy()), maybe(view.copy()), greet(CITY.copy()), user.name)
+    let named = Shape.Named(view.copy())
+    let sized = Shape.Box(w: 2, label: CITY.copy())
     print(named, sized)
     let mut copies: [str] = []
-    for name in &user.tags { copies.push(name) }
-    for name in &mut user.tags { copies.push(name) }
-    for name in &["v", "w"] { copies.push(name) }
+    for name in &user.tags { copies.push(name.copy()) }
+    for name in &mut user.tags { copies.push(name.copy()) }
+    for name in &["v", "w"] { copies.push(name.copy()) }
     print(copies, reason(" a "))
-    let mut ages: [str: int] = [view: 1]
-    ages[line[..3]] = 2
-    let cities: [str: str] = ["Ada": CITY]
+    let mut ages: [str: int] = [view.copy(): 1]
+    ages[line[..3].copy()] = 2
+    let cities: [str: str] = ["Ada": CITY.copy()]
     print(ages[view], ages["Ada"], cities)
-    let pair: Pair[str, int] = Pair(a: view, b: 1)
-    let same: str = id(first(view, "z"))
-    let one: str = first("b", view)
-    let two: [str] = [first(view, view), first("c", "d")]
-    let old = replace(&mut user.name, view)
+    let pair: Pair[str, int] = Pair(a: view.copy(), b: 1)
+    let same: str = id(first(view, "z")).copy()
+    let one: str = first("b", view).copy()
+    let two: [str] = [first(view, view).copy(), first("c", "d")]
+    let old = replace(&mut user.name, view.copy())
     print(pair.a, same, old, user.name, one, two)
 }
 //> Ada Bo "Ada" ["Ada Bo", "x", "Ada", "Bo"]
@@ -378,25 +378,25 @@ fn main() {
 === a text that is made of itself
 struct User { name: str, nick: str?, tags: [str] }
 
-fn cut(text: &mut str) { *text = text[1..] }
+fn cut(text: &mut str) { *text = text[1..].copy() }
 
 fn main() {
     let mut name = str("a name that is long enough for the heap")
-    name = name[2..]
-    name = name.trim()
+    name = name[2..].copy()
+    name = name.trim().copy()
     cut(&mut name)
     let mut user = User(name: name, nick: none, tags: [str("the first tag, which is quite long")])
-    user.name = user.name[1..]
-    user.nick = user.name[..5]
-    user.nick = (&user.nick else "none")[1..]
-    for _ in 0..20 { user.tags.push(&user.tags[0]) }
-    user.tags[0] = &user.tags[20]
-    user.tags[1] = user.tags[1][4..]
-    user.tags.insert(0, &user.tags[1])
+    user.name = user.name[1..].copy()
+    user.nick = user.name[..5].copy()
+    user.nick = (&user.nick else "none")[1..].copy()
+    for _ in 0..20 { user.tags.push(user.tags[0].copy()) }
+    user.tags[0] = user.tags[20].copy()
+    user.tags[1] = user.tags[1][4..].copy()
+    user.tags.insert(0, user.tags[1].copy())
     print(user.name, user.nick, user.tags.len(), user.tags[0], user.tags[1])
     let mut cities = ["key": str("a value that is long enough")]
-    cities["key"] = cities["key"][2..]
-    cities["other"] = &cities["key"]
+    cities["key"] = cities["key"][2..].copy()
+    cities["other"] = cities["key"].copy()
     print(cities.len(), cities["key"], cities["other"])
 }
 //> me that is long enough for the heap "e th" 22 first tag, which is quite long the first tag, which is quite long
@@ -410,27 +410,27 @@ fn word(line: &str) -> &str { return line.trim() }
 fn main() {
     let view: &str = "v"
     for n in 0..3 {
-        let a: str = n == 0 ? view : "x"
+        let a: str = n == 0 ? view.copy() : "x"
         let b: str = if n == 0 {
             let text = made(n)
-            text[1..]
+            text[1..].copy()
         } else if n == 1 {
-            view
+            view.copy()
         } else {
-            word(" w ")
+            word(" w ").copy()
         }
-        let c: str? = n == 0 ? view : none
-        let d = n == 0 ? made(n) : view
-        let e = n == 0 ? view : made(n)
-        let f = n == 0 ? "x" : (n == 1 ? made(n) : view)
+        let c: str? = n == 0 ? view.copy() : none
+        let d = n == 0 ? made(n) : view.copy()
+        let e = n == 0 ? view.copy() : made(n)
+        let f = n == 0 ? "x" : (n == 1 ? made(n) : view.copy())
         let g = when n {
             0 { "x" }
-            1 { view }
+            1 { view.copy() }
             _ { made(n) }
         }
-        let h = [n == 0 ? view : "x", made(n), word(" w ")]
-        let i = ["k": view, "l": made(n)]
-        let mut j = n == 0 ? view : made(n)
+        let h = [n == 0 ? view.copy() : "x", made(n), word(" w ").copy()]
+        let i = ["k": view.copy(), "l": made(n)]
+        let mut j = n == 0 ? view.copy() : made(n)
         j.push('+')
         print(a, b, c, d, e, f, g, h, i["k"], j)
     }
@@ -488,7 +488,7 @@ fn give(f: &mut fn(str, int)) {
 
 fn pick(f: &fn() -> str) -> str { return f() }
 
-fn twice(f: &fn(str) -> str, text: &str) -> str { return f(f(text)) }
+fn twice(f: &fn(str) -> str, text: &str) -> str { return f(f(text.copy())) }
 
 fn count(xs: &[str], f: &mut fn(&str) -> str? fails str) -> int fails str {
     let mut n = 0
@@ -498,7 +498,7 @@ fn count(xs: &[str], f: &mut fn(&str) -> str? fails str) -> int fails str {
 
 fn first(xs: &[str]) -> &str {
     // The closure gives a `str`, although this function gives a `&str`.
-    let all = conv(xs, |x| { return x })
+    let all = conv(xs, |x| { return x.copy() })
     print(all.len())
     return &xs[0]
 }
@@ -507,36 +507,36 @@ fn main() {
     let xs = [str("one text that is long enough"), str("two, which is long enough too")]
     let word: &str = "outside"
     let mut own = str("own text that is long enough for the heap")
-    print(conv(&xs, |x| x))
-    print(conv(&xs, |x| x.starts_with("one") ? word : "short"))
-    print(conv(&xs, |x| if x.starts_with("two") { x } else { &own }))
+    print(conv(&xs, |x| x.copy()))
+    print(conv(&xs, |x| x.starts_with("one") ? word.copy() : "short"))
+    print(conv(&xs, |x| if x.starts_with("two") { x.copy() } else { own.copy() }))
     // The variable outside changes in the same call that copies it.
     print(conv(&xs, |x| {
-        own = x
-        return &own
+        own = x.copy()
+        return own.copy()
     }))
     print(conv(&xs, |_| {
-        own = own[1..]
-        own[2..]
+        own = own[1..].copy()
+        own[2..].copy()
     }))
     let mut user = User(
         name: "a name that is long enough",
         tags: ["a tag that is long enough for the heap"],
     )
     give(|text, i| {
-        user.tags.push(&user.tags[0])
-        user.tags[0] = text[i as usize..]
-        if i == 1 { user.name = &text }
+        user.tags.push(user.tags[0].copy())
+        user.tags[0] = text[i as usize..].copy()
+        if i == 1 { user.name = text.copy() }
         if i == 2 { user.tags.push(text) }
     })
     print(user.name, user.tags)
-    print(pick(|| &user.name), pick(|| user.name[2..6]), pick(|| pick(|| word)))
+    print(pick(|| user.name.copy()), pick(|| user.name[2..6].copy()), pick(|| pick(|| word.copy())))
     print(
-        twice(|t| t[1..], word),
+        twice(|t| t[1..].copy(), word),
         twice(
             |t| {
                 let u: &str = t.trim()
-                u
+                u.copy()
             },
             "  y ",
         ),
@@ -544,9 +544,9 @@ fn main() {
     let mut last: str? = none
     let found = count(&xs, |x| {
         let before = last.is_some()
-        last = x
+        last = x.copy()
         if x.len() == 0 { fail "empty" }
-        return before ? x : none
+        return before ? x.copy() : none
     }) else 9
     print(found, last, first(&xs))
 }
