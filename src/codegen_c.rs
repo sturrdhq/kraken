@@ -616,8 +616,11 @@ struct SccEmitted {
 /// With more than this to close in one function, there is one guard for all, see `guards_of`.
 const MANY_TO_CLOSE: usize = 16;
 
-/// How many levels of a value that contains itself are dropped by calls in calls. What is deeper takes a loop.
-const NEAR: usize = 24;
+/// How many levels of a value that contains itself are dropped by calls in calls. What is deeper takes a loop. Each part that reaches the
+/// last of these levels starts that loop once more, which takes longer than either way alone. So few parts should get there: with 24
+/// levels, an enum with 24 took 40 % longer. If each level only had two parts, 64 levels would be more than any memory holds. On ARM, a
+/// level takes about 100 bytes of the C stack.
+const NEAR: usize = 64;
 
 /// How many parts the loop for the deeper levels can remember without memory of its own.
 const ON_STACK: usize = 16;
@@ -5209,25 +5212,28 @@ impl<'a> CGenerator<'a> {
             )
             .unwrap();
             let loops = format!("size_t from = stk->len;\n        {push}\n        kr_scc{scc_id}_drop_run(stk, from);");
-            if i >= m_off {
-                writeln!(self.out, "    {{\n        {loops}\n    }}").unwrap();
+            writeln!(self.out, "    if (stk->near == 0) {{\n        {loops}\n    }} else {{").unwrap();
+            let (ty, value, indent, bytes) = if i < l_off {
+                (box_types[i].clone(), "d", "        ", "sizeof(*d)")
+            } else if i < m_off {
+                writeln!(self.out, "        for (size_t i = 0; i < len; i++) {{").unwrap();
+                (list_elems[i - l_off].clone(), "(&d[i])", "            ", "cap * sizeof(*d)")
             } else {
-                writeln!(self.out, "    if (stk->near == 0) {{\n        {loops}\n    }} else {{").unwrap();
-                let (ty, value, indent, bytes) = if i < l_off {
-                    (box_types[i].clone(), "d", "        ", "")
-                } else {
-                    writeln!(self.out, "        for (size_t i = 0; i < len; i++) {{").unwrap();
-                    (list_elems[i - l_off].clone(), "(&d[i])", "            ", "cap * ")
-                };
-                self.emit_scc_drop_field(
-                    scc_id, &ty, value, &box_idx, b_off, &list_idx, l_off, &map_idx, m_off, 0, indent,
-                );
-                if i >= l_off {
-                    writeln!(self.out, "        }}").unwrap();
+                let (key, value) = &map_kvs[i - m_off];
+                let next = "kr_map_next(d, sizeof(*d), cap";
+                writeln!(self.out, "        for (size_t i = {next}, 0); i < cap; i = {next}, i + 1u)) {{").unwrap();
+                if let Some(drop_key) = self.emit_drop_call(key, "&d[i].key") {
+                    writeln!(self.out, "            {drop_key};").unwrap();
                 }
-                writeln!(self.out, "        kr_free(d, {bytes}sizeof(*d));\n    }}").unwrap();
+                (value.clone(), "(&d[i].val)", "            ", "kr_map_bytes(cap, sizeof(*d))")
+            };
+            self.emit_scc_drop_field(
+                scc_id, &ty, value, &box_idx, b_off, &list_idx, l_off, &map_idx, m_off, 0, indent,
+            );
+            if i >= l_off {
+                writeln!(self.out, "        }}").unwrap();
             }
-            writeln!(self.out, "    stk->near++;\n}}").unwrap();
+            writeln!(self.out, "        kr_free(d, {bytes});\n    }}\n    stk->near++;\n}}").unwrap();
         }
 
         // The loop. It ends when `stk` has as many values as at the start.
@@ -20462,7 +20468,7 @@ fn main() {
     #[test]
     fn fields_of_a_type_that_contains_itself_close_in_order() {
         // The parts are numbered in the order that docs/ref-closing.md promises: a field after the one before it, with all that is
-        // inside, and items from first to last. That holds for the first 24 levels. Deeper ones close once each too.
+        // inside, and items from first to last. That holds for the first 64 levels. Deeper ones close once each too.
         let src = r#"
 struct Loud {
     id: int
@@ -20511,6 +20517,38 @@ fn main() {
         assert!(deep.contains("part(200)") && deep.contains("\"closed\""));
         let count = 1002;
         run_in_all_three_allocator_modes(&deep, &format!("near {count}\n{}", "closed\n".repeat(count)), true);
+    }
+
+    #[test]
+    fn maps_in_a_type_that_contains_itself_close_each_part_once() {
+        let src = r#"
+struct Loud {
+    id: int
+    auto fn close(self) { print("closed") }
+}
+struct Folder { first: Loud, files: [str: Folder], texts: [int: [Folder]], last: Loud }
+
+fn folder(left: int, wide: int) -> Folder {
+    let mut files: [str: Folder] = [:]
+    let mut texts: [int: [Folder]] = [:]
+    if left > 0 {
+        for i in 0..wide { files[f"a file with a long name, number {i}"] = folder(left - 1, wide) }
+        texts[left] = [folder(0, 0)]
+        texts[-left] = []
+    }
+    return Folder(first: Loud(id: left), files: files, texts: texts, last: Loud(id: -left))
+}
+
+fn main() {
+    // 1 + 3 + 9 + 27 + 81 folders, and one more in each of the first 40
+    let near = folder(4, 3)
+    // 101 folders, and one more in 100 of them
+    let deep = folder(100, 1)
+    print("made", near.files.len(), deep.files.len())
+}
+"#;
+        let made = "made 3 1\n";
+        run_in_all_three_allocator_modes(src, &format!("{made}{}", "closed\n".repeat(724)), true);
     }
 
     #[test]
