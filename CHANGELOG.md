@@ -10,6 +10,22 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Changes that break programs
 
+**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form. In a project whose `kraken.toml` names a Kraken before 0.7, `kraken lint` shows each place that means something else now, also where the pointers are inside other values: `a.next == b.next`, two lists of the type `[&User]`, or `all.contains(&user)`.
+Before:
+```kraken old
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
+}
+```
+Now:
+```kraken
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return same_place(self, other) || self.id == other.id }
+}
+```
+
 **A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. That also goes for `&&`, `+`, `==` and the other operators that can't begin a value, where the message was "expected expression" before. In a test, the help says to write `assert`.
 
 Before:
