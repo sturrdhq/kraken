@@ -78,6 +78,7 @@ fn old_programs_get_their_copies() {
         // Until 0.6.0, a map only read a key of its own type, and copied it.
         ("*m.get_or_insert(own, 0) += 1", "*m.get_or_insert(own.copy(), 0) += 1"),
         ("for _ in 0..2 { *m.get_or_insert(own, 0) += 1 }", "for _ in 0..2 { *m.get_or_insert(own.copy(), 0) += 1 }"),
+        ("let p = &own; *m.get_or_insert(*p, 0) += 1", "let p = &own; *m.get_or_insert((*p).copy(), 0) += 1"),
         ("*m.get_or_insert(names[0], 0) += 1", "*m.get_or_insert(names[0].copy(), 0) += 1"),
         ("let part = own[..1]; *m.get_or_insert(own, 0) += 1; print(part)", "let part = own[..1]; *m.get_or_insert(own.copy(), 0) += 1; print(part)"),
         ("let one: str = names.get(0) else \"n\"; print(one)", "let one: str = names.get(0).copy() else \"n\"; print(one)"),
@@ -97,7 +98,7 @@ fn fixed(code: &str) -> String {
     let source = Source::new("old_copies", code);
     source.kraken(&["lint", "--fix"]);
     let out = source.kraken(&["check"]);
-    let after = std::fs::read_to_string(&source.0).expect("the program");
+    let after = std::fs::read_to_string(source.0.join("main.kr")).expect("the program");
     assert!(out.status.success(), "{after}: {}", text(&out.stderr));
     after
 }

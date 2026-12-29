@@ -147,9 +147,8 @@ fn needs_copy(wanted: &Type, actual: &Type, expr: &Expr) -> Diagnostic {
     Diagnostic { change: copy_of(expr), ..found }
 }
 
-/// Shows `name.copy()` for the `name` at `key`, which is the key of a map.
-fn with_copied_key(found: Diagnostic, key: Span) -> Diagnostic {
-    let change = vec![(Span::new(key.end, key.end), ".copy()".to_string())];
+/// Shows `name.copy()` for the key of a map, which `change` makes out of it.
+fn with_copied_key(found: Diagnostic, change: Edits) -> Diagnostic {
     let help = "give the map a copy, which it only makes for a new key";
     Diagnostic { change, ..found.with_code("missing-copy").with_help(help) }
 }
@@ -279,17 +278,20 @@ impl<'a> FnChecker<'a> {
     /// Gives the value in `info` away as the key of a map. If that is wrong, `name.copy()` is right: until 0.6.0, a map only
     /// read the `name` in `m.get_or_insert(name, 0)`, and copied it.
     pub(super) fn give_key_away(&mut self, info: &ExprInfo, key: &Expr) {
-        self.findings.given_keys.extend(Values::of([key]).others.iter().map(|given| given.span));
+        self.findings.given_keys.extend(Values::of([key]).others.iter().map(|given| (given.span, copied(given))));
         let before = self.diagnostics.len();
         self.consume_value(info, key.span);
         for found in &mut self.diagnostics[before..] {
-            *found = with_copied_key(found.clone(), key.span);
+            *found = with_copied_key(found.clone(), copied(key));
         }
     }
 
     /// The error for something that is gone since `moved_at`. If that was the key of a map, a copy of the key helps.
     pub(super) fn unless_copied(&self, found: Diagnostic, moved_at: Span) -> Diagnostic {
-        if self.findings.given_keys.contains(&moved_at) { with_copied_key(found, moved_at) } else { found }
+        match self.findings.given_keys.get(&moved_at) {
+            Some(copy) => with_copied_key(found, copy.clone()),
+            None => found,
+        }
     }
 
     pub(super) fn is_late_copy(&self, copy: &Span) -> bool {
