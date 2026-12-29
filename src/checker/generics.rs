@@ -177,8 +177,11 @@ pub(super) struct Findings {
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
     /// called.
     pub(super) expr_types: HashMap<Span, Type>,
-    /// Every expression with a `&str` that is copied, because a `str` is needed there.
+    /// Every `word.copy()` that gives a `str` although `word` is a pointer to a `&str` or a `&mut str`, because a `str` is
+    /// needed there.
     pub(super) text_copies: HashSet<Span>,
+    /// Every `word.copy()` as a key for `get_or_insert` that the map only makes if the key is new.
+    pub(super) late_copies: HashSet<Span>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
@@ -1615,6 +1618,7 @@ impl<'p> ProgramChecker<'p> {
                 self.registry.c_arms.append(&mut findings.c_arms);
                 self.registry.union_changes.append(&mut findings.union_changes);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
+                self.registry.late_copies.insert(f.key(), std::mem::take(&mut findings.late_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if kind != BodyKind::Alone {
                     let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);

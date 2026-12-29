@@ -1603,8 +1603,11 @@ pub struct TypeRegistry {
     /// called, by function and place. Only the checker works out how the types of branches fit
     /// together, and what is called.
     pub expr_types: HashMap<String, HashMap<Span, Type>>,
-    /// Every expression with a `&str` that is copied, because a `str` is needed there, by function and place.
+    /// Every `word.copy()` that gives a `str` although `word` is a pointer to a `&str` or a `&mut str`, because a `str` is
+    /// needed there, by function and place.
     pub text_copies: HashMap<String, HashSet<Span>>,
+    /// Every `word.copy()` as a key for `get_or_insert` that the map only makes if the key is new, by function and place.
+    pub late_copies: HashMap<String, HashSet<Span>>,
     /// Every `p.a` that moves the field out of `p`, by function and place.
     pub moved_fields: HashMap<String, HashSet<Span>>,
     /// The program with every version written out, if it has anything generic.
