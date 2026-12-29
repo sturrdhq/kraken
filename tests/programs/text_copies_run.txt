@@ -1,0 +1,51 @@
+=== a_key_that_the_map_copies_itself
+fn grow(text: &mut str) -> int {
+    text.push('!')
+    return text.len() as int
+}
+
+fn count(yes: bool, p: &str, m: &mut [str: int]) { *m.get_or_insert(yes ? p.copy() : "x", 0) += 1 }
+
+fn behind(v: &&str, m: &mut [str: int]) { *m.get_or_insert(v.copy(), 1) += 1 }
+
+fn main() {
+    let mut m: [str: int] = [:]
+    for i in 0..5 { count(i % 2 == 0, "a long key that needs memory", &mut m) }
+    print(m.len(), m["a long key that needs memory"], m["x"])
+    // The value changes the text of the key, so the copy has to come first.
+    let mut word = str("key")
+    let n = *m.get_or_insert(word.copy(), grow(&mut word))
+    print(n, m.contains("key"), m.contains("key!"), word)
+    let views = ["k", "l"]
+    for v in &views { *m.get_or_insert(v.copy(), 1) += 1 }
+    behind(&"p", &mut m)
+    behind(&"p", &mut m)
+    for i, w in "a b a".split(" ") { *m.get_or_insert(w.copy(), i as int) += 1 }
+    print(m["k"], m["p"], m["a"], m["b"])
+}
+//> 2 3 2
+//> 4 true false key!
+//> 2 3 2 2
+
+=== a_text_compared_with_one_that_can_be_missing
+const NAME = "none"
+
+fn maybe(s: &str) -> &str? { return s.is_empty() ? none : s }
+
+fn risky(s: &str) -> &str fails &str {
+    if s.is_empty() { fail s }
+    return s
+}
+
+fn owned(s: &str) -> str? { return s.is_empty() ? none : s.copy() }
+
+fn main() {
+    let own = str("a")
+    let view = "a"
+    print(own == (maybe("a") else "none"), own == (maybe("") else NAME), own == (risky("a") else "none"))
+    print(view == (maybe("a") else "none"), own == (owned("a") else "none"), view == (owned("") else NAME.copy()))
+    print((maybe("a") else "none") == own, own != (maybe("") else { "a" }), own == (owned("") else own.copy()))
+}
+//> true false true
+//> true true false
+//> true false true

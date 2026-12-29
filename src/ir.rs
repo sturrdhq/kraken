@@ -4733,6 +4733,9 @@ impl<'a> FnLowerer<'a> {
         in_value_pos: bool,
         move_ident: bool,
     ) -> Option<LocalId> {
+        // The map makes this copy itself, and only for a new key.
+        let is_late = self.registry.late_copies.get(&self.key).is_some_and(|copies| copies.contains(&expr.span));
+        let expr = copied_by(expr).filter(|_| is_late).unwrap_or(expr);
         if let Some(value) = self.already_lowered(expr) {
             return Some(value);
         }
@@ -8884,9 +8887,7 @@ impl<'a> FnLowerer<'a> {
             let key = self.lower_expr_move(expr, Some(k_ty))?;
             return Some(self.coerce_if_needed(key, k_ty));
         }
-        let is_late = self.registry.late_copies.get(&self.key).is_some_and(|copies| copies.contains(&expr.span));
-        let text = copied_by(expr).filter(|_| is_late).unwrap_or(expr);
-        let key = self.lower_expr(text, None)?;
+        let key = self.lower_expr(expr, None)?;
         if self.locals[key].ty != Type::Str {
             return Some(self.coerce_if_needed(key, &Type::StrView));
         }
@@ -10185,7 +10186,8 @@ fn can_copy(from: &Type, to: &Type) -> bool {
 fn like_the_left<'t>(left: &'t Type, right: &Expr) -> Option<&'t Type> {
     let is_text = matches!(left, Type::Str | Type::StrView);
     let has_branches = matches!(right.kind, ExprKind::Ternary { .. } | ExprKind::If { .. } | ExprKind::When { .. });
-    Some(left).filter(|_| !(is_text && has_branches))
+    let has_else = matches!(right.kind, ExprKind::ElseValue { .. } | ExprKind::ElseBlock { .. });
+    Some(left).filter(|_| !is_text || !has_branches && !has_else)
 }
 
 fn is_const_scalar_elem_ty(ty: &Type) -> bool {

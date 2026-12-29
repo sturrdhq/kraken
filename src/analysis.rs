@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
+use crate::checker::{bracket_types, copied_by, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::names::name_before;
@@ -671,7 +671,7 @@ pub const METHODS: &[Method] = &[
         "get_or_insert",
         "get_or_insert(key: K, value: V) -> &mut V",
         true,
-        "Borrows the value for a key. If the map doesn't have the key, it gets `value` first. If the keys are `str`, a `&str` works too, and only a new key is copied.",
+        "Borrows the value for a key. If the map doesn't have the key, it gets `value` first. With `str` keys, the copy in `word.copy()` is only made for a new key.",
     ),
     method(
         On::Map,
@@ -1813,10 +1813,12 @@ pub enum GivenText {
     Quoted,
     /// A `str` that the caller gives away.
     Own,
-    /// A `&str` or a `&mut str`, so the text is copied.
-    View,
-    /// A pointer to one of these. The text is copied too.
-    Pointer,
+    /// A `name.copy()`, where `name` is a `str`.
+    Copy,
+    /// A `name.copy()`, where `name` is a `&str` or a `&mut str`.
+    CopyOfView,
+    /// A `name.copy()`, where `name` is a pointer to one of these.
+    CopyOfPointer,
     Unknown,
 }
 
@@ -1861,7 +1863,7 @@ pub struct Analysis {
     pub lists: Vec<(Span, &'static str)>,
     /// What the calls in the open file give to each parameter with the type `str`.
     pub text_args: Vec<TextArg>,
-    /// Each `&name` in the open file where a `str` is needed, so the text is copied.
+    /// Each `name.copy()` in the open file where a `str` is needed.
     pub text_copies: Vec<Span>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
     pub text_reads: Vec<Span>,
@@ -5832,6 +5834,10 @@ impl Walker {
                 }
             }
             ExprKind::Call { .. } => {
+                let is_copy = copied_by(expr).is_some_and(|text| matches!(text.kind, ExprKind::Ident(_)));
+                if self.file == 0 && is_copy && !self.is_reading && ty.is_own_text() {
+                    self.text_copies.push(expr.span);
+                }
                 self.expect_call(expr, ty, Before::Nothing);
             }
             ExprKind::Ident(_) | ExprKind::Field { .. } => {
@@ -5854,9 +5860,9 @@ impl Walker {
                 }
             }
             ExprKind::Unary { op: UnaryOp::Ref, expr: text } => {
-                if self.file == 0 && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text() {
-                    let found = if self.is_reading { &mut self.text_reads } else { &mut self.text_copies };
-                    found.push(expr.span);
+                let is_read = self.is_reading && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text();
+                if self.file == 0 && is_read {
+                    self.text_reads.push(expr.span);
                 }
                 self.expect_behind(text, ty);
             }
@@ -6401,12 +6407,16 @@ impl Walker {
             }
             let given = if has_only_quoted(&value.value) {
                 GivenText::Quoted
+            } else if let Some(text) = copied_by(&value.value) {
+                let known = self.values.iter().rev().find(|(at, _)| *at == text.span).map(|(_, ty)| ty);
+                match known {
+                    Some(ty) if *ty == own => GivenText::Copy,
+                    Some(ty) if *ty == Ty::view() || *ty == Ty::reference(true, own.clone()) => GivenText::CopyOfView,
+                    Some(ty) if *ty.target() == own => GivenText::CopyOfPointer,
+                    _ => GivenText::Unknown,
+                }
             } else if *ty == own {
                 GivenText::Own
-            } else if *ty == Ty::view() || *ty == Ty::reference(true, own.clone()) {
-                GivenText::View
-            } else if *ty.target() == own {
-                GivenText::Pointer
             } else {
                 GivenText::Unknown
             };
