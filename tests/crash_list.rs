@@ -725,6 +725,29 @@ fn without_a_cache_the_place_is_still_there() {
     }
 }
 
+/// If there is no folder for the cache at all, the build says that the list will be missing, and why.
+#[test]
+fn a_program_without_a_list_says_so() {
+    let folder = Folder::new();
+    folder.write("main.kr", "fn main() {\n    let xs = [1, 2]\n    print(xs[xs[1]])\n}\n");
+    folder.write("a_file", "");
+    let user = Command::new("id").arg("-u").output().expect("id runs").stdout;
+    let shared = format!("kraken-cache-{}", String::from_utf8(user).expect("a number").trim());
+    folder.write(&shared, "");
+    let nowhere = folder.0.join("a_file");
+    for mode in MODES {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        command.args(["run", mode, "main.kr"]).current_dir(&folder.0).env("TMPDIR", &folder.0);
+        let out = command.env("XDG_CACHE_HOME", &nowhere).env("HOME", &nowhere).output().expect("kraken runs");
+        let wanted = format!(
+            "note: if this program crashes, it can't show which functions led to that: cannot use cache folder `{}`: it \
+             is not a folder\nkraken panic: list index out of bounds: index 2, len 2\n  --> main.kr:3:14\n",
+            folder.0.join(&shared).display()
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stderr), wanted, "{mode}");
+    }
+}
+
 /// Each small function here has more than one caller, and their crashes look the same to clang. It must not make one out
 /// of them, or the list has the name of the wrong function.
 #[test]
