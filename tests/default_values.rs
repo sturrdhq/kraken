@@ -88,3 +88,12 @@ fn the_help_knows_the_names_of_other_modules() {
     let found = check("fn work(o: Conf = made()) {}\n\nfn made() -> Conf { return Conf(host: \"a\") }\n\nfn main() { work() }", "check").1;
     assert!(found.contains("help:") && !found.contains("Opts"), "{found}");
 }
+
+/// Without anything generic, only the functions and tests that changed are kept beside the program.
+#[test]
+fn a_test_can_leave_out_what_has_a_default_value() {
+    let connect = "struct Options { host: str, port: int = 8080 }\n\nfn connect(host: &str, port: int = 8080) -> int { return port + host.len() as int }\n\nfn twice() -> int { return connect(\"a\") * 2 }\n\n";
+    let tests = "test \"nothing is left out\" { assert(connect(\"a\", 1) == 2) }\n\ntest \"a parameter\" { assert(connect(\"a\") == 8081) }\n\ntest \"a function\" { assert(twice() == 16162) }\n\ntest \"a field\" { assert(Options(host: \"a\").port == 8080) }\n";
+    let out = Source::new("a_test_can_leave_out", &format!("{connect}{tests}")).kraken(&["test"]);
+    assert!(out.status.success() && text(&out.stdout).contains("4 passed"), "{}{}", text(&out.stdout), text(&out.stderr));
+}

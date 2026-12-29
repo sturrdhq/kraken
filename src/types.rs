@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arm_numbers::Ends;
-use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
+use crate::ast::{Expr, ExprKind, FnDecl, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
@@ -1686,6 +1686,9 @@ pub struct TypeRegistry {
     pub defaults: HashMap<Span, Option<Expr>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
+    /// Without anything generic: the functions and tests that changed while they were checked, by their keys. All others are
+    /// as they are written, so the program doesn't have to be copied for them.
+    pub changed: HashMap<String, FnDecl>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.
     pub private: HashMap<String, Span>,
     /// The functions whose body the compiler makes for a type of the user. They can use its private fields,

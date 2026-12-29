@@ -1100,7 +1100,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
                 let idx = test_idx;
                 test_idx += 1;
                 if include_tests {
-                    let synth = t.as_fn(idx);
+                    let synth = registry.changed.get(&TestDecl::fn_key(idx)).cloned().unwrap_or_else(|| t.as_fn(idx));
                     let mut lowerer = FnLowerer::new(registry, &synth);
                     lowerer.lower_fn(&synth);
                     functions.append(&mut lowerer.closures);
@@ -1112,6 +1112,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
             }
         }
         for f in item.functions() {
+            let f = if registry.changed.is_empty() { f } else { registry.changed.get(&f.key()).unwrap_or(f) };
             let mut lowerer = FnLowerer::new(registry, f);
             let shows = |owner: &str| registry.own_string(owner) == Some(&f.name.name);
             let shows = f.owner.as_deref().is_some_and(shows);

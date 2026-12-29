@@ -1770,37 +1770,12 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// Puts the functions that changed while they were checked into the program, for the later stages.
+    /// Keeps the functions that changed while they were checked, for the later stages.
     /// This is for a program without anything generic and without an `impl`.
-    pub(super) fn finish_loops(&mut self, program: &Program, changed: Vec<FnDecl>) {
-        if changed.is_empty() || !self.diagnostics.is_empty() {
-            return;
+    pub(super) fn finish_loops(&mut self, changed: Vec<FnDecl>) {
+        if self.diagnostics.is_empty() {
+            self.registry.changed = changed.into_iter().map(|f| (f.key(), f)).collect();
         }
-        let mut changed: HashMap<String, FnDecl> = changed.into_iter().map(|f| (f.key(), f)).collect();
-        let mut program = program.clone();
-        let mut test_idx = 0usize;
-        for item in &mut program.items {
-            let functions = match item {
-                Item::Fn(f) => std::slice::from_mut(f),
-                Item::Struct(s) => &mut s.methods,
-                Item::Enum(e) => &mut e.methods,
-                Item::Const(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => continue,
-                Item::Test(t) => {
-                    let key = TestDecl::fn_key(test_idx);
-                    test_idx += 1;
-                    if let Some(new) = changed.remove(&key) {
-                        t.body = new.body;
-                    }
-                    continue;
-                }
-            };
-            for f in functions {
-                if let Some(new) = changed.remove(&f.key()) {
-                    *f = new;
-                }
-            }
-        }
-        self.registry.expanded = Some(program);
     }
 
     fn use_findings(&mut self, caller: &str, kind: BodyKind, findings: Findings) {

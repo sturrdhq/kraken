@@ -177,7 +177,7 @@ impl<'p> ProgramChecker<'p> {
         if self.has_new_names() {
             self.finish_generics(program, checked);
         } else {
-            self.finish_loops(program, checked);
+            self.finish_loops(checked);
         }
         if let Some(found) = self.over_limit.take() {
             self.diagnostics = found;
