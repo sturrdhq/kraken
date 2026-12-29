@@ -1862,6 +1862,47 @@ fn all() -> int fails str {
         assert_eq!(not_used, [("unused-constant", "N".to_string())]);
     }
 
+    /// The same for a default value.
+    #[test]
+    fn a_default_value_uses_its_constants() {
+        for used in ["struct _S { a: int = N }\nfn main() {}", "fn show(a: [int] = [N * 2]) { print(a) }\nfn main() { show() }"] {
+            assert_eq!(found(&format!("const N: int = 2\n{used}")), [], "{used}");
+            let imported = format!("import \"sizes\"\n{}", used.replace('N', "sizes.N"));
+            assert_eq!(unused_imports(&imported).0, [""; 0], "{imported}");
+        }
+    }
+
+    /// What is wrong with such a call is never the number of its values. For the others, the help shows what can be left out.
+    #[test]
+    fn a_call_can_leave_out_what_has_a_default_value() {
+        let all = |call: &str| {
+            let connect = "fn connect(host: &str, port: int = 8080, tls: bool = false) -> str { return f\"{host} {port} {tls}\" }";
+            lints(&format!("{connect}\nfn main() {{ let n: int = {call}; print(n) }}"))
+        };
+        for call in ["connect(\"a\")", "connect(\"a\", tls: true)"] {
+            let found: Vec<&str> = all(call).iter().map(|l| l.rule).collect();
+            assert_eq!(found, ["error"], "{call}");
+        }
+        for call in ["Options(\"a\")", "Options(host: \"a\")", "Options(tls: true, host: \"a\")"] {
+            let options = "struct Options { host: str, port: int = 8080, tls: bool = false }";
+            let found = lints(&format!("{options}\nfn main() {{ let n: int = {call}; print(n) }}"));
+            assert_eq!(found.iter().map(|l| l.rule).collect::<Vec<_>>(), ["error"], "{call}");
+        }
+        let help = all("connect()").iter().find_map(|l| l.help.clone());
+        assert_eq!(help.as_deref(), Some("it is declared as `connect(host: &str, port: int = 8080, tls: bool = false)`"));
+    }
+
+    /// A default value is a text that the function gets, too.
+    #[test]
+    fn a_default_value_can_have_a_character_to_cut() {
+        for (default, given, want) in [("abc", "abc", 0), ("é", "abc", 1), ("abc", "é", 1)] {
+            let src = format!("fn cut(from: usize = 0, text: &str = \"{default}\") {{\n    for i in from..text.len() {{ print(text[i..i + 1]) }}\n}}\nfn main() {{ cut(); cut(text: \"{given}\") }}");
+            let all = lints(&src);
+            assert!(all.iter().all(|l| l.severity != Severity::Error), "{src}: {all:?}");
+            assert_eq!(all.iter().filter(|l| l.rule == "split-character").count(), want, "{src}");
+        }
+    }
+
     /// A call that needs the trait uses its import, even if the name of the trait is nowhere else.
     #[test]
     fn a_call_uses_the_import_of_its_trait() {
@@ -3043,6 +3084,8 @@ fn all() -> int fails str {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3243,6 +3286,8 @@ fn use_all(l: L) {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

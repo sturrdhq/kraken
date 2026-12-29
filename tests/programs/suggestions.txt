@@ -500,17 +500,6 @@ fn main() {
 //>   = help: the `int` itself is needed here, and not a pointer to it, so leave out the `&`:
 //>               show((n + 1))
 //>
-//> error: type mismatch: expected `int`, found `&int`
-//>  --> main.kr:8:10
-//>   |
-//> 1 | fn show(n: int) { print(n) }
-//>   |         ------ parameter takes `int`
-//> ...
-//> 8 |     show(p)
-//>   |          ^ expected `int`, found `&int`
-//>   = help: `p` is a pointer, and a `*` gives the value behind it:
-//>               show(*p)
-//>
 //> error: type mismatch: expected `int`, found `&mut int`
 //>   --> main.kr:10:10
 //>    |
@@ -1275,28 +1264,6 @@ fn main() {
     let ada = User(name: "ada", age: 1)
     work(&ada, &ada, none, &1, &2) else err { print(err) }
 }
-//> error: type mismatch: expected `int`, found `&int`
-//>   --> main.kr:10:10
-//>    |
-//>  5 | fn show(n: int) { print(n) }
-//>    |         ------ parameter takes `int`
-//> ...
-//> 10 |     show(a.age > 1 ? m : n)
-//>    |          ^^^^^^^^^^^^^^^^^ expected `int`, found `&int`
-//>    = help: this is a pointer, and a `*` gives the value behind it:
-//>                show(*(a.age > 1 ? m : n))
-//>
-//> error: type mismatch: expected `int`, found `&int`
-//>   --> main.kr:11:10
-//>    |
-//>  5 | fn show(n: int) { print(n) }
-//>    |         ------ parameter takes `int`
-//> ...
-//> 11 |     show(if a.age > 1 { m } else { n })
-//>    |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `int`, found `&int`
-//>    = help: this is a pointer, and a `*` gives the value behind it:
-//>                show(*(if a.age > 1 { m } else { n }))
-//>
 //> error: type mismatch: expected `User`, found `&User`
 //>   --> main.kr:12:10
 //>    |
@@ -1637,16 +1604,16 @@ fn main() {
 //>    |
 //> 15 | fn same(n: &mut int, other: &int) { n = other }
 //>    |                                         ^^^^^
-//>    = help: to change what `n` points at, write a `*` in front of both:
-//>                fn same(n: &mut int, other: &int) { *n = *other }
+//>    = help: to change what `n` points at, write a `*` in front:
+//>                fn same(n: &mut int, other: &int) { *n = other }
 //>
-//> error: cannot apply `+=` to `&mut int` and `&int`
+//> error: cannot apply `+=` to `&mut int` and `int`
 //>   --> main.kr:17:36
 //>    |
 //> 17 | fn add(n: &mut int, other: &int) { n += other }
 //>    |                                    ^^^^^^^^^^
-//>    = help: to change what `n` points at, write a `*` in front of both:
-//>                fn add(n: &mut int, other: &int) { *n += *other }
+//>    = help: to change what `n` points at, write a `*` in front:
+//>                fn add(n: &mut int, other: &int) { *n += other }
 //>
 //> error: type mismatch: expected `&mut User`, found `User`
 //>   --> main.kr:24:15
@@ -2243,18 +2210,46 @@ fn main() {
     print(names.last())
 }
 
-=== a number for the last item of an empty list
+=== a list for the last item of an empty list
+fn usual() -> [int; 2] { return [0, 0] }
+
 fn main() {
-    let xs = [10, 20]
-    print(xs.last() else 0)
+    let rows = [usual()]
+    print(rows.last() else usual())
 }
-//> error: type mismatch: expected `&int`, found `int`
-//>  --> main.kr:3:26
+//> error: type mismatch: expected `&[int; 2]`, found `[int; 2]`
+//>  --> main.kr:5:28
 //>   |
-//> 3 |     print(xs.last() else 0)
-//>   |                          ^
-//>   = help: before the `else` is a `&int`, which only points at the value, so add `.copy()` to get the `int` itself:
-//>               print(xs.last().copy() else 0)
+//> 5 |     print(rows.last() else usual())
+//>   |                            ^^^^^^^
+//>   = help: before the `else` is a `&[int; 2]`, which only points at the value, so add `.copy()` to get the `[int; 2]` itself:
+//>               print(rows.last().copy() else usual())
+
+=== a decimal number for one that is missing
+fn main() {
+    let sizes = ["a": 1.5]
+    print(sizes.get("b") else 0)
+}
+//> error: type mismatch: expected `&float`, found `int`
+//>  --> main.kr:3:31
+//>   |
+//> 3 |     print(sizes.get("b") else 0)
+//>   |                               ^
+//>   = help: a number of type `float` has a point:
+//>               print(sizes.get("b") else 0.0)
+
+=== a number that can be missing in a calculation
+fn main() {
+    let ages = ["ada": 36]
+    print(ages.get("ada") + 1)
+}
+//> error: cannot apply `+` to `&int?` and `int`
+//>  --> main.kr:3:11
+//>   |
+//> 3 |     print(ages.get("ada") + 1)
+//>   |           ^^^^^^^^^^^^^^^^^^^
+//>   = help: `ages.get("ada")` can be `none`, so say what to use then:
+//>               print((ages.get("ada") else 0) + 1)
 
 === changing something in a loop
 struct User {

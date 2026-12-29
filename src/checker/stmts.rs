@@ -265,8 +265,8 @@ impl<'a> FnChecker<'a> {
 
                 self.define_var(name, final_ty, *mutable, val_info.value_depth, var_write_depth, holds);
                 self.first_values.insert(name.span, value);
-                if ty.is_some() {
-                    self.with_type.insert(name.span);
+                if let Some(ty) = ty {
+                    self.with_type.insert(name.span, ty.span);
                 }
                 val_info.diverges
             }
@@ -540,6 +540,13 @@ impl<'a> FnChecker<'a> {
                 let found = self.changes_behind(target, ty, given, value);
                 self.report(found);
             }
+            return true;
+        }
+        if let Some((help, change)) = self.own_number(target, value, given) {
+            self.take_back(target.span, &["not-mutable"]);
+            let types = format!("expected `{ty}`, found `{given}`");
+            let found = Diagnostic::error(format!("type mismatch: {types}"), value.span).with_code("type-mismatch");
+            self.report(Diagnostic { change, ..found.with_help(help) });
             return true;
         }
         is_explained || has_help && matches!(ty, Type::Ref { inner, .. } if **inner == *given)
@@ -1405,7 +1412,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         // `name += "!"` isn't allowed, and the message says `&str` for the text.
-        let mut val_info = self.check_read(value, Some(target_ty));
+        let mut val_info = self.check_operand(value, Some(target_ty), true);
         self.needs_value(&mut val_info, value);
         if target_ty.is_error() || val_info.ty.is_error() {
             return val_info;
@@ -1426,6 +1433,11 @@ impl<'a> FnChecker<'a> {
         if !valid {
             let message = format!("cannot apply `{}` to `{target_ty}` and `{}`", op.as_str(), val_info.ty);
             let found = Diagnostic::error(message, span).with_code("cannot-apply");
+            if let Some((help, change)) = self.own_number(target, value, &val_info.ty) {
+                self.take_back(target.span, &["not-mutable"]);
+                self.report(Diagnostic { change, ..found.with_help(help) });
+                return val_info;
+            }
             if matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric()) && self.is_meant_behind(target_ty, &val_info.ty, value) {
                 self.take_back(target.span, &["not-mutable"]);
                 self.report(self.with_star(found, target, target_ty, &val_info.ty, value));

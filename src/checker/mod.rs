@@ -23,6 +23,7 @@ mod calls;
 mod chains;
 mod consts;
 mod decls;
+mod defaults;
 mod exprs;
 mod generics;
 mod hashable;
@@ -36,6 +37,7 @@ mod lists;
 mod fitting;
 mod map_keys;
 mod nothing;
+mod numbers;
 mod own_names;
 mod quoted;
 mod stmts;
@@ -66,7 +68,7 @@ pub(crate) use generics::{replace_self, type_to_expr};
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
-use quoted::{Values, becomes_str, gives_only_quoted, known_so_far, points_to_text, quoted_fits, value_of};
+use quoted::{Values, becomes_str, gives_only_quoted, is_gone_after_block, known_so_far, points_to_text, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::{copied_by, has_only_quoted, is_key_to_read};
 pub(crate) use traits::is_name_of;
@@ -929,8 +931,8 @@ struct FnChecker<'a> {
     vars: Vec<SharedVar>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
-    /// The names of the variables that were made with a type, as in `let n: int = 1`.
-    with_type: HashSet<Span>,
+    /// The names of the variables that were made with a type, as in `let n: int = 1`, and the place of that type.
+    with_type: HashMap<Span, Span>,
     /// The names of the variables that were compared with `none`, as in `if n != none`.
     asked_for_none: HashSet<Span>,
     /// The value in the last `if let` or in front of the last `else`.
@@ -981,6 +983,8 @@ struct FnChecker<'a> {
     path_goes_on: bool,
     /// The next expression is only read, so its text isn't copied: see `check_read`.
     only_reads: bool,
+    /// The next expression has to be a number, so a pointer to one is read: see `check_number`.
+    needs_number: bool,
     /// The name in the call that is being checked, if it is the value of a `try` or stands right before an `else`.
     call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
@@ -1104,7 +1108,7 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
-            with_type: HashSet::new(),
+            with_type: HashMap::new(),
             asked_for_none: HashSet::new(),
             unwraps: None,
             sum: None,
@@ -1129,6 +1133,7 @@ impl<'a> FnChecker<'a> {
             pinned: Vec::new(),
             path_goes_on: false,
             only_reads: false,
+            needs_number: false,
             call_before_else: None,
             statement: None,
             line: unused_lines::Line::First,

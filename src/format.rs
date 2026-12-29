@@ -1002,7 +1002,7 @@ impl<'a> Printer<'a> {
         let body = self.fields_in_braces(s.fields.len(), &s.methods, |p, i| {
             let public = p.public(s.fields[i].is_pub);
             let name = p.name_colon();
-            concat(vec![public, name, p.type_expr(&s.fields[i].ty)])
+            concat(vec![public, name, p.type_expr(&s.fields[i].ty), p.default(s.fields[i].default.as_deref())])
         });
         concat(vec![head, body])
     }
@@ -1131,10 +1131,18 @@ impl<'a> Printer<'a> {
                 };
                 concat(vec![name, p.type_expr(&param.ty)])
             };
-            concat(vec![what, p.sources(&param.from)])
+            concat(vec![what, p.sources(&param.from), p.default(param.default.as_deref())])
         }));
         docs.push(self.results([(&f.return_type, &f.return_from), (&f.error_type, &f.error_from)]));
         concat(docs)
+    }
+
+    /// Prints ` = 8080` after a parameter or a field, or nothing.
+    fn default(&mut self, value: Option<&Expr>) -> Doc {
+        match value {
+            Some(value) => concat(vec![text(" "), self.tok(), text(" "), self.expr(value)]),
+            None => Doc::Nil,
+        }
     }
 
     /// Prints the parameters of a function or of its type. Without any, `()` stays on its line.
@@ -2308,6 +2316,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/hashable_run.txt"),
             include_str!("../tests/programs/equatable_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/struct_keys_library_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
@@ -2624,6 +2634,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/hashable_run.txt"),
             include_str!("../tests/programs/equatable_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

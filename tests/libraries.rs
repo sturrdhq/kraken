@@ -257,6 +257,22 @@ pub const HELP = \"\"\"
 /// A point.
 pub struct Point { pub x: int, pub y: int }
 
+const USUAL = 8080
+
+const SUM = 1 + 2
+
+/// Where to go.
+pub struct Way {
+    /// The door.
+    pub port: int = USUAL
+    pub parts: [int] = [1, 2]
+    pub size: int = SUM * 2
+    hidden: int = 1
+}
+
+/// Goes there.
+pub fn go(to: &str, port: int = USUAL, most: int = MOST) -> int { return port + most }
+
 /// Makes one.
 ///
 /// ```
@@ -312,6 +328,12 @@ $ ";
     // The comment of a type isn't about what stands on the same line.
     let point = docs("shop", "Point").1;
     assert!(point.contains("\nA point.\n") && point.contains("\n| `x: int` |  |\n| `y: int` |  |\n"), "{point}");
+    // A default value: a private constant shows its value, and a public one its name.
+    let way = docs("shop", "Way").1;
+    let fields = "\n| `port: int = 8080` | The door. |\n| `parts: [int] = [1, 2]` |  |\n| `size: int = (1 + 2) * 2` |  |\n";
+    assert!(way.contains(fields) && !way.contains("hidden"), "{way}");
+    let go = docs("shop", "colors.go").1;
+    assert!(go.contains("\nfn go(to: &str, port: int = 8080, most: int = MOST) -> int\n"), "{go}");
     let find = docs("shop", "names.find").1;
     assert!(find.starts_with("## colors/names.find\n") && find.contains("\nFinds \u{fffd}[31ma name.\u{fffd}\n"), "{find:?}");
     assert!(docs("shop", "--page").1.ends_with("\n- `colors`: Mixes colours.\n- `colors/names`\n"));

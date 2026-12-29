@@ -1002,7 +1002,7 @@ impl<'a> FnChecker<'a> {
         let sig = match self.method_template(&owner, &stored) {
             Some(template) => {
                 let name = Ident::new(stored, member.span);
-                self.function_version(&template, Some(&owner), None, false, args, expected, &name)
+                self.function_version(&template, Some(&owner), None, false, args, expected, &name, span)
             }
             None => self.registry.functions.get(&format!("{owner}.{stored}")).cloned(),
         };
