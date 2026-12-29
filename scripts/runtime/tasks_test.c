@@ -1128,6 +1128,12 @@ static void below(void) {
         }
         CHECK(SLOW || is_small, "tasks stay small");
 #endif
+        /* Now all tasks wait, so the threads that were too many for a moment have nothing to do and end. */
+        int64_t start = kr_time_timer_ns();
+        while (threads_now() > 4u * kr_processors() + 16u) {
+            CHECK(ms_since(start) < STUCK_MS, "threads that nobody needs end");
+            kr_time_sleep_ms(1);
+        }
         gate_open();
         all_end(n);
     }
