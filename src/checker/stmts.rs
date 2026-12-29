@@ -377,8 +377,11 @@ impl<'a> FnChecker<'a> {
             StmtKind::Expr { expr, .. } => {
                 let line = std::mem::take(&mut self.line);
                 let around = self.statement.replace(expr.span);
+                let star = self.line_star(expr, line);
+                let star = std::mem::replace(&mut self.star_of_line, star);
                 let info = self.check_expr_with_mode(expr, None, false);
                 self.statement = around;
+                self.star_of_line = star;
                 if self.reject_unused_value(expr, &info, line) {
                     return info.diverges;
                 }

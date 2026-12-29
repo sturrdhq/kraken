@@ -210,6 +210,18 @@ impl<'a> FnChecker<'a> {
         lines.contains(&expr.span)
     }
 
+    /// Where the `*` is if the line `expr` starts with one and gets the error that it does nothing, as the end of the
+    /// line before. The same as in `reject_unused_value`, as far as it is known before the line is checked.
+    pub(super) fn line_star(&self, expr: &Expr, line: Line) -> Option<usize> {
+        let can_join = matches!(line, Line::Later { join, .. } if join != Join::No);
+        let is_reported = useless(expr).is_some() && self.else_value_end != Some(expr.span) && !expr.span.is_hidden();
+        let kept = !line.has_left() && self.is_end_of_function(expr);
+        match starts_with_operator(expr) {
+            Some(("*", at, _)) if can_join && is_reported && !kept => Some(at),
+            _ => None,
+        }
+    }
+
     /// Reports a line that is only a value which nobody uses, and says if it did. `line` says whether another line of
     /// the same block stands before it, and whether the code has left before it. The last line of an `else` block that
     /// has to give a value has an error of its own already if it ends with `;`: the block gives no value.

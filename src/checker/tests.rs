@@ -3944,6 +3944,7 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         ("        || small(x + 1)", "||"),
         ("        - x", "-"),
         ("        &x", "&"),
+        ("        * x", "*"),
         ("        - x * 2", "-"),
         ("        - x + 1", "-"),
         ("        - (x + 1) * 2", "-"),
@@ -3969,6 +3970,10 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         let found: Vec<_> = all(&src).into_iter().filter(|e| e.code == Some("unused-value")).map(|e| e.message).collect();
         assert_eq!(found.last().map(String::as_str), Some(want), "{before}");
     }
+    // A `*` at the start of such a line is that of a product, so it doesn't need a pointer. After a line that can't go
+    // on, it does.
+    let first = |src: &str| all(src).remove(0).message;
+    assert_eq!(first(&program("    print(x)\n        * x")), "cannot use `*` on `x`, because it isn't a pointer");
     // The last line of a function that gives a value needs a `return`. The error that a `return` is missing says so,
     // once, and this one is quiet. But if the function can't get to its end, that error doesn't come, and this one does.
     let codes = |src: &str| all(src).into_iter().map(|e| e.code).collect::<Vec<_>>();
