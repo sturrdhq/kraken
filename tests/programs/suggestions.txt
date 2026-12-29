@@ -5864,7 +5864,7 @@ fn main() {
 //> 2 | fn main() {
 //> 3 |     if let x = save(3) { print("done") } else err { print(err) }
 //>   |                ^^^^^^^
-//>   = help: to do something if it fails, write `save(3) else err { ... }` without the `if`
+//>   = help: to do something if it fails, write `save(3) else err { ... }` instead
 //=
 fn save(n: int) fails str { print(n) }
 fn main() {
