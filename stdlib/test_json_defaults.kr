@@ -44,12 +44,12 @@ struct parser { w: int = level }
 /// The code for JSON has variables with the same names.
 struct Same { f0: int = level, seen0: parser = parser(), v1: state = state.end }
 
-/// The library reads a `Json` with a function of this name.
+/// The library reads a `Json` with a function of the same name.
 fn any_value() -> Json { return Json.Str("mine") }
 
 struct Loose {
     id: int
-    any: Json = any_value()
+    any: Json = Json.Str("mine")
     maybe: Json? = Json.Int(3)
     many: [Json] = [Json.Null, Json.Array([])]
     left: Json? = Json.Bool(true)
@@ -109,6 +109,7 @@ fn main() {
     read[Loose]("{\"any\":true}")
     there_and_back(&Loose(id: 4))
     there_and_back(&Loose(id: 5, any: Json.Null, maybe: none, many: [], left: none, empty: []))
+    print(any_value())
 }
 
 //> Options(host: "a", port: 8080, tls: false, tags: ["new"], limit: 10, retry: Retry(times: 3, wait: 1.5), names: {"a": 1})
@@ -131,7 +132,8 @@ fn main() {
 //> Loose(id: 1, any: Str("mine"), maybe: Int(3), many: [Null, Array([])], left: none, empty: [])
 //> Loose(id: 2, any: Null, maybe: none, many: [], left: none, empty: [Int(1)])
 //> Loose(id: 3, any: Object([Member(name: "a", value: Array([Num(1.5), Str("b")]))]), maybe: Array([]), many: [Object([])], left: Bool(false), empty: [])
-//> ! any: expected a value (line 1, column 11)
+//> ! line 1, column 11: expected a value
 //> ! line 1, column 1: `id` is missing
 //> {"id":4,"any":"mine","maybe":3,"many":[null,[]],"left":true,"empty":[null]} true
 //> {"id":5,"any":null,"maybe":null,"many":[]} true
+//> Str("mine")
