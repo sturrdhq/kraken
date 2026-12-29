@@ -154,3 +154,21 @@ fn show(r: &int, name: &str) { print(r + name) }
 
 fn main() { show(&4, "a") }
 //> cannot apply `+` to `int` and `&str`
+=== a_parameter_that_should_count
+fn up(r: &int) -> int {
+    r += 1
+    return r
+}
+
+fn main() { print(up(&4)) }
+//> cannot apply `+=` to `&int` and `int`
+//> `r` only points at a value. For a value of its own, write `let mut r: int = r` first
+=== a_parameter_that_should_be_a_number
+fn up(r: &int) -> int {
+    r = r + 1
+    return r
+}
+
+fn main() { print(up(&4)) }
+//> type mismatch: expected `&int`, found `int`
+//> `r` only points at a value. For a value of its own, write `let mut r: int = r` first

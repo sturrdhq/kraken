@@ -131,11 +131,16 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The help for `best = 5` or `best += 1` after `let mut best = &xs[0]`: a `given` number goes where a pointer to one is.
+    /// The same for a parameter `best: &int`.
     pub(super) fn own_number(&self, target: &Expr, value: &Expr, given: &Type) -> Option<String> {
         let ExprKind::Ident(name) = &target.kind else { return None };
-        let var = &self.vars[self.lookup_var(name)?];
+        let id = self.lookup_var(name)?;
+        let var = &self.vars[id];
         if can_change(&var.ty) || number_behind(&var.ty) != Some(given) {
             return None;
+        }
+        if self.is_param(id) {
+            return Some(format!("`{name}` only points at a value. For a value of its own, write `let mut {name}: {given} = {name}` first"));
         }
         let first = self.first_values.get(&var.decl_span)?;
         let first = first.behind_ref().unwrap_or(first).text_before_dot()?;

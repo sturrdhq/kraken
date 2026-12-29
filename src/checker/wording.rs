@@ -1357,6 +1357,8 @@ impl<'a> FnChecker<'a> {
         }
         // In generic code, other versions have other types.
         let given = number_behind(&actual.ty).unwrap_or(&actual.ty);
+        // In `ages.get("ada") else 0`, both sides can be numbers.
+        let expected = if matches!(wanted, Wanted::Else(_)) { number_behind(expected).unwrap_or(expected) } else { expected };
         let convert = || (expected.is_numeric() && given.is_numeric()).then(|| format!("convert it with `as {expected}`"));
         match value.and_then(|value| self.to_fit(expected, given, value, wanted)) {
             Some(fit) => fit.on(found),

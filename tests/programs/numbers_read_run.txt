@@ -277,6 +277,30 @@ fn main() {
 //> on
 //> [1, 1]
 //> 1
+=== a_number_out_of_a_pattern
+enum Step { Go(n: int, by: &int), Done }
+
+fn next(step: &mut Step, limit: int) -> bool {
+    when step {
+        Go(n, by) {
+            *n += by
+            //~ *n += **by
+            return n > limit || n + 1 == limit
+            //~ return *n > limit || *n + 1 == limit
+        }
+        Done { return false }
+    }
+}
+
+fn main() {
+    let two = 2
+    let mut step = Step.Go(1, &two)
+    print(next(&mut step, 5), next(&mut step, 5), next(&mut step, 6))
+    let mut last = Step.Done
+    print(next(&mut last, 3))
+}
+//> false false true
+//> false
 === pointers_beside_each_other_stay_pointers
 fn larger(r: &int, s: &int) -> &int {
     return r > s ? r : s

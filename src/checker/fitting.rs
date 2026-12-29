@@ -393,7 +393,7 @@ impl FnChecker<'_> {
         }
         for ((ty, compared), (other, value)) in [(l, r), (r, l)] {
             if let Type::Optional(inner) = other
-                && **inner == *ty
+                && number_behind(inner).unwrap_or(inner) == ty
             {
                 if compares(op) && !(is_equality(op) && is_something(compared)) {
                     return Some(Fit::new(compare_what_is_there(value), Vec::new()));
