@@ -163,7 +163,15 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             }
             if !self.is_generic(f) && !f.is_c {
-                checked.extend(self.check_function(f, &HashMap::new()));
+                let mut decl = self.check_function(f, &HashMap::new());
+                if let Some(same) = decl.as_mut().filter(|decl| **decl == *f) {
+                    // `let m: [int: Hold[str]] = [:]` stays as it is, but the later stages need `Hold[str]`.
+                    let used = self.types_in(&mut same.body);
+                    self.types_in_brackets.extend(used);
+                    same.body.stmts = Vec::new();
+                    self.registry.as_written.insert(f.key());
+                }
+                checked.extend(decl);
             }
         }
         let mut test_idx = 0usize;

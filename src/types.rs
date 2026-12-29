@@ -1689,6 +1689,9 @@ pub struct TypeRegistry {
     /// Without anything generic: the functions and tests that changed while they were checked, by their keys. All others are
     /// as they are written, so the program doesn't have to be copied for them.
     pub changed: HashMap<String, FnDecl>,
+    /// With anything generic: the keys of the functions that didn't change. They have no body in `expanded`, because it is the
+    /// one in the program.
+    pub as_written: HashSet<String>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.
     pub private: HashMap<String, Span>,
     /// The functions whose body the compiler makes for a type of the user. They can use its private fields,

@@ -5,7 +5,7 @@ use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
 use crate::joined::join;
-use crate::checker::{BUILTIN_ASSERT, block_reads, copied_by, index_has_parts, is_key_to_read, only_reads, reads, stmts_read, wants_view};
+use crate::checker::{BUILTIN_ASSERT, block_reads, copied_by, index_has_parts, is_key_to_read, only_reads, reads, stmts_read, wants_view, with_names};
 use crate::handed_on::hand_on;
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
@@ -1039,6 +1039,15 @@ pub fn lower_tests(program: &Program, registry: &TypeRegistry) -> IrModule {
 
 fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: bool) -> IrModule {
     // A program with generics has a second form, where every version is an ordinary declaration.
+    // The functions that aren't in `expanded`, or are there without their body. The ones as they are written count last.
+    let named = if registry.as_written.is_empty() { None } else { with_names(program) };
+    let named = named.as_ref().unwrap_or(program);
+    let written = named.items.iter().filter(|_| !registry.as_written.is_empty()).flat_map(Item::functions);
+    let written: HashMap<_, _> = written.map(|f| (f.key(), f)).filter(|(key, _)| registry.as_written.contains(key)).collect();
+    // Without this, a function would silently do nothing.
+    assert_eq!(written.len(), registry.as_written.len(), "every function without its body is in the program");
+    let changed = registry.changed.iter().map(|(key, f)| (key.clone(), f));
+    let in_place: HashMap<String, &FnDecl> = changed.chain(written).collect();
     let program = registry.expanded.as_ref().unwrap_or(program);
     let mut structs = Vec::new();
     let mut enums = Vec::new();
@@ -1112,7 +1121,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
             }
         }
         for f in item.functions() {
-            let f = if registry.changed.is_empty() { f } else { registry.changed.get(&f.key()).unwrap_or(f) };
+            let f = if in_place.is_empty() { f } else { in_place.get(&f.key()).copied().unwrap_or(f) };
             let mut lowerer = FnLowerer::new(registry, f);
             let shows = |owner: &str| registry.own_string(owner) == Some(&f.name.name);
             let shows = f.owner.as_deref().is_some_and(shows);

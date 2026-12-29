@@ -1920,6 +1920,13 @@ impl<'p> ProgramChecker<'p> {
         });
     }
 
+    /// The versions of generic types that this body mentions.
+    pub(super) fn types_in(&self, body: &mut Block) -> Vec<Type> {
+        let mut found = TypesInUse { registry: &self.registry, names: BTreeSet::new() };
+        walk_block(body, &mut found);
+        found.names.into_iter().map(Type::Struct).collect()
+    }
+
     /// The versions of generic types that the final program mentions, in a fixed order. While it works
     /// out a call, the checker also writes out versions that turn out to be wrong guesses.
     fn used_types(&self, program: &Program, functions: &mut [FnDecl]) -> BTreeSet<String> {
