@@ -265,8 +265,8 @@ impl<'a> FnChecker<'a> {
 
                 self.define_var(name, final_ty, *mutable, val_info.value_depth, var_write_depth, holds);
                 self.first_values.insert(name.span, value);
-                if ty.is_some() {
-                    self.with_type.insert(name.span);
+                if let Some(ty) = ty {
+                    self.with_type.insert(name.span, ty.span);
                 }
                 val_info.diverges
             }
@@ -274,13 +274,15 @@ impl<'a> FnChecker<'a> {
             StmtKind::Assign { target, op, value } => self.check_assign_stmt(target, *op, value, stmt.span),
 
             StmtKind::Return(value) => {
-                self.check_return(value.as_ref(), stmt.span);
+                self.check_return(value.as_ref(), stmt.span, false);
                 true
             }
 
             // After a line that leaves, the last line of a closure is no value of it, but a line that nobody uses.
             StmtKind::Expr { expr, has_semi: false } if self.is_result_of_closure(stmt) && !self.line.has_left() => {
-                self.check_return(Some(expr), stmt.span);
+                if self.check_return(Some(expr), stmt.span, true) {
+                    self.check_is_returned(expr, stmt.span);
+                }
                 true
             }
 
@@ -374,12 +376,13 @@ impl<'a> FnChecker<'a> {
 
             StmtKind::Expr { expr, .. } => {
                 let line = std::mem::take(&mut self.line);
+                self.note_unused_call(expr);
                 let around = self.statement.replace(expr.span);
-                let star = self.line_star(expr, line);
-                let star = std::mem::replace(&mut self.star_of_line, star);
+                let start = self.line_operator(expr, line);
+                let start = std::mem::replace(&mut self.line_start, start);
                 let info = self.check_expr_with_mode(expr, None, false);
                 self.statement = around;
-                self.star_of_line = star;
+                self.line_start = start;
                 if self.reject_unused_value(expr, &info, line) {
                     return info.diverges;
                 }
@@ -400,8 +403,8 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Checks a `return`, or the value at the end of a closure.
-    fn check_return(&mut self, value: Option<&'a Expr>, span: Span) {
+    /// Checks a `return`, or the value at the end of a closure. True if there is a value, and it gets there.
+    fn check_return(&mut self, value: Option<&'a Expr>, span: Span, is_last_line: bool) -> bool {
         let expected = self.return_type.clone();
         let Some(expr) = value else {
             if self.gives_nothing_yet() {
@@ -414,11 +417,11 @@ impl<'a> FnChecker<'a> {
                 self.report(found);
             }
             self.leave_with(&[], span);
-            return;
+            return false;
         };
         let mut info = self.check_expr(expr, Some(&expected));
         if info.diverges {
-            return;
+            return false;
         }
         // An error that a closure doesn't handle is one mistake. After that, it goes on with the value.
         if self.in_closure()
@@ -429,21 +432,27 @@ impl<'a> FnChecker<'a> {
         }
         if self.has_nothing && info.ty == Type::Void && expected == Type::Void {
             self.findings.nothing.returns.insert(span);
-            return;
+            return false;
         }
         // In the last line, a `return` without a value says that the closure gives nothing.
         let is_statement = self.closures.last().is_some_and(|c| c.result == Some(span) && c.gives == Some(Type::Void));
         if self.gives_nothing_yet() && (info.ty == Type::Void || is_statement) {
             self.closures.last_mut().unwrap().gives.get_or_insert(Type::Void);
             self.leave_with(&[], span);
-            return;
+            return false;
         }
         if expected == Type::Void {
             self.reject_unhandled_fallible(&info.ty, expr);
             let found = self.returns_nothing(expr.span);
             self.report(found);
             self.leave_with(&[], span);
-            return;
+            return false;
+        }
+        // Without a `return`, this line doesn't have to give anything: the value of the closure is missing after it.
+        if is_last_line && info.ty == Type::Void && self.closures.last().is_some_and(|c| c.block.is_some_and(|b| !b.is_hidden())) {
+            let found = closure_return::has_to_give(&expected, expr.span);
+            self.report(found);
+            return false;
         }
         self.needs_value(&mut info, expr);
         // For a closure that owns what it uses, `with_results` says that.
@@ -454,7 +463,7 @@ impl<'a> FnChecker<'a> {
                 .with_code("closure-gives")
                 .with_help("give the value a name with a type first, such as `let y: int? = none`");
             self.report(found);
-            return;
+            return false;
         }
         self.closure_gives(&info.ty);
         let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
@@ -467,6 +476,7 @@ impl<'a> FnChecker<'a> {
         self.check_result_sources(false, &info.borrowed_vars, expr.span);
         self.note_given(info.value_depth, info.write_depth, &info.borrowed_vars);
         self.leave_with(&info.borrowed_vars, expr.span);
+        !info.ty.is_error()
     }
 
     /// The error for an assignment to `target`, a part of a new value.
@@ -530,6 +540,13 @@ impl<'a> FnChecker<'a> {
                 let found = self.changes_behind(target, ty, given, value);
                 self.report(found);
             }
+            return true;
+        }
+        if let Some((help, change)) = self.own_number(target, value, given) {
+            self.take_back(target.span, &["not-mutable"]);
+            let types = format!("expected `{ty}`, found `{given}`");
+            let found = Diagnostic::error(format!("type mismatch: {types}"), value.span).with_code("type-mismatch");
+            self.report(Diagnostic { change, ..found.with_help(help) });
             return true;
         }
         is_explained || has_help && matches!(ty, Type::Ref { inner, .. } if **inner == *given)
@@ -1395,7 +1412,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         // `name += "!"` isn't allowed, and the message says `&str` for the text.
-        let mut val_info = self.check_read(value, Some(target_ty));
+        let mut val_info = self.check_operand(value, Some(target_ty), true);
         self.needs_value(&mut val_info, value);
         if target_ty.is_error() || val_info.ty.is_error() {
             return val_info;
@@ -1416,6 +1433,11 @@ impl<'a> FnChecker<'a> {
         if !valid {
             let message = format!("cannot apply `{}` to `{target_ty}` and `{}`", op.as_str(), val_info.ty);
             let found = Diagnostic::error(message, span).with_code("cannot-apply");
+            if let Some((help, change)) = self.own_number(target, value, &val_info.ty) {
+                self.take_back(target.span, &["not-mutable"]);
+                self.report(Diagnostic { change, ..found.with_help(help) });
+                return val_info;
+            }
             if matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric()) && self.is_meant_behind(target_ty, &val_info.ty, value) {
                 self.take_back(target.span, &["not-mutable"]);
                 self.report(self.with_star(found, target, target_ty, &val_info.ty, value));

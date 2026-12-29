@@ -31,9 +31,9 @@ fn quoted_type(expected: Option<&Type>) -> Type {
 pub(super) struct Values<'e> {
     /// The texts in quotes.
     quoted: Vec<Span>,
-    others: Vec<&'e Expr>,
+    pub others: Vec<&'e Expr>,
     /// The `? :`, `if` and `when` around them.
-    branches: Vec<Span>,
+    pub branches: Vec<Span>,
 }
 
 impl<'e> Values<'e> {
@@ -118,6 +118,12 @@ fn is_open(expr: &Expr) -> bool {
 /// if one of them is a `str`, they all are, as in `yes ? "a" : (no ? name : "b")`.
 pub(super) fn known_so_far<'t>(ty: &'t Type, next: Option<&Expr>) -> Option<&'t Type> {
     Some(ty).filter(|ty| **ty != Type::StrView || !next.is_some_and(is_open))
+}
+
+/// Whether `next` is formatted text at the end of a block and would be a `&str` because the values so far are a `ty`. It would
+/// be gone after the block, so it is a `str` instead, and the others are one too.
+pub(super) fn is_gone_after_block(ty: &Type, next: Option<&Expr>) -> bool {
+    *ty == Type::StrView && next.is_some_and(|next| matches!(next.kind, ExprKind::Format(_)))
 }
 
 /// The type to expect of a value that is only read. In `name == (found else "none")`, `found` says what `"none"` is.
@@ -322,23 +328,35 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Makes the values from `before` a `str` if the one after them is a `str`, as in `known ? "none" : name` and
-    /// `["none", name]`. `ty` is their type so far. True if they did.
-    pub(super) fn follow_str(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values<'a>) -> bool {
+    /// `["none", name]`. `ty` is their type so far. True if they did. The same goes for numbers: see `follow_number`.
+    pub(super) fn follow_next(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values<'a>) -> bool {
         if *ty != Type::StrView || *next.in_sum() != Type::Str {
-            return false;
+            return self.follow_number(ty, next, before);
         }
-        let Values { quoted, others, branches } = before();
+        let Values { quoted, others, branches, .. } = before();
         let places = quoted.into_iter().chain(branches);
         self.findings.expr_types.extend(places.map(|place| (place, Type::Str)));
-        others.into_iter().for_each(|other| self.copy_text(&Type::Str, &Type::StrView, other));
+        // Formatted text makes a `str` by itself, if one is needed.
+        let to_copy = others.into_iter().filter(|other| !matches!(other.kind, ExprKind::Format(_)));
+        to_copy.for_each(|other| self.copy_text(&Type::Str, &Type::StrView, other));
         *ty = Type::Str;
         true
     }
 
-    /// The same for a value: a `str` of its own doesn't point to anything.
-    pub(super) fn follow_as_str(&mut self, info: &mut ExprInfo, next: &Type, before: impl FnOnce() -> Values<'a>) {
-        if self.follow_str(&mut info.ty, next, before) {
-            *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(Type::Str) };
+    /// The same for a value: a `str` of its own and a number don't point to anything. Where a `&mut int` is `expected`, the
+    /// number is what is wrong.
+    pub(super) fn follow_as_value(
+        &mut self,
+        info: &mut ExprInfo,
+        next: &Type,
+        expected: Option<&Type>,
+        before: impl FnOnce() -> Values<'a>,
+    ) {
+        if expected.is_some() && matches!(info.ty, Type::Ref { mutable: true, .. }) {
+            return;
+        }
+        if self.follow_next(&mut info.ty, next, before) {
+            *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(info.ty.clone()) };
         }
     }
 }

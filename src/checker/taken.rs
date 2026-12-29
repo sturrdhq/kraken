@@ -14,6 +14,7 @@
 use super::calls::results;
 use super::closures::{Around, GivenAway, Gives, head_of};
 use super::generics::is_known;
+use super::numbers::{first_star, with_stars};
 use super::*;
 use crate::ast::Taken;
 use crate::types::{SigPlaces, TASK};
@@ -52,14 +53,23 @@ struct Use<'a> {
     root: VarId,
     /// The fields from the variable on, with a `POINTER` where a pointer is followed.
     path: Vec<String>,
-    /// The place, and everything on the way there. Each has the length of its path.
-    steps: Vec<(&'a Expr, usize)>,
+    /// The place, and everything on the way there. Each has its own place in the program and the length of its path.
+    steps: Vec<(&'a Expr, Span, usize)>,
+    /// How many `*` the checker writes in front of the place, because a number is needed there. See `numbers`.
+    stars: usize,
     ty: Type,
 }
 
 impl<'a> Use<'a> {
     fn place(&self) -> &'a Expr {
         self.steps.last().unwrap().0
+    }
+
+    /// The place as it is after the checker has written each `*`.
+    fn with_stars(&self) -> Expr {
+        let mut place = self.place().clone();
+        with_stars(&mut place, self.stars, self.place().span);
+        place
     }
 
     fn is_behind_pointer(&self) -> bool {
@@ -69,7 +79,8 @@ impl<'a> Use<'a> {
     /// Ends it after the step `last`, which leads to a value of the type `ty`.
     fn end_at(&mut self, last: usize, ty: Type) {
         self.steps.truncate(last + 1);
-        self.path.truncate(self.steps[last].1);
+        self.path.truncate(self.steps[last].2);
+        self.stars = 0;
         self.ty = ty;
     }
 }
@@ -299,7 +310,7 @@ impl<'a> FnChecker<'a> {
         for one in self.in_order(&uses).into_iter().filter(|one| goes_away(one)) {
             let name = self.name_of(one);
             name_inside(one, &name, &uses, &mut along.names);
-            along.taken.push(Taken { name, place: one.place().clone() });
+            along.taken.push(Taken { name, place: one.with_stars() });
             taken.push(one);
         }
         self.findings.taken.insert(at, along);
@@ -318,7 +329,7 @@ impl<'a> FnChecker<'a> {
         let pointers = self.value_of_closure(ty, used, head);
         self.hold_argument(&pointers);
         for one in &taken {
-            let info = self.check_expr(one.place(), None);
+            let info = self.check_taken(one);
             if !info.ty.is_error() {
                 self.consume_value(&info, one.place().span);
             }
@@ -367,6 +378,9 @@ impl<'a> FnChecker<'a> {
         head: Span,
     ) -> Option<(FnType, Around)> {
         let (gives, fails) = (wanted.return_type == Type::Unknown, wanted.error_type == Some(Type::Unknown));
+        if gives {
+            self.open_closures.insert(closure.body.span);
+        }
         let mut wanted = self.with_results(closure, at, runs, wanted, head);
         // Working that out reports nothing. So what was wrong there has to be found again now.
         if gives && wanted.return_type.is_error() {
@@ -416,10 +430,18 @@ impl<'a> FnChecker<'a> {
             let name = self.name_of(one);
             name_inside(one, &name, &uses, &mut along.names);
             if self.takes(one, &name, head, around) {
-                along.taken.push(Taken { name, place: one.place().clone() });
+                along.taken.push(Taken { name, place: one.with_stars() });
             }
         }
         self.findings.taken.insert(at, along);
+    }
+
+    /// Checks a place that moves into a closure, or the number behind it.
+    fn check_taken(&mut self, one: &Use<'a>) -> ExprInfo {
+        match one.stars {
+            0 => self.check_expr(one.place(), None),
+            _ => self.check_number(one.place(), None),
+        }
     }
 
     /// Moves or copies one place into a closure, if it can take that along.
@@ -428,7 +450,7 @@ impl<'a> FnChecker<'a> {
         let place = one.place();
         let is_copied = self.registry.is_auto_copy(&one.ty);
         // The place could have moved away before, or something else could be using it.
-        let info = self.check_expr(place, None);
+        let info = self.check_taken(one);
         if info.ty.is_error() {
             return false;
         }
@@ -525,7 +547,7 @@ impl<'a> FnChecker<'a> {
 
     /// The part of `steps` that is a place: `user`, `user.name` and `user.name.len` lead to `user.name`.
     fn use_of(&self, root: VarId, steps: &[&'a Expr], is_called: bool) -> Use<'a> {
-        let mut found = Use { root, path: Vec::new(), steps: vec![(steps[0], 0)], ty: self.vars[root].ty.clone() };
+        let mut found = Use { root, path: Vec::new(), steps: vec![(steps[0], steps[0].span, 0)], stars: 0, ty: self.vars[root].ty.clone() };
         // The first value on the way that closes itself. Nothing can move out of that.
         let mut closes: Option<(usize, Type)> = None;
         for (i, step) in steps.iter().enumerate().skip(1) {
@@ -551,8 +573,16 @@ impl<'a> FnChecker<'a> {
                 path.push(field.name.clone());
                 ty = field_ty.clone();
             }
-            found.steps.push((step, path.len()));
+            found.steps.push((step, step.span, path.len()));
             (found.path, found.ty) = (path, ty);
+        }
+        // `n + 1` takes the number along, like `*n + 1`.
+        let place = found.place();
+        if let Some(stars) = self.findings.stars.get(&place.span) {
+            found.path.extend(std::iter::repeat_n(POINTER.to_string(), *stars));
+            found.steps.push((place, first_star(place.span, *stars), found.path.len()));
+            found.stars = *stars;
+            found.ty = found.ty.behind_pointers().clone();
         }
         if let Some((last, ty)) = closes
             && !self.registry.is_auto_copy(&found.ty)
@@ -673,8 +703,8 @@ fn outermost<'u, 'a>(uses: &'u [Use<'a>]) -> impl Iterator<Item = &'u Use<'a>> {
 
 /// Writes down that `one` is called `name` wherever the body of the closure uses it or a part of it.
 fn name_inside(one: &Use, name: &str, uses: &[Use], names: &mut HashMap<Span, String>) {
-    for (step, _) in uses.iter().filter(|b| covers(one, b)).flat_map(|b| &b.steps).filter(|s| s.1 == one.path.len()) {
-        names.insert(step.span, name.to_string());
+    for (_, at, _) in uses.iter().filter(|b| covers(one, b)).flat_map(|b| &b.steps).filter(|s| s.2 == one.path.len()) {
+        names.insert(*at, name.to_string());
     }
 }
 

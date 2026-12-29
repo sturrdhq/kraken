@@ -1,4 +1,5 @@
 use super::generics::is_known;
+use super::numbers::{as_number, is_changing_number, is_lent};
 use super::wording::same_place_instead;
 use super::written::{is_one_with_dot, name_of, with_sign};
 use super::*;
@@ -181,7 +182,7 @@ impl<'a> FnChecker<'a> {
         self.skip_spans.pop();
         self.skip_spans.pop();
         self.reject_unhandled_fallible(&e.ty, else_expr);
-        self.follow_as_str(&mut t, &e.ty, || Values::of([then_expr]));
+        self.follow_as_value(&mut t, &e.ty, expected, || Values::of([then_expr]));
         self.consume_value(&e, else_expr.span);
         e.place = None;
         let after_else = self.snapshot_vars();
@@ -221,6 +222,7 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let path_goes_on = std::mem::take(&mut self.path_goes_on);
         let only_reads = std::mem::take(&mut self.only_reads) || as_place;
+        let needs_number = std::mem::take(&mut self.needs_number);
         let written = expr.span;
         let expr = copied_by(expr).filter(|_| self.is_late_copy(&written)).unwrap_or(expr);
         let mut info = match &expr.kind {
@@ -253,7 +255,7 @@ impl<'a> FnChecker<'a> {
 
             ExprKind::Cast { expr: inner, ty } => {
                 let dst = self.resolve_value_type(ty);
-                let mut src = self.check_expr(inner, inner.cast_expects(&dst));
+                let mut src = self.check_number(inner, inner.cast_expects(&dst));
                 self.needs_value(&mut src, inner);
                 if !src.ty.is_error() && !dst.is_error() && !self.is_valid_cast(&src.ty, &dst) {
                     self.cannot_cast(&src.ty, &dst, expr.span);
@@ -338,6 +340,8 @@ impl<'a> FnChecker<'a> {
         if !path_goes_on && matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Field { .. }) {
             self.check_parts_available(&info, expr.span);
         }
+        let is_read = |number: &Type| !as_place && (needs_number || expected.is_some_and(|wanted| wanted.in_sum() == number));
+        self.read_number_if(is_read, &mut info, expr);
         if !as_place {
             self.read_place(&mut info, expr.span);
         }
@@ -422,10 +426,10 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        let unwrapped_expected = match expected {
+        let unwrapped_expected = as_number(match expected {
             Some(Type::Optional(inner)) => Some(inner.as_ref()),
             other => other,
-        };
+        });
 
         match lit {
             Literal::Int { value, suffix } => {
@@ -552,7 +556,7 @@ impl<'a> FnChecker<'a> {
             let mut info = self.check_expr(el, wanted);
             self.needs_value(&mut info, el);
             if let Some(et) = inferred_elem.as_mut().filter(|_| exp_elem.is_none())
-                && self.follow_str(et, &info.ty, || Values::of(&elems[..i]))
+                && self.follow_next(et, &info.ty, || Values::of(&elems[..i]))
             {
                 // The items so far don't point to anything any more.
                 (max_depth, min_write_depth) = (0, usize::MAX);
@@ -723,7 +727,7 @@ impl<'a> FnChecker<'a> {
             let mut ki = self.check_expr(k, exp_k.or(k_ty.as_ref().and_then(|kt| known_so_far(kt, Some(k)))));
             self.needs_value(&mut ki, k);
             if let Some(kt) = k_ty.as_mut().filter(|_| exp_k.is_none()) {
-                self.follow_str(kt, &ki.ty, || Values::of(entries[..i].iter().map(|(k, _)| k)));
+                self.follow_next(kt, &ki.ty, || Values::of(entries[..i].iter().map(|(k, _)| k)));
             }
             if let Some(kt) = &k_ty {
                 self.check_value_type(kt, &mut ki, k);
@@ -740,7 +744,7 @@ impl<'a> FnChecker<'a> {
             let mut vi = self.check_expr(v, exp_v.or(v_ty.as_ref().and_then(|vt| known_so_far(vt, Some(v)))));
             self.needs_value(&mut vi, v);
             if let Some(vt) = v_ty.as_mut().filter(|_| exp_v.is_none()) {
-                self.follow_str(vt, &vi.ty, || Values::of(entries[..i].iter().map(|(_, v)| v)));
+                self.follow_next(vt, &vi.ty, || Values::of(entries[..i].iter().map(|(_, v)| v)));
             }
             if let Some(vt) = &v_ty {
                 self.check_value_type(vt, &mut vi, v);
@@ -789,7 +793,7 @@ impl<'a> FnChecker<'a> {
                 {
                     return self.check_literal(lit, true, expected, span);
                 }
-                let mut info = self.check_expr(inner, expected.map(Type::in_sum));
+                let mut info = self.check_number(inner, expected.map(Type::in_sum));
                 self.needs_value(&mut info, inner);
                 match info.ty {
                     Type::Int(it) if it.is_signed() => ExprInfo::primitive(Type::Int(it)),
@@ -821,7 +825,7 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::primitive(Type::Bool)
             }
             UnaryOp::BitNot => {
-                let mut info = self.check_expr(inner, expected.map(Type::in_sum));
+                let mut info = self.check_number(inner, expected.map(Type::in_sum));
                 self.needs_value(&mut info, inner);
                 if !info.ty.is_error() && !info.ty.is_int() {
                     self.report(Diagnostic::error(
@@ -888,7 +892,7 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     // `let y = a` and then `* b`: the line gets the error that it does nothing, with `*` for the line before.
-                    other if self.star_of_line == Some(span.start) => ExprInfo { ty: other, ..ExprInfo::error() },
+                    other if self.line_start == Some(span.start) => ExprInfo { ty: other, ..ExprInfo::error() },
                     other => {
                         self.report_made(|this| this.needs_pointer(expected, &other, inner, span));
                         ExprInfo::error()
@@ -1075,11 +1079,13 @@ impl<'a> FnChecker<'a> {
             None
         };
 
+        // `n == &3` compares two pointers, and there `n` stays one.
+        let compares_pointers = matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && (is_lent(left) || is_lent(right));
         let (mut l, mut r) = if left_expected.is_none()
             && takes_other_type(left)
             && !takes_other_type(right)
         {
-            let r = self.check_expr(right, None);
+            let r = self.check_number(right, None);
             let l_exp = if !r.ty.is_error() && r.ty.is_numeric() {
                 Some(&r.ty)
             } else {
@@ -1088,7 +1094,7 @@ impl<'a> FnChecker<'a> {
             let l = self.check_expr(left, l_exp);
             (l, r)
         } else {
-            let l = self.check_read(left, left_expected);
+            let l = self.check_operand(left, left_expected, !compares_pointers);
             let right_expected = match op {
                 BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
                 _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
@@ -1108,9 +1114,9 @@ impl<'a> FnChecker<'a> {
             }
             let r = match op {
                 BinaryOp::And | BinaryOp::Or if can_change_variables(right) => {
-                    self.check_sometimes(|me| me.check_read(right, right_expected))
+                    self.check_sometimes(|me| me.check_operand(right, right_expected, true))
                 }
-                _ => self.check_read(right, right_expected),
+                _ => self.check_operand(right, right_expected, !compares_pointers),
             };
             self.unlock_to(lock_start);
             (l, r)
@@ -1310,7 +1316,9 @@ impl<'a> FnChecker<'a> {
             None => None,
         };
         let branch_exp = if expect_value && !then_div {
-            first_known(expected, &then_info.ty, other)
+            // Branches that come after another `if` can still say that a number is needed, not a `&mut int`.
+            let is_open = |ty: &Type| is_gone_after_block(ty, other) || matches!(else_branch, Some(ElseBranch::If(_))) && is_changing_number(ty);
+            first_known(expected, &then_info.ty, other).filter(|ty| expected.is_some() || !is_open(ty))
         } else {
             expected
         };
@@ -1366,7 +1374,7 @@ impl<'a> FnChecker<'a> {
         if !expect_value {
             return ExprInfo::void();
         }
-        self.follow_as_str(&mut then_info, &else_info.ty, || Values::of(value_of(then_branch)));
+        self.follow_as_value(&mut then_info, &else_info.ty, expected, || Values::of(value_of(then_branch)));
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
     }
 
@@ -1377,11 +1385,22 @@ impl<'a> FnChecker<'a> {
             return None;
         };
         let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
+        if let Some(ty) = ty {
+            self.with_type.insert(name.span, ty.span);
+        }
         let empty = self.empty_variable(value);
         let way = Unwrap::If { name, other };
         let (mut info, error, is_right) = self.unwrap_else_scrutinee_with_err(value, way, annotated.as_ref(), cond.span);
+        if let Some(wanted) = &annotated {
+            self.read_unwrapped(wanted, &mut info);
+        }
         let ty = match &annotated {
-            Some(wanted) if is_right => self.check_value_type(wanted, &mut info, value),
+            Some(wanted) if is_right => {
+                let (first, given) = (self.diagnostics.len(), info.ty.clone());
+                let found = self.check_value_type(wanted, &mut info, value);
+                self.convert_in_block(first, name, &given, wanted);
+                found
+            }
             Some(wanted) => wanted.clone(),
             None if is_right => self.finalize_inferred_type(&info.ty, value.span),
             None => Type::Error,
@@ -1795,7 +1814,9 @@ impl<'a> FnChecker<'a> {
                 }
             }
 
-            let arm_exp = expected.or(merged_info.as_ref().and_then(|m| known_so_far(&m.ty, value_of(&arm.body))));
+            let value = value_of(&arm.body);
+            let known = merged_info.as_ref().and_then(|m| known_so_far(&m.ty, value));
+            let arm_exp = expected.or(known.filter(|ty| !is_gone_after_block(ty, value)));
             self.skip_spans.push(span);
             let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
             // The names in the pattern are in a scope around the block, and go away with it. A new value that
@@ -1821,7 +1842,7 @@ impl<'a> FnChecker<'a> {
                     None => arm_info,
                     Some(mut prev) => {
                         let before = || Values::of(arms[..i].iter().filter_map(|arm| value_of(&arm.body)));
-                        self.follow_as_str(&mut prev, &arm_info.ty, before);
+                        self.follow_as_value(&mut prev, &arm_info.ty, expected, before);
                         self.merge_branch_expr_infos(prev, arm_info, expected, arm.span)
                     }
                 });
@@ -2459,7 +2480,7 @@ impl<'a> FnChecker<'a> {
             let Some(only) = start.or(end) else {
                 return ExprInfo::primitive(Type::Range(Box::new(Type::Int(IntType::Usize))));
             };
-            let mut info = self.check_expr(only, None);
+            let mut info = self.check_number(only, None);
             self.needs_value(&mut info, only);
             return match self.is_range_end(&info.ty, if start.is_some() { "start" } else { "end" }, only.span) {
                 true => ExprInfo::primitive(Type::Range(Box::new(info.ty))),
@@ -2472,12 +2493,12 @@ impl<'a> FnChecker<'a> {
 
     fn check_ends(&mut self, start: &'a Expr, end: &'a Expr) -> (ExprInfo, ExprInfo) {
         let (mut a, mut b) = if takes_other_type(start) {
-            let b = self.check_expr(end, None);
+            let b = self.check_number(end, None);
             let a = self.check_expr(start, b.ty.is_int().then_some(&b.ty));
             (a, b)
         } else {
-            let a = self.check_expr(start, None);
-            let b = self.check_expr(end, a.ty.is_int().then_some(&a.ty));
+            let a = self.check_number(start, None);
+            let b = self.check_number(end, a.ty.is_int().then_some(&a.ty));
             (a, b)
         };
         self.needs_value(&mut a, start);
@@ -2527,9 +2548,9 @@ impl<'a> FnChecker<'a> {
     /// of `xs[yes ? 0 : n]` only have to fit together, like in a `let`.
     pub(super) fn check_index_value(&mut self, index: &'a Expr) -> ExprInfo {
         if index_has_parts(index) && self.type_of(index).0.is_int() {
-            return self.check_expr(index, None);
+            return self.check_number(index, None);
         }
-        self.check_expr(index, Some(&Type::Int(IntType::Usize)))
+        self.check_number(index, Some(&Type::Int(IntType::Usize)))
     }
 
     #[inline(never)]
@@ -2851,7 +2872,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let empty = self.empty_variable(inner).filter(|(id, _)| reads(fallback, &self.vars[*id].name));
-        let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: false }, expected, span);
+        let (mut unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: false }, expected, span);
         if !unwrap_ok && !unwrapped.ty.is_error() {
             // It can't fail in this version, so there is no `else`.
             return unwrapped;
@@ -2862,16 +2883,17 @@ impl<'a> FnChecker<'a> {
         }
 
         let fb_expected = if !unwrapped.ty.is_error() {
-            Some(&unwrapped.ty)
+            Some(unwrapped.ty.clone())
         } else {
-            expected
+            expected.cloned()
         };
         let fb = self.check_sometimes(|me| {
             if let Some((id, var)) = empty {
                 me.vars[id] = var;
             }
-            let mut fb = me.check_expr(fallback, fb_expected);
+            let mut fb = me.check_expr(fallback, fb_expected.as_ref());
             me.reject_unhandled_fallible(&fb.ty, fallback);
+            me.follow_fallback(&mut unwrapped, &fb.ty, span);
             let wanted = if is_one_with_dot(inner) { Wanted::Else(inner.span.end) } else { Wanted::Here };
             me.check_type_for(&unwrapped.ty, &mut fb, fallback, wanted);
             me.consume_value(&fb, fallback.span);
@@ -2906,7 +2928,7 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let has_binding = binding.is_some();
         let empty = self.empty_variable(inner);
-        let (unwrapped, err_meta, ok) =
+        let (mut unwrapped, err_meta, ok) =
             self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: has_binding }, expected, span);
         if !ok && !unwrapped.ty.is_error() {
             // It can't fail in this version, so there is no `else`.
@@ -2979,6 +3001,7 @@ impl<'a> FnChecker<'a> {
             }
             return unwrapped;
         };
+        self.follow_fallback(&mut unwrapped, &other.ty, span);
         self.check_assignable_type(&unwrapped.ty, &mut other, last.span);
         let info = self.merge_branch_expr_infos(unwrapped, other, expected, span);
         self.findings.expr_types.insert(span, info.ty.clone());

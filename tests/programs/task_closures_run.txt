@@ -77,7 +77,7 @@ fn main() {
         let text = f"{text}, then inner"
         let more = text
         let text = more.len()
-        text
+        return text
     })
     print(t.wait())
 
@@ -86,7 +86,7 @@ fn main() {
     let t2 = sync.spawn(|| {
         print(u.name.first)
         let n = u.name
-        f"{n.first} {n.last}"
+        return f"{n.first} {n.last}"
     })
     print(t2.wait(), u.tag, u.age)
 
@@ -99,7 +99,7 @@ fn main() {
         let own = v.maybe else { return str("none") }
         print(v.f(4), v.age, own)
         print(v.marks.len(), v.ids[2])
-        v.name.first
+        return v.name.first
     })
     print(t3.wait(), v.tag, v.name.last)
 
@@ -113,7 +113,7 @@ fn main() {
             Text(text) { sum += text.len() as int }
             Nothing {}
         }
-        sum
+        return sum
     })
     print(t4.wait())
 
@@ -136,7 +136,7 @@ fn main() {
             total += sync.spawn(|| copy.len() as int).wait()
         })
         let inner = sync.spawn(|| f"{word}{items.len()}")
-        f"{inner.wait()} {total}"
+        return f"{inner.wait()} {total}"
     })
     print(t5.wait())
 
@@ -276,7 +276,7 @@ fn main() fails str {
     let mut list = [1, 2, 3]
     let t3 = sync.spawn(|| {
         list.push(4)
-        list
+        return list
     })
     print(t3.wait())
 
@@ -386,7 +386,7 @@ fn wait_for(kind: int) -> int {
         print(f"{own.path} {items.len()}")
         let mut sum = items[kind]
         sum += 1
-        sum
+        return sum
     })
     if two.b.path != "b" { print("wrong") }
     return t.wait()
@@ -453,7 +453,7 @@ fn main() {
     let mut u = user()
     let t = sync.spawn(|| {
         u.age += 1
-        u
+        return u
     })
     print(t.wait().age)
 }
@@ -748,7 +748,7 @@ fn main() {
             || sync
                 .spawn(|| {
                     eat(user.name)
-                    user.n
+                    return user.n
                 })
                 .wait(),
         ) else 0,
@@ -1004,7 +1004,7 @@ fn load(k: int) -> int fails &str {
     return try sync
         .spawn(|| {
             if k > 5 { fail "directly" }
-            try fixed(k)
+            return try fixed(k)
         })
         .wait()
 }
@@ -1309,7 +1309,7 @@ fn waited() {
     let c = Door(n: 3)
     let task = sync.spawn(|| {
         let own = Door(n: 4)
-        see(&b) + see(&a) + see(&c) + own.n
+        return see(&b) + see(&a) + see(&c) + own.n
     })
     print(task.wait())
 }
@@ -1335,7 +1335,7 @@ fn crashes() {
     let c = Door(n: 33)
     let task = sync.spawn(|| {
         let own = Door(n: 34)
-        pick(&[1, 2], see(&a) + see(&c) + see(&b) + own.n)
+        return pick(&[1, 2], see(&a) + see(&c) + see(&b) + own.n)
     })
     print(sync.catch_panic(|| task.wait()) else -1)
 }
@@ -1346,7 +1346,7 @@ fn some_given_away() {
     let c = Door(n: 43)
     let task = sync.spawn(|| {
         let first = see(&a)
-        eat(b) + first + see(&c)
+        return eat(b) + first + see(&c)
     })
     print(task.wait())
 }
@@ -1356,7 +1356,7 @@ fn fields() {
     let other = Door(n: 53)
     let task = sync.spawn(|| {
         let rooms = house.rooms + see(&other)
-        rooms + see(&house.back) + see(&house.front)
+        return rooms + see(&house.back) + see(&house.front)
     })
     print(task.wait())
 }

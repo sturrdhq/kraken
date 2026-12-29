@@ -7,9 +7,11 @@
 //! A generic function is also checked once by itself, with a stand-in for each type parameter. That
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
+use super::closure_return::CLOSURE_RETURN;
 use super::*;
 use super::calls::results;
 use super::chains::{Chains, ListCall, Places, name_the_chains};
+use super::defaults::{self, Defaults, LeftOut, PutIn};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
@@ -17,6 +19,7 @@ use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
 use super::quoted::Late;
 use super::stmts::is_assignable;
+use super::numbers::{becomes_number, number_behind, with_stars};
 use super::taken::TakenAlong;
 use super::traits::type_named;
 use super::written::Edits;
@@ -182,6 +185,8 @@ pub(super) struct Findings {
     /// Every `word.copy()` that gives a `str` although `word` is a pointer to a `&str` or a `&mut str`, because a `str` is
     /// needed there.
     pub(super) text_copies: HashSet<Span>,
+    /// The pointers that are read because a number is needed there, and how many `*` that takes. See `numbers`.
+    pub(super) stars: HashMap<Span, usize>,
     /// Every `word.copy()` as a key for `get_or_insert`, and whether the map can make it itself, only if the key is new.
     pub(super) late_copies: HashMap<Span, Late>,
     /// Every `str` that is given away as the key in `m.get_or_insert(name, 0)`, and how to write `name.copy()` instead.
@@ -217,6 +222,8 @@ pub(super) struct Findings {
     pub(super) open_errors: HashSet<Span>,
     /// What a version does with nothing.
     pub(super) nothing: Nothing,
+    /// The calls that leave out something with a default value.
+    pub(super) defaults: HashMap<Span, Vec<LeftOut>>,
 }
 
 // =============================================================================
@@ -857,6 +864,10 @@ impl Rewrite for Findings {
             }
             _ => {}
         }
+        if let Some(count) = self.stars.get(&expr.span) {
+            let span = expr.span;
+            with_stars(expr, *count, span);
+        }
     }
 }
 
@@ -1140,6 +1151,11 @@ fn is_known_result(ty: &Type) -> bool {
         Type::Fallible { ok, err } => is_known_result(ok) && is_known(err),
         ty => is_known(ty),
     }
+}
+
+/// Whether an `actual` is copied where `wanted` is needed: a `&str` for a `str`, or a `&int` for an `int`.
+fn is_read_as(wanted: &Type, actual: &Type) -> bool {
+    becomes_str(wanted, actual) || becomes_number(wanted, actual)
 }
 
 /// Literals fit several types, so they only decide a type parameter when nothing else does.
@@ -1544,11 +1560,13 @@ impl<'p> ProgramChecker<'p> {
         };
         self.write_out_json_types(ty, made.way());
         let start = MADE_CODE + self.made_code;
-        let Some((mut body, types, len)) = json::body(&self.registry, made, ty, variant, &mut decl.params, start) else {
+        let Some((mut body, types, values, len)) = json::body(&self.registry, made, ty, variant, &mut decl.params, start) else {
             return;
         };
         self.made_code += len;
         walk_block(&mut body, &mut OfLibrary);
+        // After the names of the library: a constant of the program in one of them can have the same name.
+        walk_block(&mut body, &mut PutIn::new(&values));
         decl.body = body;
         env.extend(types);
     }
@@ -1669,6 +1687,7 @@ impl<'p> ProgramChecker<'p> {
         }
         let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
         let mut places = Places::new();
+        let mut next_copy = defaults::FIRST_PLACE;
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1678,6 +1697,12 @@ impl<'p> ProgramChecker<'p> {
             checker.answers = std::mem::take(&mut self.answers).for_types_in(&self.registry);
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             self.answers = std::mem::take(&mut checker.answers);
+            if !checker.findings.defaults.is_empty() {
+                let calls = std::mem::take(&mut checker.findings.defaults);
+                let mut found = Defaults { calls, values: &self.registry.defaults, next: &mut next_copy };
+                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut found);
+                continue;
+            }
             checker.findings.settled_sites.extend(settled_sites.drain());
             checker.findings.open_sites.extend(open_sites.drain());
             let mut found = checker.findings;
@@ -1723,7 +1748,11 @@ impl<'p> ProgramChecker<'p> {
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
-                } else if !(findings.shown.is_empty() && findings.compared.is_empty() && findings.taken.is_empty()) {
+                } else if !(findings.shown.is_empty()
+                    && findings.compared.is_empty()
+                    && findings.taken.is_empty()
+                    && findings.stars.is_empty())
+                {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
@@ -2189,6 +2218,7 @@ const CERTAIN: &[&str] = &[
     "borrow-conflict",
     "cannot-construct",
     "closing-order",
+    CLOSURE_RETURN,
     "duplicate",
     "endless-equals",
     "endless-versions",
@@ -2442,6 +2472,7 @@ impl<'a> FnChecker<'a> {
         result: Option<&TypeExpr>,
         expected: Option<&Type>,
     ) {
+        let known: Vec<&String> = params.iter().filter(|param| found.contains_key(*param)).collect();
         for literals in [false, true] {
             for (written, arg) in args {
                 let open = |p: &str| params.iter().any(|q| q == p) && !found.contains_key(p);
@@ -2460,6 +2491,7 @@ impl<'a> FnChecker<'a> {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
+        self.numbers_are_values(params, &known, found, args);
         // What one closure gives can be what the next one takes.
         let mut before = usize::MAX;
         while before != found.len() && params.iter().any(|p| !found.contains_key(p)) {
@@ -2469,6 +2501,37 @@ impl<'a> FnChecker<'a> {
                     ExprKind::Closure(closure) => self.solve_with_closure(params, found, written, arg, closure),
                     _ => self.solve_with_function(params, found, written, arg),
                 }
+            }
+        }
+    }
+
+    /// In `first(n, 1)` with `n: &int`, `T` is `int`: one of the arguments is a number, and the pointer to one can be read. A list
+    /// of pointers can't, so with `find(&pointers, 1)`, `T` stays what it is. So does a type that was `known` before.
+    fn numbers_are_values(
+        &mut self,
+        params: &[String],
+        known: &[&String],
+        found: &mut HashMap<String, Type>,
+        args: &[(&TypeExpr, &'a Expr)],
+    ) {
+        for (written, arg) in args {
+            let TypeKind::Named(name) = &written.kind else { continue };
+            let can_change = |name: &String| params.contains(name) && !known.contains(&name);
+            let Some(number) = found.get(name).filter(|_| can_change(name)).and_then(number_behind).cloned() else {
+                continue;
+            };
+            let is_part = |(written, _): &(&TypeExpr, &Expr)| {
+                !matches!(written.kind, TypeKind::Named(_)) && mentions(written, &|other: &str| other == name)
+            };
+            if args.iter().any(is_part) {
+                continue;
+            }
+            let ty = match fits_several_types(arg) {
+                true => self.try_out(|me| me.check_expr(arg, Some(&number)).ty).0,
+                false => self.type_of(arg).0,
+            };
+            if ty == number {
+                found.insert(name.clone(), number);
             }
         }
     }
@@ -2602,13 +2665,13 @@ impl<'a> FnChecker<'a> {
             self.solve(params, found, args, result, expected);
             return;
         };
-        // With `copied`, a `&str` fits a `str` too.
+        // With `copied`, a `&str` fits a `str` too, and a `&int` an `int`.
         let fits = |me: &Self, found: &HashMap<String, Type>, copied: bool| {
             let ty = match me.filled_in_call(result, params, found) {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && becomes_str(expected, &ty))
+            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && is_read_as(expected, &ty))
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
@@ -2646,7 +2709,7 @@ impl<'a> FnChecker<'a> {
                         return true;
                     }
                     has_copies = true;
-                    becomes_str(&wanted, &actual)
+                    is_read_as(&wanted, &actual)
                 })
             }
         });
@@ -3049,8 +3112,18 @@ impl<'a> FnChecker<'a> {
         args: &'a [CallArg],
         expected: Option<&Type>,
         name: &Ident,
+        call: Span,
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
+        let has_default = |p: &Param| self.registry.defaults.contains_key(&p.span);
+        if !self.registry.defaults.is_empty() && t.decl.params.iter().any(has_default) {
+            // Before the types: each argument has to stand at the place of its parameter for them.
+            let params = t.decl.params[usize::from(has_receiver)..].iter();
+            let params: Vec<(&str, Span)> = params.map(|p| (p.name.name.as_str(), p.span)).collect();
+            if self.leaves_out_params(&name.name, &params, args, call) {
+                return None;
+            }
+        }
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
         for (param, arg) in t.decl.params.iter().skip(usize::from(has_receiver)).zip(args) {
             let is_read = matches!(param.ty.kind, TypeKind::Ref { mutable: false, .. });
@@ -3623,6 +3696,10 @@ impl<'a> FnChecker<'a> {
         let mut wanted = expected;
         while let Some(Type::Optional(inner)) = wanted {
             wanted = Some(inner);
+        }
+        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, span)) {
+            self.report(found);
+            return ExprInfo::error();
         }
         let wanted = wanted.filter(|ty| matches!(ty, Type::Fn(_)) && is_assignable(self.registry, ty, &own));
         ExprInfo::primitive(wanted.cloned().unwrap_or(own))

@@ -1360,7 +1360,8 @@ impl<'a> FnChecker<'a> {
         if self.findings.given_keys.contains_key(&moved_at) {
             return self.unless_copied(found, moved_at);
         }
-        if let Some(help) = self.help_after_closure(name, ty, moved_at, span) {
+        let help = self.help_after_closure(name, ty, moved_at, span).or_else(|| self.number_before(name, ty, moved_at));
+        if let Some(help) = help {
             return found.with_help(help);
         }
         let found = found.with_note(format!("each `{ty}` has one owner at a time, and since then that isn't `{name}` any more"));

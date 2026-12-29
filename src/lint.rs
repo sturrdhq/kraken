@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Ident, Import, Item, Program};
-use crate::checker;
+use crate::checker::{self, closure_return::CLOSURE_RETURN};
 use crate::diagnostics::{Failure, to_json, why};
 use crate::format::{Comment, comments, format_source};
 use crate::json::Json;
@@ -16,6 +16,7 @@ use crate::span::{Diagnostic, Label, LabelStyle, Span};
 use crate::token::{Token, TokenKind};
 
 mod copies;
+mod endless;
 mod lists;
 mod maps;
 mod old_names;
@@ -207,8 +208,22 @@ fn change_of(error: &Diagnostic) -> Option<Fix> {
     let (line, more) = (lines.next(), lines.next());
     let title = line.filter(|_| more.is_none()).map_or("Change this as the help says".to_string(), |line| format!("Write `{line}`"));
     // Until Kraken 0.6.1, the compiler made this copy by itself, so the program does the same as before.
-    let safe = error.code == Some("missing-copy");
+    // Until 0.7.0, the last line of a closure was its value without a `return`.
+    let safe = matches!(error.code, Some("missing-copy" | CLOSURE_RETURN));
     (!edits.is_empty()).then_some(Fix { title, safe, edits })
+}
+
+/// Both ways to repair a closure that doesn't say whether its last line is its value. The first one is what the program did
+/// until Kraken 0.7.0.
+fn value_or_not(error: &Diagnostic) -> Option<[Fix; 2]> {
+    if error.code != Some(CLOSURE_RETURN) || !error.change.is_empty() {
+        return None;
+    }
+    let before = |text: &str| vec![(Span::new(error.span.start, error.span.start), text.to_string())];
+    Some([
+        Fix { title: "Give it back with `return`".to_string(), safe: true, edits: before("return ") },
+        Fix { title: "Leave its value out with `let _ =`".to_string(), safe: false, edits: before("let _ = ") },
+    ])
 }
 
 fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
@@ -388,6 +403,7 @@ fn with_errors(
     lints.extend(maps::advice(src, program, analysis));
     lints.extend(senders::advice(program, analysis));
     lints.extend(old_names::advice(src, analysis));
+    lints.extend(endless::advice(program, analysis));
     remove_allowed(src, &mut lints);
     let lines = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &lines);
@@ -433,6 +449,7 @@ fn with_errors(
         let repairs = repair.for_error(&diag);
         // A repair knows more about the program around it, and has better words.
         let change = change_of(&diag).filter(|_| repairs.is_empty());
+        let both = value_or_not(&diag);
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
@@ -448,6 +465,9 @@ fn with_errors(
         let ref_fix = fix_extra_ref(&tokens, &lint);
         lint.fix = lint.fix.or(from_fix).or(ref_fix).or(change);
         lint.more = repairs;
+        if let Some(ways) = both {
+            lint.more.splice(0..0, ways);
+        }
         if lint.fix.is_none() && !lint.more.is_empty() {
             lint.fix = Some(lint.more.remove(0));
         }
@@ -626,12 +646,32 @@ fn aimed(src: &str, tokens: &[Token], mut fix: Fix) -> Option<Fix> {
     }
     let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
     let is_long = fix.edits.iter().any(has_lines);
+    let pairs = pairs_of_braces(tokens, &fix.edits);
     let edits = fix.edits.into_iter();
-    let edits = edits.flat_map(|(span, text)| aim(src, tokens, span, text));
+    let edits = edits.flat_map(|(span, text)| aim(src, tokens, span, text, &pairs));
     fix.edits = edits.collect();
     // A comment stays where it is, and what is left of these lines may not work with it there.
     let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
     (!is_long || parses(&apply(src, fix.edits.clone()))).then_some(fix)
+}
+
+/// Where the `{` and `}` start that belong together and are both taken away, each by an edit of its own: in the change from
+/// `|x| { x * 2 }` to `|x| x * 2`.
+fn pairs_of_braces(tokens: &[Token], edits: &[(Span, String)]) -> Vec<usize> {
+    let is_gone = |t: &Token| edits.iter().any(|(span, text)| text.is_empty() && span.start <= t.span.start && t.span.end <= span.end);
+    let (mut open, mut pairs) = (Vec::new(), Vec::new());
+    for token in tokens {
+        match token.kind {
+            TokenKind::LBrace => open.push(token),
+            TokenKind::RBrace => {
+                if let Some(start) = open.pop().filter(|start| is_gone(start) && is_gone(token)) {
+                    pairs.extend([start.span.start, token.span.start]);
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
 }
 
 /// Whether an edit starts or ends in the middle of a word or a text. For `"a" + "b"`, that is the edit from the end of the `a`
@@ -658,7 +698,7 @@ fn has_only_spaces(src: &str, tokens: &[Token], edit: Span) -> bool {
 
 /// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
 /// can be a comment between any two words. Both have to stay.
-fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, String)> {
+fn aim(src: &str, tokens: &[Token], span: Span, mut text: String, pairs: &[usize]) -> Vec<(Span, String)> {
     let is_name = |t: &&Token| matches!(t.kind, TokenKind::Ident(_));
     let is_paren = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::RParen);
     let from = tokens.partition_point(|t| t.span.start < span.start);
@@ -711,7 +751,7 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         }
     }
 
-    // A bracket whose partner is outside the span belongs to the code around it.
+    // A bracket whose partner is outside the span belongs to the code around it, unless the same fix takes both away.
     let mut open = Vec::new();
     let mut keep = Vec::new();
     for (i, token) in inside.iter().enumerate() {
@@ -726,6 +766,7 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         }
     }
     keep.extend(open);
+    keep.retain(|i| !pairs.contains(&inside[*i].span.start));
 
     // Join the words that have only spaces between them, then take one side's spaces along.
     let mut gone: Vec<Span> = Vec::new();
@@ -1824,6 +1865,47 @@ fn all() -> int fails str {
         assert_eq!(not_used, [("unused-constant", "N".to_string())]);
     }
 
+    /// The same for a default value.
+    #[test]
+    fn a_default_value_uses_its_constants() {
+        for used in ["struct _S { a: int = N }\nfn main() {}", "fn show(a: [int] = [N * 2]) { print(a) }\nfn main() { show() }"] {
+            assert_eq!(found(&format!("const N: int = 2\n{used}")), [], "{used}");
+            let imported = format!("import \"sizes\"\n{}", used.replace('N', "sizes.N"));
+            assert_eq!(unused_imports(&imported).0, [""; 0], "{imported}");
+        }
+    }
+
+    /// What is wrong with such a call is never the number of its values. For the others, the help shows what can be left out.
+    #[test]
+    fn a_call_can_leave_out_what_has_a_default_value() {
+        let all = |call: &str| {
+            let connect = "fn connect(host: &str, port: int = 8080, tls: bool = false) -> str { return f\"{host} {port} {tls}\" }";
+            lints(&format!("{connect}\nfn main() {{ let n: int = {call}; print(n) }}"))
+        };
+        for call in ["connect(\"a\")", "connect(\"a\", tls: true)"] {
+            let found: Vec<&str> = all(call).iter().map(|l| l.rule).collect();
+            assert_eq!(found, ["error"], "{call}");
+        }
+        for call in ["Options(\"a\")", "Options(host: \"a\")", "Options(tls: true, host: \"a\")"] {
+            let options = "struct Options { host: str, port: int = 8080, tls: bool = false }";
+            let found = lints(&format!("{options}\nfn main() {{ let n: int = {call}; print(n) }}"));
+            assert_eq!(found.iter().map(|l| l.rule).collect::<Vec<_>>(), ["error"], "{call}");
+        }
+        let help = all("connect()").iter().find_map(|l| l.help.clone());
+        assert_eq!(help.as_deref(), Some("it is declared as `connect(host: &str, port: int = 8080, tls: bool = false)`"));
+    }
+
+    /// A default value is a text that the function gets, too.
+    #[test]
+    fn a_default_value_can_have_a_character_to_cut() {
+        for (default, given, want) in [("abc", "abc", 0), ("é", "abc", 1), ("abc", "é", 1)] {
+            let src = format!("fn cut(from: usize = 0, text: &str = \"{default}\") {{\n    for i in from..text.len() {{ print(text[i..i + 1]) }}\n}}\nfn main() {{ cut(); cut(text: \"{given}\") }}");
+            let all = lints(&src);
+            assert!(all.iter().all(|l| l.severity != Severity::Error), "{src}: {all:?}");
+            assert_eq!(all.iter().filter(|l| l.rule == "split-character").count(), want, "{src}");
+        }
+    }
+
     /// A call that needs the trait uses its import, even if the name of the trait is nowhere else.
     #[test]
     fn a_call_uses_the_import_of_its_trait() {
@@ -2291,6 +2373,65 @@ fn all() -> int fails str {
         );
         let other = "let a = [1, 2]\nlet i = 1\nprint(a[i..] == a[..i], a[1..] == a[..], a[..1] == a[..2], a[0..1] == a[0..])";
         expect(other, &[]);
+    }
+
+    /// Until Kraken 0.7.0, the last line of a closure in `{ }` was its value. `--fix` writes the `return`, so that the program
+    /// does the same as before, also where the message shows both ways.
+    #[test]
+    fn a_closure_gets_its_return() {
+        let program = |body: &str| {
+            format!(
+                "fn pick(x: int, f: &fn(int) -> int) -> int {{\n    return f(x)\n}}\n\nfn work() -> int {{\n    return 1\n}}\n\nfn main() {{\n{body}}}\n"
+            )
+        };
+        for (before, after, count) in [
+            ("    print(pick(1, |x| { x * 2 }))\n", "    print(pick(1, |x| x * 2))\n", 1),
+            (
+                "    print(pick(1, |x| {\n        let y = x * 2\n        y + 1\n    }))\n",
+                "    print(pick(1, |x| {\n        let y = x * 2\n        return y + 1\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        // the next one\n        x +\n            1\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        // the next one\n        return x +\n            1\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        if x > 1 { 1 } else { 2 }\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        return if x > 1 { 1 } else { 2 }\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        if x > 3 { 3 } else if x > 1 { return 1 } else { 2 }\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        if x > 3 { return 3 } else if x > 1 { return 1 } else { return 2 }\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        when x {\n            1 { 5 }\n            _ { 6 }\n        }\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        return when x {\n            1 { 5 }\n            _ { 6 }\n        }\n    }))\n",
+                1,
+            ),
+            (
+                "    print(pick(1, |x| {\n        print(x)\n        pick(x, |y| {\n            print(y)\n            y + 1\n        })\n    }))\n",
+                "    print(pick(1, |x| {\n        print(x)\n        return pick(x, |y| {\n            print(y)\n            return y + 1\n        })\n    }))\n",
+                2,
+            ),
+            (
+                "    let f = |x: int| {\n        print(x)\n        work()\n    }\n    print(f(1))\n",
+                "    let f = |x: int| {\n        print(x)\n        return work()\n    }\n    print(f(1))\n",
+                1,
+            ),
+        ] {
+            let (before, after) = (program(before), program(after));
+            assert_eq!(fix_all(&before).expect("parses"), (after.clone(), count));
+            let errors = lints(&after).into_iter().filter(|lint| lint.severity == Severity::Error);
+            assert_eq!(errors.map(|lint| lint.message).collect::<Vec<_>>(), Vec::<String>::new(), "{after}");
+        }
+        // The editor offers both ways where only the author knows which one is meant.
+        let src = program("    let f = |x: int| {\n        print(x)\n        work()\n    }\n    print(f(1))\n");
+        let both = lints(&src).into_iter().find(|lint| lint.code == Some(CLOSURE_RETURN)).expect("an error");
+        let titles: Vec<String> = both.fix.iter().chain(&both.more).map(|fix| fix.title.clone()).collect();
+        assert_eq!(titles, ["Give it back with `return`", "Leave its value out with `let _ =`"]);
     }
 
     /// `xs[1..]` is a pointer already.
@@ -2946,6 +3087,8 @@ fn all() -> int fails str {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3146,6 +3289,8 @@ fn use_all(l: L) {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

@@ -98,7 +98,7 @@ fn look(s: &str) -> &str { return s }
 fn main() {
     let v = sync.catch_panic(|| {
         let s = str("a")
-        look(&s)
+        return look(&s)
     })
     print(v)
 }
@@ -115,7 +115,7 @@ fn main() {
     let v = sync.catch_panic(|| {
         if c { return look(&s) }
         eat(s)
-        "b"
+        return "b"
     })
     print(v)
 }
@@ -344,7 +344,7 @@ fn main() {
     let found = sync.catch_panic(|| {
         let mine = own
         if mine.len() > 2 { fail Bad(at: &mine) }
-        1
+        return 1
     }) else err {
         print(err.at)
         return

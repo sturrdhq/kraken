@@ -2203,52 +2203,6 @@ fn main() {
 //>    |                            ^
 //>    = help: a channel has two ends now: `c.sender`
 
-=== two numbers behind pointers
-fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
-
-fn main() { print(more(&1, &2)) }
-//> error: cannot compare `&int` and `&int` with `>`
-//>  --> main.kr:1:44
-//>   |
-//> 1 | fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
-//>   |                                            ^^^^^
-//>   = help: read the values behind the pointers with `*`
-//>
-//> error: cannot apply `+` to `&int` and `&int`
-//>  --> main.kr:1:53
-//>   |
-//> 1 | fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
-//>   |                                                     ^^^^^
-//>   = help: read the values behind the pointers with `*`
-
-=== numbers behind a pointer that changes them
-enum Step { Go(n: int, by: &int), Done }
-
-fn next(step: &mut Step, limit: int) -> bool {
-    when step {
-        Go(n, _) { return n > limit || n + 1 == limit }
-        Done { return false }
-    }
-}
-
-fn main() {
-    let mut step = Step.Done
-    print(next(&mut step, 3))
-}
-//> error: cannot compare `&mut int` and `int` with `>`
-//>  --> main.kr:5:27
-//>   |
-//> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
-//>   |                           ^^^^^^^^^
-//>   = help: read the value behind the pointer with `*`
-//>
-//> error: cannot apply `+` to `&mut int` and `int`
-//>  --> main.kr:5:40
-//>   |
-//> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
-//>   |                                        ^^^^^
-//>   = help: read the value behind the pointer with `*`
-
 === changing a new value
 struct Dice {
     seed: int
@@ -3877,3 +3831,43 @@ fn main() {
 //> 10 |     let m = c.receiver.recv_timeout(100) else { return }
 //>    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 //>    = help: handle the error first with `else err { ... }`
+
+=== a condition that goes on with an operator on the next line
+fn may_enter(age: int, name: &str) -> bool {
+    if age > 18
+        || name == "Ada" {
+        return true
+    }
+    return false
+}
+
+fn main() { print(may_enter(20, "Bo")) }
+//> error: the condition ends on the line before the `||`
+//>  --> main.kr:3:9
+//>   |
+//> 2 |     if age > 18
+//>   |               - the condition ends here
+//> 3 |         || name == "Ada" {
+//>   |         ^^ a line can't start with `||`
+//>   = help: to go on with the line before, put the `||` at its end:
+//>               if age > 18 ||
+//>                   name == "Ada" {
+
+=== a value that goes on with `||` and a pointer from outside
+fn may_enter(age: int, name: &str) -> bool {
+    let ok = age > 18
+        || name == "Ada"
+    return ok
+}
+
+fn main() { print(may_enter(20, "Bo")) }
+//> error: this line does nothing
+//>  --> main.kr:3:9
+//>   |
+//> 2 |     let ok = age > 18
+//>   |                     - the line ends here
+//> 3 |         || name == "Ada"
+//>   |         ^^^^^^^^^^^^^^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `||` at its end:
+//>               let ok = age > 18 ||
+//>                   name == "Ada"

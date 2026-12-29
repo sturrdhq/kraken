@@ -264,7 +264,7 @@ fn main() {
     let go = c.receiver
     let late = sync.spawn(|| {
         go.recv() else false
-        note("slow result")
+        return note("slow result")
     })
     late.close()
     print("late is left alone")
@@ -675,12 +675,12 @@ fn half() -> int fails str { fail "half" }
 fn main() {
     // What a closure gives is no statement, so it is the task.
     print(call(|| sync.spawn(seven)).wait())
-    let task = call(|| { sync.spawn(seven) })
+    let task = call(|| { return sync.spawn(seven) })
     print(task.wait())
     call(|| sync.spawn(nothing)).wait()
     print(call(|| {
         let tasks = [sync.spawn(seven), sync.spawn(seven)]
-        sync.wait_each(tasks).len()
+        return sync.wait_each(tasks).len()
     }))
     // Here nobody can wait, and nothing is lost.
     only(|| sync.spawn(nothing))

@@ -707,6 +707,8 @@ error: `sign` can finish without returning a value
 
 **Fix:** Write `return` before the value, or add a `return` at the end.
 
+For a closure, see [closure-return](#closure-return).
+
 ### missing-return-value
 
 The function needs a result, but the `return` has none.
@@ -2636,6 +2638,42 @@ error: `users.User` can't be written as JSON here
 **Fix:** Name the field in [`fields()`](std-json.md#private-fields), or write the JSON in the module of the struct.
 
 ## Closures
+
+### closure-return
+
+A closure with `{ }` gives a value only with [`return`](ref-closures.md#syntax), as a function does.
+
+```kraken error
+fn main() {
+    let double = |x: int| { x * 2 }
+    print(double(4))
+}
+```
+
+```text
+error: this value isn't returned
+  = help: a closure with `{ }` only gives back a value with `return`. For one value alone, leave out the `{ }`
+```
+
+If the last line is a call, and something uses the closure, the compiler can't know whether you want the result of that call:
+
+```kraken error
+import "std/sync"
+
+fn work() -> int { return 1 }
+
+fn main() {
+    let task = sync.spawn(|| { work() })
+    task.wait()
+}
+```
+
+```text
+error: this closure doesn't say whether it gives back the value of its last line
+  = help: to give it back, write `return` before it. If nobody needs it, write `let _ =` before it
+```
+
+**Fix:** Write `return work()` to get the result, or `let _ = work()` if nobody needs it. In older programs, [`kraken lint --fix`](tool-lint.md#use-it) writes the `return`, because that is what they did before.
 
 ### closure-changes
 

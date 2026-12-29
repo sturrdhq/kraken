@@ -89,7 +89,7 @@ error: `next` can finish without returning a value
               fn next(n: int) -> int { return n + 1 }
 ```
 
-In a [closure](ref-closures.md) with several lines, write `return` too. A block that gives a value, such as in an [`if`](ref-if.md), ends with the value itself.
+A [closure](ref-closures.md) with `{ }` needs `return` too. A short one such as `|x| x * 2` doesn't. A block that gives a value, such as in an [`if`](ref-if.md), ends with the value itself.
 
 A result that isn't used is no error. For a function that can [fail](ref-errors.md), the error has to be handled.
 
