@@ -117,9 +117,17 @@ impl Rewrite for Defaults<'_> {
     }
 }
 
-/// How the value of `arg` is written, or `...` if that is too long.
-fn text_of(arg: &CallArg) -> String {
-    arg.value.text_with(None).unwrap_or("...".to_string())
+/// How `value` is written, or `...` if that is too long.
+fn text_of(value: &Expr) -> String {
+    // `value_text` leaves out the module of a name, so the line would be wrong with one of another module.
+    let with_operators = || {
+        let mut has_module = false;
+        in_expr(value, &mut |node| {
+            has_module |= matches!(node, Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if name.contains("::"));
+        });
+        Some(value_text(value)).filter(|text| !has_module && text.chars().count() <= 70)
+    };
+    value.text_with(None).or_else(with_operators).unwrap_or("...".to_string())
 }
 
 /// How `ty` is written where it is known without its module.
@@ -180,9 +188,9 @@ fn left_out(
                     let mut in_order: Vec<&str> = args.iter().filter_map(|arg| Some(arg.name.as_ref()?.name.as_str())).collect();
                     let place = |name: &str| params.iter().position(|(param, _)| is_name_of(name, param));
                     in_order.sort_by_key(|name| place(name));
-                    let value_of = |name: &str| args.iter().find(|arg| arg.name.as_ref().is_some_and(|own| own.name == name)).map_or("...".to_string(), text_of);
+                    let value_of = |name: &str| args.iter().find(|arg| arg.name.as_ref().is_some_and(|own| own.name == name)).map_or("...".to_string(), |arg| text_of(&arg.value));
                     let named: Vec<String> = in_order.iter().map(|name| format!("{name}: {}", value_of(name))).collect();
-                    let before = args.iter().take_while(|arg| arg.name.is_none()).map(text_of);
+                    let before = args.iter().take_while(|arg| arg.name.is_none()).map(|arg| text_of(&arg.value));
                     let call: Vec<String> = before.chain(named).collect();
                     let found = wrong(format!("`{}` comes before `{later}`", name.name), name.span);
                     return Err(Box::new(found.with_help(format!("the arguments have the same order as the parameters: `{function}({})`", call.join(", ")))));
@@ -598,7 +606,7 @@ impl<'p> ProgramChecker<'p> {
             TypeKind::Optional(_) => text_of_type(one.ty),
             _ => text_of_type(&TypeExpr { kind: TypeKind::Optional(Box::new(one.ty.clone())), span: one.ty.span }),
         };
-        let value = one.value.text_with(None).unwrap_or("...".to_string());
+        let value = text_of(one.value);
         format!("use an optional, `{name}: {ty} = none`, and {does} in the function: `let {name} = {name} else {value}`")
     }
 
