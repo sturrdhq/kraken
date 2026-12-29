@@ -42,6 +42,13 @@ fn crash(n: int) -> Gate {
     return gate(n)
 }
 
+fn now(gates: &sync.Receiver[Gate]) -> Gate? { return gates.try_recv() else { return none } }
+
+fn why_not(gates: &sync.Receiver[Gate]) -> sync.NotReceived? {
+    gates.recv_timeout(1) else err { return err }
+    return none
+}
+
 fn say(what: &str, x: &(Gate?)) {
     if let g = x { print(what, "some", g.n) } else { print(what, "none") }
 }
@@ -103,10 +110,14 @@ fn main() {
     print("line", line.is_some())
     print("tasks")
     let ends = sync.channel[Gate](2)
-    say("try", &ends.receiver.try_recv())
+    say("try", &now(&ends.receiver))
     let _ = ends.sender.send(gate(11))
-    say("try", &ends.receiver.try_recv())
-    say("wait", &ends.receiver.recv_timeout(1))
+    say("try", &now(&ends.receiver))
+    print("wait", why_not(&ends.receiver))
+    let _ = ends.sender.send(gate(12))
+    ends.sender.close()
+    print("wait", why_not(&ends.receiver))
+    print("wait", why_not(&ends.receiver))
     say("panic", &sync.catch_panic(crash, 5))
     say("panic", &sync.catch_panic(crash, 0))
     print("knots")

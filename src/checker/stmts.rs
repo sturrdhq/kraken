@@ -1423,8 +1423,10 @@ impl<'a> FnChecker<'a> {
     pub(super) fn needs_value(&mut self, info: &mut ExprInfo, expr: &Expr) {
         self.reject_unhandled_fallible(&info.ty, expr);
         // One mistake is enough: what follows gets the value.
-        if let Type::Fallible { ok, .. } = &info.ty {
-            info.ty = if **ok == Type::Void { Type::Error } else { (**ok).clone() };
+        if let Type::Fallible { ok, err } = &info.ty {
+            // What follows a `try_recv` can still expect a `T?`.
+            let has_none = **ok == Type::Void || self.is_not_received(err);
+            info.ty = if has_none { Type::Error } else { (**ok).clone() };
         }
         if info.ty != Type::Void {
             return;

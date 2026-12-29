@@ -1,6 +1,6 @@
 // What happens when the ends of a channel go away. `ends.rs` is the same in Rust, and prints the same.
 import "std/sync"
-import { Mutex, NotSent, Receiver, Sender } from "std/sync"
+import { Mutex, NotReceived, NotSent, Receiver, Sender } from "std/sync"
 
 /// Says when it goes away, if it has a name.
 struct Loud {
@@ -162,22 +162,151 @@ fn many_senders_and_receivers() {
     print(done.receiver.recv() == none, total.with_lock(read))
 }
 
+fn why(reason: NotReceived) -> str {
+    return when reason {
+        Empty { str("empty") }
+        TimedOut { str("timed out") }
+        NoSender { str("no sender") }
+    }
+}
+
+fn now(from: &Receiver[int]) -> str {
+    let n = from.try_recv() else err { return why(err) }
+    return f"{n}"
+}
+
+fn soon(from: &Receiver[int], limit: int) -> str {
+    let n = from.recv_timeout(limit) else err { return why(err) }
+    return f"{n}"
+}
+
 fn nothing_yet_or_nothing_any_more() {
-    let numbers = sync.channel[int](1)
-    print(
-        show(numbers.receiver.try_recv()),
-        show(numbers.receiver.recv_timeout(5)),
-        numbers.receiver.has_ended(),
-    )
+    let numbers = sync.channel[int](2)
+    let from = &numbers.receiver
+    print(now(from), "|", soon(from, 5), "|", soon(from, 0), "|", from.has_ended())
     let _ = numbers.sender.send(6)
+    let _ = numbers.sender.send(7)
     numbers.sender.close()
-    assert(!numbers.receiver.has_ended())
-    print(show(numbers.receiver.try_recv()), numbers.receiver.has_ended())
+    assert(!from.has_ended())
+    print(now(from), from.has_ended())
+    print(soon(from, 5), from.has_ended())
     print(
-        show(numbers.receiver.try_recv()),
-        show(numbers.receiver.recv()),
-        show(numbers.receiver.recv_timeout(-1)),
+        now(from),
+        "|",
+        soon(from, 5),
+        "|",
+        soon(from, 0),
+        "|",
+        soon(from, -1),
+        "|",
+        show(from.recv()),
     )
+}
+
+fn sends_later(out: Sender[int], n: int) {
+    sync.sleep_ms(30)
+    if n > 0 { let _ = out.send(n) }
+}
+
+/// Something happens while this waits: a value comes, and then the last sender goes.
+fn it_comes_while_somebody_waits() {
+    let numbers = sync.channel[int](1)
+    sync.spawn2(sends_later, numbers.sender.share(), 8)
+    print(soon(&numbers.receiver, 60000), now(&numbers.receiver))
+    sync.spawn2(sends_later, numbers.sender, 0)
+    print(soon(&numbers.receiver, 60000), "|", now(&numbers.receiver))
+}
+
+fn sends_with_pauses(out: Sender[int]) {
+    for i in 1..11 {
+        sync.sleep_ms(20)
+        if !out.send(i) { print("nobody") }
+    }
+}
+
+/// A pause is no end: the values that come after it still arrive.
+fn a_pause_is_no_end() {
+    let numbers = sync.channel[int](1)
+    sync.spawn1(sends_with_pauses, numbers.sender)
+    let mut sum = 0
+    let mut pauses = 0
+    while true {
+        sum += numbers.receiver.recv_timeout(2) else err {
+            when err {
+                NoSender { break }
+                _ {
+                    pauses += 1
+                    continue
+                }
+            }
+        }
+    }
+    print(sum, pauses > 0)
+}
+
+fn takes_all(from: Receiver[str], sum: Mutex[int], done: Sender[bool]) {
+    let mut n = 0
+    let mut waits = false
+    while true {
+        waits = !waits
+        let limit = waits ? 1 : 0
+        n += (from.recv_timeout(limit) else err {
+            if err == NotReceived.NoSender { break }
+            continue
+        }).len() as int
+        n += (from.try_recv() else err {
+            if err == NotReceived.NoSender { break }
+            sync.yield_now()
+            continue
+        }).len() as int
+    }
+    sum.update_with(n, add)
+    // `done` ends here.
+    done.close()
+}
+
+fn sends_texts(out: Sender[str], count: int) {
+    for i in 0..count { if !out.send(f"a text for the heap that nobody may forget {i}") { return } }
+}
+
+/// The last sender goes right after its last value. `NoSender` comes only when somebody has taken that one too.
+fn nothing_is_lost_before_the_end() {
+    let sum = sync.mutex(0)
+    for round in 0..2000 {
+        let texts = sync.channel[str](2)
+        let done = sync.channel[bool](1)
+        for i in 0..2 {
+            sync.spawn_os2(sends_texts, texts.sender.share(), round % 4 + i)
+            sync.spawn3(takes_all, texts.receiver.share(), sum.share(), done.sender.share())
+        }
+        texts.sender.close()
+        texts.receiver.close()
+        done.sender.close()
+        if done.receiver.recv().is_some() { print("nobody sends that") }
+    }
+    print(sum.with_lock(read))
+}
+
+/// What nobody wants closes right away, and a `none` that somebody sent is a value.
+fn what_comes_out_is_a_value() {
+    let things = sync.channel[Loud](2)
+    let _ = things.sender.send(loud("thrown away"))
+    let _ = things.sender.send(loud("thrown away too"))
+    things.receiver.try_recv() else _ {}
+    things.receiver.recv_timeout(5) else _ {}
+    things.receiver.try_recv() else err { print(why(err)) }
+    print("then")
+    let maybe = sync.channel[int?](2)
+    let _ = maybe.sender.send(none)
+    let _ = maybe.sender.send(5)
+    maybe.sender.close()
+    while true {
+        let n = maybe.receiver.try_recv() else err {
+            print(why(err))
+            break
+        }
+        print(show(n))
+    }
 }
 
 fn sends_some(out: Sender[str]) {
@@ -209,6 +338,14 @@ fn main() {
     many_senders_and_receivers()
     print("nothing yet, or nothing any more")
     nothing_yet_or_nothing_any_more()
+    print("it comes while somebody waits")
+    it_comes_while_somebody_waits()
+    print("a pause is no end")
+    a_pause_is_no_end()
+    print("nothing is lost before the end")
+    nothing_is_lost_before_the_end()
+    print("what comes out is a value")
+    what_comes_out_is_a_value()
     print("both ends at the same time")
     at_the_same_time()
 }

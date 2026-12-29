@@ -13728,20 +13728,15 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                     )
                 }
             }
-            "std/sync::Receiver.recv" | "std/sync::Receiver.try_recv" | "std/sync::Receiver.recv_timeout" => {
+            "std/sync::Receiver.recv" => {
                 let elem_ty = self.sync_owner_elem_type(f, false).expect("Receiver[T].recv elem type");
                 let elem_ct = self.c_type(&elem_ty);
-                let timeout = match template {
-                    "std/sync::Receiver.recv" => "-1".to_string(),
-                    "std/sync::Receiver.try_recv" => "0".to_string(),
-                    _ => format!("v{}", p(1)),
-                };
                 if self.registry.is_boxed_optional(&elem_ty) {
                     format!(
                         "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
     {elem_ct} _val;
-    if (_ch != NULL && kr_channel_take(_ch, &_val, {timeout}) == KR_CHANNEL_OK) {{
+    if (_ch != NULL && kr_channel_take(_ch, &_val, -1) == KR_CHANNEL_OK) {{
         {elem_ct}* _box = ({elem_ct}*)kr_xmalloc(sizeof({elem_ct}));
         *_box = _val;
         return _box;
@@ -13754,13 +13749,38 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                         "\
     {ret_ct} _res;
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL && kr_channel_take(_ch, &_res.val, {timeout}) == KR_CHANNEL_OK) {{ {1} }} else {{ {2} }}
+    if (_ch != NULL && kr_channel_take(_ch, &_res.val, -1) == KR_CHANNEL_OK) {{ {1} }} else {{ {2} }}
     return _res;",
                         p(0),
                         self.has_value(&ret_ty, "_res"),
                         self.put_none(&ret_ty, "_res")
                     )
                 }
+            }
+            "std/sync::Receiver.try_recv" | "std/sync::Receiver.recv_timeout" => {
+                let Type::Fallible { err, .. } = &ret_ty else { unreachable!("it fails with `NotReceived`") };
+                let why = TypeRegistry::named(err).expect("`NotReceived` is an enum");
+                // The cases of `NotReceived`: `Empty`, `TimedOut` and `NoSender`.
+                let (timeout, too_late) = match template {
+                    "std/sync::Receiver.try_recv" => ("0".to_string(), 0),
+                    _ => (format!("v{}", p(1)), 1),
+                };
+                format!(
+                    "\
+    {ret_ct} _res;
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    KrChannelResult _got = _ch == NULL ? KR_CHANNEL_CLOSED : kr_channel_take(_ch, &_res.u.ok, {timeout});
+    if (_got == KR_CHANNEL_OK) {{
+        _res.is_ok = true;
+        return _res;
+    }}
+    _res.is_ok = false;
+    if (_got == KR_CHANNEL_CLOSED) {{ {1} }} else {{ {2} }}
+    return _res;",
+                    p(0),
+                    self.put_tag(why, "_res.u.err", 2),
+                    self.put_tag(why, "_res.u.err", too_late)
+                )
             }
             "std/sync::Receiver.has_ended" => format!(
                 "\
