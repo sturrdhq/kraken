@@ -64,6 +64,7 @@ fn main() {
 - **Reading JSON with long decimal numbers is faster**: a list of numbers with 16 to 19 digits, such as `0.30000000000000004`, takes about 10% less time on Linux with x86-64 and on a Mac.
 - Comparing two arrays of numbers with `==` is one step and no longer a loop, and two structs of more than 64 bytes are compared where they are, without a copy.
 - **Maps with one or four entries need less memory and time.** The first entry gets a table with room for one, and not for four, and the next one has room for four. All of its places can be used, not only three. And when a map with up to four entries grows, its keys are not hashed again. On Linux with x86-64, making many maps with one entry takes about 40% less time, and they need about 40 to 45% less memory. With four entries, both are about 30% less. This helps trees most, where each node has a map of its children. With two or three entries, making a map takes up to 10% longer, and 10 to 30% longer if it is given back right away. Maps with small entries, such as from `i32` to `i32`, still start with room for four.
+- **A loop that fills a list and empties it when it is full can be faster**: `if xs.len() >= 100 { xs.clear() }` with an `xs.push(x)`, and the same with `truncate`. On Linux with x86-64 it takes about 35 to 60% less time, and on a Mac about 40 to 60% less. A loop that also reads the full list before it empties it takes as long as before.
 
 ### Repaired
 
