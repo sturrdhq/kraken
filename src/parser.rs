@@ -92,6 +92,8 @@ struct Parser<'a> {
     impl_limits: Option<TypeLimits>,
     /// Whether this is the first line of a C function, where a parameter can be `clicked.data`.
     is_in_c: bool,
+    /// The last answer of `can_go_on`: the start of the line it was for, and the answer.
+    goes_on: Option<(usize, bool)>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -111,6 +113,7 @@ impl<'a> Parser<'a> {
             lengths: Vec::new(),
             impl_limits: None,
             is_in_c: false,
+            goes_on: None,
             diagnostics: Vec::new(),
         }
     }
@@ -401,9 +404,8 @@ impl<'a> Parser<'a> {
     /// block, which can go on: it was probably meant as the end of the last one. Says so, leaves out the line and gives
     /// true. After another line, the error stays "expected expression".
     fn ends_line_before(&mut self, stmts: &[Stmt]) -> bool {
-        let op = self.peek();
         let only_between = matches!(
-            op.kind,
+            self.peek_kind(),
             TokenKind::AmpAmp
                 | TokenKind::Plus
                 | TokenKind::Slash
@@ -430,22 +432,14 @@ impl<'a> Parser<'a> {
         let Some(end) = self.tokens[..self.pos].iter().rev().find(|token| token.kind != TokenKind::Newline) else {
             return false;
         };
-        let op = op.clone();
+        let op = self.peek().clone();
         let shown = op.kind.describe();
-        let mut found = Diagnostic::error(format!("a line can't start with {shown}"), op.span)
+        let found = Diagnostic::error(format!("a line can't start with {shown}"), op.span)
             .with_primary_label("so this is a line of its own")
             .with_label(Span::new(end.span.end.saturating_sub(1), end.span.end), "the line ends here")
             .with_help(format!("to go on with the line before, put the {shown} at its end"));
-        // After a `;` the operator would not join the two lines, and after the `}` of a block it would be hard to read.
         // The end can be that of a line that was left out before, with an operator at its start too.
-        if !matches!(end.kind, TokenKind::Semicolon | TokenKind::RBrace) {
-            let next = self.peek_at(1);
-            let rest = if matches!(next.kind, TokenKind::Newline | TokenKind::Eof) { op.span.end } else { next.span.start };
-            let text = shown.trim_matches('`');
-            found = found
-                .with_change(Span::new(end.span.end, end.span.end), format!(" {text}"))
-                .with_change(Span::new(op.span.start, rest), String::new());
-        }
+        let found = self.with_joined_lines(found, end, self.pos);
         self.diagnostics.push(found);
         self.bump();
         let mut open = self.skip_line(usize::from(op.kind == TokenKind::Question));
@@ -464,11 +458,17 @@ impl<'a> Parser<'a> {
     /// True if the last of the lines `stmts` gives a value and can go on with an operator on the next line: a `let`, an
     /// assignment, a `fail` or `return` with a value, or a line that starts with `-`, `*`, `&` or `||` after one of
     /// these, which the checker reports as the end of the line before.
-    fn can_go_on(&self, stmts: &[Stmt]) -> bool {
+    fn can_go_on(&mut self, stmts: &[Stmt]) -> bool {
         let Some((last, before)) = stmts.split_last() else {
             return false;
         };
-        match &last.kind {
+        // Many such lines one after another would else be walked through again for each.
+        if let Some((start, answer)) = self.goes_on
+            && start == last.span.start
+        {
+            return answer;
+        }
+        let answer = match &last.kind {
             StmtKind::Let { .. } | StmtKind::Assign { .. } | StmtKind::Fail(_) | StmtKind::Return(Some(_)) => true,
             StmtKind::Expr { .. } => {
                 let at = self.tokens.partition_point(|token| token.span.start < last.span.start);
@@ -478,28 +478,73 @@ impl<'a> Parser<'a> {
                 starts_line && is_operator && self.can_go_on(before)
             }
             _ => false,
+        };
+        self.goes_on = Some((last.span.start, answer));
+        answer
+    }
+
+    /// The lines to copy for the operator `op`, the token at this place, at the start of the line after the token `end`:
+    /// with the operator at the end of that line. Not after a `;`, where it would not join the lines, and not after the
+    /// `}` of a block, where it would be hard to read.
+    fn with_joined_lines(&self, found: Diagnostic, end: &Token, op: usize) -> Diagnostic {
+        if matches!(end.kind, TokenKind::Semicolon | TokenKind::RBrace) {
+            return found;
         }
+        let sign = &self.tokens[op];
+        let rest = match self.tokens.get(op + 1) {
+            Some(next) if !matches!(next.kind, TokenKind::Newline | TokenKind::Eof) => next.span.start,
+            _ => sign.span.end,
+        };
+        let text = sign.kind.describe();
+        found
+            .with_change(Span::new(end.span.end, end.span.end), format!(" {}", text.trim_matches('`')))
+            .with_change(Span::new(sign.span.start, rest), String::new())
     }
 
     /// Skips the rest of a line that is left out, with what is in brackets, also over more lines, up to the end of the
-    /// line or to a closing bracket that it didn't open. Gives how many `?` of a choice are still without their `:`
-    /// after it, with `open` of them before it.
+    /// line or to a closing bracket that it didn't open. If its brackets don't match, or the file ends in them, it ends
+    /// at the end of its first line. Gives how many `?` of a choice are still without their `:` after it, with `open` of
+    /// them before it.
     fn skip_line(&mut self, open: usize) -> usize {
-        let (mut depth, mut questions) = (0usize, open);
+        let (mut brackets, mut questions, mut first_end) = (Vec::new(), open, None);
         while !self.is_eof() {
-            if depth == 0 && self.at_missing_brace() {
+            if brackets.is_empty() && self.at_missing_brace() {
                 break;
             }
-            match self.peek_kind() {
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
-                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if depth == 0 => break,
-                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
-                TokenKind::Newline | TokenKind::Semicolon if depth == 0 => break,
-                TokenKind::Question if depth == 0 => questions += 1,
-                TokenKind::Colon if depth == 0 => questions = questions.saturating_sub(1),
-                _ => {}
+            let kind = self.peek_kind();
+            let opens = match kind {
+                TokenKind::LParen => Some(b')'),
+                TokenKind::LBracket => Some(b']'),
+                TokenKind::LBrace => Some(b'}'),
+                _ => None,
+            };
+            let closes = match kind {
+                TokenKind::RParen => Some(b')'),
+                TokenKind::RBracket => Some(b']'),
+                TokenKind::RBrace => Some(b'}'),
+                _ => None,
+            };
+            if brackets.is_empty() {
+                if closes.is_some() || matches!(kind, TokenKind::Newline | TokenKind::Semicolon) {
+                    break;
+                }
+                match kind {
+                    TokenKind::Question => questions += 1,
+                    TokenKind::Colon => questions = questions.saturating_sub(1),
+                    _ => {}
+                }
+            } else if closes.is_some() && brackets.last().copied() != closes {
+                break;
+            } else if closes.is_some() {
+                brackets.pop();
+            } else if *kind == TokenKind::Newline && first_end.is_none() {
+                first_end = Some(self.pos);
             }
+            brackets.extend(opens);
             self.bump();
+        }
+        if let Some(at) = first_end.filter(|_| !brackets.is_empty()) {
+            self.pos = at;
         }
         questions
     }
@@ -2345,7 +2390,7 @@ impl<'a> Parser<'a> {
         };
         let ends = match self.eat(&TokenKind::Semicolon) {
             true => {
-                self.parse_cond_expr()?;
+                self.parse_cond_expr("the condition")?;
                 "; if ... { break }"
             }
             false => " else { break }",
@@ -2362,7 +2407,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek_kind(), TokenKind::Let) {
             return self.parse_while_let();
         }
-        let cond = self.parse_cond_expr()?;
+        let cond = self.parse_cond_expr("the condition")?;
         let cond_h = self.expr_height;
         self.skip_newlines();
         let body = self.parse_block()?;
@@ -2392,7 +2437,7 @@ impl<'a> Parser<'a> {
             false => None,
         };
         self.expect(&TokenKind::In, "`in`")?;
-        let iter = self.parse_cond_expr()?;
+        let iter = self.parse_cond_expr("what the `for` goes through")?;
         let iter_h = self.expr_height;
         self.skip_newlines();
         let body = self.parse_block()?;
@@ -2438,8 +2483,32 @@ impl<'a> Parser<'a> {
 
     /// Parses an expression before the `{ ... }` of an `if`, `while`, `for` or `when`. In `if a else b { ... }`, the
     /// block belongs to the `if`, see `names_an_error`.
-    fn parse_cond_expr(&mut self) -> Result<Expr, ()> {
-        self.parse_expr_bp(0, false)
+    /// The condition of an `if` or a `while`, the value of a `when`, or what a `for` goes through, which is `what`. If the
+    /// next line starts with an operator, as in `if a > 1` and then `|| b {`, it was meant to go on there: says so, and
+    /// goes on as if the operator were at the end of the line.
+    fn parse_cond_expr(&mut self, what: &str) -> Result<Expr, ()> {
+        let mut cond = self.parse_expr_bp(0, false)?;
+        while *self.peek_kind() == TokenKind::Newline {
+            let at = self.pos + self.tokens[self.pos..].iter().take_while(|token| token.kind == TokenKind::Newline).count();
+            let line_end = self.pos;
+            self.pos = at;
+            let goes_on = self.peek_infix_binary().is_some();
+            self.pos = line_end;
+            let Some(end) = line_end.checked_sub(1).map(|end| &self.tokens[end]).filter(|_| goes_on) else {
+                break;
+            };
+            let shown = self.tokens[at].kind.describe();
+            let found = Diagnostic::error(format!("{what} ends on the line before the {shown}"), self.tokens[at].span)
+                .with_primary_label(format!("a line can't start with {shown}"))
+                .with_label(Span::new(end.span.end.saturating_sub(1), end.span.end), format!("{what} ends here"))
+                .with_help(format!("to go on with the line before, put the {shown} at its end"));
+            let found = self.with_joined_lines(found, end, at);
+            self.diagnostics.push(found);
+            self.pos = at;
+            let height = self.expr_height;
+            cond = self.parse_operators(cond, height, 0, false)?;
+        }
+        Ok(cond)
     }
 
     /// True for the `err { ... }` of `x else err { ... }`. In front of a block, as in `if a else b { ... }`, that would be
@@ -2542,9 +2611,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_bp_inner(&mut self, min_bp: u8, allow_else_block: bool) -> Result<Expr, ()> {
-        let mut lhs = self.parse_prefix(allow_else_block)?;
-        let mut lhs_h = self.expr_height;
+        let lhs = self.parse_prefix(allow_else_block)?;
+        let lhs_h = self.expr_height;
+        self.parse_operators(lhs, lhs_h, min_bp, allow_else_block)
+    }
 
+    /// The operators after `lhs`, which has the height `lhs_h`, that bind at least as strongly as `min_bp`.
+    fn parse_operators(&mut self, mut lhs: Expr, mut lhs_h: usize, min_bp: u8, allow_else_block: bool) -> Result<Expr, ()> {
         loop {
             // Postfix operators (`(`, `.`, `[`) — bp = 35
             match self.peek_kind() {
@@ -3199,7 +3272,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek_kind(), TokenKind::Let) {
             return self.parse_if_let(start);
         }
-        let cond = self.parse_cond_expr()?;
+        let cond = self.parse_cond_expr("the condition")?;
         let name = cond.name_after_else().map(str::to_string);
         let found = self.parse_branches(start, cond)?;
         if let (Some(name), ExprKind::If { else_branch: None, .. }) = (name, &found.kind) {
@@ -3291,7 +3364,7 @@ impl<'a> Parser<'a> {
                 let end = first.span.end;
                 Expr { kind: ExprKind::Literal(Literal::Bool(true)), span: Span::new(end, end) }
             }
-            _ => self.parse_cond_expr()?,
+            _ => self.parse_cond_expr("the condition")?,
         };
         self.parse_branches(cond.span, cond)
     }
@@ -3355,7 +3428,7 @@ impl<'a> Parser<'a> {
 
     fn parse_when_expr(&mut self) -> Result<Expr, ()> {
         let start = self.expect(&TokenKind::When, "`when`")?.span;
-        let scrutinee = self.parse_cond_expr()?;
+        let scrutinee = self.parse_cond_expr("the value of the `when`")?;
         let mut max_h = self.expr_height;
         self.skip_newlines();
         let open = self.pos;
@@ -4686,6 +4759,24 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         // After a line without a value, and for an operator that can begin one, the errors stay as they were.
         assert_eq!(first_error("fn main() {\nprint(a)\n    + b\n}"), "expected expression, found `+`");
         assert_eq!(first_error("fn main() {\nprint(a)\n    - b\n    + c\n}"), "expected expression, found `+`");
+        // In a condition, the line goes on there: one error, and the rest is read as if the operator were at the end of
+        // the line before.
+        for (lines, what, op, after) in [
+            ("if a > 1\n    || b {\n    }", "the condition", "||", "if a > 1 ||\n    b {\n    }"),
+            ("if a > 1\n    && b\n    && c {\n    }", "the condition", "&&", "if a > 1 &&\n    b\n    && c {\n    }"),
+            ("while a\n    - b > 1 {\n    }", "the condition", "-", "while a -\n    b > 1 {\n    }"),
+            ("for x in xs\n    + ys {\n    }", "what the `for` goes through", "+", "for x in xs +\n    ys {\n    }"),
+            ("when a\n    + 1 {\n        2 { }\n    }", "the value of the `when`", "+", "when a +\n    1 {\n        2 { }\n    }"),
+        ] {
+            let (message, help, out, count) = joined(&format!("fn main() {{\n{lines}\n}}"));
+            assert_eq!(message, format!("{what} ends on the line before the `{op}`"), "{lines}");
+            assert_eq!(help, format!("to go on with the line before, put the `{op}` at its end"), "{lines}");
+            assert_eq!(out, format!("fn main() {{\n{after}\n}}"), "{lines}");
+            assert_eq!(count, 1 + usize::from(lines.contains("&& c")), "{lines}");
+        }
+        // A left-out line whose brackets don't match ends at the end of its first line.
+        let (_, errors) = parse_with_recovery(&lexer::lex("fn main() {\nlet y = a\n    + (b\n}").expect("lexes"));
+        assert_eq!(errors.iter().map(|e| &e.message[..]).collect::<Vec<_>>(), ["a line can't start with `+`"]);
         let (_, errors) = parse_with_recovery(&lexer::lex("fn main() {\nlet x = c\n    + 1\n    : 2\n}").expect("lexes"));
         assert!(errors.len() > 1 && errors[0].message == "a line can't start with `+`", "{errors:?}");
         assert!(parse_with_recovery(&lexer::lex("fn main() {\nlet x = a\n    - b\n}").unwrap()).1.is_empty());

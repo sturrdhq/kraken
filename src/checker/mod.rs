@@ -989,9 +989,10 @@ struct FnChecker<'a> {
     /// Lines that are only a value that the function could give back. They are reported only if the function can't get
     /// to its end, because otherwise the error that a `return` is missing says it better.
     kept_values: Vec<Diagnostic>,
-    /// Where the `*` is at the start of a line that gets the error that it does nothing, as the end of the line before.
-    /// It is the `*` of a product then, so it isn't an error that there is no pointer behind it.
-    star_of_line: Option<usize>,
+    /// Where the operator is at the start of a line that gets the error that it does nothing, as the end of the line
+    /// before. A `*` there is that of a product then, so it isn't an error that there is no pointer behind it. And a
+    /// `||` there is that of a condition, so its closure is never kept, and what it can't take along doesn't count.
+    line_start: Option<usize>,
     /// The last line of an `else` block that has to give a value. If it ends with `;`, the block has an error of its own.
     else_value_end: Option<Span>,
     /// What is closing right now, for error messages.
@@ -1128,7 +1129,7 @@ impl<'a> FnChecker<'a> {
             statement: None,
             line: unused_lines::Line::First,
             kept_values: Vec::new(),
-            star_of_line: None,
+            line_start: None,
             else_value_end: None,
             closing_now: None,
             remaining_scopes: Vec::new(),

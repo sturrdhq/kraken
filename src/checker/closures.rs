@@ -280,6 +280,9 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_closure(&mut self, closure: &'a Closure, expected: Option<&Type>, span: Span) -> ExprInfo {
         let expected = expected.map(Type::in_sum);
         let Some((can_change, wanted)) = expected.and_then(Type::as_closure) else {
+            if self.line_start == Some(span.start) {
+                return self.check_closure_of_line(closure, expected, span);
+            }
             return self.check_kept_closure(closure, expected, span);
         };
         let head = head_of(closure, span);

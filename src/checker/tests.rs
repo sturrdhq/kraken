@@ -3975,6 +3975,13 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
     // on, it does.
     let first = |src: &str| all(src).remove(0).message;
     assert_eq!(first(&program("    print(x)\n        * x")), "cannot use `*` on `x`, because it isn't a pointer");
+    // A `||` there is that of a condition, also if what comes after it uses a pointer from outside, which a closure that
+    // is kept couldn't take along.
+    let src = "fn ok(age: int, name: &str) -> bool {\n    let ok = age > 18\n        || name == \"Ada\"\n    return ok\n}\n\
+               fn main() { print(ok(20, \"Bo\")) }\n";
+    let found = all(src);
+    assert_eq!(found.iter().map(|e| &e.message[..]).collect::<Vec<_>>(), ["this line does nothing"]);
+    assert!(changed(src, &found[0]).contains("    let ok = age > 18 ||\n        name == \"Ada\""), "{}", changed(src, &found[0]));
     // The last line of a function that gives a value needs a `return`. The error that a `return` is missing says so,
     // once, and this one is quiet. But if the function can't get to its end, that error doesn't come, and this one does.
     let codes = |src: &str| all(src).into_iter().map(|e| e.code).collect::<Vec<_>>();
