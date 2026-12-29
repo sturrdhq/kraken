@@ -1829,6 +1829,17 @@ fn all() -> int fails str {
         }
     }
 
+    /// A default value is a text that the function gets, too.
+    #[test]
+    fn a_default_value_can_have_a_character_to_cut() {
+        for (default, given, want) in [("abc", "abc", 0), ("é", "abc", 1), ("abc", "é", 1)] {
+            let src = format!("fn cut(end: usize = 1, text: &str = \"{default}\") -> &str {{ return text[0..end] }}\nfn main() {{ print(cut(), cut(text: \"{given}\")) }}");
+            let all = lints(&src);
+            assert!(all.iter().all(|l| l.severity != Severity::Error), "{src}: {all:?}");
+            assert_eq!(all.iter().filter(|l| l.rule == "split-character").count(), want, "{src}");
+        }
+    }
+
     /// A call that needs the trait uses its import, even if the name of the trait is nowhere else.
     #[test]
     fn a_call_uses_the_import_of_its_trait() {

@@ -8,12 +8,12 @@ const RUN: &str = include_str!("programs/defaults_run.txt");
 
 #[test]
 fn what_is_left_out_gets_its_default_value() {
-    must_run(RUN, 8);
+    must_run(RUN, 9);
 }
 
 #[test]
 fn the_program_is_the_same_as_with_the_values_written_out() {
-    must_be_the_same(RUN, 5);
+    must_be_the_same(RUN, 6);
 }
 
 #[test]
