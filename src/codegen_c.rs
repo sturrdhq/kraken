@@ -5417,9 +5417,11 @@ impl<'a> CGenerator<'a> {
             writeln!(
                 self.out,
                 "{link}void kr_drop_{m}({ct}* v) {{\n\
+                 {}\
                  \x20   KrDStk_scc{scc_id} _stk;\n\
                  \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = {ON_STACK}u; _stk.near = {NEAR}u;\n\
-                 \x20   KrDStk_scc{scc_id}* stk = &_stk;"
+                 \x20   KrDStk_scc{scc_id}* stk = &_stk;",
+                self.scc_leaf_exit(scc_id, ty)
             )
             .unwrap();
             self.emit_scc_drop_field(
@@ -5441,6 +5443,66 @@ impl<'a> CGenerator<'a> {
             )
             .unwrap();
             drop_emitted.insert(ty.clone());
+        }
+    }
+
+    /// The first lines of the function that frees a value of a type that contains itself: if this one contains no other, such as
+    /// a tree without children, only its other fields are freed, in their order. The rest of the function is for values in values
+    /// and prepares a list for them, which took longer than all of this.
+    fn scc_leaf_exit(&self, scc_id: usize, ty: &Type) -> String {
+        let mut exit = String::new();
+        let (mut empty, mut others) = (Vec::new(), Vec::new());
+        if let Type::Enum(name) = ty {
+            let mut cases = String::new();
+            for (i, variant) in self.enums_by_name[name].variants.iter().enumerate() {
+                let contains = |ty: &Type| self.direct_scc_of(ty) == Some(scc_id) || self.registry.is_boxed_enum_field(name, ty);
+                if variant.fields.iter().any(|(_, ty)| contains(ty)) {
+                    write!(cases, "        case {i}: break;\n").unwrap();
+                    continue;
+                }
+                let drops = variant.fields.iter().enumerate().filter_map(|(f, (_, ty))| self.emit_drop_call(ty, &format!("(&v->u.c{i}.f{f})")));
+                let drops: Vec<String> = drops.collect();
+                if !drops.is_empty() {
+                    write!(cases, "        case {i}: {}; return;\n", drops.join("; ")).unwrap();
+                }
+            }
+            write!(exit, "    switch ({}) {{\n{cases}        default: return;\n    }}\n", self.tag(name, "(*v)")).unwrap();
+        } else if self.scc_parts(scc_id, ty, "v", &mut empty, &mut others) {
+            let others: String = others.iter().map(|drop| format!("        {drop};\n")).collect();
+            write!(exit, "    if ({}) {{\n{others}        return;\n    }}\n", empty.join(" && ")).unwrap();
+        }
+        exit
+    }
+
+    /// For `scc_leaf_exit`: what has to be true if the value contains no other of its kind, and what frees its other fields.
+    /// `false` for an array or an enum inside, whose check would take longer.
+    fn scc_parts(&self, scc_id: usize, ty: &Type, at: &str, empty: &mut Vec<String>, others: &mut Vec<String>) -> bool {
+        if self.direct_scc_of(ty) != Some(scc_id) {
+            others.extend(self.emit_drop_call(ty, at));
+            return true;
+        }
+        match ty {
+            Type::Struct(name) => {
+                let fields = &self.structs_by_name[name].fields;
+                fields.iter().all(|(field, ty)| self.scc_parts(scc_id, ty, &format!("(&{at}->f_{field})"), empty, others))
+            }
+            Type::Optional(_) if self.is_opt_boxed(ty) => {
+                empty.push(format!("*{at} == NULL"));
+                true
+            }
+            Type::Optional(_) => {
+                empty.push(format!("!({})", self.holds(ty, &format!("(*{at})"))));
+                true
+            }
+            Type::List(_) => {
+                empty.push(format!("{at}->data == NULL"));
+                true
+            }
+            Type::Map(..) => {
+                empty.push(format!("{at}->entries == NULL"));
+                true
+            }
+            _ => false,
         }
     }
 
