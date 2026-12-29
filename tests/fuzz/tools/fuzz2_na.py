@@ -51,6 +51,7 @@ fn mke(n: int) -> E {
     return E.C
 }
 '''
+def cp(x): return f'({x}).copy()' if x[0]=='&' else f'{x}.copy()'   # `&a.copy()` is a pointer to the copy
 class G:
     def __init__(s,r): s.r=r; s.c=0; s.sc=[[]]; s.loop=0; s.arena=0
     def new(s,t,mut=True): s.c+=1; v=f'v{s.c}'; s.sc[-1].append((v,t,mut)); return v
@@ -90,7 +91,7 @@ class G:
         if t=='str':
             w=s.pick('sv')
             o=[f'str({lit()})']+([v]*4 if v else [])+([f'{v}.copy()',f'echo({v})',f'{v}.copy()'] if v else [])+([f'{w}.copy()',f'{w}.copy()'] if w else [])
-            if d<2:o+=[f'{s.tv(d)}.copy()']
+            if d<2:o+=[f'{cp(s.tv(d))}']
             if s.arena:o+=[f'mka({s.ex("sv",2)}, {r.randint(0,4)})']
             l=s.pick('L',True)
             if l:o+=[f'({l}.pop() else str("popped"))']
@@ -130,7 +131,7 @@ class G:
                 q=s.pick('str',True)
                 if q:o+=[f'{q} = mka({s.ex("sv",2)}, {r.randint(0,4)})']*2
                 if l:o+=[f'{l}.push(mka({s.ex("sv",2)}, {r.randint(0,4)}))',f'{l} = mkal({s.ex("sv",2)}, {r.randint(0,4)})']*2
-            if l:o+=[f'{l}.push({s.ex("str",1)})',f'{l}.push({s.ex("sv",2)}.copy())',f'{l}.pop()',f'wipe(&mut {l})',f'addc(&mut {l}, {s.ex("sv",1)})',f'if {l}.len() > 0 {{ {l}[0] = {s.ex("str",1)} }}']
+            if l:o+=[f'{l}.push({s.ex("str",1)})',f'{l}.push({cp(s.ex("sv",2))})',f'{l}.pop()',f'wipe(&mut {l})',f'addc(&mut {l}, {s.ex("sv",1)})',f'if {l}.len() > 0 {{ {l}[0] = {s.ex("str",1)} }}']
             if u:o+=[f'{u}.name = {s.ex("str",1)}',f'{u}.tags = {s.ex("L",1)}',f'{u}.nick = {s.ex("str",1)}',f'bump(&mut {u})',f'{u}.tags.push({s.ex("str",1)})',f'addc(&mut {u}.tags, {s.ex("sv",1)})',f'{u}.nick.take()']
             if w:o+=[f'{w}.s = {s.ex("sv",1)}',f'setv(&mut {w}, {s.ex("sv",1)})']
             if lv:o+=[f'{lv}.push({s.ex("sv",1)})',f'addv(&mut {lv}, {s.ex("sv",1)})',f'{lv}.pop()']
