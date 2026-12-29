@@ -297,7 +297,7 @@ impl<'a> FnChecker<'a> {
         if self.registry.c_layouts.contains_key(name) {
             return Some(found.with_help(ZERO_REST));
         }
-        let given = given.iter().zip(args).filter(|(_, arg)| !is_put_in(arg.value.span)).map(|(field, arg)| format!("{field}: {}", text_of(arg)));
+        let given = given.iter().zip(args).filter(|(_, arg)| !is_put_in(arg.value.span)).map(|(field, arg)| format!("{field}: {}", text_of(&arg.value)));
         let all: Vec<String> = given.chain(missing.iter().map(|(field, _)| format!("{field}: ..."))).collect();
         let line = format!("{name}({})", all.join(", "));
         let them = if missing.len() == 1 { "it" } else { "them" };
