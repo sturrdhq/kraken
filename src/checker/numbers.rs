@@ -60,6 +60,11 @@ fn can_change(ty: &Type) -> bool {
     matches!(ty, Type::Ref { mutable: true, .. })
 }
 
+/// Whether `ty` is a `&mut int`, or one to another number.
+pub(super) fn is_changing_number(ty: &Type) -> bool {
+    can_change(ty) && number_behind(ty).is_some()
+}
+
 /// How many pointers are in front of the value.
 fn count_pointers(ty: &Type) -> usize {
     match ty {
@@ -154,6 +159,14 @@ impl<'a> FnChecker<'a> {
         };
         self.findings.expr_types.insert(span, number.clone());
         *unwrapped = ExprInfo { diverges: unwrapped.diverges, ..ExprInfo::primitive(number) };
+    }
+
+    /// For `if let x: int = value`, where `info` is what is in `value`, a pointer to a number: `x` is the number.
+    pub(super) fn read_unwrapped(&mut self, wanted: &Type, info: &mut ExprInfo) {
+        if becomes_number(wanted, &info.ty) {
+            let number = wanted.in_sum().clone();
+            *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(number) };
+        }
     }
 
     /// Adds the help for `best = 5` or `best += 1` after `let mut best = &xs[0]`, where a `given` number goes where a pointer to

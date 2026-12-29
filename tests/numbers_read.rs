@@ -31,7 +31,7 @@ fn main() { all(&4, &true) }
 
 #[test]
 fn a_pointer_to_a_number_is_read_where_a_number_is_needed() {
-    must_run(RUN, 10);
+    must_run(RUN, 11);
     must_run(LIBRARY, 0);
 }
 
@@ -59,6 +59,8 @@ fn the_line_in_the_help_is_right() {
         ("let xs = [3]", "let mut best = &xs[0]", "best += 1; print(best)", "let mut best: int = xs[0]", "4\n"),
         ("let xs = [3]", "let mut best: &int = &xs[0]", "best = 7; print(best)", "let mut best: int = xs[0]", "7\n"),
         ("let xs = [3]", "let mut best = xs.get(0) else { return }", "best += 1; print(best)", "let mut best: int = xs.get(0) else { return }", "4\n"),
+        ("let xs = [3]", "if let mut best = xs.get(0) {", "best += 1; print(best) }", "if let mut best: int = xs.get(0) {", "4\n"),
+        ("let mut a = 1", "let n = &mut a", "print(if a_is_on() { n } else if a_is_on() { 4 } else { 0 })", "print(if a_is_on() { *n } else if a_is_on() { 4 } else { 0 })", "1\n"),
         ("let xs = [3]", "let mut best = a_is_on() ? &xs[0] : &xs[1]", "best += 1; print(best)", "let mut best: int = a_is_on() ? xs[0] : xs[1]", "4\n"),
         ("let xs = [3]", "let mut best = first(&xs, |x| x > 1)", "best += 1; print(best)", "let mut best: int = first(&xs, |x| x > 1)", "4\n"),
     ];
@@ -71,7 +73,7 @@ fn the_line_in_the_help_is_right() {
             return Some(format!("not the line `{right}`: {said}"));
         }
         // The help is for the last line, or for the one where the variable is made.
-        let of_second = right.starts_with("let mut best") || third.is_empty();
+        let of_second = right.contains("let mut best") || third.is_empty();
         let repaired = if of_second { [*first, *right, *third] } else { [*first, *second, *right] };
         let ran = Source::new("help", &program(repaired)).kraken(&["run"]);
         (text(&ran.stdout) != *output).then(|| format!("`{right}`: {}{}", text(&ran.stdout), text(&ran.stderr)))
