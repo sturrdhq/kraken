@@ -162,6 +162,13 @@ pub(super) fn gives_only_quoted(expr: &Expr) -> bool {
     Values::of([expr]).others.is_empty()
 }
 
+/// Each `word.copy()` that can be the value of `expr`. Empty if anything else can be, apart from a text in quotes.
+fn only_copies(expr: &Expr) -> Vec<Span> {
+    let others = Values::of([expr]).others;
+    let are_copies = others.iter().all(|other| copied_by(other).is_some());
+    others.iter().filter(|_| are_copies).map(|other| other.span).collect()
+}
+
 /// Whether `expr` can be a `wanted` if each text in quotes in it becomes a `str` where that needs one.
 pub(super) fn quoted_fits(expr: &Expr, wanted: &Type) -> bool {
     match (&expr.kind, wanted.in_sum()) {
@@ -219,19 +226,38 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Notes the copy in `m.get_or_insert(word.copy(), 0)` if the map can make it itself, and only for a new key. It can if
-    /// nothing changes the text of `word` before that: if the call is right without the copy too.
-    pub(super) fn find_late_copy(&mut self, sig: &FnSig, object: &'a Expr, map: &ExprInfo, args: &'a [CallArg], span: Span) {
-        let Some(key) = args.first().map(|key| &key.value).filter(|key| copied_by(key).is_some()) else { return };
-        self.findings.late_copies.insert(key.span);
-        let (is_right, _) = self.try_out(|me| {
-            let before = me.diagnostics.len();
-            me.check_user_fn_call(sig, Some((object, map.clone())), args, span);
-            me.diagnostics.len() == before
-        });
-        if !is_right {
-            self.findings.late_copies.remove(&key.span);
+    /// Checks a call of `get_or_insert` for a map with `str` keys. The map can make the copy in
+    /// `m.get_or_insert(word.copy(), 0)` itself, and only for a new key, if nothing changes the text of `word` before that:
+    /// if the call is right without the copy too.
+    pub(super) fn check_get_or_insert(
+        &mut self,
+        sig: &FnSig,
+        (object, map): (&'a Expr, ExprInfo),
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        let copies = args.first().map_or_else(Vec::new, |key| only_copies(&key.value));
+        let known = &self.findings.late_copies;
+        // Each one is only tried until it was wrong once. Otherwise, calls inside of calls take twice as long at each level.
+        if !copies.is_empty() && copies.iter().all(|copy| known.get(copy) != Some(&false)) {
+            self.findings.late_copies.extend(copies.iter().map(|copy| (*copy, true)));
+            let call = |me: &mut Self| me.check_user_fn_call(sig, Some((object, map.clone())), args, span);
+            if let Some(found) = self.unless_wrong(call) {
+                return found;
+            }
+            self.findings.late_copies.extend(copies.iter().map(|copy| (*copy, false)));
         }
+        self.check_user_fn_call(sig, Some((object, map)), args, span)
+    }
+
+    /// Whether the map makes every copy in this key itself.
+    pub(super) fn copies_late(&self, key: &Expr) -> bool {
+        let copies = only_copies(key);
+        !copies.is_empty() && copies.iter().all(|copy| self.is_late_copy(copy))
+    }
+
+    pub(super) fn is_late_copy(&self, copy: &Span) -> bool {
+        self.findings.late_copies.get(copy) == Some(&true)
     }
 
     /// Makes the values from `before` a `str` if the one after them is a `str`, as in `known ? "none" : name` and

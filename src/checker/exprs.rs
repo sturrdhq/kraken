@@ -89,6 +89,7 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let path_goes_on = std::mem::take(&mut self.path_goes_on);
         let only_reads = std::mem::take(&mut self.only_reads) || as_place;
+        let expr = copied_by(expr).filter(|_| self.is_late_copy(&expr.span)).unwrap_or(expr);
         let mut info = match &expr.kind {
             ExprKind::Format(parts) => self.check_format(parts, expected, expr.span),
 
