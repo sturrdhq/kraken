@@ -12,6 +12,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `"hi".to_string()`, `"hi".into()` | [Nothing](ref-text.md#where-a-str-is-needed): text in quotes becomes a `str` where one is needed |
 | `name.to_string()`, `name.into()` | `name.copy()` |
 | `Vec<T>`, `&[T]` | `[T]`, `&[T]` |
+| `*r + 1`, `takes(*r)` for `r: &i32` | [`r + 1`, `takes(r)`](ref-borrowing.md#a-pointer-to-a-number) for `r: &int`. Only a change needs the `*`: `*n += 1` |
 | `HashMap<K, V>` | `[K: V]` |
 | `Option<T>` | `T?` |
 | `Result<T, E>` and `?` | `-> T fails E` and `try` |

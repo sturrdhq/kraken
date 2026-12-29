@@ -59,7 +59,7 @@ impl Label for int {
 }
 
 impl Label for bool {
-    fn label(&self) -> str { return str(*self ? "yes" : "no") }
+    fn label(&self) -> str { return str(self ? "yes" : "no") }
 }
 
 struct Pair[T] { a: T, b: T }
@@ -142,7 +142,7 @@ trait Shape {
 }
 
 impl Shape for int {
-    fn area(&self) -> int { return *self * *self }
+    fn area(&self) -> int { return self * self }
 }
 
 struct Pair[T] { a: T, b: T }

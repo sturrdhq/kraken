@@ -28,6 +28,30 @@ print(n)
 //> 2
 ```
 
+### A pointer to a number
+
+Where a number is needed, a pointer to one is enough. Kraken reads the number:
+
+```kraken
+fn next(n: &int) -> int { return n + 1 }
+
+fn main() {
+    let ages = ["Ada": 36]
+    let age = ages.get("Ada") else 0
+    print(next(&age), age * 2)
+}
+//> 37 72
+```
+
+- It works for all numbers, `bool` and `char`: when you calculate or compare, as an index, in an `if`, as an argument, for a field, and as a result.
+- `*n + 1` means the same, and costs the same.
+- To change the number, write the `*`: `*n += 1`. So everybody sees that something outside changes.
+- An `&` that you write yourself is one too many: `next(age)` fits an `int`, and `next(&age)` a `&int`.
+- Without a type, a variable keeps the pointer: `let a = n`. For a number of its own, write `let a: int = n`.
+- The type of the number has to fit. For another one, write `n as float`.
+- A `&int?` that can be `none` isn't read by itself. Give it another value with `else`, or write [`.copy()`](ref-optionals.md) for an `int?`.
+- Everything else, such as a text, a list or a struct, needs a written `.copy()`, because that costs time and memory.
+
 ## &T
 
 A pointer to read. There can be many at the same time. It is copied like a number. A `&str` and a [`&[T]`](ref-list-parts.md) also know their length.

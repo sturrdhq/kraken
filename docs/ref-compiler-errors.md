@@ -2241,7 +2241,7 @@ This type already has the trait, and there can't be a second rule.
 
 ```kraken error
 impl Equatable for int {
-    fn equals(&self, other: &int) -> bool { return *self % 10 == *other % 10 }
+    fn equals(&self, other: &int) -> bool { return self % 10 == other % 10 }
 }
 
 fn main() { print(1 == 11) }
