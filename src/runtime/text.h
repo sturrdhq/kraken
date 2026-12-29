@@ -758,8 +758,23 @@ KR_UNUSED static const KrInstead kr_text_in_html[16] = {
 /* Adds a text so that HTML shows it as it is. The same as `add_escaped` in stdlib/markdown/text.kr. */
 KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) { kr_text_change(b, s, kr_text_not_in_html, kr_text_in_html); }
 
-/* Adds a text with each `"` twice, for a value in quotes. The same as `add_doubled` in stdlib/csv/write.kr. */
-KR_UNUSED static void kr_text_add_doubled(KrStr* b, KrStrView s) {
+/* Adds a text with each `"` twice, for a value in quotes. The same as `add_doubled` in stdlib/csv/write.kr. It is never put into
+ * the loop over the values: that made the ones without quotes, which don't come here, up to an eighth slower. */
+KR_UNUSED KR_NOINLINE static void kr_text_add_doubled(KrStr* b, KrStrView s) {
+    if (s.len - 1u < 8u) {
+        /* The way below takes longer to start than this takes for a few bytes. */
+        kr_text_reserve(b, 2u * s.len);
+        uint8_t* at = b->ptr + b->len;
+        for (size_t i = 0; i < s.len; i++) {
+            const uint8_t c = s.ptr[i];
+            const size_t again = c == '"';
+            at[0] = c;
+            at[again] = c;
+            at += 1u + again;
+        }
+        b->len = (size_t)(at - b->ptr);
+        return;
+    }
     static const uint8_t quote[16] = {[0] = 255, [2] = '"'}; /* without the zero byte */
     static const KrInstead two[16] = {[2] = {"\"\"", 2}};
     kr_text_change(b, s, quote, two);
@@ -855,40 +870,88 @@ typedef enum KrParse {
     KR_PARSE_TOO_LARGE, /* it is a number, but it does not fit */
 } KrParse;
 
-/* An optional + or -, then digits. `out` is only set for KR_PARSE_OK. */
-KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
-    size_t len = s.len;
-    if (KR_UNLIKELY(len == 0)) return KR_PARSE_EMPTY;
-    const uint8_t* p = s.ptr;
-    uint8_t first = p[0];
-    bool negative = first == '-';
-    size_t i = (negative || first == '+') ? 1u : 0u;
-    size_t digits = len - i;
-    if (KR_UNLIKELY(digits == 0)) return KR_PARSE_BAD;
-    /* Up to 18 decimal digits (max 999,999,999,999,999,999 < INT64_MAX) never overflow int64. */
-    if (KR_LIKELY(digits <= 18u)) {
-        uint64_t value = 0;
-        const uint8_t* cur = p + i;
-        const uint8_t* end = p + len;
-        do {
-            uint64_t digit = (uint64_t)(uint8_t)(*cur++ - (uint8_t)'0');
-            if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
-            value = value * 10u + digit;
-        } while (cur < end);
-        *out = (int64_t)(negative ? 0u - value : value);
+/* What is wrong with 8 bytes that should be digits: a bit in each byte that isn't one, and perhaps in the ones above it. */
+KR_UNUSED static inline uint64_t kr_not_digits(uint64_t eight) {
+    return ((eight + UINT64_C(0x4646464646464646)) | (eight - UINT64_C(0x3030303030303030))) & UINT64_C(0x8080808080808080);
+}
+
+/* The number that 8 digits make, with three multiplications instead of eight. The first digit is the lowest byte, and each
+ * one is 0 to 9. */
+KR_UNUSED static inline uint64_t kr_digits_number(uint64_t digits) {
+    digits = digits * 10u + (digits >> 8); /* pairs, then all of them */
+    uint64_t odd = (digits & UINT64_C(0x000000ff000000ff)) * UINT64_C(0x000f424000000064);
+    uint64_t even = (digits >> 16 & UINT64_C(0x000000ff000000ff)) * UINT64_C(0x0000271000000001);
+    return (odd + even) >> 32;
+}
+
+/* The same for the first `n` of 8 bytes, 1 to 8. The ones behind them can be anything. */
+KR_UNUSED static inline uint64_t kr_first_digits(uint64_t eight, size_t n, uint64_t* wrong) {
+    unsigned others = 64u - 8u * (unsigned)n;
+    *wrong |= kr_not_digits(eight) << others;
+    return kr_digits_number((eight - UINT64_C(0x3030303030303030)) << others); /* now there are zeros in front of them */
+}
+
+/* The number of `n` digits, at least 4, for `kr_parse_int`. Up to 19 digits, it reads the last 8 and the ones before them, and
+ * the two can overlap. So all lengths take about the same time, and no loop ends at another place each time. */
+KR_UNUSED __attribute__((noinline)) static KrParse kr_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out) {
+    const uint8_t* end = at + n;
+    if (n <= 8u) {
+        uint32_t first;
+        uint32_t last;
+        memcpy(&first, at, 4);
+        memcpy(&last, end - 4, 4);
+        unsigned others = 64u - 8u * (unsigned)n; /* so many bits stay 0 in front of the first digit */
+        uint64_t eight = (uint64_t)first << others | (uint64_t)last << 32;
+        uint64_t digits = eight - (UINT64_C(0x3030303030303030) << others);
+        if (KR_UNLIKELY(((eight + UINT64_C(0x4646464646464646)) | digits) & UINT64_C(0x8080808080808080))) return KR_PARSE_BAD;
+        int64_t small = (int64_t)kr_digits_number(digits);
+        *out = negative ? -small : small;
         return KR_PARSE_OK;
     }
-    uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u);
+    uint64_t limit = (uint64_t)INT64_MAX + negative;
     uint64_t value = 0;
-    bool too_large = false;
-    for (; i < len; i++) {
-        uint64_t digit = (uint64_t)(uint8_t)(p[i] - (uint8_t)'0');
-        if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
-        if (value > (limit - digit) / 10u) too_large = true;
-        if (!too_large) value = value * 10u + digit;
+    if (KR_LIKELY(n <= 19u)) {
+        uint64_t wrong = 0;
+        if (n > 16u) {
+            value = kr_first_digits(kr_text_8(at), n - 16u, &wrong) * 100000000u;
+            at += n - 16u;
+            n = 16u;
+        }
+        value += kr_first_digits(kr_text_8(at), n - 8u, &wrong);
+        value = value * 100000000u + kr_first_digits(kr_text_8(end - 8), 8u, &wrong);
+        if (KR_UNLIKELY(wrong != 0)) return KR_PARSE_BAD;
+        if (KR_UNLIKELY(value > limit)) return KR_PARSE_TOO_LARGE;
+    } else {
+        bool too_large = false;
+        for (; at < end; at++) {
+            uint64_t digit = (uint64_t)(uint8_t)(*at - (uint8_t)'0');
+            if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
+            if (value > (limit - digit) / 10u) too_large = true;
+            if (!too_large) value = value * 10u + digit;
+        }
+        if (too_large) return KR_PARSE_TOO_LARGE;
     }
-    if (too_large) return KR_PARSE_TOO_LARGE;
     *out = (int64_t)(negative ? 0u - value : value);
+    return KR_PARSE_OK;
+}
+
+/* An optional + or -, then digits. `out` is only set for KR_PARSE_OK. */
+KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
+    if (KR_UNLIKELY(s.len == 0)) return KR_PARSE_EMPTY;
+    const uint8_t* at = s.ptr;
+    const uint8_t* end = at + s.len;
+    bool negative = *at == '-';
+    if (negative || *at == '+') at++;
+    size_t n = (size_t)(end - at);
+    if (n > 3u) return kr_parse_digits(at, n, negative, out);
+    if (KR_UNLIKELY(n == 0)) return KR_PARSE_BAD;
+    int64_t value = 0;
+    do {
+        uint8_t digit = (uint8_t)(*at++ - (uint8_t)'0');
+        if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
+        value = value * 10 + digit;
+    } while (at < end);
+    *out = negative ? -value : value;
     return KR_PARSE_OK;
 }
 
@@ -1055,14 +1118,9 @@ KR_UNUSED KR_NOINLINE static double kr_nearest_float_long(KrStrView s, int64_t w
 KR_UNUSED static inline const uint8_t* kr_read_digits(const uint8_t* at, const uint8_t* end, uint64_t* value) {
     uint64_t v = *value;
     while (end - at >= 8) {
-        uint64_t eight;
-        memcpy(&eight, at, 8);
-        uint64_t digits = eight - UINT64_C(0x3030303030303030);
-        if (((eight + UINT64_C(0x4646464646464646)) | digits) & UINT64_C(0x8080808080808080)) break;
-        digits = digits * 10u + (digits >> 8); /* pairs, then all of them */
-        uint64_t odd = (digits & UINT64_C(0x000000ff000000ff)) * UINT64_C(0x000f424000000064);
-        uint64_t even = (digits >> 16 & UINT64_C(0x000000ff000000ff)) * UINT64_C(0x0000271000000001);
-        v = v * 100000000u + (uint32_t)((odd + even) >> 32);
+        uint64_t eight = kr_text_8(at);
+        if (kr_not_digits(eight) != 0) break;
+        v = v * 100000000u + kr_digits_number(eight - UINT64_C(0x3030303030303030));
         at += 8;
     }
     for (; at < end && (uint8_t)(*at - '0') <= 9u; at++) v = v * 10u + (uint8_t)(*at - '0');
@@ -1119,6 +1177,12 @@ KR_UNUSED static KrParse kr_parse_float(KrStrView s, double* out) {
     if (isinf(value)) return KR_PARSE_TOO_LARGE;
     *out = negative ? -value : value;
     return KR_PARSE_OK;
+}
+
+/* The nearest float to the number that `digits` make, with the last `behind` of them behind the point. For std/json, which has
+ * already read the digits. */
+KR_UNUSED KR_NOINLINE static double kr_float_of_digits(uint64_t digits, size_t behind) {
+    return kr_nearest_float(digits, -(int64_t)behind);
 }
 
 #endif

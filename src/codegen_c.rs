@@ -37,7 +37,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WIDE_H, KRAKEN_WRITER_H, awslc, sixteen_h,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -478,10 +478,16 @@ fn compile_c_once(
     let pieces;
     let mut table = None;
     // Without a cache folder, the program still works.
-    let calls_object = known.and_then(|_| cache::folder().ok());
-    let calls_object = match calls_object.map(|root| parallel_build::cached_calls_object(&root, c_source.contains(CLEANS_UP), needed)) {
+    let mut no_list = None;
+    let cleans_up = c_source.contains(CLEANS_UP);
+    let make_object = |root: PathBuf| parallel_build::cached_calls_object(&root, cleans_up, needed);
+    let calls_object = match known.map(|_| cache::folder().and_then(make_object)) {
         // Somebody has just emptied the folder, so the next run can make it.
         Some(Err(problem)) if needed.is_one_gone() => return Err(problem),
+        Some(Err(problem)) => {
+            no_list = Some(problem);
+            None
+        }
         made => made.and_then(Result::ok),
     };
     if let (Some(known), Some(calls_object)) = (known, &calls_object) {
@@ -497,7 +503,10 @@ fn compile_c_once(
         pieces = Pieces::read(&object, c_source);
         if let Some(pieces) = &pieces {
             let file = folder.0.join("calls");
-            table = Table::new(std::slice::from_ref(pieces), known).link(&file, &mut cmd);
+            let linked = Table::new(std::slice::from_ref(pieces), known).link(&file, &mut cmd);
+            table = linked.map_err(|problem| no_list = Some(problem)).ok();
+        } else {
+            no_list = Some(calls::NOT_READ.to_string());
         }
         cmd.arg(&object).arg(calls_object);
     } else {
@@ -535,8 +544,11 @@ fn compile_c_once(
     }
 
     clang::run(&mut cmd)?;
-    if let Some(table) = table {
-        table.finish(out_bin);
+    if table.is_some_and(|table| table.finish(out_bin).is_none()) {
+        no_list = Some(calls::NOT_FINISHED.to_string());
+    }
+    if let Some(why) = no_list {
+        calls::say_no_list(&why);
     }
     // clang does this itself if it makes the program from the C code in one step.
     if cfg!(target_os = "macos") && !release && calls_object.is_some() {
@@ -604,9 +616,23 @@ struct SccEmitted {
 /// With more than this to close in one function, there is one guard for all, see `guards_of`.
 const MANY_TO_CLOSE: usize = 16;
 
+/// How many levels of a value that contains itself are dropped by calls in calls. What is deeper takes a loop.
+const NEAR: usize = 24;
+
+/// How many parts the loop for the deeper levels can remember without memory of its own.
+const ON_STACK: usize = 16;
+
 /// Each part that can be moved away on its own counts, because clang writes out the closing of each one.
 fn many_to_close(guards: &[Guard]) -> bool {
     guards.iter().map(|guard| guard.parts.as_ref().map_or(1, Vec::len)).sum::<usize>() > MANY_TO_CLOSE
+}
+
+/// What a function that starts a task needs if the task can't start, see `CGenerator::unstarted`.
+#[derive(Default)]
+struct Unstarted {
+    closes: String, // a function
+    before: String,
+    after: &'static str,
 }
 
 /// What the guards of a function need in C.
@@ -771,6 +797,8 @@ struct CGenerator<'a> {
     called_again_by_c: HashSet<&'a str>,
     /// The functions that C calls with a closure that C can free while it runs.
     freed_while_it_runs: HashSet<&'a str>,
+    /// The functions that can have a `&` to a value of C. `None` if these can be all.
+    gets_from_c: Option<HashSet<String>>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -810,6 +838,10 @@ struct CGenerator<'a> {
     same_keys: HashSet<Type>,
     hashed_keys: HashSet<Type>,
     has_word_keys: bool,
+    /// The types whose `key` gives something that has to be closed, with the function for that.
+    ended_keys: HashSet<Type>,
+    /// Whether there is a function already that frees the new table of a map after a crash.
+    has_new_tables: bool,
     number_ops: Vec<NumberOp>,
     map_set: HashSet<(Type, Type)>,
     optionals: Vec<Type>,
@@ -936,6 +968,7 @@ impl<'a> CGenerator<'a> {
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
+            gets_from_c: crashes::gets_from_c(module, registry),
             waits_in_c,
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
@@ -963,6 +996,8 @@ impl<'a> CGenerator<'a> {
             same_keys: HashSet::new(),
             hashed_keys: HashSet::new(),
             has_word_keys: false,
+            ended_keys: HashSet::new(),
+            has_new_tables: false,
             number_ops: Vec::new(),
             map_set: HashSet::new(),
             optionals: Vec::new(),
@@ -1235,6 +1270,7 @@ impl<'a> CGenerator<'a> {
             self.emit_called_by_c();
         }
         self.out.push_str(runtime_header_prefix);
+        self.out.push_str(KRAKEN_WIDE_H);
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
@@ -1312,6 +1348,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_COMPRESS_H);
             }
             if uses_bytes {
+                self.out.push_str(sixteen_h());
                 self.out.push_str(KRAKEN_BYTES_H);
             }
             if uses_crypto {
@@ -1475,6 +1512,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(SHOWS);
         }
         self.out.push_str(KRAKEN_RUNTIME_H);
+        self.out.push_str(KRAKEN_WIDE_H);
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
@@ -1631,6 +1669,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListChange { elem_ty, .. }
             | IrInst::ListLen { elem_ty, .. }
             | IrInst::ListGet { elem_ty, .. }
+            | IrInst::ListEnd { elem_ty, .. }
             | IrInst::ListContains { elem_ty, .. }
             | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
@@ -3087,11 +3126,13 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
         } else {
-            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, and showing one its `string`.
+            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, showing one its `string`,
+            // and a map the `key` of its keys.
             for f in &self.module.functions {
                 let is_used = match f.name.rsplit_once('.') {
                     Some((owner, "close")) => self.registry.closes_itself(owner),
                     Some((owner, "equals")) => self.registry.has_equals(owner),
+                    Some(_) if self.registry.is_own_key(&f.name) => true,
                     Some((owner, name)) => self.registry.own_string(owner) == Some(name.trim_end_matches(SHOW)),
                     _ => false,
                 };
@@ -3398,7 +3439,7 @@ impl<'a> CGenerator<'a> {
         let equal = match elem {
             Type::Str => "kr_strview_eq(kr_str_as_view(&xs->data[i]), val)".to_string(),
             Type::StrView => "kr_strview_eq(xs->data[i], val)".to_string(),
-            _ if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) => {
+            _ if needs_eq_helper(elem) && self.registry.is_compared_by_address(elem) => {
                 format!("kr_eq_{}(&xs->data[i], val)", self.mangle(elem))
             }
             _ => self.emit_eq_expr(elem, "xs->data[i]", "(*val)"),
@@ -3446,23 +3487,25 @@ impl<'a> CGenerator<'a> {
              \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_fatal(\"out of memory\");\n\
              \x20       total += l->data[i].len;\n\
              \x20   }}\n\
+             \x20   /* A short separator is one write of 8 bytes, and the next item covers what is too much. */\n\
+             \x20   uint64_t short_sep = 0;\n\
              \x20   if (l->len > 1u && sep.len > 0) {{\n\
              \x20       size_t seps = l->len - 1u;\n\
              \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_fatal(\"out of memory\");\n\
              \x20       total += seps * sep.len;\n\
+             \x20       if (sep.len <= 8u) short_sep = kr_short_text(sep.ptr, sep.len);\n\
              \x20   }}\n\
              \x20   if (total == 0) return (KrStr){{ NULL, 0, 0 }};\n\
              \x20   uint8_t* buf = (uint8_t*)kr_xmalloc(total);\n\
-             \x20   size_t pos = 0;\n\
+             \x20   uint8_t* to = buf;\n\
+             \x20   uint8_t* end = buf + total;\n\
              \x20   for (size_t i = 0; i < l->len; i++) {{\n\
              \x20       if (i > 0 && sep.len > 0) {{\n\
-             \x20           memcpy(buf + pos, sep.ptr, sep.len);\n\
-             \x20           pos += sep.len;\n\
+             \x20           if (KR_LIKELY(sep.len <= 8u && end - to >= 8)) memcpy(to, &short_sep, 8);\n\
+             \x20           else kr_put_text(to, sep.ptr, sep.len);\n\
+             \x20           to += sep.len;\n\
              \x20       }}\n\
-             \x20       if (l->data[i].len > 0) {{\n\
-             \x20           memcpy(buf + pos, l->data[i].ptr, l->data[i].len);\n\
-             \x20           pos += l->data[i].len;\n\
-             \x20       }}\n\
+             \x20       to = kr_put_text(to, l->data[i].ptr, l->data[i].len);\n\
              \x20   }}\n\
              \x20   return (KrStr){{ buf, total, total }};\n\
              }}\n"
@@ -3645,10 +3688,13 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => {
                 self.emit_eq_expr(behind_refs(view), &self.behind(view, a), &self.behind(view, b))
             }
-            t if needs_eq_helper(t) && self.registry.compares_by_equals(t) => {
+            t if needs_eq_helper(t) && self.registry.is_compared_by_address(t) => {
                 format!("kr_eq_{}(&{a}, &{b})", self.mangle(t))
             }
             t if needs_eq_helper(t) => format!("kr_eq_{}({a}, {b})", self.mangle(t)),
+            // Functions can't be compared, so nothing calls the code that this is for.
+            Type::Ref { .. } if matches!(behind_refs(ty), Type::Fn(_)) => format!("{a} == {b}"),
+            Type::Ref { inner, .. } => self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})")),
             _ => format!("{a} == {b}"),
         }
     }
@@ -4226,10 +4272,7 @@ impl<'a> CGenerator<'a> {
              extern size_t {keys}_find(const void* entries, size_t cap, size_t entry, {key} key{hash});"
         )
         .unwrap();
-        if self.has_get_or_insert(k) {
-            if Self::hash_is_a_call(k) {
-                writeln!(self.out, "extern KrMapFound {keys}_look(const void* entries, size_t cap, size_t entry, {key} key);").unwrap();
-            }
+        if self.has_get_or_insert(k) && !Self::hash_is_a_call(k) {
             writeln!(self.out, "extern size_t {keys}_add(void* map, size_t entry, {key} key, uint64_t hash);").unwrap();
         }
     }
@@ -4277,6 +4320,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
+        let (new_table, new_is_used) = self.emit_new_table_guard(k);
         // `grow` moves all entries to a new table. If there also is a new key, it gives the slot of the key, which is
         // already marked.
         writeln!(
@@ -4284,6 +4328,7 @@ impl<'a> CGenerator<'a> {
             "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, size_t cap, bool add, {key} new_key) {{\n\
              \x20   KrMapAny m = kr_map_read(map);\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
+             {new_table}\
              \x20   uint8_t* marks = entries + cap * entry;\n\
              \x20   uint64_t salt = kr_map_salt(marks, cap);\n\
              \x20   uint64_t counts = 0;\n\
@@ -4303,6 +4348,7 @@ impl<'a> CGenerator<'a> {
              \x20           marks[to] = (uint8_t)(hash >> 57);\n\
              \x20       }}\n\
              \x20       if (!more) {{\n\
+             {new_is_used}\
              \x20           kr_map_free(m.entries, m.cap, entry);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, cap), cap);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + add);\n\
@@ -4332,17 +4378,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
-        if self.has_get_or_insert(k) {
-            if Self::hash_is_a_call(k) {
-                writeln!(
-                    self.out,
-                    "KR_NOINLINE {link}KrMapFound {keys}_look(const void* entries, size_t cap, size_t entry, {key} key) {{\n\
-                     {find_hash}\
-                     \x20   return (KrMapFound){{ {keys}_search((const uint8_t*)entries, cap, entry, key, hash), hash }};\n\
-                     }}"
-                )
-                .unwrap();
-            }
+        if self.has_get_or_insert(k) && !Self::hash_is_a_call(k) {
             // Takes a slot for a key that isn't in the map.
             writeln!(
                 self.out,
@@ -4397,37 +4433,62 @@ impl<'a> CGenerator<'a> {
         if self.has_nothing(v) { format!("{}_nothing", self.map_names(k, v).prefix) } else { format!("{entry}.val") }
     }
 
-    /// `m.get_or_insert(key, value)`. The search also gives the hash, so a new key isn't hashed or searched again. A `str`
-    /// key comes as a `&str`, and `own` has it too if the map can keep it. Otherwise a new one is copied.
+    /// Whether a `Set` takes the new one of two equal values of type `k` and frees the old one. Nobody can tell them apart if
+    /// all of a value counts and there is no pointer in it, which `same_place` could ask for. The blocks that this frees are
+    /// the next ones to be used. The old values often lie in memory in the order in which the set was filled, and the new ones
+    /// at random, if their blocks come from a set that ended. So this keeps a program that fills large sets of texts again and
+    /// again from getting slower. Without anything to free, it would only be work.
+    fn set_takes_new(&self, k: &Type, v: &Type) -> bool {
+        let types = self.registry;
+        let own_rule = !types.by_key(k).is_empty() || types.compares_by_function(k);
+        self.has_nothing(v) && self.needs_drop(k) && !own_rule && !types.contains_borrow(k)
+    }
+
+    /// `m.get_or_insert(key, value)`. A new key isn't hashed or searched again: one call does both, or the search in place
+    /// also gives the hash. A `str` key comes as a `&str`, and `own` has it too if the map can keep it. Otherwise a new one is
+    /// copied.
     fn emit_map_get_or_insert(&mut self, k: &Type, v: &Type) {
         let MapNames { map, entry, prefix, val, lookup, .. } = self.map_names(k, v);
         let keys = self.map_keys(k);
-        let entry_val = self.entry_val(k, v, "m->entries[found.slot]");
+        let entry_val = self.entry_val(k, v, "m->entries[slot]");
         let set_val = if self.has_nothing(v) { "(void)val;".to_string() } else { format!("{entry_val} = val;") };
-        let find = if Self::hash_is_a_call(k) {
-            format!("found = {keys}_look(m->entries, m->cap, sizeof({entry}), key);")
+        let (find, is_new) = if Self::hash_is_a_call(k) {
+            let put = format!("KrMapPut put = {keys}_put(m, sizeof({entry}), key);\n    size_t slot = put.slot;");
+            (put, "!put.old")
         } else {
             // The first group of slots is searched in place, like in `_find`.
             let hash = self.emit_hash_expr(k, "key", "kr_map_salt(m->entries + m->cap, m->cap)");
             let is_it = self.emit_eq_expr(k, "m->entries[i].key", "key");
-            format!(
-                "found.hash = {hash};\n\
-                 \x20       size_t at = kr_map_start(found.hash, kr_map_mask(m->cap));\n\
+            let search = format!(
+                "size_t slot = KR_MAP_NOWHERE;\n\
+                 \x20   uint64_t hash = 0;\n\
+                 \x20   if (KR_LIKELY(m->cap != 0)) {{\n\
+                 \x20       hash = {hash};\n\
+                 \x20       size_t at = kr_map_start(hash, kr_map_mask(m->cap));\n\
                  \x20       uint64_t group = kr_map_group((const uint8_t*)(m->entries + m->cap), at);\n\
-                 \x20       uint64_t hits = kr_map_hits(group, found.hash);\n\
+                 \x20       uint64_t hits = kr_map_hits(group, hash);\n\
                  \x20       size_t i = hits != 0 ? at + kr_map_first(hits) : KR_MAP_NOWHERE;\n\
-                 \x20       if (KR_LIKELY(hits != 0 ? {is_it} : kr_map_empty(group) != 0)) found.slot = i;\n\
-                 \x20       else found.slot = {keys}_find(m->entries, m->cap, sizeof({entry}), key, found.hash);"
-            )
+                 \x20       if (KR_LIKELY(hits != 0 ? {is_it} : kr_map_empty(group) != 0)) slot = i;\n\
+                 \x20       else slot = {keys}_find(m->entries, m->cap, sizeof({entry}), key, hash);\n\
+                 \x20   }}\n\
+                 \x20   bool is_new = slot == KR_MAP_NOWHERE;\n\
+                 \x20   if (KR_UNLIKELY(is_new)) slot = {keys}_add(m, sizeof({entry}), key, hash);"
+            );
+            (search, "is_new")
+        };
+        // The key that isn't needed is in `own` afterwards.
+        let swap = match self.set_takes_new(k, v) {
+            true => format!("{} old = m->entries[slot].key; m->entries[slot].key = *own; *own = old; ", self.c_type(k)),
+            false => String::new(),
         };
         let (own, store_key, drop_key) = match k {
             Type::Str => (
                 ", KrStr* own",
                 "own != NULL ? *own : kr_str_from_view(key)",
-                "        if (own != NULL) kr_str_drop(own);\n".to_string(),
+                format!("        if (own != NULL) {{ {swap}kr_str_drop(own); }}\n"),
             ),
             k if k.is_made_of_keys() => {
-                let drop = self.emit_drop_call(k, "own").map(|drop| format!("        {drop};\n"));
+                let drop = self.emit_drop_call(k, "own").map(|drop| format!("        {swap}{drop};\n"));
                 (", KEY* own", "*key", drop.unwrap_or_else(|| "        (void)own;\n".to_string()))
             }
             _ => ("", "key", String::new()),
@@ -4441,13 +4502,9 @@ impl<'a> CGenerator<'a> {
         writeln!(
             self.out,
             "KR_UNUSED static inline {val}* {prefix}_get_or_insert({map}* m, {lookup} key{own}, {val} val) {{\n\
-             \x20   KrMapFound found = {{ KR_MAP_NOWHERE, 0 }};\n\
-             \x20   if (KR_LIKELY(m->cap != 0)) {{\n\
-             \x20       {find}\n\
-             \x20   }}\n\
-             \x20   if (KR_UNLIKELY(found.slot == KR_MAP_NOWHERE)) {{\n\
-             \x20       found.slot = {keys}_add(m, sizeof({entry}), key, found.hash);\n\
-             \x20       m->entries[found.slot].key = {store_key};\n\
+             \x20   {find}\n\
+             \x20   if (KR_UNLIKELY({is_new})) {{\n\
+             \x20       m->entries[slot].key = {store_key};\n\
              \x20       {set_val}\n\
              \x20   }}{drop}\n\
              \x20   return &{entry_val};\n\
@@ -4981,10 +5038,11 @@ impl<'a> CGenerator<'a> {
              \x20   }} u;\n\
              }} KrDW_scc{scc_id};\n\
              typedef struct {{\n\
-             \x20   KrDW_scc{scc_id} inline_buf[64];\n\
+             \x20   KrDW_scc{scc_id} inline_buf[{ON_STACK}];\n\
              \x20   KrDW_scc{scc_id}* buf;\n\
              \x20   size_t len;\n\
              \x20   size_t cap;\n\
+             \x20   uint32_t near; /* so many more levels are dropped by a call in a call */\n\
              }} KrDStk_scc{scc_id};\n\
              KR_UNUSED static inline void kr_dstk{scc_id}_push(KrDStk_scc{scc_id}* s, KrDW_scc{scc_id} item) {{\n\
              \x20   if (s->len == s->cap) {{\n\
@@ -5029,6 +5087,24 @@ impl<'a> CGenerator<'a> {
             )
             .unwrap();
         }
+
+        // One function for each kind of box, list and map: it drops the value and all that it owns. The first levels are calls in
+        // calls. That is fast, and the fields close in their order. The last of these levels runs the loop below, which needs no
+        // more of the C stack, however deep the value is. It also ends there, so a wide value never leaves much on `stk`.
+        let boxes = box_types.iter().enumerate().map(|(i, ty)| (b_off + i, self.c_type(ty)));
+        let lists = list_elems.iter().enumerate().map(|(i, ty)| (l_off + i, self.c_type(ty)));
+        let maps = map_kvs.iter().enumerate().map(|(i, (k, v))| {
+            (m_off + i, format!("KrMapEntry_{}__{}", self.mangle(k), self.mangle(v)))
+        });
+        let heads: Vec<String> = boxes
+            .map(|(tag, ct)| format!("{tag}({ct}* d, KrDStk_scc{scc_id}* stk)"))
+            .chain(lists.map(|(tag, ct)| format!("{tag}({ct}* d, size_t len, size_t cap, KrDStk_scc{scc_id}* stk)")))
+            .chain(maps.map(|(tag, ct)| format!("{tag}({ct}* d, size_t cap, KrDStk_scc{scc_id}* stk)")))
+            .collect();
+        for head in &heads {
+            writeln!(self.out, "KR_UNUSED static void kr_scc{scc_id}_go_{head};").unwrap();
+        }
+        writeln!(self.out, "KR_UNUSED static void kr_scc{scc_id}_drop_run(KrDStk_scc{scc_id}* stk, size_t from);").unwrap();
 
         // Define acyclic inline expanders for all Struct/Enum members
         for name in &members {
@@ -5079,7 +5155,7 @@ impl<'a> CGenerator<'a> {
                             let tag = b_off + box_idx[fty];
                             writeln!(
                                 self.out,
-                                "            if (v->u.c{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.c{vidx}.f{fidx}); v->u.c{vidx}.f{fidx} = NULL; }}"
+                                "            if (v->u.c{vidx}.f{fidx} != NULL) {{ kr_scc{scc_id}_go_{tag}(v->u.c{vidx}.f{fidx}, stk); v->u.c{vidx}.f{fidx} = NULL; }}"
                             )
                             .unwrap();
                         } else {
@@ -5104,11 +5180,51 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        // Worklist runner
+        for (i, head) in heads.iter().enumerate() {
+            let push = if i < l_off {
+                format!("kr_dstk{scc_id}_push_box(stk, {i}u, d);")
+            } else if i < m_off {
+                format!("kr_dstk{scc_id}_push_list(stk, {i}u, d, 0, len, cap);")
+            } else {
+                format!("kr_dstk{scc_id}_push_map(stk, {i}u, d, 0, cap);")
+            };
+            writeln!(
+                self.out,
+                "KR_UNUSED static void kr_scc{scc_id}_go_{head} {{\n\
+                 \x20   if (stk->near == 0) {{\n\
+                 \x20       {push}\n\
+                 \x20       return;\n\
+                 \x20   }}\n\
+                 \x20   stk->near--;"
+            )
+            .unwrap();
+            let loops = format!("size_t from = stk->len;\n        {push}\n        kr_scc{scc_id}_drop_run(stk, from);");
+            if i >= m_off {
+                writeln!(self.out, "    {{\n        {loops}\n    }}").unwrap();
+            } else {
+                writeln!(self.out, "    if (stk->near == 0) {{\n        {loops}\n    }} else {{").unwrap();
+                let (ty, value, indent, bytes) = if i < l_off {
+                    (box_types[i].clone(), "d", "        ", "")
+                } else {
+                    writeln!(self.out, "        for (size_t i = 0; i < len; i++) {{").unwrap();
+                    (list_elems[i - l_off].clone(), "(&d[i])", "            ", "cap * ")
+                };
+                self.emit_scc_drop_field(
+                    scc_id, &ty, value, &box_idx, b_off, &list_idx, l_off, &map_idx, m_off, 0, indent,
+                );
+                if i >= l_off {
+                    writeln!(self.out, "        }}").unwrap();
+                }
+                writeln!(self.out, "        kr_free(d, {bytes}sizeof(*d));\n    }}").unwrap();
+            }
+            writeln!(self.out, "    stk->near++;\n}}").unwrap();
+        }
+
+        // The loop. It ends when `stk` has as many values as at the start.
         writeln!(
             self.out,
-            "KR_UNUSED static void kr_scc{scc_id}_drop_run(KrDStk_scc{scc_id}* stk) {{\n\
-             \x20   while (stk->len > 0) {{\n\
+            "KR_UNUSED static void kr_scc{scc_id}_drop_run(KrDStk_scc{scc_id}* stk, size_t from) {{\n\
+             \x20   while (stk->len > from) {{\n\
              \x20       KrDW_scc{scc_id} w = stk->buf[--stk->len];\n\
              \x20       switch (w.kind) {{"
         )
@@ -5269,9 +5385,6 @@ impl<'a> CGenerator<'a> {
             "            default: break;\n\
              \x20       }}\n\
              \x20   }}\n\
-             \x20   if (stk->buf != stk->inline_buf) {{\n\
-             \x20       kr_free(stk->buf, stk->cap * sizeof(KrDW_scc{scc_id}));\n\
-             \x20   }}\n\
              }}"
         )
         .unwrap();
@@ -5288,7 +5401,7 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "{link}void kr_drop_{m}({ct}* v) {{\n\
                  \x20   KrDStk_scc{scc_id} _stk;\n\
-                 \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
+                 \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = {ON_STACK}u; _stk.near = {NEAR}u;\n\
                  \x20   KrDStk_scc{scc_id}* stk = &_stk;"
             )
             .unwrap();
@@ -5305,7 +5418,11 @@ impl<'a> CGenerator<'a> {
                 0,
                 "    ",
             );
-            writeln!(self.out, "    kr_scc{scc_id}_drop_run(stk);\n}}").unwrap();
+            writeln!(
+                self.out,
+                "    if (_stk.buf != _stk.inline_buf) kr_free(_stk.buf, _stk.cap * sizeof(KrDW_scc{scc_id}));\n}}"
+            )
+            .unwrap();
             drop_emitted.insert(ty.clone());
         }
     }
@@ -5341,7 +5458,7 @@ impl<'a> CGenerator<'a> {
                     let tag = b_off + box_idx[inner.as_ref()];
                     writeln!(
                         self.out,
-                        "{indent}if (*{ptr_expr} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, *{ptr_expr}); *{ptr_expr} = NULL; }}"
+                        "{indent}if (*{ptr_expr} != NULL) {{ kr_scc{scc_id}_go_{tag}(*{ptr_expr}, stk); *{ptr_expr} = NULL; }}"
                     )
                     .unwrap();
                 } else {
@@ -5368,7 +5485,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "{indent}if ({ptr_expr}->data != NULL) {{\n\
-                     {indent}    kr_dstk{scc_id}_push_list(stk, {tag}u, {ptr_expr}->data, 0, {ptr_expr}->len, {ptr_expr}->cap);\n\
+                     {indent}    kr_scc{scc_id}_go_{tag}({ptr_expr}->data, {ptr_expr}->len, {ptr_expr}->cap, stk);\n\
                      {indent}    {ptr_expr}->data = NULL; {ptr_expr}->len = 0; {ptr_expr}->cap = 0;\n\
                      {indent}}}"
                 )
@@ -5380,7 +5497,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "{indent}if ({ptr_expr}->entries != NULL) {{\n\
-                     {indent}    kr_dstk{scc_id}_push_map(stk, {tag}u, {ptr_expr}->entries, 0, {ptr_expr}->cap);\n\
+                     {indent}    kr_scc{scc_id}_go_{tag}({ptr_expr}->entries, {ptr_expr}->cap, stk);\n\
                      {indent}    {ptr_expr}->entries = NULL; {ptr_expr}->len = 0; {ptr_expr}->cap = 0; {ptr_expr}->left = 0;\n\
                      {indent}}}"
                 )
@@ -6274,7 +6391,7 @@ impl<'a> CGenerator<'a> {
             if !needs_eq_helper(ty) {
                 continue;
             }
-            let by_pointer = self.registry.compares_by_equals(ty);
+            let by_pointer = self.registry.is_compared_by_address(ty);
             writeln!(
                 self.out,
                 "{} {{\n\
@@ -6865,7 +6982,7 @@ impl<'a> CGenerator<'a> {
     fn eq_helper_sig(&self, ty: &Type) -> String {
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
         let link = self.linkage();
-        if self.registry.compares_by_equals(ty) {
+        if self.registry.is_compared_by_address(ty) {
             return format!("{link}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
         }
         format!("{link}bool kr_eq_{m}({ct} a, {ct} b)")
@@ -6874,10 +6991,33 @@ impl<'a> CGenerator<'a> {
     fn eq_helper_decl_sig(&self, ty: &Type) -> String {
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
         let decl = self.decl_linkage();
-        if self.registry.compares_by_equals(ty) {
-            return format!("{decl}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
+        if self.registry.is_compared_by_address(ty) {
+            // In another file, clang can't see that `a == b` and then `a != b` ask the same thing.
+            let pure = if self.sharded && self.only_reads(ty, &mut Vec::new()) { " __attribute__((__pure__))" } else { "" };
+            return format!("{decl}bool kr_eq_{m}({ct} const* a, {ct} const* b){pure}");
         }
         format!("{decl}bool kr_eq_{m}({ct} a, {ct} b)")
+    }
+
+    /// Whether comparing two values of type `ty` changes nothing at all. An `equals` can do anything, and a value that contains
+    /// itself needs memory for the way through it. `seen` are the types around this one.
+    fn only_reads(&self, ty: &Type, seen: &mut Vec<Type>) -> bool {
+        match ty {
+            Type::Int(_) | Type::Float(_) | Type::Char | Type::Bool | Type::Str | Type::StrView | Type::CPtr { .. } => return true,
+            Type::Struct(name) | Type::Enum(name) if self.registry.has_equals(name) => return false,
+            _ if seen.contains(ty) => return false,
+            _ => seen.push(ty.clone()),
+        }
+        let reads = match ty {
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Ref { inner, .. } => self.only_reads(inner, seen),
+            Type::Struct(name) => self
+                .structs_by_name
+                .get(name)
+                .is_some_and(|s| s.fields.iter().all(|(_, field)| self.only_reads(field, seen))),
+            _ => false,
+        };
+        seen.pop();
+        reads
     }
 
     /// Calls the `equals` of the type `name` with two pointers.
@@ -6892,8 +7032,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_eq_helper(&mut self, ty: &Type) {
         writeln!(self.out, "{} {{", self.eq_helper_sig(ty)).unwrap();
-        // With an `equals` somewhere inside, the helper gets pointers.
-        let (a, b) = if self.registry.compares_by_equals(ty) { ("(*a)", "(*b)") } else { ("a", "b") };
+        let (a, b) = if self.registry.is_compared_by_address(ty) { ("(*a)", "(*b)") } else { ("a", "b") };
         match ty {
             Type::Struct(name) | Type::Enum(name) if self.registry.has_equals(name) => {
                 writeln!(self.out, "    return {};", self.equals_call(name, "a", "b")).unwrap();
@@ -6975,6 +7114,10 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
+            // For a few bytes, clang turns this into one or two loads. In a loop that ends early, it would compare one by one.
+            Type::Array(elem, len) if *len > 0 && is_plain(elem) => {
+                writeln!(self.out, "    return memcmp({a}.data, {b}.data, sizeof({a}.data)) == 0;").unwrap();
+            }
             Type::Array(elem, len) => {
                 if *len == 0 {
                     writeln!(self.out, "    (void)a; (void)b; return true;").unwrap();
@@ -7020,10 +7163,12 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
             Type::Optional(inner) => {
-                if is_nullable_pointer(ty) {
-                    writeln!(self.out, "    return a == b;").unwrap();
-                } else if self.is_opt_boxed(ty) {
-                    let eq = self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})"));
+                if is_nullable_pointer(ty) || self.is_opt_boxed(ty) {
+                    // A pointer that can be `none` is the pointer itself, and a box is a pointer to the value.
+                    let eq = match is_nullable_pointer(ty) {
+                        true => self.emit_eq_expr(inner, a, b),
+                        false => self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})")),
+                    };
                     writeln!(
                         self.out,
                         "    if ({a} == NULL && {b} == NULL) return true;\n\
@@ -7108,12 +7253,33 @@ impl<'a> CGenerator<'a> {
         if self.is_given_by_address(ty) { format!("&{value}") } else { value.to_string() }
     }
 
-    /// A parameter of `f` in C. Nobody else has the value behind an address, and the function keeps no pointer to it.
+    /// A parameter of `f` in C. If it is the address of a large value, nobody else has that value, and the function keeps no
+    /// pointer to it.
+    ///
+    /// `KR_READABLE` is `static 1` on x86-64. It tells clang that everything a `&` points to can be read as long as the
+    /// function runs, as rustc does with `dereferenceable`. So it may read a neighbour in an array before it knows whether the
+    /// program needs it, and an `if` becomes a calculation without a guess: a search on a board of 7 x 6 takes 93 instead of
+    /// 108 ms. On ARM it is empty, because there the calculation can take longer than the guess: a hash map written in Kraken
+    /// took 246 instead of 186 M cycles.
+    ///
+    /// This is true for every `&` of Kraken, because a borrow lasts until the call is over, and nothing else can free or
+    /// change the value until then. A task can't have a `&` from outside, and what a `Mutex` or `Shared` holds isn't in the
+    /// value itself. (Rust leaves it out for an `UnsafeCell`, which is.) It isn't true for what C gives to a function that it
+    /// calls: that can be null, and C can free it before the function is done.
     fn param(&self, f: &IrFunction, id: LocalId, ty: &Type) -> String {
-        if f.is_called_by_c() || !self.is_given_by_address(ty) {
+        if !f.is_called_by_c() && self.is_given_by_address(ty) {
+            return format!("{} KR_ITS_OWN p{id}", self.c_type(ty));
+        }
+        let Type::Ref { mutable, inner } = ty else {
+            return format!("{} v{id}", self.param_type(f, ty));
+        };
+        let is_c_struct = matches!(&**inner, Type::Struct(name) if self.registry.c_structs.contains(name));
+        let is_from_c = is_c_struct || self.gets_from_c.as_ref().is_none_or(|names| names.contains(&f.name));
+        if is_from_c || ty.as_closure().is_some() || is_view(ty) {
             return format!("{} v{id}", self.param_type(f, ty));
         }
-        format!("{} KR_ITS_OWN p{id}", self.c_type(ty))
+        let to = self.c_type(inner);
+        if *mutable { format!("{to} v{id}[restrict KR_READABLE]") } else { format!("{to} const v{id}[KR_READABLE]") }
     }
 
     /// In the code of `f`, which starts at `start`: makes `v3` stand for the value behind the address `p3`, and `v5` for the
@@ -9309,6 +9475,15 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    v{dst} = ({ct})({op_str}({v}));").unwrap();
                 }
             }
+            IrInst::SamePlace { dst, left, right } => {
+                let ty = &f.locals[*left].ty;
+                let same = match (is_view(ty), ty) {
+                    (true, _) => format!("v{left}.data == v{right}.data && v{left}.len == v{right}.len"),
+                    (_, Type::StrView) => format!("v{left}.ptr == v{right}.ptr && v{left}.len == v{right}.len"),
+                    _ => format!("(void const*)v{left} == (void const*)v{right}"),
+                };
+                writeln!(self.out, "    v{dst} = {same};").unwrap();
+            }
             IrInst::EqBehind {
                 dst,
                 negated,
@@ -9719,6 +9894,33 @@ impl<'a> CGenerator<'a> {
                     )
                     .unwrap();
                 }
+            }
+            // Written at its place, and `clang` is told that the address of an item isn't NULL. Otherwise it compares the pointer
+            // with NULL too, and a loop that reads both ends takes 20% longer. It isn't enough to tell it about the memory of
+            // the list: with `-fwrapv`, it thinks that `&data[len - 1]` could still be NULL.
+            // It is true for items without fields too: in C, every type has a byte (`_dummy`, `_empty`), and a struct of C with
+            // nothing in it is an error. So a list with items never asks for 0 bytes, the only time `kr_xmalloc` gives NULL.
+            IrInst::ListEnd { dst, list, last, elem_ty, is_ref } => {
+                let (data, len) = match self.func.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
+                    Some(hb) => (hb.ptr_name.clone(), hb.len_name.clone()),
+                    None => {
+                        let list = self.fields_of(*list, *is_ref);
+                        (format!("{list}data"), format!("{list}len"))
+                    }
+                };
+                let item = if *last { format!("{data}[{len} - 1]") } else { format!("{data}[0]") };
+                let opt = self.local_type(*dst).clone();
+                let (some, none) = if is_nullable_pointer(&opt) {
+                    (format!("v{dst} = &{item}; KR_ALWAYS(v{dst} != NULL);"), format!("v{dst} = NULL;"))
+                } else if *elem_ty == Type::Str {
+                    let none = self.put_none(&opt, &format!("v{dst}"));
+                    let some = self.put_some(&opt, &format!("v{dst}"), &format!("kr_str_as_view(&{item})"));
+                    (some, format!("v{dst}.val.ptr = NULL; {none}"))
+                } else {
+                    let some = self.put_some(&opt, &format!("v{dst}"), &self.ref_to(elem_ty, &item));
+                    (some, self.put_none(&opt, &format!("v{dst}")))
+                };
+                writeln!(self.out, "    if ({len} > 0) {{ {some} }} else {{ {none} }}").unwrap();
             }
             IrInst::ListContains {
                 dst,
@@ -10307,11 +10509,12 @@ impl<'a> CGenerator<'a> {
                             (IntMathOp::SaturatingMul, false) => format!("({ct}){max_c}"),
                             _ => unreachable!(),
                         };
-                        writeln!(
-                            self.out,
-                            "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}"
-                        )
-                        .unwrap();
+                        if *op == IntMathOp::SaturatingMul && matches!(ty, IntType::I128 | IntType::U128) {
+                            // The empty `__asm__` keeps the jump, see `asks_for_overflow`.
+                            writeln!(self.out, "    {{ {ct} _r = 0; if (KR_UNLIKELY({ovf})) {{ __asm__(\"\"); _r = {clamp}; }} v{dst} = _r; }}").unwrap();
+                        } else {
+                            writeln!(self.out, "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}").unwrap();
+                        }
                     }
                 }
             }
@@ -10642,7 +10845,13 @@ impl<'a> CGenerator<'a> {
                         .or_else(|| self.func.fn_const_ints.get(&right))
                         && is_safe_const_divisor(*it, mag, neg)
                     {
-                        return format!("({ct})({l} {} {r})", op.as_str());
+                        // For 128 bits, clang would call a function. It needs none for a power of two.
+                        if !matches!(it, IntType::I128 | IntType::U128) || mag.is_power_of_two() {
+                            return format!("({ct})({l} {} {r})", op.as_str());
+                        }
+                        if let Ok(by) = u64::try_from(mag) {
+                            return wide_by_known(*it, is_div, &l, by, neg);
+                        }
                     }
                     match it {
                         IntType::I8 => {
@@ -11247,7 +11456,10 @@ impl<'a> CGenerator<'a> {
                 then_bb,
                 else_bb,
             } => {
-                let c = self.val_expr(*cond);
+                let mut c = self.val_expr(*cond);
+                if asks_for_overflow(bb, *cond) {
+                    c = format!("KR_LIKELY({c})");
+                }
                 let t = self.target_label(*then_bb);
                 let e = self.target_label(*else_bb);
                 if then_bb == else_bb {
@@ -11591,6 +11803,36 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
         self.emit_catch(f, &fields, "", (format!("{call};"), format!("_c->result = {call};")));
     }
 
+    /// If a task can't start because all others wait for each other, the start is a panic. Nobody else owns what was meant
+    /// for the task then, so the function that starts it closes that: the `owned` parts of its struct `a`, which is of the C
+    /// type `args`, and the block for the result. A thread always starts, or the program ends.
+    fn unstarted(&self, cname: &str, args: &str, owned: &[(String, &Type)], has_join: bool, is_thread: bool) -> Unstarted {
+        let mut drops: Vec<String> = Vec::new();
+        for (part, ty) in owned {
+            match self.is_counted(ty) {
+                true => drops.push(format!("    kr_closure_drop((uintptr_t){part});\n")),
+                false => drops.extend(self.emit_drop_call(ty, &format!("&{part}")).map(|drop| format!("    {drop};\n"))),
+            }
+        }
+        if has_join {
+            drops.push("    kr_free(a->join, sizeof(*a->join));\n".to_string());
+        }
+        if drops.is_empty() || is_thread {
+            return Unstarted::default();
+        }
+        Unstarted {
+            closes: format!(
+                "KR_UNUSED static inline void _kr_unstarted_{cname}({args}** at) {{
+    {args}* a = *at;
+    if (KR_LIKELY(a == NULL)) return;
+{}}}\n",
+                drops.concat()
+            ),
+            before: format!("    __attribute__((cleanup(_kr_unstarted_{cname}))) {args}* unstarted = &a;\n"),
+            after: "    unstarted = NULL;\n",
+        }
+    }
+
     /// Writes a function that starts a task with its parameters. They wait in a struct until the task runs. If it gives a
     /// task, the result goes into a block that the task and whoever waits for it share.
     fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
@@ -11629,6 +11871,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             gives = format!("    return ({}){{ .f_raw = (size_t)(uintptr_t)a.join }};\n", self.c_type(&f.return_type));
         }
         let sig = self.fn_sig_string(f);
+        let owned: Vec<(String, &Type)> =
+            f.params.iter().enumerate().map(|(i, (_, _, ty))| (format!("a->a{i}"), ty)).collect();
+        let has_join = f.return_type != Type::Void;
+        let unstarted = self.unstarted(&cname, &format!("_KrStart_{cname}"), &owned, has_join, start.way == IrWay::Thread);
         if fields.is_empty() {
             let run = format!("KR_UNUSED static void _kr_run_{cname}(void* _raw) {{\n    (void)_raw;\n{runs}}}");
             writeln!(self.out, "{run}\n{sig} {{\n    {kr_spawn}(_kr_run_{cname}, NULL, 0);\n}}\n").unwrap();
@@ -11641,12 +11887,15 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
     _KrStart_{cname} a;
     memcpy(&a, _raw, sizeof(a));
 {runs}}}
-{sig} {{
+{}{sig} {{
     _KrStart_{cname} a = {{ {} }};
-    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a){and_join});
-{gives}}}\n",
+{}    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a){and_join});
+{}{gives}}}\n",
             fields.join(" "),
+            unstarted.closes,
             values.join(", "),
+            unstarted.before,
+            unstarted.after,
         )
         .unwrap();
     }
@@ -11953,15 +12202,21 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             )
             .unwrap();
 
+            let part = |i: usize| if i == 0 { "a->fn".to_string() } else { format!("a->a{i}") };
+            let owned: Vec<(String, &Type)> = f.params.iter().enumerate().map(|(i, (_, _, ty))| (part(i), ty)).collect();
+            let unstarted = self.unstarted(&cname, &args_struct, &owned, false, spawn_fn == "kr_spawn_os");
             let init_vals: Vec<String> = (0..f.params.len()).map(|i| format!("v{}", p(i))).collect();
             writeln!(
                 self.out,
-                "{} {{\n\
-                 \x20   {args_struct} _a = {{ {} }};\n\
-                 \x20   {spawn_fn}({tramp_fn}, &_a, sizeof(_a));\n\
-                 }}\n",
+                "{}{} {{\n\
+                 \x20   {args_struct} a = {{ {} }};\n\
+                 {}\x20   {spawn_fn}({tramp_fn}, &a, sizeof(a));\n\
+                 {}}}\n",
+                unstarted.closes,
                 self.fn_sig_string(f),
-                init_vals.join(", ")
+                init_vals.join(", "),
+                unstarted.before,
+                unstarted.after
             )
             .unwrap();
             return true;
@@ -11982,6 +12237,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 _ => call,
             };
             let drop_result = self.emit_drop_call(&elem_ty, "&a.join->result").map(|d| format!("        {d};\n"));
+            let owned = [("a->fn".to_string(), &f.params[0].2)];
+            let unstarted =
+                self.unstarted(&cname, &format!("_KrSpawnArgs_{cname}"), &owned, true, template == "std/sync::spawn_os");
             writeln!(
                 self.out,
                 "typedef struct _KrSpawnArgs_{cname} {{ KrTaskOf_{m}* join; {fn_ct} fn; }} _KrSpawnArgs_{cname};
@@ -11995,14 +12253,17 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
 {}        kr_free(a.join, sizeof(*a.join));
     }}
 }}
-{} {{
+{}{} {{
     _KrSpawnArgs_{cname} a = {{ (KrTaskOf_{m}*)kr_join_new(sizeof(KrTaskOf_{m})), v{} }};
-    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a){and_join});
-    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
+{}    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a){and_join});
+{}    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
 }}\n",
                 drop_result.unwrap_or_default(),
+                unstarted.closes,
                 self.fn_sig_string(f),
                 p(0),
+                unstarted.before,
+                unstarted.after,
             )
             .unwrap();
             return true;
@@ -13642,7 +13903,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     KrTaskOf_{m}* _t = (KrTaskOf_{m}*)(uintptr_t)v{}.f_raw;
 {declare}    bool _done = kr_join_wait(&_t->join);
 {take}    kr_free(_t, sizeof(*_t));
-    if (!_done) kr_panic(\"the task that this waits for has crashed\");{give}",
+    if (!_done) kr_join_panic();{give}",
                     p(0)
                 )
             }
@@ -13828,6 +14089,7 @@ const HIDDEN: [&str; 2] = ["std/crypto::hidden", "std/hash::hidden"];
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
     Some(match template {
+        "std/json::nearest_float" => "return kr_float_of_digits",
         "std/json::plain_end" => "return kr_text_plain_end",
         "std/json::write_text" => "kr_text_add_quoted",
         "std/csv::next_of" | "std/markdown::next_of" => "return kr_text_next_of",
@@ -14804,6 +15066,18 @@ fn int_bounds(it: IntType) -> (&'static str, &'static str) {
     }
 }
 
+/// Whether `cond`, at the end of `bb`, says that a `checked_add`, `checked_sub` or `checked_mul` right before had room for its
+/// result. That is nearly always so. If clang knows it, it makes a jump, and the next step of a loop doesn't wait for the
+/// check. Rust does the same.
+fn asks_for_overflow(bb: &IrBlock, cond: LocalId) -> bool {
+    let mut before = bb.insts.iter().rev();
+    let Some(IrInst::IsSome { dst, opt, .. }) = before.next() else { return false };
+    *dst == cond
+        && before.any(|inst| {
+            matches!(inst, IrInst::IntMath { dst, op: IntMathOp::CheckedAdd | IntMathOp::CheckedSub | IntMathOp::CheckedMul, .. } if dst == opt)
+        })
+}
+
 fn int_overflow_call(op: IntMathOp, ty: IntType, left: LocalId, right: LocalId) -> String {
     match op {
         IntMathOp::CheckedAdd | IntMathOp::SaturatingAdd => {
@@ -14914,7 +15188,7 @@ fn needs_eq_helper(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Array(_, _) | Type::Map(_, _)
-    ) || matches!(ty, Type::Optional(_) if !is_nullable_pointer(ty))
+    ) || matches!(ty, Type::Optional(inner) if !matches!(**inner, Type::CPtr { .. }))
 }
 
 fn display_type_name(name: &str) -> String {
@@ -15338,6 +15612,17 @@ fn is_foldable_scalar(ty: &Type) -> bool {
     matches!(ty, Type::Int(_) | Type::Float(_) | Type::Char | Type::Bool)
 }
 
+/// `a / by` or `a % by` for a 128-bit `a`, see `runtime/wide.h`.
+fn wide_by_known(it: IntType, is_div: bool, a: &str, by: u64, negative: bool) -> String {
+    let turned = (u128::MAX / u128::from(by << by.leading_zeros())) as u64;
+    match (it == IntType::I128, is_div) {
+        (false, true) => format!("kr_div_u128_known({a}, {by}ULL, {turned}ULL)"),
+        (false, false) => format!("kr_rem_u128_known({a}, {by}ULL, {turned}ULL)"),
+        (true, true) => format!("kr_div_i128_known({a}, {by}ULL, {turned}ULL, {negative})"),
+        (true, false) => format!("kr_rem_i128_known({a}, {by}ULL, {turned}ULL)"),
+    }
+}
+
 fn is_safe_const_divisor(it: IntType, mag: u128, neg: bool) -> bool {
     if mag == 0 {
         return false;
@@ -15523,6 +15808,18 @@ fn classify_inst_for_hoist(
                 tracker.disqualify(root);
             }
         }
+        IrInst::ListEnd { dst, list, is_ref, .. } => {
+            disq!(*dst);
+            let root = resolve_alias(*list, alias_to_root);
+            if shapes
+                .get(&root)
+                .is_some_and(|&(_, s_ref, _, is_str)| !is_str && s_ref == *is_ref)
+            {
+                tracker.mark_access(root, false);
+            } else {
+                tracker.disqualify(root);
+            }
+        }
         IrInst::ListGet {
             dst,
             list,
@@ -15690,6 +15987,7 @@ fn classify_inst_for_hoist(
         | IrInst::EqBehind {
             dst, left, right, ..
         }
+        | IrInst::SamePlace { dst, left, right }
         | IrInst::FloatMathBinary {
             dst, left, right, ..
         }
@@ -15974,6 +16272,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::Unary { dst, .. }
         | IrInst::Binary { dst, .. }
         | IrInst::EqBehind { dst, .. }
+        | IrInst::SamePlace { dst, .. }
         | IrInst::Cast { dst, .. }
         | IrInst::AddrOf { dst, .. }
         | IrInst::LoadPlace { dst, .. }
@@ -16000,6 +16299,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ListPop { dst, .. }
         | IrInst::ListLen { dst, .. }
         | IrInst::ListGet { dst, .. }
+        | IrInst::ListEnd { dst, .. }
         | IrInst::ListContains { dst, .. }
         | IrInst::ListJoin { dst, .. }
         | IrInst::ArrayInit { dst, .. }
@@ -17200,6 +17500,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         IrInst::Clamp { val, low, high, .. } => [val, low, high].into_iter().for_each(|id| on_read(*id)),
         IrInst::Binary { left, right, .. }
         | IrInst::EqBehind { left, right, .. }
+        | IrInst::SamePlace { left, right, .. }
         | IrInst::FloatMathBinary { left, right, .. }
         | IrInst::IntMath { left, right, .. } => {
             on_read(*left);
@@ -17252,7 +17553,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             visit_place_reads(object, on_read);
             on_read(*more);
         }
-        IrInst::ListLen { list, .. } => on_read(*list),
+        IrInst::ListLen { list, .. } | IrInst::ListEnd { list, .. } => on_read(*list),
         IrInst::ListGet { list, index, .. } => {
             on_read(*list);
             on_read(*index);
@@ -18518,6 +18819,36 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         }
     }
 
+    /// Base64 and hex take 16 bytes at a time in every program, also in one that is compiled in parts. Without what they need
+    /// for it, they would take one after the other, which gives the same results.
+    #[test]
+    fn a_large_program_has_the_fast_base64_too() {
+        let src = "--- main.kr\nimport \"std/encoding\"\nfn main() {\n print(encoding.encode_base64(\"abc\".bytes()))\n}\n";
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let module = ir::lower(&program, &registry);
+        let parts = emit_c_sharded(&module, &registry, false, false, true, "", "");
+        for c in [emit_c(&module, &registry), parts.std_main_shard.expect("has std/encoding")] {
+            let fast = c.find("#define KR_UTF8_FAST 1").expect("the fast way");
+            assert!(fast < c.find("#ifndef KR_STD_BYTES").expect("std/encoding"));
+        }
+    }
+
+    /// See `asks_for_overflow`. Another function that gives a `T?` gets no hint.
+    #[test]
+    fn clang_knows_that_a_checked_result_is_nearly_always_there() {
+        let has_hint = |body: &str| {
+            let src = format!("--- main.kr\nfn some(a: int) -> int? {{ return if a > 3 {{ a }} else {{ none }} }}\nfn main() {{\n let mut a = 5\n for i in 0..9 {{ {body} }}\n print(a)\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            emit_c(&ir::lower(&program, &registry), &registry).contains("(bool)(KR_LIKELY(")
+        };
+        for op in ["add", "sub", "mul"] {
+            assert!(has_hint(&format!("a = a.checked_{op}(i) else 7")), "{op}");
+        }
+        assert!(!has_hint("a = some(a + i) else 7"));
+    }
+
     /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
     /// after each wait: otherwise a task that goes on in another thread changes the state of the old thread.
     #[test]
@@ -18659,6 +18990,32 @@ fn main() {
                 });
             }
         });
+    }
+
+    /// Clang calls a pure function once where a program asks the same thing twice. That is only right if it changes nothing.
+    #[test]
+    fn only_comparisons_that_just_read_are_pure() {
+        let src = "struct Plain { all: [int; 9] }\n\
+                   struct Texts { all: [int; 9], name: str, more: [Plain?], other: &Plain }\n\
+                   struct Own { all: [int; 9], n: int\n    fn equals(&self, other: &Own) -> bool { print(self.n); return self.n == other.n }\n}\n\
+                   struct Around { all: [int; 9], own: [Own] }\n\
+                   struct Mapped { all: [int; 9], by: [str: int] }\n\
+                   struct Tree { all: [int; 9], below: [Tree] }\n\
+                   fn same[T](a: &T) -> bool { return *a == a.copy() }\n\
+                   fn main() {\n    let all = [1; 9]\n    let plain = Plain(all: all)\n    let own = Own(all: all, n: 1)\n    \
+                   print(same(&Texts(all: all, name: \"a\", more: [], other: &plain)), same(&Around(all: all, own: [own])))\n    \
+                   print(same(&Mapped(all: all, by: [\"a\": 1])), same(&Tree(all: all, below: [])))\n}\n";
+        let program = parser::parse(&lexer::lex(src).unwrap()).unwrap();
+        let registry = checker::check(&program).unwrap_or_else(|found| panic!("{found:?}"));
+        let parts = emit_c_sharded(&ir::lower(&program, &registry), &registry, false, false, true, "", "");
+        let is_pure = |name: &str| {
+            let start = format!("extern bool kr_eq_S_{name}(");
+            let line = parts.shared_header.lines().find(|line| line.starts_with(&start)).unwrap_or_else(|| panic!("no {start}"));
+            assert!(line.contains("const* a"), "{line}");
+            line.contains("__pure__")
+        };
+        assert!(["Plain", "Texts"].iter().all(|name| is_pure(name)));
+        assert!(!["Own", "Around", "Mapped", "Tree"].iter().any(|name| is_pure(name)));
     }
 
     /// A branch would keep clang from working on many items of a list at once.
@@ -19147,15 +19504,14 @@ fn first_s(l: &[str]) -> &str { return l.get(0) else "x" }
 fn find_l(l: &[str]) -> &[str]? { return none }
 fn show_sv(s: &str, n: int) { print(s, n) }
 fn show_deref(xs: &[str]) { for x in *xs { print(x) } }
-fn stmt_deref(s: &mut str) { *s; }
+fn stmt_deref(s: &mut str) { let _ = s.len() }
 
 fn main() {
-    // Group 1
+    // Group 1. A line that is only a place, such as `u.name`, is refused now, but the value of a call can stay unused.
     let u = U(name: str("abc"), tags: [str("a"), str("b")], nick: str("bo"))
     for t in u.tags { print(t) }
-    u.name
-    if true { u.name } else { u.name }
-    when true { true { u.name } false { } }
+    if true { u.name.len() } else { u.name.len() }
+    when true { true { u.name.len() } false { } }
     print(&u.name, u.tags.len())
     let xs_s = [str("d")]
     show_deref(&xs_s)
@@ -19390,7 +19746,7 @@ fn main() {
     let m2: [str: int] = [str("alice"): 15]
     print(m == m2)
 
-    // 3: `&i == &j` compares addresses; `*pa == *pb` and `a == b` compare values, and so do `&str` and `&[T]`
+    // 3: `==` compares values, also between two pointers
     let a = [1, 2]
     let b = [1, 2]
     let pa = &a
@@ -19429,7 +19785,7 @@ fn main() {
         );
         assert_eq!(
             out,
-            "42 42 hello\n10\ntrue false 15 20\ntrue\ntrue true true true true true\nfalse true\nx\ny\n6 6\nb 1 true b\n1\ntrue true a-long\n7\n1 2 2\nfalse\n"
+            "42 42 hello\n10\ntrue false 15 20\ntrue\ntrue true true true true true\ntrue true\nx\ny\n6 6\nb 1 true b\n1\ntrue true a-long\n7\n1 2 2\nfalse\n"
         );
     }
 
@@ -20134,6 +20490,60 @@ fn main() {
 "#;
         let expected = "true false\ntrue\ntrue\ntrue false\ntrue\ntrue\n";
         run_in_all_three_allocator_modes(src, expected, false);
+    }
+
+    #[test]
+    fn fields_of_a_type_that_contains_itself_close_in_order() {
+        // The parts are numbered in the order that docs/ref-closing.md promises: a field after the one before it, with all that is
+        // inside, and items from first to last. That holds for the first 24 levels. Deeper ones close once each too.
+        let src = r#"
+struct Loud {
+    id: int
+    auto fn close(self) { print(self.id) }
+}
+struct Part { first: Loud, list: [Part], map: [int: Part], maybe: Part?, kind: Kind, last: Loud }
+enum Kind { Leaf, Same(Part), Many([Kind]) }
+
+struct Maker {
+    next: int
+
+    fn loud(&mut self) -> Loud {
+        self.next += 1
+        return Loud(id: self.next)
+    }
+
+    fn part(&mut self, left: int) -> Part {
+        let first = self.loud()
+        let mut list: [Part] = []
+        let mut map: [int: Part] = [:]
+        let mut maybe: Part? = none
+        let mut kind = Kind.Leaf
+        if left > 0 {
+            if left % 4 == 0 { list = [self.part(left - 1), self.part(0)] }
+            if left % 4 == 1 { map[left] = self.part(left - 1) }
+            if left % 4 != 3 { maybe = self.part(left % 4 == 2 ? left - 1 : 0) }
+            kind = left % 4 == 3 ? Kind.Many([Kind.Same(self.part(left - 1)), Kind.Leaf]) : Kind.Same(self.part(0))
+        }
+        return Part(first: first, list: list, map: map, maybe: maybe, kind: kind, last: self.loud())
+    }
+}
+
+fn main() {
+    let mut maker = Maker(next: 0)
+    let near = maker.part(9)
+    print("near", maker.next)
+    let _ = near.first.id
+}
+"#;
+        let count = 48;
+        let mut expected = format!("near {count}\n");
+        (1..=count).for_each(|id| writeln!(expected, "{id}").unwrap());
+        run_in_all_three_allocator_modes(src, &expected, true);
+        // The same with 200 levels. The loop for the deep ones has its own order.
+        let deep = src.replace("maker.part(9)", "maker.part(200)").replace("print(self.id)", "print(\"closed\")");
+        assert!(deep.contains("part(200)") && deep.contains("\"closed\""));
+        let count = 1002;
+        run_in_all_three_allocator_modes(&deep, &format!("near {count}\n{}", "closed\n".repeat(count)), true);
     }
 
     #[test]

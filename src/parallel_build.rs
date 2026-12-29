@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use crate::cache::{self, Needed};
 use crate::clang::{self, clang};
@@ -25,7 +25,7 @@ use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
 use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
 use crate::cpu::Cpu;
-use crate::diagnostics::{Failure, NO_MEMORY, why};
+use crate::diagnostics::{AT_LIMIT, Failure, NO_MEMORY, why};
 use crate::ir::IrModule;
 use crate::placement::{self, Program, with_declared};
 use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
@@ -97,6 +97,10 @@ pub(crate) fn explain(message: String) -> Failure {
     }
     if message.contains(NO_MEMORY) {
         return Failure::new("no-memory", message).with_help("close other programs, then build again");
+    }
+    if message.contains(AT_LIMIT) {
+        let help = "make the program smaller, or build it where there is no such limit, such as on your own computer";
+        return Failure::new("no-memory", message).with_help(help);
     }
     let Err(err) = Command::new("clang").arg("--version").output() else {
         return Failure::new("build-failed", message);
@@ -339,6 +343,9 @@ pub(crate) const APART: &[&str] =
 /// at once. Without that, a change anywhere in a program moves all functions behind it, and the same loop can then take
 /// up to 10% longer. The program gets 1 to 6% bigger, most of all one with many short functions. With 32, a program that
 /// calls itself all the time (`trees`) still depends on it: 7.5% between the best and the worst order, and 2.2% with 64.
+/// Not here: `-unroll-threshold` and `-unroll-full-max-count`. With 600 instead of 300 instructions, loops with few rounds and
+/// a large body can take half the time. But in exchange, others with 60 to 130 rounds take up to 1.7 times as long, and right
+/// above a limit for the number of rounds, some even take 7 times as long. Clang can't tell the two kinds apart.
 pub(crate) const FAST: &[&str] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     &["-O3", "-fno-math-errno", "-mno-outline", "-falign-functions=64"]
 } else {
@@ -523,10 +530,6 @@ fn all_at_once(work: &[Box<dyn Fn() -> Result<(), String> + Sync + '_>]) -> Resu
     first_err.into_inner().map_or(Ok(()), Err)
 }
 
-/// The time of every shared header. Clang refuses a compiled header if its source has another time than before. With
-/// this one, a header that somebody deleted can be written again.
-const HEADER_TIME: Duration = Duration::from_secs(1_000_000_000);
-
 /// Atomically writes `contents` to `dest` only if `dest` does not already exist.
 fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), String> {
     if dest.is_file() {
@@ -537,7 +540,8 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
     let seq = ONCE_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!("tmp_{label}_{pid}_{seq}"));
-    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(UNIX_EPOCH + HEADER_TIME));
+    let time = UNIX_EPOCH + cache::HEADER_TIME;
+    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(time));
     fs::File::create(&tmp).and_then(write).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         not_written(&tmp, &e)
@@ -948,10 +952,11 @@ fn compile_sharded_once(
     // If one of them can't be read, there is no list at all, because it would look complete.
     let pieces: Option<Vec<Pieces>> =
         shard_obj_paths.iter().zip(&shard_sources).map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    let mut no_list = pieces.is_none().then(|| calls::NOT_READ.to_string());
     let pieces = pieces.unwrap_or_default();
     let known = Known { callers: &sharded.callers, sources };
     let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let calls = Table::new(&pieces, known).link(&table, &mut link);
+    let calls = Table::new(&pieces, known).link(&table, &mut link).map_err(|problem| no_list = Some(problem)).ok();
     link.arg(cached_calls_object(&cache_root, sharded.cleans_up, needed)?);
     if release {
         link.args(release_link_flags(c_parts));
@@ -988,8 +993,11 @@ fn compile_sharded_once(
     let done = clang::run(&mut link);
     let _ = fs::remove_file(&table);
     done?;
-    if let Some(calls) = calls {
-        calls.finish(out_bin);
+    if calls.is_some_and(|calls| calls.finish(out_bin).is_none()) {
+        no_list = Some(calls::NOT_FINISHED.to_string());
+    }
+    if let Some(why) = no_list {
+        calls::say_no_list(&why);
     }
 
     Ok(BuildStats {
@@ -1066,6 +1074,13 @@ typedef unsigned __int128 kr_u128;
 #endif
 #if !defined(KR_ITS_OWN)
 #define KR_ITS_OWN * restrict
+#endif
+#if !defined(KR_READABLE)
+#if defined(__x86_64__)
+#define KR_READABLE static 1
+#else
+#define KR_READABLE
+#endif
 #endif
 #if defined(__has_attribute)
 #if __has_attribute(not_tail_called)
@@ -1182,6 +1197,7 @@ typedef struct KrAt {
 extern KrHashKeys kr_hash_keys;
 
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic(const char* msg);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_quiet(void);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
@@ -1267,11 +1283,14 @@ KR_CALM extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView t
 KR_CALM extern KrStr kr_rt_text_to_lower(KrStrView s);
 KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
 KR_CALM extern KrParse kr_rt_parse_float(KrStrView s, double* out);
+KR_CALM extern double kr_rt_float_of_digits(uint64_t digits, size_t behind);
+KR_CALM extern KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out);
 
 KR_CALM extern void kr_rt_stack_guard_start(void);
 KR_CALM extern void kr_rt_stack_guard_end(void);
 
 #define kr_panic kr_rt_panic
+#define kr_panic_quiet kr_rt_panic_quiet
 #define kr_panic_at kr_rt_panic_at
 #define kr_panic_oob kr_rt_panic_oob
 #define kr_panic_array_oob kr_rt_panic_array_oob
@@ -1393,6 +1412,8 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #define kr_text_to_lower kr_rt_text_to_lower
 #define kr_text_to_upper kr_rt_text_to_upper
 #define kr_parse_float kr_rt_parse_float
+#define kr_float_of_digits kr_rt_float_of_digits
+#define kr_parse_digits kr_rt_parse_digits
 #define kr_stack_guard_start kr_rt_stack_guard_start
 #define kr_stack_guard_end kr_rt_stack_guard_end
 
@@ -1405,6 +1426,51 @@ KR_UNUSED static inline KrStrView kr_str_as_view(const KrStr* s) {
 }
 KR_UNUSED static inline KrStr kr_view_as_str(KrStrView v) {
     return (KrStr){.ptr = (uint8_t*)v.ptr, .len = v.len, .cap = 0};
+}
+KR_UNUSED static inline uint64_t kr_short_text(const uint8_t* from, size_t len) {
+    if (len < 4u) return from[0] | (uint64_t)from[len / 2u] << (len / 2u * 8u) | (uint64_t)from[len - 1u] << (len * 8u - 8u);
+    uint32_t first;
+    uint32_t last;
+    memcpy(&first, from, 4);
+    memcpy(&last, from + len - 4, 4);
+    return first | (uint64_t)last << (len * 8u - 32u);
+}
+KR_UNUSED static inline uint8_t* kr_put_text(uint8_t* to, const uint8_t* from, size_t len) {
+#if defined(__aarch64__) && !defined(__APPLE__)
+    if (len > 0) memcpy(to, from, len);
+#else
+    if (len > 32u) {
+        memcpy(to, from, len);
+    } else if (len >= 16u) {
+        kr_u128 first;
+        kr_u128 last;
+        memcpy(&first, from, 16);
+        memcpy(&last, from + len - 16, 16);
+        memcpy(to, &first, 16);
+        memcpy(to + len - 16, &last, 16);
+    } else if (len >= 8u) {
+        uint64_t first;
+        uint64_t last;
+        memcpy(&first, from, 8);
+        memcpy(&last, from + len - 8, 8);
+        memcpy(to, &first, 8);
+        memcpy(to + len - 8, &last, 8);
+    } else if (len >= 4u) {
+        uint32_t first;
+        uint32_t last;
+        memcpy(&first, from, 4);
+        memcpy(&last, from + len - 4, 4);
+        memcpy(to, &first, 4);
+        memcpy(to + len - 4, &last, 4);
+    } else if (len > 0) {
+        uint8_t middle = from[len / 2u];
+        uint8_t last = from[len - 1u];
+        to[0] = from[0];
+        to[len / 2u] = middle;
+        to[len - 1u] = last;
+    }
+#endif
+    return to + len;
 }
 KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
     KrStr s; s.len = v.len; s.cap = v.len;
@@ -1592,16 +1658,6 @@ KR_UNUSED static inline ptrdiff_t kr_rem_isize(ptrdiff_t a, ptrdiff_t b, const K
     if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic_at("integer overflow in remainder", at);
     return a % b;
 }
-KR_UNUSED static inline kr_i128 kr_div_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in division", at);
-    return a / b;
-}
-KR_UNUSED static inline kr_i128 kr_rem_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in remainder", at);
-    return a % b;
-}
 KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
     return a / b;
@@ -1609,29 +1665,6 @@ KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* 
 KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
     return a % b;
-}
-KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    return a / b;
-}
-KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    return a % b;
-}
-KR_UNUSED static inline bool kr_mul_ovf_u128(kr_u128 a, kr_u128 b, kr_u128* out) {
-    *out = a * b;
-    return a != 0 && b > KR_U128_MAX / a;
-}
-KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out) {
-    *out = (kr_i128)((kr_u128)a * (kr_u128)b);
-    if (a == 0 || b == 0) return false;
-    if (a == -1) return b == KR_I128_MIN;
-    if (b == -1) return a == KR_I128_MIN;
-    kr_u128 ua = a < 0 ? ((kr_u128)0 - (kr_u128)a) : (kr_u128)a;
-    kr_u128 ub = b < 0 ? ((kr_u128)0 - (kr_u128)b) : (kr_u128)b;
-    bool neg = (a < 0) != (b < 0);
-    kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
-    return ub > limit / ua;
 }
 #if defined(KR_CASTS_FIT) && __clang_major__ >= (defined(__apple_build_version__) ? 15 : 14)
 #define KR_FLOAT_TO(name, type, v) ((type)(v))
@@ -1819,37 +1852,21 @@ KR_UNUSED static inline void kr_text_add_bool(KrStr* b, bool v) {
     kr_text_add(b, v ? (KrStrView){(const uint8_t*)"true", 4} : (KrStrView){(const uint8_t*)"false", 5});
 }
 KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
-    size_t len = s.len;
-    if (KR_UNLIKELY(len == 0)) return KR_PARSE_EMPTY;
-    const uint8_t* p = s.ptr;
-    uint8_t first = p[0];
-    bool negative = first == '-';
-    size_t i = (negative || first == '+') ? 1u : 0u;
-    size_t digits = len - i;
-    if (KR_UNLIKELY(digits == 0)) return KR_PARSE_BAD;
-    if (KR_LIKELY(digits <= 18u)) {
-        uint64_t value = 0;
-        const uint8_t* cur = p + i;
-        const uint8_t* end = p + len;
-        do {
-            uint64_t digit = (uint64_t)(uint8_t)(*cur++ - (uint8_t)'0');
-            if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
-            value = value * 10u + digit;
-        } while (cur < end);
-        *out = (int64_t)(negative ? 0u - value : value);
-        return KR_PARSE_OK;
-    }
-    uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u);
-    uint64_t value = 0;
-    bool too_large = false;
-    for (; i < len; i++) {
-        uint64_t digit = (uint64_t)(uint8_t)(p[i] - (uint8_t)'0');
+    if (KR_UNLIKELY(s.len == 0)) return KR_PARSE_EMPTY;
+    const uint8_t* at = s.ptr;
+    const uint8_t* end = at + s.len;
+    bool negative = *at == '-';
+    if (negative || *at == '+') at++;
+    size_t n = (size_t)(end - at);
+    if (n > 3u) return kr_parse_digits(at, n, negative, out);
+    if (KR_UNLIKELY(n == 0)) return KR_PARSE_BAD;
+    int64_t value = 0;
+    do {
+        uint8_t digit = (uint8_t)(*at++ - (uint8_t)'0');
         if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
-        if (value > (limit - digit) / 10u) too_large = true;
-        if (!too_large) value = value * 10u + digit;
-    }
-    if (too_large) return KR_PARSE_TOO_LARGE;
-    *out = (int64_t)(negative ? 0u - value : value);
+        value = value * 10 + digit;
+    } while (at < end);
+    *out = negative ? -value : value;
     return KR_PARSE_OK;
 }
 "#,
@@ -1881,6 +1898,7 @@ extern void kr_rt_stack_guard_back(void);
 /// `KRAKEN_TEXT_H`, and `SHOW_HELPERS` once from `runtime.o`.
 static KR_RUNTIME_EXPORTS_C: &str = r#"
 _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
+_Noreturn void kr_rt_panic_quiet(void) { kr_panic_quiet(); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }
@@ -1955,6 +1973,8 @@ KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_
 KrStr kr_rt_text_to_lower(KrStrView s) { return kr_text_to_lower(s); }
 KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
 KrParse kr_rt_parse_float(KrStrView s, double* out) { return kr_parse_float(s, out); }
+double kr_rt_float_of_digits(uint64_t digits, size_t behind) { return kr_float_of_digits(digits, behind); }
+KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out) { return kr_parse_digits(at, n, negative, out); }
 
 void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }
 void kr_rt_stack_guard_end(void) { kr_stack_guard_end(); }
@@ -1971,13 +1991,14 @@ void kr_rt_stack_guard_back(void) { kr_stack_guard_back(); }
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
 
     use crate::limit::InTime;
     use crate::placement::generated_names;
     use crate::runtime::{
         KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H,
         KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
-        KRAKEN_WRITER_H,
+        KRAKEN_WRITER_H, sixteen_h,
     };
 
     /// The parts take and free small blocks with the lists of the runtime, see `kr_short_xmalloc`.
@@ -2098,7 +2119,8 @@ mod tests {
             KRAKEN_WRITER_H, KRAKEN_CRYPTO_H,
         ];
         writers.extend(std);
-        let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
+        let headers = [KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE, sixteen_h()];
+        let has: HashSet<&str> = headers.iter().flat_map(|header| generated_names(header)).collect();
         // Only other functions of the runtime call these, although `kr_fmt_{write}` could be one of them.
         let inner = [
             "kr_fmt_decimal",

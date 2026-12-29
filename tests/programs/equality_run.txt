@@ -71,7 +71,7 @@ struct Entity {
     id: int
     name: str
 
-    fn equals(&self, other: &Entity) -> bool { return self == other }
+    fn equals(&self, other: &Entity) -> bool { return same_place(self, other) }
 }
 
 struct Box { e: Entity }
@@ -223,7 +223,7 @@ fn main() {
 }
 //> true false false
 //> true true true true
-//> true false true
+//> true true true
 //> same
 //> true true
 

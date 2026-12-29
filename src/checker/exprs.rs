@@ -1,4 +1,6 @@
 use super::generics::is_known;
+use super::wording::same_place_instead;
+use super::written::{is_one_with_dot, name_of, with_sign};
 use super::*;
 use crate::arm_numbers::{self, Seen};
 use crate::names::{module_of, without_modules};
@@ -159,6 +161,9 @@ impl<'a> FnChecker<'a> {
             }
 
             ExprKind::Binary { left, op, right } => {
+                if self.sum.is_none_or(|sum| sum.span.end < expr.span.end || expr.span.start < sum.span.start) {
+                    self.sum = Some(expr);
+                }
                 self.check_binary(left, *op, right, expected, expr.span)
             }
 
@@ -197,10 +202,7 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut c, cond);
                 self.close_temps(open);
                 if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
-                    self.report(Diagnostic::error(
-                        format!("ternary condition must be `bool`, found `{}`", c.ty),
-                        cond.span,
-                    ).with_code("condition-type"));
+                    self.report(self.wrong_condition("the condition before `?`", &c.ty, cond));
                 }
                 let snap = self.snapshot_vars();
                 let base_len = snap.len();
@@ -719,7 +721,9 @@ impl<'a> FnChecker<'a> {
         }
 
         self.unlock_to(lock_start);
-        let _ = span;
+        if let Some(kt) = k_ty.as_ref().filter(|_| !entries.is_empty()) {
+            self.check_key(kt, span);
+        }
         ExprInfo {
             ty: Type::Map(
                 Box::new(k_ty.unwrap_or(Type::Error)),
@@ -830,7 +834,12 @@ impl<'a> FnChecker<'a> {
                     }
                     Type::Optional(_) => {
                         let used = OptionalUse::Itself("dereference");
-                        let found = self.optional_used(used, inner, &info.ty, span);
+                        let mut found = self.optional_used(used, inner, &info.ty, span);
+                        if self.unwraps == Some(span) {
+                            // The `if let` or the `else` around it asks for the `none`.
+                            let help = format!("{} is the `{}` itself, so leave out the `*`", name_of(inner), info.ty);
+                            (found.help, found.change) = (Some(help), with_sign(span, inner, ""));
+                        }
                         self.report(found);
                         ExprInfo::error()
                     }
@@ -942,6 +951,14 @@ impl<'a> FnChecker<'a> {
         if found.code == Some(CHANGED_TEMPORARY) {
             found = found.with_some_help(self.name_it_first(expr, as_str, |name| format!("`&mut {name}`")));
         }
+        // `&mut x` for the `x` of a loop: with a `&mut` in the loop, `x` is the pointer itself.
+        let id = place.and_then(|place| place.root).filter(|_| found.code == Some("not-mutable") && matches!(expr.kind, ExprKind::Ident(_)));
+        if let Some((help, mut change)) = id.and_then(|id| self.needs_source(id, Some(expr), false)) {
+            if !change.is_empty() {
+                change.push((Span::new(span.start, expr.span.start), String::new()));
+            }
+            (found.help, found.change) = (Some(help), change);
+        }
         self.report(found);
     }
 
@@ -965,14 +982,15 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// True for `*self == *other` inside `equals(&self, other)`.
+    /// True for `self == other` and `*self == *other` inside `equals(&self, other)`.
     fn compares_itself(&self, left: &Expr, right: &Expr) -> bool {
-        let is_param = |e: &Expr| match &e.kind {
-            ExprKind::Unary { op: UnaryOp::Deref, expr } => match &expr.kind {
-                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some()),
-                _ => false,
-            },
-            _ => false,
+        let is_param = |e: &Expr| {
+            let pointer = match &e.kind {
+                ExprKind::Unary { op: UnaryOp::Deref, expr } => expr,
+                _ => e,
+            };
+            let ExprKind::Ident(name) = &pointer.kind else { return false };
+            self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some())
         };
         let owner = self.fn_name.strip_suffix(".equals");
         owner.is_some_and(|owner| self.registry.has_equals(owner)) && is_param(left) && is_param(right)
@@ -986,6 +1004,15 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        if op == BinaryOp::Mul
+            && let ExprKind::Unary { op: UnaryOp::Deref, expr: times } = &right.kind
+            && right.span.start.saturating_sub(left.span.end) <= 2
+            && self.is_plain_number(times)
+        {
+            let error = self.no_power(left, times, span);
+            self.report(error);
+            return ExprInfo::error();
+        }
         let is_arith_or_bit = matches!(
             op,
             BinaryOp::Add
@@ -1062,22 +1089,14 @@ impl<'a> FnChecker<'a> {
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                 if !l.ty.is_numeric() || l.ty != r.ty {
-                    let message = format!("cannot apply `{}` to `{}` and `{}`", op.as_str(), l.ty, r.ty);
-                    let found = Diagnostic::error(message, span)
-                        .with_code("cannot-apply")
-                        .with_some_help(how_to_fit(&l.ty, &r.ty));
-                    self.report(found);
+                    self.report(self.cannot_apply(op, (&l.ty, left), (&r.ty, right), span));
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(l.ty)
             }
             BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
                 if !l.ty.is_int() || l.ty != r.ty {
-                    let message = format!("cannot apply `{}` to `{}` and `{}`", op.as_str(), l.ty, r.ty);
-                    let found = Diagnostic::error(message, span)
-                        .with_code("cannot-apply")
-                        .with_some_help(how_to_fit(&l.ty, &r.ty));
-                    self.report(found);
+                    self.report(self.cannot_apply(op, (&l.ty, left), (&r.ty, right), span));
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(l.ty)
@@ -1087,7 +1106,7 @@ impl<'a> FnChecker<'a> {
                     (&l.ty, &r.ty),
                     (Type::Optional(a), Type::Optional(b)) if **a == Type::Unknown && **b == Type::Unknown
                 ) {
-                    self.report(Diagnostic::error("cannot infer type of `none` in comparison", span).with_code("cannot-infer"));
+                    self.report(Diagnostic::error("both sides are `none`, so there is nothing to compare", span).with_code("cannot-infer"));
                     return ExprInfo::error();
                 }
                 let compat = l.ty == r.ty
@@ -1095,14 +1114,15 @@ impl<'a> FnChecker<'a> {
                     || matches!((&l.ty, &r.ty), (Type::Optional(_), Type::Optional(inner)) if **inner == Type::Unknown)
                     || matches!((&l.ty, &r.ty), (Type::Optional(inner), Type::Optional(_)) if **inner == Type::Unknown);
                 if !compat {
-                    let message = format!("cannot compare `{}` and `{}` with `{}`", l.ty, r.ty, op.as_str());
-                    let found = Diagnostic::error(message, span)
-                        .with_code("cannot-compare")
-                        .with_some_help(how_to_compare(&l.ty, left, &r.ty, right));
-                    self.report(found);
+                    self.report(self.cannot_compare(op, (&l.ty, left), (&r.ty, right), span));
                     return ExprInfo::error();
                 }
                 let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
+                for (side, other) in [(left, right), (right, left)] {
+                    if is_none(other) {
+                        self.asks_for_none(side);
+                    }
+                }
                 if !is_none(left) && !is_none(right) {
                     let compared = self.registry.compared(&l.ty);
                     if let Some(name) = &compared.unknown {
@@ -1113,20 +1133,24 @@ impl<'a> FnChecker<'a> {
                     if compared.has_function {
                         let message =
                             format!("cannot compare `{}` with `{}`: functions cannot be compared", l.ty, op.as_str());
-                        self.report(Diagnostic::error(message, span).with_code("cannot-compare"));
+                        let is_pointer = matches!(l.ty, Type::Ref { .. }) && !is_view(&l.ty);
+                        let help = same_place_instead(left, right).filter(|_| is_pointer);
+                        self.report(Diagnostic::error(message, span).with_code("cannot-compare").with_some_help(help));
                         return ExprInfo::error();
                     }
                     if self.compares_itself(left, right) {
                         let message = "`equals` calls itself directly, which would loop forever";
                         let found = Diagnostic::error(message, span)
                             .with_code("endless-equals")
-                            .with_help("compare the fields directly instead");
+                            .with_note("`==` between two pointers compares the values that they point at")
+                            .with_help(
+                                "compare the fields instead. To ask whether both are the same value in memory, write \
+                                 `same_place(self, other)`",
+                            );
                         self.report(found);
                         return ExprInfo::error();
                     }
-                    for owner in compared.by_equals {
-                        self.use_by_itself(&owner, "equals", span);
-                    }
+                    self.use_compared(compared, span);
                 }
                 ExprInfo::primitive(Type::Bool)
             }
@@ -1134,11 +1158,7 @@ impl<'a> FnChecker<'a> {
                 let same = l.ty == r.ty && (l.ty.is_numeric() || l.ty == Type::Char || l.ty == bytes_view());
                 let both_text = l.ty.is_text() && r.ty.is_text();
                 if !same && !both_text {
-                    let message = format!("cannot compare `{}` and `{}` with `{}`", l.ty, r.ty, op.as_str());
-                    let found = Diagnostic::error(message, span)
-                        .with_code("cannot-compare")
-                        .with_some_help(how_to_compare(&l.ty, left, &r.ty, right));
-                    self.report(found);
+                    self.report(self.cannot_compare(op, (&l.ty, left), (&r.ty, right), span));
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(Type::Bool)
@@ -1190,10 +1210,7 @@ impl<'a> FnChecker<'a> {
             self.needs_value(&mut c, cond);
             self.close_temps(open);
             if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
-                self.report(Diagnostic::error(
-                    format!("`if` condition must be `bool`, found `{}`", c.ty),
-                    cond.span,
-                ).with_code("condition-type"));
+                self.report(self.wrong_condition("`if` condition", &c.ty, cond));
             }
         }
 
@@ -1250,7 +1267,10 @@ impl<'a> FnChecker<'a> {
             }
             None => {
                 if expect_value {
-                    self.mistake("wrong-else", "`if` expression used as a value must have an `else` branch", span);
+                    let found = Diagnostic::error("this `if` has to give a value, so it needs an `else`", span).with_code("wrong-else");
+                    self.report(found.with_help("add `else { ... }` with the value for when the condition is false"));
+                    self.merge_two_branches(base_len, after_then, then_div, self.snapshot_vars(), false);
+                    return ExprInfo::error();
                 }
                 (ExprInfo::void(), false)
             }
@@ -1315,12 +1335,11 @@ impl<'a> FnChecker<'a> {
             false => info.write_depth.min(self.block_depth),
         };
         let depth = info.value_depth;
-        let reads = self.has_read_inside(value, None, info.place.as_ref());
         let mut holds = self.pointers_in(info);
         dedup_borrows(&mut holds);
         self.define_var(name, ty, mutable, depth, write_depth, holds);
         self.first_values.insert(name.span, value);
-        self.taken_from.insert(name.span, TakenFrom { value, reads, body: block, origin: Origin::IfLet });
+        self.taken_from.insert(name.span, TakenFrom { value, body: block, origin: Origin::IfLet });
 
         let (info, diverges) = self.check_block(block, expected, expect_value);
         if !diverges {
@@ -1524,7 +1543,7 @@ impl<'a> FnChecker<'a> {
                             if let Some(edef) = registry.enums.get(ename) {
                                 if let Some(vdef) = edef.variants.iter().find(|v| v.name == name.name) {
                                     if let Some(first) = covered_variants.insert(name.name.clone(), *pspan) {
-                                        let message = format!("duplicate `when` arm for `{}`", name.name);
+                                        let message = format!("there are two arms for `{}`", name.name);
                                         let found = Diagnostic::error(message, *pspan)
                                             .with_code("duplicate")
                                             .with_label(first, "first arm here");
@@ -1679,8 +1698,7 @@ impl<'a> FnChecker<'a> {
                                                 bind_write_depth,
                                                 bind_borrows,
                                             );
-                                            let reads = self.has_read_inside(scrutinee, Some(&scr_info.ty), scr_info.place.as_ref());
-                                            let from = TakenFrom { value: scrutinee, reads, body: &arm.body, origin: Origin::When };
+                                            let from = TakenFrom { value: scrutinee, body: &arm.body, origin: Origin::When };
                                             self.taken_from.insert(b.span, from);
                                         }
                                     }
@@ -2028,7 +2046,7 @@ impl<'a> FnChecker<'a> {
             self.check_assignable_type(&Type::StrView, &mut ki, span);
             self.lookup_key_borrows(&given, Some(&ki), span)
         } else {
-            let mut ki = self.check_expr(key_expr, Some(k_ty));
+            let mut ki = self.check_expr(key_expr, Some(&item_expected(key_expr, k_ty)));
             self.needs_value(&mut ki, key_expr);
             let given = ki.clone();
             // The map only reads this key, so a `&Point` is enough to look for a `Point`. A `K` can also be an `int`.
@@ -2036,7 +2054,7 @@ impl<'a> FnChecker<'a> {
             if is_param || !k_ty.is_made_of_keys() || !matches!(&ki.ty, Type::Ref { inner, .. } if **inner == *k_ty) {
                 self.check_assignable_type(k_ty, &mut ki, span);
             }
-            self.check_key_by_limit(k_ty, span);
+            self.check_key(k_ty, span);
             self.lookup_key_borrows(&given, Some(&ki), span)
         }
     }
@@ -2447,14 +2465,11 @@ impl<'a> FnChecker<'a> {
                 self.part_of(&obj, &place, (**item).clone(), span)
             }
             Type::List(elem_ty) => {
-                let mut idx = self.check_index_value(index);
+                let is_refused = self.refuse_negative_position(object, index);
+                let mut idx = if is_refused { ExprInfo::error() } else { self.check_index_value(index) };
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
-                    self.mistake(
-                        "operand-type",
-                        format!("list index must be an integer, found `{}`", idx.ty),
-                        index.span,
-                    );
+                    self.report(self.wrong_index("list", &idx.ty, index));
                 }
                 let elem_place = match place {
                     Some(mut p) => {
@@ -2493,14 +2508,11 @@ impl<'a> FnChecker<'a> {
                 }
             }
             Type::Array(elem_ty, len) => {
-                let mut idx = self.check_index_value(index);
+                let is_refused = self.refuse_negative_position(object, index);
+                let mut idx = if is_refused { ExprInfo::error() } else { self.check_index_value(index) };
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
-                    self.mistake(
-                        "operand-type",
-                        format!("array index must be an integer, found `{}`", idx.ty),
-                        index.span,
-                    );
+                    self.report(self.wrong_index("array", &idx.ty, index));
                 } else if !idx.ty.is_error() {
                     self.check_const_array_index(index, len);
                 }
@@ -2752,7 +2764,8 @@ impl<'a> FnChecker<'a> {
             }
             let mut fb = me.check_expr(fallback, fb_expected);
             me.reject_unhandled_fallible(&fb.ty, fallback);
-            me.check_value_type(&unwrapped.ty, &mut fb, fallback);
+            let wanted = if is_one_with_dot(inner) { Wanted::Else(inner.span.end) } else { Wanted::Here };
+            me.check_type_for(&unwrapped.ty, &mut fb, fallback, wanted);
             me.consume_value(&fb, fallback.span);
             fb
         });
@@ -2820,7 +2833,15 @@ impl<'a> FnChecker<'a> {
             self.define_var(b, em.ty, false, em.depth, self.block_depth, em.borrows);
         }
         let wanted = Some(&unwrapped.ty).filter(|_| expect_value);
+        // A last line with `;` in a block that has to give a value gets the error of the block, and not one that nobody
+        // uses the line.
+        let last = match block.stmts.last() {
+            Some(Stmt { kind: StmtKind::Expr { expr, .. }, .. }) if expect_value => Some(expr.span),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.else_value_end, last);
         let (other, leaves) = self.check_block(block, wanted, expect_value);
+        self.else_value_end = outer;
         if !leaves {
             // The value can't point into the error either, which ends here.
             if expect_value && other.value_depth >= self.block_depth {
@@ -2931,6 +2952,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> (ExprInfo, Option<ErrMeta>, bool) {
         let has_err_binding = matches!(way, Unwrap::Else { has_name: true });
+        self.unwraps = Some(inner.span);
         // Special form: `&mut n1.next else { ... }` borrows `&mut Node` when `n1.next: Node?` (or `&mut Node?`).
         if let ExprKind::Unary {
             op: UnaryOp::RefMut,

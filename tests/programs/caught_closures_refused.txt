@@ -78,7 +78,7 @@ fn main() {
     sync.catch_panic(|| try save())
 }
 //> unhandled error from `std/sync.catch_panic`
-//> handle the error with `else err { ... }`
+//> say what happens if it fails:
 
 === field_of_closer
 import "std/sync"
@@ -152,7 +152,7 @@ fn main() {
     sync.catch_panic(|| print(s))
 }
 //> `s` was already moved
-//> borrow it with `&s`, or copy it with `s.copy()`
+//> write `&s` there if it only has to be read, or give a copy away:
 
 === mut_away
 import "std/sync"
@@ -231,7 +231,7 @@ fn main() {
     sync.catch_panic(|| { eat(s); eat(s) })
 }
 //> `s` was already moved
-//> borrow it with `&s`, or copy it with `s.copy()`
+//> write `&s` there if it only has to be read, or give a copy away:
 
 === used_after
 import "std/sync"
@@ -551,4 +551,4 @@ fn check(n: int) fails str {
 
 fn main() { print(sync.catch_panic(check, 1)) }
 //> unhandled error from `std/sync.catch_panic`
-//> handle the error with `else err { ... }`
+//> say what happens if it fails:

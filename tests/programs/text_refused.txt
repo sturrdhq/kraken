@@ -110,11 +110,11 @@ fn main() { print(f("a b", " ").len()) }
 === not mutable
 fn main() { let s = str("ab")
 s.push('c') }
-//> cannot call `.push()` on `s` because it is not mutable
+//> cannot change `s` with `.push()`, because `s` was made without `mut`
 === not mutable parameter
 fn f(s: str) { s.push('c') }
 fn main() { f(str("a")) }
-//> cannot call `.push()` on `s` because it is not mutable
+//> cannot change `s` with `.push()`, because `s` is a parameter
 === view
 fn main() { let mut s = "ab"
 s.push('c') }
@@ -139,7 +139,7 @@ fn main() { "a".push('c') }
 struct W { v: str }
 fn f(w: &W) { w.v.push('c') }
 fn main() { f(&W(v: str("a"))) }
-//> cannot call `.push()` through a read-only `&` borrow
+//> cannot change what `w` points at with `.push()`, because `w` is a `&`
 === wrong type
 fn main() { let mut s = str("a")
 s.push("b") }

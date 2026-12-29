@@ -40,6 +40,7 @@ The first place is always right. A closure is called `closure 1 in main`. For th
 | `a + b`, `a - b`, `a * b`, `-a` | The result doesn't fit, with `--debug` or `--overflow=check` | [`checked_add`](ref-integers.md#checked_add) |
 | `x.clamp(low, high)` | `low` is above `high` | |
 | `assert(x)` | `x` is false | |
+| `sync.spawn(f)` | No more tasks can be open, and each one waits for another one to end | Start fewer at once, or change [`set_task_limit`](std-sync.md#set_task_limit) |
 | `print(x)` | The output can't be written, such as on a full disk | [`os.output`](std-os.md#print-a-lot), where `flush` fails instead |
 
 No memory left and a full stack end the program too.

@@ -78,7 +78,7 @@ fn main() {
     print(t.wait())
 }
 //> unhandled error from `wait`
-//> handle the error with `else err { ... }`
+//> say what happens if it fails:
 
 === error_of_wait_each_not_handled
 import "std/sync"
@@ -402,6 +402,16 @@ fn main() {
     for x in c.receiver { if x == 3 { c.receiver.close() } }
 }
 //> cannot move `c.receiver` while it is borrowed
+
+=== loop_changes_its_variable
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[int](4)
+    for x in c.receiver { x += 1 }
+}
+//> cannot change `x`, because it was not made with `let mut`
+//> make a variable from it first: `let mut x = x`
 
 === loop_over_a_receiver_with_a_key_and_a_value
 import "std/sync"

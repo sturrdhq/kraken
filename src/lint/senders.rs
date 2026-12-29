@@ -196,7 +196,8 @@ impl<'a> Code<'a> {
         })
     }
 
-    /// The channel whose `end` this is: `c` for `c.sender` and `&c.sender.share()`, and for `s` after `let s = c.sender`.
+    /// The channel whose `end` this is: `c` for `c.sender` and `&c.sender.share()`, and for `s` after
+    /// `let s = c.sender`.
     fn channel(&self, of: &Expr, end: &str) -> Option<SymbolId> {
         let of_end = if end == "sender" { "Sender" } else { "Receiver" };
         let mut expr = of;

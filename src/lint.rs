@@ -19,6 +19,7 @@ mod copies;
 mod lists;
 mod maps;
 mod old_names;
+mod pointers;
 mod recheck;
 mod repair;
 mod senders;
@@ -127,6 +128,9 @@ pub fn check_again(
     let is_known = project.files.iter().all(|f| f.errors.is_empty())
         && elsewhere.iter().all(|e| body_with(items(), e).is_some());
     let mut lints = with_errors(src, &file.program, analysis, here, is_known);
+    let mut of_pointers = pointers::advice(src, &file.path, analysis);
+    remove_allowed(src, &mut of_pointers);
+    lints.extend(of_pointers);
     lints.extend(
         elsewhere
             .iter()
@@ -298,7 +302,7 @@ fn duplicates(project: &Project) -> Vec<Lint> {
     own.filter_map(|(kind, name)| {
         let is_same = |other: &&(&str, Ident)| other.0 == kind && other.1.name == name.name;
         let (_, other) = others.iter().find(is_same)?;
-        let message = format!("duplicate {kind} `{}`", name.name);
+        let message = format!("there are two {kind}s called `{}`", name.name);
         let error = Diagnostic::error(message, name.span)
             .with_code("duplicate-declaration")
             .with_label(other.span, "also defined here");
@@ -403,12 +407,17 @@ fn with_errors(
         let (start, end) = (diag.span.start, diag.span.end);
         // A `let mut` only helps if the compiler asks for it. It doesn't if a `&` is in the way, and both
         // can have the same code.
-        let needs_mut = diag.message.ends_with("is not mutable");
+        let needs_mut = checker::WITHOUT_MUT.iter().any(|end| diag.message.ends_with(end));
         let fits = |l: &Lint| l.rule != "not-mutable" || l.fix.is_none() || needs_mut;
+        // The checker marks the place in the function that needs the `return`.
+        let is_missing = |l: &Lint| {
+            let is_in = l.span.start <= start && end <= l.span.end;
+            is_in && l.rule == "missing-return" && diag.code == Some("missing-return")
+        };
         let closest = advice
             .iter()
             .enumerate()
-            .filter(|(_, l)| (l.span.start == start || l.span.end == end) && fits(l))
+            .filter(|(_, l)| (l.span.start == start || l.span.end == end) && fits(l) || is_missing(l))
             .min_by_key(|(_, l)| l.span.start.abs_diff(start) + l.span.end.abs_diff(end))
             .map(|(i, _)| i);
         // What the checker says about a `from` is exact, so other advice for the same place is about
@@ -603,6 +612,10 @@ fn before_a_value(gone: &str, after: &str) -> bool {
 
 /// The fix with edits that leave the comments and the parentheses alone, if that works.
 fn aimed(src: &str, tokens: &[Token], mut fix: Fix) -> Option<Fix> {
+    // Nothing can go around a comment in the middle of two texts that become one.
+    if fix.edits.iter().any(|(span, _)| cuts_a_word(tokens, *span) && !has_only_spaces(src, tokens, *span)) {
+        return None;
+    }
     let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
     let is_long = fix.edits.iter().any(has_lines);
     let edits = fix.edits.into_iter();
@@ -611,6 +624,28 @@ fn aimed(src: &str, tokens: &[Token], mut fix: Fix) -> Option<Fix> {
     // A comment stays where it is, and what is left of these lines may not work with it there.
     let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
     (!is_long || parses(&apply(src, fix.edits.clone()))).then_some(fix)
+}
+
+/// Whether an edit starts or ends in the middle of a word or a text. For `"a" + "b"`, that is the edit from the end of the `a`
+/// to the start of the `b`.
+fn cuts_a_word(tokens: &[Token], edit: Span) -> bool {
+    let is_inside = |at: usize| {
+        let i = tokens.partition_point(|t| t.span.end <= at);
+        tokens.get(i).is_some_and(|t| t.span.start < at)
+    };
+    is_inside(edit.start) || is_inside(edit.end)
+}
+
+/// Whether there is no comment between the words of an edit.
+fn has_only_spaces(src: &str, tokens: &[Token], edit: Span) -> bool {
+    let from = tokens.partition_point(|t| t.span.end <= edit.start);
+    let to = tokens.partition_point(|t| t.span.start < edit.end);
+    let mut at = edit.start;
+    tokens[from..to].iter().all(|t| {
+        let before = &src[at..t.span.start.max(at)];
+        at = t.span.end;
+        before.trim().is_empty()
+    })
 }
 
 /// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
@@ -647,6 +682,10 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         return vec![(Span::new(at, at), text)];
     }
 
+    // This is exact already.
+    if cuts_a_word(tokens, span) {
+        return vec![(span, text)];
+    }
     let inside = tokens[from..].iter().take_while(|t| t.span.end <= span.end);
     let inside: Vec<&Token> = inside.collect();
     if !text.is_empty() {
@@ -1143,8 +1182,8 @@ mod tests {
     use super::*;
 
     fn lints(src: &str) -> Vec<Lint> {
-        let tokens = lexer::lex(src).expect("lexes");
-        let program = parser::parse(&tokens).expect("parses");
+        let tokens = lexer::lex(src).unwrap_or_else(|errors| panic!("{errors:?}\n{src}"));
+        let program = parser::parse(&tokens).unwrap_or_else(|errors| panic!("{errors:?}\n{src}"));
         check(src, &program, &Analysis::new(&program))
     }
 
@@ -1656,10 +1695,10 @@ fn all() -> int fails str {
             "let a = if (all() else 1) > 1 { make(1) } else { make(2) }",
             "Box(val: 1)",
             "print(make(1).id)",
-            "let a = make(1)\n    a",
-            "let a = Holder(lock: make(1))\n    a.lock",
+            "let a = make(1)\n    let _ = a",
+            "let a = Holder(lock: make(1))\n    let _ = a.lock",
             // Both have been open for a while.
-            "let a = make(1)\n    let b = make(2)\n    a.id > 1 ? a : b",
+            "let a = make(1)\n    let b = make(2)\n    let _ = a.id > 1 ? a : b",
         ] {
             assert_eq!(with_closing(&format!("    {body}")), [], "{body}");
         }
@@ -2198,10 +2237,7 @@ fn all() -> int fails str {
         expect("return 1", &[("wrong-return", "1")]);
         assert_eq!(
             found("fn f(a: int) -> int {\n    if a > 1 { return 1 }\n}"),
-            [(
-                "missing-return",
-                "{\n    if a > 1 { return 1 }\n}".to_string()
-            )]
+            [("missing-return", "a > 1".to_string())]
         );
         assert_eq!(
             found("fn f(a: int) -> int { if a > 1 { return 1 } else { return 2 } }"),
@@ -2427,11 +2463,11 @@ fn all() -> int fails str {
         const B: (&str, &str) = ("shapes/b.kr", "pub struct Part { pub name: str }");
         assert_eq!(
             errors_in_first(&[A, B, MAIN]),
-            ["shapes/a.kr:1:6 duplicate type `Part`, shapes/b.kr:1:12 also defined here"]
+            ["shapes/a.kr:1:6 there are two types called `Part`, shapes/b.kr:1:12 also defined here"]
         );
         assert_eq!(
             errors_in_first(&[B, A, MAIN]),
-            ["shapes/b.kr:1:12 duplicate type `Part`, shapes/a.kr:1:6 also defined here"]
+            ["shapes/b.kr:1:12 there are two types called `Part`, shapes/a.kr:1:6 also defined here"]
         );
         assert_eq!(errors_in_first(&[MAIN, A, B]), [""; 0]);
         // Generic types, and functions.
@@ -2439,8 +2475,8 @@ fn all() -> int fails str {
         assert_eq!(
             errors_in_first(&[A, b, MAIN]),
             [
-                "shapes/a.kr:1:6 duplicate type `Part`, shapes/b.kr:1:8 also defined here",
-                "shapes/a.kr:3:8 duplicate function `count`, shapes/b.kr:2:4 also defined here",
+                "shapes/a.kr:1:6 there are two types called `Part`, shapes/b.kr:1:8 also defined here",
+                "shapes/a.kr:3:8 there are two functions called `count`, shapes/b.kr:2:4 also defined here",
             ]
         );
         // Twice in this file, and once more in the other one. Each place has one error.
@@ -2451,8 +2487,8 @@ fn all() -> int fails str {
         assert_eq!(
             errors_in_first(&[b, A, MAIN]),
             [
-                "shapes/b.kr:1:8 duplicate type `Part`, shapes/a.kr:1:6 also defined here",
-                "shapes/b.kr:2:8 duplicate type `Part`, shapes/b.kr:1:8 first defined here",
+                "shapes/b.kr:1:8 there are two types called `Part`, shapes/a.kr:1:6 also defined here",
+                "shapes/b.kr:2:8 there are two types called `Part`, shapes/b.kr:1:8 first defined here",
             ]
         );
         // A function with the name of a type is reported at the function, as in the compiler.
@@ -2708,6 +2744,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/struct_keys_refused.txt"),
+            include_str!("../tests/programs/pointer_equality_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/moved_refused.txt"),
@@ -2900,6 +2937,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3099,6 +3137,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3668,6 +3707,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/struct_keys_refused.txt"),
+            include_str!("../tests/programs/pointer_equality_refused.txt"),
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/moved_refused.txt"),
@@ -3692,6 +3732,16 @@ fn use_all(l: L) {
             }
         }
         assert!(used > 40, "{used}");
+    }
+
+    #[test]
+    fn a_sum_with_a_text_becomes_one_text() {
+        let src = "fn main() {\n    let n = 1\n    print(n + \"x\")\n}\n";
+        assert_eq!(fixed(src, "error"), "fn main() {\n    let n = 1\n    print(f\"{n}x\")\n}\n");
+        // The comment would be lost.
+        let src = "fn main() {\n    let n = 1\n    print(\n        n + // the number\n            \"x\",\n    )\n}\n";
+        let all = lints(src);
+        assert_eq!(all.iter().map(|l| (l.rule, l.fix.is_some())).collect::<Vec<_>>(), [("error", false)]);
     }
 
     #[test]

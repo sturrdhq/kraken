@@ -48,7 +48,7 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             }
             if let Some(first) = self.consts.decls.get(name) {
-                let found = Diagnostic::error(format!("duplicate constant `{name}`"), c.name.span)
+                let found = Diagnostic::error(format!("there are two constants called `{name}`"), c.name.span)
                     .with_label(first.name.span, "first defined here");
                 self.report(found);
                 continue;
@@ -161,7 +161,7 @@ impl<'p> ProgramChecker<'p> {
         let final_ty = if let Some(exp) = expected {
             if val_ty != exp {
                 let message = format!("type mismatch in constant `{name}`: expected `{exp}`, found `{val_ty}`");
-                let help = (exp.is_numeric() && val_ty.is_numeric()).then(|| format!("convert explicitly with `as {exp}`"));
+                let help = (exp.is_numeric() && val_ty.is_numeric()).then(|| format!("convert it with `as {exp}`"));
                 self.report(Diagnostic::error(message, value.span).with_some_help(help));
                 return None;
             }
@@ -473,7 +473,7 @@ impl<'p> ProgramChecker<'p> {
                 let (cty, cval) = self.eval_const_expr(cond, Some(&Type::Bool))?;
                 if cty != Type::Bool {
                     self.error(
-                        format!("ternary condition must be `bool`, found `{cty}`"),
+                        format!("the condition before `?` must be `bool`, found `{cty}`"),
                         cond.span,
                     );
                     return None;

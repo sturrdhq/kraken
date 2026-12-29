@@ -109,7 +109,7 @@ fn f(x: u8) -> int {
 }
 
 fn main() {}
-//> duplicate `when` arm for `97`
+//> there are two arms for `97`
 === in the same arm
 fn f(x: int) -> int {
     return when x {
@@ -321,7 +321,7 @@ fn main() {
     let mut xs = [1, 2, 3]
     xs.remove_range(0..=1)
 }
-//> `.remove_range(start, end)` expects 2 positional arguments
+//> `.remove_range(start, end)` takes 2 arguments, found 1
 === two variables
 fn main() {
     for i, x in 1..=5 { print(i, x) }

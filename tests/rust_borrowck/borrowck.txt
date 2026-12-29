@@ -150,7 +150,7 @@ fn main() {
     let v = 1           //-
     let mut v = 1       //+
     print("v =", v)
-    v = 2               //= E0384 cannot assign to `v` because it is not mutable
+    v = 2               //= E0384 cannot change `v`, because it was made without `mut`
     print("v =", v)
 }
 //> v = 1
@@ -200,7 +200,7 @@ fn first() {
     let mut n = 16
     let foo = &n        //-
     let foo = &mut n    //+
-    *foo = 32           //= E0594 cannot assign through a read-only `&` borrow
+    *foo = 32           //= E0594 cannot change what `foo` points at, because `foo` is a `&`
     print(n)
 }
 
@@ -209,7 +209,7 @@ fn second() {
     let foo = &n        //-
     let foo = &mut n    //+
     let bar = foo
-    *bar = 64           //= E0594 cannot assign through a read-only `&` borrow
+    *bar = 64           //= E0594 cannot change what `bar` points at, because `bar` is a `&`
     print(n)
 }
 
@@ -241,7 +241,7 @@ fn moved() {
 fn not_mut() {
     let y = Int(n: 2)           //-
     let mut y = Int(n: 2)       //+
-    y.add(Int(n: 1))            //= E0596 cannot call `.add()` on `y` because it is not mutable
+    y.add(Int(n: 1))            //= E0596 cannot change `y` with `.add()`, because `y` was made without `mut`
     print(y.n)
 }
 
@@ -284,7 +284,7 @@ fn f(x: &mut int) {
 fn main() {
     let x = Num(n: 3)           //-
     let mut x = Num(n: 3)       //+
-    f(&mut x.n)                 //= E0596 cannot borrow `x` as `&mut` because it is not mutable
+    f(&mut x.n)                 //= E0596 cannot use `&mut` on `x`, because it was made without `mut`
     print(x.n)
 }
 //> 4
@@ -398,7 +398,7 @@ fn variable() {
     let x = 1               //-
     let mut x = 1           //+
     let mut x_mut = 1
-    let y1 = &mut x         //= E0596 cannot borrow `x` as `&mut` because it is not mutable
+    let y1 = &mut x         //= E0596 cannot use `&mut` on `x`, because it was made without `mut`
     let y2 = &mut x_mut
     *y1 += 1
     *y2 += 1
@@ -408,7 +408,7 @@ fn in_a_box() {
     let box_x = Num(n: 1)       //-
     let mut box_x = Num(n: 1)   //+
     let mut box_x_mut = Num(n: 1)
-    let y1 = &mut box_x.n       //= E0596 cannot borrow `box_x` as `&mut` because it is not mutable
+    let y1 = &mut box_x.n       //= E0596 cannot use `&mut` on `box_x`, because it was made without `mut`
     let y2 = &mut box_x_mut.n
     *y1 += 1
     *y2 += 1
@@ -420,7 +420,7 @@ fn behind_a_pointer() {
     let ref_x = &x              //-
     let ref_x = &mut x          //+
     let ref_x_mut = &mut x_mut
-    let y1 = &mut *ref_x        //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let y1 = &mut *ref_x        //= E0596 cannot use `&mut` on what `ref_x` points at, because `ref_x` is a `&`
     let y2 = &mut *ref_x_mut
     *y1 += 1
     *y2 += 1
@@ -432,7 +432,7 @@ fn in_a_struct() {
     let mut foo = Foo(f: &mut x_mut, g: &x)
     let foo_ref = &foo          //-
     let foo_ref = &mut foo      //+
-    let y = &mut *foo_ref.f     //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let y = &mut *foo_ref.f     //= E0596 cannot use `&mut` on this, because it is behind a `&`
     *y += 1
     print(*foo.f, *foo.g)
 }
@@ -536,7 +536,7 @@ struct S {
     }
 
     fn method(&self, arg: S) {
-        arg.mutate()            //! E0596 cannot call `.mutate()` on `arg` because it is not mutable
+        arg.mutate()            //! E0596 cannot change `arg` with `.mutate()`, because `arg` is a parameter
         let mut mine = arg      //+
         mine.mutate()           //+
         print(self.n, mine.n)   //+
@@ -544,7 +544,7 @@ struct S {
 }
 
 fn func(arg: S) {
-    arg.mutate()                //! E0596 cannot call `.mutate()` on `arg` because it is not mutable
+    arg.mutate()                //! E0596 cannot change `arg` with `.mutate()`, because `arg` is a parameter
     let mut mine = arg          //+
     mine.mutate()               //+
     print(mine.n)               //+
@@ -635,7 +635,7 @@ struct S { pointer: &mut int }
 
 fn a(s: &S) {                   //-
 fn a(s: &mut S) {               //+
-    *s.pointer += 1             //= E0594 cannot assign through a read-only `&` borrow
+    *s.pointer += 1             //= E0594 cannot change this, because it is behind a `&`
 }
 
 fn b(s: &mut S) {
@@ -644,7 +644,7 @@ fn b(s: &mut S) {
 
 fn c(s: &(&mut S)) {            //-
 fn c(s: &mut (&mut S)) {        //+
-    *s.pointer += 1             //= E0594 cannot assign through a read-only `&` borrow
+    *s.pointer += 1             //= E0594 cannot change this, because it is behind a `&`
 }
 
 fn main() { }
@@ -705,7 +705,7 @@ struct Foo {
 fn main() {
     let x = Foo(x: 3)           //-
     let mut x = Foo(x: 3)       //+
-    x.printme()                 //= E0596 cannot call `.printme()` on `x` because it is not mutable
+    x.printme()                 //= E0596 cannot change `x` with `.printme()`, because `x` was made without `mut`
 }
 //> 3
 
@@ -887,7 +887,7 @@ fn mut_and_imm() {
 fn mut_from_imm() {
     let foo = make_foo()            //-
     let mut foo = make_foo()        //+
-    let bar1 = &mut foo.bar1        //= E0596 cannot borrow `foo` as `&mut` because it is not mutable
+    let bar1 = &mut foo.bar1        //= E0596 cannot use `&mut` on `foo`, because it was made without `mut`
     print(bar1.int1)
 }
 
@@ -963,7 +963,7 @@ struct A {
 fn main() {
     let a = A(n: 1)             //-
     let mut a = A(n: 1)         //+
-    a.foo()                     //= E0596 cannot call `.foo()` on `a` because it is not mutable
+    a.foo()                     //= E0596 cannot change `a` with `.foo()`, because `a` was made without `mut`
     print(a.n)
 }
 //> 2
@@ -972,7 +972,7 @@ fn main() {
 fn foo(t0: &(&mut int)) {
     let t1 = t0
     let p: &int = &**t0
-    **t1 = 22                       //! E0594 cannot assign through a read-only `&` borrow
+    **t1 = 22                       //! E0594 cannot change this, because it is behind a `&`
     print(*p, **t1)
 }
 
@@ -986,7 +986,7 @@ fn foo3(t0: &mut (&mut int)) {
 
 fn foo4(t0: &(&mut int)) {          //-
 fn foo4(t0: &mut (&mut int)) {      //+
-    let x: &mut int = &mut **t0     //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let x: &mut int = &mut **t0     //= E0596 cannot use `&mut` on this, because it is behind a `&`
     *x += 1
 }
 
@@ -1041,13 +1041,13 @@ fn imm_field(x: Shared[Point]) {
 }
 
 fn mut_field1(x: Shared[Point]) {
-    let y = &mut x.get().y                          //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let y = &mut x.get().y                          //! E0596 cannot use `&mut` on this, because it is behind a `&`
     *y = 3                                          //-
 }
 
 fn mut_field2(p: Shared[Point]) {
     let mut x = p
-    let y = &mut x.get().y                          //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let y = &mut x.get().y                          //! E0596 cannot use `&mut` on this, because it is behind a `&`
     *y = 3                                          //-
     x = p2()                                        //+
 }
@@ -1062,26 +1062,26 @@ fn extend_field(x: &Shared[Point]) -> &int {
 
 fn extend_mut_field1(x: &Shared[Point]) -> &mut int {       //-
 fn extend_mut_field1(x: &Shared[Point]) -> &int {           //+
-    return &mut x.get().y                           //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    return &mut x.get().y                           //! E0596 cannot use `&mut` on this, because it is behind a `&`
     return &x.get().y                               //+
 }
 
 fn extend_mut_field2(x: &mut Shared[Point]) -> &mut int {   //-
 fn extend_mut_field2(x: &mut Shared[Point]) -> &int {       //+
-    return &mut x.get().y                           //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    return &mut x.get().y                           //! E0596 cannot use `&mut` on this, because it is behind a `&`
     return &x.get().y                               //+
 }
 
 fn assign_field1(x: Shared[Point]) {
-    x.get().y = 3                                   //! E0594 cannot assign through a read-only `&` borrow
+    x.get().y = 3                                   //! E0594 cannot change this, because it is behind a `&`
 }
 
 fn assign_field2(x: &Shared[Point]) {
-    x.get().y = 3                                   //! E0594 cannot assign through a read-only `&` borrow
+    x.get().y = 3                                   //! E0594 cannot change this, because it is behind a `&`
 }
 
 fn assign_field3(x: &mut Shared[Point]) {
-    x.get().y = 3                                   //! E0594 cannot assign through a read-only `&` borrow
+    x.get().y = 3                                   //! E0594 cannot change this, because it is behind a `&`
     *x = p2()                                       //+
 }
 
@@ -1090,12 +1090,12 @@ fn imm_method(x: Shared[Point]) {
 }
 
 fn mut_method1(x: Shared[Point]) {
-    x.get().set(0, 0)                               //! E0596 cannot call `.set()` through a read-only `&` borrow
+    x.get().set(0, 0)                               //! E0596 cannot change this with `.set()`, because it is behind a `&`
 }
 
 fn mut_method2(p: Shared[Point]) {
     let mut x = p
-    x.get().set(0, 0)                               //! E0596 cannot call `.set()` through a read-only `&` borrow
+    x.get().set(0, 0)                               //! E0596 cannot change this with `.set()`, because it is behind a `&`
     x = p2()                                        //+
 }
 
@@ -1105,26 +1105,26 @@ fn extend_method(x: &Shared[Point]) -> &int {
 
 fn extend_mut_method1(x: &Shared[Point]) -> &mut int {      //-
 fn extend_mut_method1(x: &Shared[Point]) -> &int {          //+
-    return x.get().y_mut()                          //! E0596 cannot call `.y_mut()` through a read-only `&` borrow
+    return x.get().y_mut()                          //! E0596 cannot change this with `.y_mut()`, because it is behind a `&`
     return x.get().x_ref()                          //+
 }
 
 fn extend_mut_method2(x: &mut Shared[Point]) -> &mut int {  //-
 fn extend_mut_method2(x: &mut Shared[Point]) -> &int {      //+
-    return x.get().y_mut()                          //! E0596 cannot call `.y_mut()` through a read-only `&` borrow
+    return x.get().y_mut()                          //! E0596 cannot change this with `.y_mut()`, because it is behind a `&`
     return x.get().x_ref()                          //+
 }
 
 fn assign_method1(x: Shared[Point]) {
-    *x.get().y_mut() = 3                            //! E0596 cannot call `.y_mut()` through a read-only `&` borrow
+    *x.get().y_mut() = 3                            //! E0596 cannot change this with `.y_mut()`, because it is behind a `&`
 }
 
 fn assign_method2(x: &Shared[Point]) {
-    *x.get().y_mut() = 3                            //! E0596 cannot call `.y_mut()` through a read-only `&` borrow
+    *x.get().y_mut() = 3                            //! E0596 cannot change this with `.y_mut()`, because it is behind a `&`
 }
 
 fn assign_method3(x: &mut Shared[Point]) {
-    *x.get().y_mut() = 3                            //! E0596 cannot call `.y_mut()` through a read-only `&` borrow
+    *x.get().y_mut() = 3                            //! E0596 cannot change this with `.y_mut()`, because it is behind a `&`
 }
 
 fn main() {
@@ -1151,13 +1151,13 @@ fn imm(x: Shared[int]) {
 }
 
 fn mut1(x: Shared[int]) {
-    let n = &mut *x.get()                           //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let n = &mut *x.get()                           //! E0596 cannot use `&mut` on this, because it is behind a `&`
     *n = 3                                          //-
 }
 
 fn mut2(p: Shared[int]) {
     let mut x = p
-    let n = &mut *x.get()                           //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let n = &mut *x.get()                           //! E0596 cannot use `&mut` on this, because it is behind a `&`
     *n = 3                                          //-
     x = sync.shared(3)                              //+
 }
@@ -1168,26 +1168,26 @@ fn extend(x: &Shared[int]) -> &int {
 
 fn extend_mut1(x: &Shared[int]) -> &mut int {       //-
 fn extend_mut1(x: &Shared[int]) -> &int {           //+
-    return &mut *x.get()                            //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    return &mut *x.get()                            //! E0596 cannot use `&mut` on this, because it is behind a `&`
     return &*x.get()                                //+
 }
 
 fn extend_mut2(x: &mut Shared[int]) -> &mut int {   //-
 fn extend_mut2(x: &mut Shared[int]) -> &int {       //+
-    return &mut *x.get()                            //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    return &mut *x.get()                            //! E0596 cannot use `&mut` on this, because it is behind a `&`
     return &*x.get()                                //+
 }
 
 fn assign1(x: Shared[int]) {
-    *x.get() = 3                                    //! E0594 cannot assign through a read-only `&` borrow
+    *x.get() = 3                                    //! E0594 cannot change this, because it is behind a `&`
 }
 
 fn assign2(x: &Shared[int]) {
-    *x.get() = 3                                    //! E0594 cannot assign through a read-only `&` borrow
+    *x.get() = 3                                    //! E0594 cannot change this, because it is behind a `&`
 }
 
 fn assign3(x: &mut Shared[int]) {
-    *x.get() = 3                                    //! E0594 cannot assign through a read-only `&` borrow
+    *x.get() = 3                                    //! E0594 cannot change this, because it is behind a `&`
     *x = sync.shared(3)                             //+
 }
 
@@ -1434,7 +1434,7 @@ fn main() {
 # The names come from `let` and `for`, because Kraken has no `&num` pattern.
 fn for_loop() {
     for num in [1, 2, 3] {
-        num *= 2                //! E0384 cannot assign to `num` because it is not mutable
+        num *= 2                //! E0384 cannot change `num`, because it was not made with `let mut`
         let mut num = num       //+
         num *= 2                //+
         print(num)
@@ -1444,7 +1444,7 @@ fn for_loop() {
 fn let_deref(num_ref: &int) -> int {
     let num = *num_ref          //-
     let mut num = *num_ref      //+
-    num *= 2                    //= E0384 cannot assign to `num` because it is not mutable
+    num *= 2                    //= E0384 cannot change `num`, because it was made without `mut`
     return num
 }
 
@@ -1452,21 +1452,21 @@ fn deref_inside_pattern(maybe: (&int)?) {
     let inside = maybe else { return }
     let num = *inside           //-
     let mut num = *inside       //+
-    num *= 2                    //= E0384 cannot assign to `num` because it is not mutable
+    num *= 2                    //= E0384 cannot change `num`, because it was made without `mut`
     print(num)
 }
 
 fn inside_of_deref(maybe: &(int?)) {
     let num = *maybe else { return }        //-
     let mut num = *maybe else { return }    //+
-    num *= 2                    //= E0384 cannot assign to `num` because it is not mutable
+    num *= 2                    //= E0384 cannot change `num`, because it was made without `mut`
     print(num)
 }
 
 fn let_mut_deref(num_mut_ref: &mut int) -> int {
     let num = *num_mut_ref      //-
     let mut num = *num_mut_ref  //+
-    num *= 2                    //= E0384 cannot assign to `num` because it is not mutable
+    num *= 2                    //= E0384 cannot change `num`, because it was made without `mut`
     return num
 }
 
@@ -1772,7 +1772,7 @@ fn indirect_write_to_imm_box() {
     let mut y = Holder(p: &mut x)   //+
     let p = &y                      //-
     let p = &mut y                  //+
-    *p.p = 2                        //= E0594 cannot assign through a read-only `&` borrow
+    *p.p = 2                        //= E0594 cannot change this, because it is behind a `&`
     print(*p.p)
 }
 
@@ -2318,7 +2318,7 @@ enum E { Foo(int) }
 fn main() {
     when E.Foo(1) {
         Foo(x) {
-            x += 1                  //! E0384 cannot assign to `x` because it is not mutable
+            x += 1                  //! E0384 cannot change `x`, because it was not made with `let mut`
             let mut y = x           //+
             y += 1                  //+
             print(y)                //+
@@ -2526,7 +2526,7 @@ fn main() {
 fn main() {
     let x = 3               //-
     let mut x = 3           //+
-    let y = &mut x          //= E0596 cannot borrow `x` as `&mut` because it is not mutable
+    let y = &mut x          //= E0596 cannot use `&mut` on `x`, because it was made without `mut`
     *y = 5
     print(*y)
 }
@@ -2588,7 +2588,7 @@ fn write(v: &mut [int]) {
 fn main() {
     let v = [1, 2, 3]               //-
     let mut v = [1, 2, 3]           //+
-    write(&mut v)                   //= E0596 cannot borrow `v` as `&mut` because it is not mutable
+    write(&mut v)                   //= E0596 cannot use `&mut` on `v`, because it was made without `mut`
     print(v)
 }
 //> [2, 2, 3]
@@ -2930,7 +2930,7 @@ fn borrow_mut_and_imm(foo: &mut Foo) {
 
 fn borrow_mut_from_imm(foo: &Foo) {         //-
 fn borrow_mut_from_imm(foo: &mut Foo) {     //+
-    let bar1 = &mut foo.bar1                //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let bar1 = &mut foo.bar1                //= E0596 cannot use `&mut` on what `foo` points at, because `foo` is a `&`
     use_mut(bar1)                           //+
 }
 
@@ -2992,7 +2992,7 @@ fn main() {
 
 === borrowck-ref-mut-of-imm.rs
 fn destructure(x: int?) -> int {
-    let v = &mut x else { return 0 }        //! E0596 cannot borrow `x` as `&mut` because it is not mutable
+    let v = &mut x else { return 0 }        //! E0596 cannot use `&mut` on `x`, because it is a parameter
     return *v                               //-
     let v = &x else { return 0 }            //+
     return v                                //+
@@ -3613,7 +3613,7 @@ fn main() {
 fn main() {
     let nums: [int; 3] = [1, 2, 3]
     for num in nums {
-        num *= 2                //! E0384 cannot assign to `num` because it is not mutable
+        num *= 2                //! E0384 cannot change `num`, because it was not made with `let mut`
         let twice = num * 2     //+
         print(twice)            //+
     }
@@ -3762,7 +3762,7 @@ fn main() {
     let things = ["a": ["c", "b"]]              //-
     let mut things = ["a": ["c", "b"]]          //+
     for src in ["a"] {
-        things[src].clear()                     //= E0596 cannot call `.clear()` on `things` because it is not mutable
+        things[src].clear()                     //= E0596 cannot change `things` with `.clear()`, because `things` was made without `mut`
     }
     print(things)
 }
@@ -3900,7 +3900,7 @@ fn main() {
 === immut-function-arguments.rs
 # Kraken has no Box: a list instead. The closure of the original is a named function here.
 fn f(y: [int]) {
-    y[0] = 5                //! E0594 cannot assign to `y` because it is not mutable
+    y[0] = 5                //! E0594 cannot change `y`, because it is a parameter
     let mut z = y           //+
     z[0] = 5                //+
     print(z)                //+
@@ -3913,7 +3913,7 @@ fn main() {
 
 === immutable-arg.rs
 fn foo(x: int) {
-    x = 4                   //! E0384 cannot assign to `x` because it is not mutable
+    x = 4                   //! E0384 cannot change `x`, because it is a parameter
     let mut y = x           //+
     y += 4                  //+
     print(y)                //+
@@ -4075,7 +4075,7 @@ fn main() {
     let v = &op else { return }
     let mut w = v               //+
     let a = &mut w              //+
-    let a = &mut v              //! E0596 cannot borrow `v` as `&mut` because it is not mutable
+    let a = &mut v              //! E0596 cannot use `&mut` on `v`, because it was made without `mut`
     print(a.len())
 }
 //> 1
@@ -4099,13 +4099,13 @@ fn test_call() {
     let b = [1]                 //-
     let mut b = [1]             //+
     print(b)
-    b = [2]                     //= E0384 cannot assign to `b` because it is not mutable
+    b = [2]                     //= E0384 cannot change `b`, because it was made without `mut`
     print(b)
 }
 
 fn test_args(b: [int]) {
     print(b)
-    b = [2]                     //! E0384 cannot assign to `b` because it is not mutable
+    b = [2]                     //! E0384 cannot change `b`, because it is a parameter
     let b = [2]                 //+
     print(b)
 }
@@ -4241,7 +4241,7 @@ fn main() {
     let v = Spair(x: S(n: 0), y: 0)             //-
     drop(v)                                     //-
     let mut v = Spair(x: S(n: 0), y: 0)         //+
-    v.x = S(n: 1)               //= E0594 `v` was already moved | cannot assign to `v` because it is not mutable
+    v.x = S(n: 1)               //= E0594 `v` was already moved | cannot change `v`, because it was made without `mut`
     v.y = 2                     //+
     print(v.x, v.y)             //+
 }
@@ -4303,7 +4303,7 @@ fn main() {
     let one = [1]
     let items = [&one]
     for item in items {
-        item[0] = 2             //! E0594 cannot assign through a read-only `&` borrow
+        item[0] = 2             //! E0594 cannot change what `item` points at, because `item` is a `&`
         print(item[0])
     }
 }
@@ -4353,7 +4353,7 @@ struct Thing {
     fn die_horribly(&mut self) {
         for _, v in &self.m {           //-
         for _, v in &mut self.m {       //+
-            v.flush()                   //= E0596 cannot call `.flush()` through a read-only `&` borrow
+            v.flush()                   //= E0596 cannot change what `v` points at with `.flush()`, because `v` is a `&`
         }
     }
 }
@@ -4415,7 +4415,7 @@ fn main() {
     let mut q = Query(items: [P(n: 1)])
     for v in q.iter_mut() {                     //-
     for v in q.really_mut() {                   //+
-        v.n -= 1                                //= E0594 cannot assign through a read-only `&` borrow
+        v.n -= 1                                //= E0594 cannot change what `v` points at, because `v` is a `&`
     }
     print(q)
 }
@@ -4524,7 +4524,7 @@ fn first() {
     let mut test: [[int]] = []
     let rofl: &[[int]] = &mut test          //-
     let rofl = &mut test                    //+
-    rofl.push([])                           //= E0596 cannot call `.push()` through a read-only `&` borrow
+    rofl.push([])                           //= E0596 cannot change what `rofl` points at with `.push()`, because `rofl` is a `&`
     print(test.len())
 }
 
@@ -4532,7 +4532,7 @@ fn second() {
     let mut mutvar = 42
     let r = &mutvar                         //-
     let r = &mut mutvar                     //+
-    *r = 0                                  //= E0594 cannot assign through a read-only `&` borrow
+    *r = 0                                  //= E0594 cannot change what `r` points at, because `r` is a `&`
     print(mutvar)
 }
 
@@ -4540,7 +4540,7 @@ fn third() {
     let mut n = 0
     let x: &int = &mut n                    //-
     let x = &mut n                          //+
-    *x = 1                                  //= E0594 cannot assign through a read-only `&` borrow
+    *x = 1                                  //= E0594 cannot change what `x` points at, because `x` is a `&`
     print(n)
 }
 
@@ -4570,7 +4570,7 @@ fn main() {
     let mut client = TestClient(inner: [1])
     let inner = client.get_inner_ref()          //-
     let inner = client.get_inner_mut()          //+
-    inner.clear()                               //= E0596 cannot call `.clear()` through a read-only `&` borrow
+    inner.clear()                               //= E0596 cannot change what `inner` points at with `.clear()`, because `inner` is a `&`
     print(client)
 }
 //> TestClient(inner: [])
@@ -4581,7 +4581,7 @@ fn main() {
     let p: (&int)? = &zero                  //-
     let p: (&mut int)? = &mut zero          //+
     let foo = p else { return }
-    *foo = 1                                //= E0594 cannot assign through a read-only `&` borrow
+    *foo = 1                                //= E0594 cannot change what `foo` points at, because `foo` is a `&`
     print(zero)
 }
 //> 1
@@ -4795,7 +4795,7 @@ fn main() {
 === mut-borrow-of-mut-ref.rs
 # The other mistakes of the original are the same.
 fn f(b: &mut int) {
-    let c = &mut b              //! E0596 cannot borrow `b` as `&mut` because it is not mutable
+    let c = &mut b              //! E0596 cannot use `&mut` on `b`, because it is a parameter
     let mut d = b               //+
     let c = &mut d              //+
     h(c)
@@ -4841,20 +4841,20 @@ struct One { n: int }
 
 fn named_ref(x: &One) {             //-
 fn named_ref(x: &mut One) {         //+
-    *x = One(n: 1)                  //= E0594 cannot assign through a read-only `&` borrow
-    x.n = 1                         //= E0594 cannot assign through a read-only `&` borrow
-    let a = &mut *x                 //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    *x = One(n: 1)                  //= E0594 cannot change what `x` points at, because `x` is a `&`
+    x.n = 1                         //= E0594 cannot change what `x` points at, because `x` is a `&`
+    let a = &mut *x                 //= E0596 cannot use `&mut` on what `x` points at, because `x` is a `&`
     a.n += 1                        //+
-    let b = &mut x.n                //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let b = &mut x.n                //= E0596 cannot use `&mut` on what `x` points at, because `x` is a `&`
     *b += 1                         //+
     print(x.n)
 }
 
 fn unnamed_ref(f: fn(&mut One) -> &One, g: fn(&mut One) -> &mut One, x: &mut One) {
-    *f(x) = One(n: 1)               //! E0594 cannot assign through a read-only `&` borrow
-    f(x).n = 1                      //! E0594 cannot assign through a read-only `&` borrow
-    let a = &mut *f(x)              //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
-    let b = &mut f(x).n             //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    *f(x) = One(n: 1)               //! E0594 cannot change this, because it is behind a `&`
+    f(x).n = 1                      //! E0594 cannot change this, because it is behind a `&`
+    let a = &mut *f(x)              //! E0596 cannot use `&mut` on this, because it is behind a `&`
+    let b = &mut f(x).n             //! E0596 cannot use `&mut` on this, because it is behind a `&`
     *g(x) = One(n: 1)               //+
     g(x).n = 1                      //+
     let a = &mut *g(x)              //+
@@ -4866,8 +4866,8 @@ fn unnamed_ref(f: fn(&mut One) -> &One, g: fn(&mut One) -> &mut One, x: &mut One
 
 fn imm_local(x: One) {
     let mut y = x.copy()            //+
-    let a = &mut x                  //!1 E0596 cannot borrow `x` as `&mut` because it is not mutable
-    let b = &mut x.n                //!2 E0596 cannot borrow `x` as `&mut` because it is not mutable
+    let a = &mut x                  //!1 E0596 cannot use `&mut` on `x`, because it is a parameter
+    let b = &mut x.n                //!2 E0596 cannot use `&mut` on `x`, because it is a parameter
     let a = &mut y                  //+
     a.n += 1                        //+
     let b = &mut y.n                //+
@@ -5277,7 +5277,7 @@ fn main() {
 
     for test in &tests {                //-
     for test in &mut tests {            //+
-        test.add(2)                     //= E0596 cannot call `.add()` through a read-only `&` borrow
+        test.add(2)                     //= E0596 cannot change what `test` points at with `.add()`, because `test` is a `&`
     }
 
     for test in &mut tests { test.add(2) }
@@ -5293,13 +5293,13 @@ fn main() {
     let y: int? = 0
     let x = y else { return }           //-
     let mut x = y else { return }       //+
-    x = 2                               //= E0384 cannot assign to `x` because it is not mutable
+    x = 2                               //= E0384 cannot change `x`, because it was made without `mut`
     print(x)
 
     let mut arr: [int; 3] = [1, 2, 3]
     let z = arr[0]                      //-
     let z = &mut arr[0]                 //+
-    z = 0                               //! E0384 cannot assign to `z` because it is not mutable
+    z = 0                               //! E0384 cannot change `z`, because it was made without `mut`
     *z = 0                              //+
     print(arr)
 }
@@ -5337,7 +5337,7 @@ fn main() {
 fn f() -> int {
     let a = 0                   //-
     let mut a = 0               //+
-    a = a + 0 * 1 * 2 * 3       //= E0384 cannot assign to `a` because it is not mutable
+    a = a + 0 * 1 * 2 * 3       //= E0384 cannot change `a`, because it was made without `mut`
     return a
 }
 
@@ -5780,7 +5780,7 @@ fn main() {
 fn main() {
     let v = [1, 2, 3]               //-
     let mut v = [1, 2, 3]           //+
-    v[1] = 4                        //= E0596 cannot assign to `v` because it is not mutable
+    v[1] = 4                        //= E0596 cannot change `v`, because it was made without `mut`
     print(v)
 }
 //> [1, 4, 3]
