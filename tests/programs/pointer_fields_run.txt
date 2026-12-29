@@ -1239,3 +1239,61 @@ fn main() {
 }
 //> 1
 //> [1, 2, 3]
+
+=== a function gets to a list through a pointer to a pointer, and the list changes after it
+struct FM { a: &mut [&str], b: &mut [int] }
+
+struct H { a: [&str], b: &mut &mut [int] }
+
+fn take(x: FM) { x.a.push("word"); x.b.push(4) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far0 = &mut far
+    let mut hs = H(a: [], b: &mut far0)
+    take(make(&mut hs))
+    **hs.b = [7, 8, 9]
+    print(hs.a[0], **hs.b)
+}
+//> word [7, 8, 9]
+
+=== the same, and the pointer on the way there changes
+struct FM { a: &mut [&str], b: &mut [int] }
+
+struct H { a: [&str], b: &mut &mut [int] }
+
+fn take(x: FM) { x.a.push("word"); x.b.push(4) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far0 = &mut far
+    let mut hs = H(a: [], b: &mut far0)
+    take(make(&mut hs))
+    let mut other = [5]
+    *hs.b = &mut other
+    print(hs.a[0], **hs.b)
+}
+//> word [5]
+
+=== the same with a text
+struct FM { a: &mut [&[int]], b: &mut str }
+
+struct H { a: [&[int]], b: &mut &mut str }
+
+fn take(x: FM) { x.b.push_str("d") }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let mut far = str("abc")
+    let mut far0 = &mut far
+    let mut hs = H(a: [], b: &mut far0)
+    take(make(&mut hs))
+    **hs.b = str("new")
+    print(hs.a.len(), **hs.b)
+}
+//> 0 new

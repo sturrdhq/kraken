@@ -1993,8 +1993,9 @@ impl<'a> FnChecker<'a> {
         let by_field = self.targets_by_field(param_ty, info, &direct);
         // Many targets have the same types, for example the fields of a large struct.
         let mut known: Vec<Storable> = Vec::new();
-        // Nothing is stored at a lock itself. The data behind it is in `targets` too.
-        for to in targets.iter().filter(|to| !to.through) {
+        // Nothing is stored at a lock itself. The data behind it is in `targets` too. And with `b: &mut [int]` from a
+        // `&mut &mut [int]`, the function gets to the numbers, but not to the pointer on the way there.
+        for to in targets.iter().filter(|to| !to.through && self.can_store_at(param_ty, to)) {
             // The same goes for a pointer in a field of a struct, if the function can only change `to` through that field:
             // storing `&items.parser.text` in `items.parser` is refused. Two fields can lead to each other's data.
             let is_part = |t: &BorrowEntry| t.target == to.target && paths_overlap(&t.fields, &to.fields);
