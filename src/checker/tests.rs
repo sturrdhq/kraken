@@ -4022,7 +4022,7 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
     // say more.
     let first = |src: &str| errors(src).remove(0);
     let none = first("fn main() {\n    let mut n = 0\n    n += 1\n    none\n    print(n)\n}\n");
-    assert_eq!(none.0, "cannot infer type of `none`");
+    assert_eq!(none.0, "nothing says what could be here instead of `none`");
     let with_semi = "fn may() -> int fails int { fail 1 }\nfn main() {\n    let mut a = 1\n    let n = may() else e {\n        a = e\n        0;\n    }\n    print(a, n)\n}\n";
     assert_eq!(errors(with_semi).into_iter().map(|e| e.0).collect::<Vec<_>>(), ["this block has to give a value of type `i64`, or leave"]);
     // Without the `;`, the last line is the value of the block.
