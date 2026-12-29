@@ -3831,3 +3831,43 @@ fn main() {
 //> 10 |     let m = c.receiver.recv_timeout(100) else { return }
 //>    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 //>    = help: handle the error first with `else err { ... }`
+
+=== a condition that goes on with an operator on the next line
+fn may_enter(age: int, name: &str) -> bool {
+    if age > 18
+        || name == "Ada" {
+        return true
+    }
+    return false
+}
+
+fn main() { print(may_enter(20, "Bo")) }
+//> error: the condition ends on the line before the `||`
+//>  --> main.kr:3:9
+//>   |
+//> 2 |     if age > 18
+//>   |               - the condition ends here
+//> 3 |         || name == "Ada" {
+//>   |         ^^ a line can't start with `||`
+//>   = help: to go on with the line before, put the `||` at its end:
+//>               if age > 18 ||
+//>                   name == "Ada" {
+
+=== a value that goes on with `||` and a pointer from outside
+fn may_enter(age: int, name: &str) -> bool {
+    let ok = age > 18
+        || name == "Ada"
+    return ok
+}
+
+fn main() { print(may_enter(20, "Bo")) }
+//> error: this line does nothing
+//>  --> main.kr:3:9
+//>   |
+//> 2 |     let ok = age > 18
+//>   |                     - the line ends here
+//> 3 |         || name == "Ada"
+//>   |         ^^^^^^^^^^^^^^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `||` at its end:
+//>               let ok = age > 18 ||
+//>                   name == "Ada"

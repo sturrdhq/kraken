@@ -378,11 +378,11 @@ impl<'a> FnChecker<'a> {
                 let line = std::mem::take(&mut self.line);
                 self.note_unused_call(expr);
                 let around = self.statement.replace(expr.span);
-                let star = self.line_star(expr, line);
-                let star = std::mem::replace(&mut self.star_of_line, star);
+                let start = self.line_operator(expr, line);
+                let start = std::mem::replace(&mut self.line_start, start);
                 let info = self.check_expr_with_mode(expr, None, false);
                 self.statement = around;
-                self.star_of_line = star;
+                self.line_start = start;
                 if self.reject_unused_value(expr, &info, line) {
                     return info.diverges;
                 }

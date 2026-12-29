@@ -892,7 +892,7 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     // `let y = a` and then `* b`: the line gets the error that it does nothing, with `*` for the line before.
-                    other if self.star_of_line == Some(span.start) => ExprInfo { ty: other, ..ExprInfo::error() },
+                    other if self.line_start == Some(span.start) => ExprInfo { ty: other, ..ExprInfo::error() },
                     other => {
                         self.report_made(|this| this.needs_pointer(expected, &other, inner, span));
                         ExprInfo::error()
