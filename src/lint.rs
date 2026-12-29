@@ -376,7 +376,10 @@ fn with_errors(
         .partition(|l| l.severity == Severity::Error);
     remove_early_mut_advice(program, &errors, is_known, &mut lints);
     lints.extend(lists::advice(program, analysis));
-    lints.extend(copies::advice(program, analysis));
+    // The copies come first. What to do with them is only clear when all of them are there.
+    if errors.iter().all(|error| error.code != Some("missing-copy")) {
+        lints.extend(copies::advice(program, analysis));
+    }
     lints.extend(maps::advice(src, program, analysis));
     lints.extend(old_names::advice(src, analysis));
     remove_allowed(src, &mut lints);
