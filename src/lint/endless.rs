@@ -274,11 +274,11 @@ mod tests {
             ("", "maybe(n); menu(n - 1)"),
             ("fn run(what: fn()) { what() }\n", "if n == 0 { run(quit) }; menu(n - 1)"),
             ("", "let leave = || maybe(n); leave(); menu(n - 1)"),
-            ("", "[n].each(|x| maybe(x)); menu(n - 1)"),
+            ("", "let xs = [n].map(|x| { maybe(x); return x }); print(xs[0]); menu(n - 1)"),
             ("struct Door { n: int\n fn shut(&self) { maybe(self.n) } }\n", "Door(n: n).shut(); menu(n - 1)"),
             ("trait Step { fn go(&self) }\nfn all[T: Step](step: &T) { step.go() }\nstruct Last { n: int }\n\
               impl Step for Last { fn go(&self) { maybe(self.n) } }\n", "all(&Last(n: n)); menu(n - 1)"),
-            ("extern \"C\" { fn exit(code: i32) }\n", "if n == 0 { exit(0) }; menu(n - 1)"),
+            ("extern \"C\" from \"stdlib.h\" { fn exit(code: i32) }\n", "if n == 0 { exit(0) }; menu(n - 1)"),
         ] {
             check(&format!("{quit}{more}fn menu(n: int) {{ {body} }}\nfn main() {{ menu(3) }}\n"));
         }
