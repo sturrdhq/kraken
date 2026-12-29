@@ -66,6 +66,36 @@ fn nothing(ty: &Type) -> Option<&'static str> {
     })
 }
 
+/// Whether `value` is a literal that isn't the one that `nothing` gives: `3` and `-1`, but not `0`.
+fn is_something(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Unary { op: UnaryOp::Neg, expr } => is_something(expr),
+        ExprKind::Literal(literal) => match literal {
+            Literal::Int { value, .. } => *value != 0,
+            Literal::Float { value, single, .. } => *value != 0.0 && *single != 0.0,
+            Literal::Str(text) => !text.is_empty(),
+            Literal::Bool(value) => *value,
+            Literal::Char(_) | Literal::None => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_equality(op: BinaryOp) -> bool {
+    matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+}
+
+fn compares(op: BinaryOp) -> bool {
+    is_equality(op) || matches!(op, BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq)
+}
+
+/// The help for `age == 0` if `age` can be `none`. No line is right for all programs: `(age else 0) == 0` is true if there is
+/// no age.
+fn compare_what_is_there(value: &Expr) -> String {
+    let text = value.text_before_dot().filter(|text| text.len() < 30).unwrap_or("...".to_string());
+    format!("{} can be `none`. To compare its value, write `if let value = {text} {{ ... }}`", name_of(value))
+}
+
 /// How a value is called in a sentence.
 fn name_of(value: &Expr) -> String {
     let text = value.text_before_dot().filter(|text| text.len() < 30);
@@ -361,8 +391,7 @@ impl FnChecker<'_> {
             return found.with_help(help);
         }
         // Only `==` and `!=` compare what two pointers lead to.
-        let is_equality = matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
-        found.with_some_help(is_equality.then(|| how_to_meet(l.0, l.1, op.as_str(), r.0, r.1)).flatten())
+        found.with_some_help(is_equality(op).then(|| how_to_meet(l.0, l.1, op.as_str(), r.0, r.1)).flatten())
     }
 
     /// What to write for `left op right` with two types that don't go together.
@@ -376,10 +405,13 @@ impl FnChecker<'_> {
             let (from, value) = if to == l_ty { r } else { l };
             return self.to_fit(to, from, value, Wanted::Here);
         }
-        for ((ty, _), (other, value)) in [(l, r), (r, l)] {
+        for ((ty, compared), (other, value)) in [(l, r), (r, l)] {
             if let Type::Optional(inner) = other
                 && **inner == *ty
             {
+                if compares(op) && !(is_equality(op) && is_something(compared)) {
+                    return Some(Fit::new(compare_what_is_there(value), Vec::new()));
+                }
                 let help = format!("{} can be `none`, so say what to use then", name_of(value));
                 return Some(Fit::new(help, around(value, "(", &format!(" else {})", nothing(ty)?))));
             }
@@ -389,7 +421,7 @@ impl FnChecker<'_> {
             let help = "a text with values in it starts with an `f`, and each value stands in `{ }`";
             return Some(Fit::new(help, one_text(left, right, self.sum)?));
         }
-        if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq) {
+        if !compares(op) {
             return None;
         }
         // A number in quotes is the most likely slip, so it is tried first.
@@ -399,7 +431,7 @@ impl FnChecker<'_> {
             }
         }
         for ((ty, _), (other, value)) in [(l, r), (r, l)] {
-            if ty.is_text() && other.is_numeric() && matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+            if ty.is_text() && other.is_numeric() && is_equality(op) {
                 return Some(Fit::new("a text and a number are never the same, so compare it with a text", as_text(value)));
             }
         }
