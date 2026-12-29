@@ -1487,7 +1487,7 @@ impl<'p> ProgramChecker<'p> {
         };
         self.write_out_json_types(ty, made.way());
         let start = MADE_CODE + self.made_code;
-        let Some((mut body, types, len)) = json::body(&self.registry, made, ty, variant, start) else {
+        let Some((mut body, types, len)) = json::body(&self.registry, made, ty, variant, &mut decl.params, start) else {
             return;
         };
         self.made_code += len;

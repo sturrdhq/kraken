@@ -12,12 +12,12 @@ use std::fmt::Write;
 
 use super::generics::{Substitute, walk_type};
 use super::resolve_type_with_registry;
-use crate::ast::{Block, Item, TypeExpr};
+use crate::ast::{Block, Item, Param, TypeExpr};
 use crate::lexer;
 use crate::names::module_of;
 use crate::parser;
 use crate::span::{Diagnostic, Span};
-use crate::token::TokenKind;
+use crate::token::{Token, TokenKind};
 use crate::types::{
     CODABLE, DECODABLE, ENCODABLE, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, OwnJson, Type, TypeRegistry,
     VariantDef,
@@ -874,6 +874,33 @@ fn has_decode(registry: &TypeRegistry, ty: &Type) -> bool {
     found
 }
 
+/// Gives the variables of the made code and its `params` another name if a type in that code has the same one. Otherwise the
+/// code would find the variable `parser` where it makes a struct `parser`.
+fn make_room_for(types: &HashSet<&str>, params: &mut [Param], tokens: &mut [Token]) {
+    let rename = |name: &mut String| {
+        while types.contains(name.as_str()) {
+            name.push('_');
+        }
+    };
+    for i in 0..tokens.len() {
+        // `parser` in `given.parser`, and in `T0(parser: 1)`.
+        let is_of_type = match i.checked_sub(1).map(|before| &tokens[before].kind) {
+            Some(TokenKind::Dot) => true,
+            Some(TokenKind::LParen | TokenKind::Comma) => matches!(tokens.get(i + 1), Some(Token { kind: TokenKind::Colon, .. })),
+            _ => false,
+        };
+        // All other names are variables, except `T0`, `own_0` and the functions of the library.
+        if let TokenKind::Ident(name) = &mut tokens[i].kind
+            && !is_of_type
+            && !name.starts_with('T')
+            && of_library(name).is_none()
+        {
+            rename(name);
+        }
+    }
+    params.iter_mut().for_each(|param| rename(&mut param.name.name));
+}
+
 /// The body that `made` has for the type `ty` or for one variant of it, and what the names of types in it stand for. Its
 /// places start at `start`. None if there is no JSON for `ty`, which is reported where the user calls it.
 pub(super) fn body(
@@ -881,6 +908,7 @@ pub(super) fn body(
     made: Made,
     ty: &Type,
     variant: Option<usize>,
+    params: &mut [Param],
     start: usize,
 ) -> Option<(Block, HashMap<String, Type>, usize)> {
     // For one variant, the whole enum was looked at already. And a type that is only a name can have no JSON by itself.
@@ -927,6 +955,8 @@ pub(super) fn body(
     }
     let text = format!("fn made() {{\n{}}}\n", code.out);
     let (mut tokens, errors) = lexer::lex_with_recovery(&text);
+    let names = code.types.iter().filter_map(name_in).filter_map(|name| name.split('[').next());
+    make_room_for(&names.collect(), params, &mut tokens);
     for token in &mut tokens {
         token.span = token.span.moved(start);
         // The name of a function in an `impl` is no name in a program.

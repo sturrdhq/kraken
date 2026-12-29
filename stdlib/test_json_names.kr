@@ -1,0 +1,52 @@
+// Types and fields with the same names as the variables in the code that the compiler makes for JSON.
+
+import "std/json"
+
+struct parser { w: int, level: level }
+
+enum level { low, high(level: int), one(int), two(a: int, b: str) }
+
+struct value { state: [parser], text: [str: level], seen0: v1?, name: name }
+
+struct v1 { f0: int, out: level }
+
+enum name { start, form }
+
+struct state[T] { item: T, key: [state[T]] }
+
+fn there_and_back[T](text: &str) {
+    let made: T = json.parse(text) else err {
+        print("!", err.to_text())
+        return
+    }
+    print(json.stringify(&made) == text, made)
+}
+
+fn main() {
+    there_and_back[parser]("{\"w\":1,\"level\":{\"type\":\"low\"}}")
+    there_and_back[level]("{\"type\":\"high\",\"level\":2}")
+    there_and_back[level]("{\"type\":\"one\",\"value\":3}")
+    there_and_back[level]("{\"type\":\"two\",\"a\":4,\"b\":\"x\"}")
+    there_and_back[v1]("{\"f0\":5,\"out\":{\"type\":\"low\"}}")
+    there_and_back[value]("{\"state\":[{\"w\":6,\"level\":{\"type\":\"low\"}}],\"text\":{\"a\":{\"type\":\"low\"}},\"seen0\":{\"f0\":7,\"out\":{\"type\":\"low\"}},\"name\":\"form\"}")
+    there_and_back[state[name]]("{\"item\":\"start\",\"key\":[{\"item\":\"form\",\"key\":[]}]}")
+    there_and_back[[name: level]]("{\"start\":{\"type\":\"low\"}}")
+    there_and_back[parser]("{\"w\":1,\"level\":\"mid\"}")
+    print(json.pretty(&v1(f0: 8, out: level.one(9))))
+}
+//> true parser(w: 1, level: low)
+//> true high(2)
+//> true one(3)
+//> true two(4, "x")
+//> true v1(f0: 5, out: low)
+//> true value(state: [parser(w: 6, level: low)], text: {"a": low}, seen0: v1(f0: 7, out: low), name: form)
+//> true state(item: start, key: [state(item: form, key: [])])
+//> true {start: low}
+//> ! level: expected `low`, `high`, `one` or `two`, found "mid" (line 1, column 16)
+//> {
+//>   "f0": 8,
+//>   "out": {
+//>     "type": "one",
+//>     "value": 9
+//>   }
+//> }
