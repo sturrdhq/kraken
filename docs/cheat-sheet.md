@@ -7,6 +7,7 @@ The language on one page. Every part links to its details.
 | Not like this | But like this | Why |
 | :--- | :--- | :--- |
 | `User { name: "Ada" }` | `User(name: "Ada")` | A value is made like a [call](ref-structs.md). `Shape.Circle(r: 2.0)` too |
+| `fn next(n: int) -> int { n + 1 }` | `fn next(n: int) -> int { return n + 1 }` | A function only gives back a value with [`return`](ref-functions.md#return), never its last line by itself |
 | `load()?`, `if err != nil` | `let n = load() else err { print(err); return }` | The block after `else` [leaves](ref-errors.md#else), or its last line is the value. `load() else 0` gives another value, and `try load()` passes the error on |
 | `jobs.remove(0).name` | `let job = jobs.remove(0) else { return }` | `remove`, `pop` and `get` give a [`T?`](ref-optionals.md), because there may be nothing |
 | `name else "" == "Ada"` | `(name else "") == "Ada"` | `else` takes everything to its right |

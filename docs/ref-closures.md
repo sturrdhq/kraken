@@ -36,10 +36,21 @@ fn main() {
 | `\|x\| x * 2` | One parameter, and the result |
 | `\|a, b\| a + b` | Two parameters |
 | `\|\| load()` | None |
-| `\|x\| { ... }` | A block. It gives its last line, or what stands after `return` |
+| `\|x\| { ... }` | A block with several lines. `return` gives its result |
 | `\|x: int\| x * 2` | With a type, which is only needed if nothing else says it |
 
 `return` ends this one call of the closure, and not the function around it. `break` and `continue` can't leave it.
+
+A closure with several lines gives its result with `return`, like a function:
+
+```kraken body
+let half = |n: int| {
+    if n % 2 != 0 { return 0 }
+    return n / 2
+}
+print(half(8), half(7))
+//> 4 0
+```
 
 ## What it may do
 

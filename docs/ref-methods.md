@@ -73,8 +73,8 @@ fn main() {
 
 - The signature is always `fn equals(&self, other: &Type) -> bool`.
 - It is also used for values inside others: in lists, maps, optionals, structs and enums, and by [`contains`](ref-lists.md#contains).
-- `*self == *other` inside it is an error, because it would call itself forever.
-- `self == other` inside it asks if both are the same value in memory, which is a quick first check for large values.
+- `self == other` inside it is an error, because it would call itself forever.
+- [`same_place(self, other)`](ref-built-in-functions.md#same_place) asks if both are the same value in memory, which is a quick first check for large values.
 - It needs no `pub`. `==` works in every module.
 - `impl Equatable for Name` with the same function does the same. [Generic code](ref-traits.md#equatable) can then ask for it with `[T: Equatable]`.
 - A type with its own rule can't be the key of a map by itself. An [`impl Hashable`](ref-traits.md#hashable) says what counts there.

@@ -389,6 +389,13 @@ pub fn is_older(kraken: &str) -> bool {
     kraken_numbers(kraken).is_some_and(|written_for| written_for[..2] < this[..2])
 }
 
+/// Whether the project of this file was written for a Kraken before `version`, as its `kraken.toml` says.
+pub fn is_written_before(file: &Path, version: &str) -> bool {
+    let Some(text) = root_of(file).and_then(|root| fs::read_to_string(root.join(FILE)).ok()) else { return false };
+    let written_for = needed_kraken(&text, &parse(&text).0).and_then(|(needed, _)| kraken_numbers(&needed));
+    written_for.is_some_and(|written_for| Some(written_for) < kraken_numbers(version))
+}
+
 /// The mistake of a `kraken.toml` that needs a newer Kraken than this one.
 const TOO_NEW: &str = "needs-newer-kraken";
 

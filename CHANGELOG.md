@@ -8,6 +8,32 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Changes that break programs
+
+**A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. That also goes for `&&`, `+`, `==` and the other operators that can't begin a value, where the message was "expected expression" before. In a test, the help says to write `assert`.
+
+Before:
+```kraken old
+fn small(x: int) -> bool { return x < 10 }
+
+fn main() {
+    let found = small(77)
+        || 77 == 77
+    print(found)
+}
+```
+Now:
+```kraken
+fn small(x: int) -> bool { return x < 10 }
+
+fn main() {
+    let found = small(77) ||
+        77 == 77
+    print(found)
+}
+//> true
+```
+
 ### New
 
 - **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
@@ -16,6 +42,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Faster
 
+- **Loops over tables of numbers take less time.** In `for j in 0..n { c[i][j] += x * b[k][j] }`, a program now looks up the rows `c[i]` and `b[k]` once before the loop and not again for each number. The same holds for lists in a struct, as in `self.weights[j]`. Short loops that only calculate gain the most: on an AMD EPYC, multiplying two tables with 512 rows takes about 75% less time that way, a step of a heat simulation about 70% less, and adding up a table about 55% less. Loops with more in them gain less: on a Mac with an M1 Pro, finding all shortest paths and the knapsack problem take about 20% less. The results stay the same to the last digit, and so do the messages if a position is too large. A loop that only has one round can take up to 30% longer than before.
 - `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be much faster.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. An example is a step of the game of life.
 - **Tasks that start other tasks and wait for them are much faster and need less memory.** A task that somebody waits for now goes before the other new ones, so a large tree of tasks no longer has thousands of them open at the same time. With 4 processors of an AMD EPYC, 20 trees of 8,191 tasks each need about 80% less processor time and 75% less memory. A sort of 3,000,000 numbers that splits its list in two, with a task for each half, needs about 25% less time and 35% less memory. 20,000 channels with a receiver that closes early need about 70% less time.
@@ -26,13 +53,16 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`BTreeMap` is faster to read**: on Linux, the lookup of a number takes about 50% less time in a map with 10 keys, and 20% less with 300,000. There, a range of 10 keys takes about 45% less time, and a loop 35% less.
 - **`Set` is faster in two places**: `Set.of` takes about 55% less time for a list of 300,000 numbers on a Mac. And `a.union(&b)` copies the larger one of both and adds the smaller one, whichever comes first: a set with 3,000 numbers and one with 300,000 take about 97% less time.
 - **`std/path` is faster**: on Linux, `path.clean` takes about 45% less time for a path that is clean already, and 15 to 45% less for all other kinds of paths that we measured. For a path with 54 letters, `path.extension` takes about 92% less time, and `path.basename` 70% less.
-- **Small loops with a fixed number of rounds are faster**, above all if they look at neighbours in an array. On Linux with x86-64, a search on a board of 7 x 6 takes about 60% less time, 5 bodies that attract each other 30% less, and tic-tac-toe 8% less. A loop with at most 16 rounds is written out as single steps more often, and a program may read what a `&` points to before an `if`, because a borrow is always valid.
+- **An `if` on what a `&` points to can be faster**, above all if a loop looks at neighbours in an array. A borrow is always valid, so the program may read the value before it knows whether it needs it. On Linux with x86-64, a search on a board of 7 x 6 takes about 13% less time, tic-tac-toe 10% less, and the game of life 6% less.
 - **Base64 and hex** (`std/encoding`) are much faster: reading 1 MB of base64 takes about 98% less time on Linux with x86-64, and 83% less with ARM. On x86-64, writing it takes about 70% less, and writing 1 MB as hex 80% less. Short ones got faster as well, such as reading a key of 32 bytes, with about 65% less time. Only with fewer than 10 bytes it can take longer: with 3 bytes, base64 takes about 20% more time on x86-64, and 13% more on ARM. And the time no longer depends on what the bytes are, so it tells nobody anything about a key.
 - **`parse_int` is faster for long numbers**, because it reads up to 8 digits at once. On Linux with x86-64, a number with 13 digits takes about 45% less time, and one with 19 digits 60% less. On ARM, that is 50% and 80% less. A number with 3 digits takes about 8% more on x86-64.
 - **`join` is faster with short words**: on Linux, 1,000 words of up to 12 letters take about 65% less time with x86-64, and 35% less with ARM. Joining only two texts takes about 17% more time on ARM.
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about 65% less time, and `checked_add` 35% less.
 - **Writing CSV with short values in quotes is faster**, such as `4"` or `a, b`. Values in quotes with 9 to 15 letters take slightly longer than before.
 - **Dropping a value that contains itself is faster**, such as a tree or a `Json`. So reading a JSON text of an unknown shape takes less time too, above all for short messages and for files with many numbers.
+- **`/` and `%` of `u128` and `i128` are faster if the divisor is written in the program**, as in `a * b % 1000000007`, with the same results: up to 35% less time on Linux with x86-64, and up to 75% less on ARM. On ARM, most divisions by other numbers take 20 to 50% less time too, but with a divisor that only the running program knows, an `i128` can take 15% more, and a `u128` about 5% more if both numbers are large. On x86-64, calculating a gcd can take 3% more. `checked_mul` takes 40 to 55% less time on x86-64. The first build of a program with many different calculations of this kind takes about 10% longer.
+- **Reading JSON with long decimal numbers is faster**: a list of numbers with 16 to 19 digits, such as `0.30000000000000004`, takes about 10% less time on Linux with x86-64 and on a Mac.
+- Comparing two arrays of numbers with `==` is one step and no longer a loop, and two structs of more than 64 bytes are compared where they are, without a copy.
 
 ### Repaired
 
@@ -47,7 +77,6 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Changes that break programs
 
 - **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 24 levels deep still closes in the old order. Each value closes once, however deep it is.
-
 
 ## 0.6.0
 

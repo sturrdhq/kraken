@@ -11,17 +11,13 @@ use common::limit::InTime;
 use common::text;
 
 /// The C compiler with the settings of a release build. With `-fno-inline`, every function keeps its parameters.
-const CLANG: [&str; 11] = [
+const CLANG: [&str; 7] = [
     "-std=c11",
     "-fwrapv",
     "-fexceptions",
     "-w",
     "-O3",
     "-fno-inline",
-    "-mllvm",
-    "-unroll-threshold=600",
-    "-mllvm",
-    "-unroll-full-max-count=16",
     "-DKR_PLAIN_MALLOC",
 ];
 
