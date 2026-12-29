@@ -238,7 +238,7 @@
   .body h1 { font-size: 31px; line-height: 37px; overflow-wrap: break-word; }
   .body h1 + p { font-size: 17px; line-height: 27px; }
   .body h2 { margin-top: 44px; font-size: 23px; line-height: 29px; }
-  .body h3 { overflow-wrap: anywhere; }
+  .body :is(h3, p, li) { overflow-wrap: anywhere; }
   .body .anchor { display: none; }
 
   .docs .code { --no: 24px; --arm: 12px; --lh: 21px; }

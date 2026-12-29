@@ -1,0 +1,17 @@
+every_third 9
+every_fifth 25
+lowest_wins -4
+turns 16
+halves 3.5625
+wraps 5
+until_big 6
+starts_again 60
+in_a_while 159
+while_in_for 159
+numbers_all [[1, 2], [3], [4, 5, 6]]
+walks 18
+words 3
+last_of_all 8
+has_one true false
+third_in_calls 9
+third_in_each 39

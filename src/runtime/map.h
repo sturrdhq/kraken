@@ -30,7 +30,9 @@
  * of a server, knows which keys are close to each other in the next one, and can send only
  * those. So each table has a number that goes into all its hashes, its salt. A table with
  * KR_MAP_SALTED slots or more has a secret one, in 8 bytes after the marks. For a smaller
- * one the salt is just `cap`, or 8, so small tables of the same size do share their order. The
+ * one the salt is `cap / 16`, so small tables of the same size do share their order. It is 0
+ * for all tables with up to 8 slots, which kr_map_widen needs, and 1, 2, 4 and so on for the
+ * larger ones. As one shift it needs no register of its own in a loop that searches. The
  * worst that chosen keys can do there: to fill a table with 512 slots took 28 microseconds
  * and not 6.
  * ============================================================================ */
@@ -79,7 +81,7 @@ KR_UNUSED static inline size_t kr_map_marks(size_t cap) {
 }
 
 KR_UNUSED static inline uint64_t kr_map_salt(const void* marks, size_t cap) {
-    if (KR_LIKELY(cap < KR_MAP_SALTED)) return cap < 8u ? 8u : cap;
+    if (KR_LIKELY(cap < KR_MAP_SALTED)) return cap >> 4;
     uint64_t salt;
     memcpy(&salt, (const uint8_t*)marks + cap, 8u);
     return salt;
