@@ -10615,10 +10615,10 @@ fn main() {
         message.rsplit('`').next().map(String::from)
     }
 
-    /// The program with each `.copy()` that the compiler asks for.
+    /// The program with each `.copy()` that the compiler asks for. One that the parser refuses stays as it is.
     fn with_copies(mut src: String) -> String {
         for _ in 0..10 {
-            let program = lexer::lex(&src).and_then(|t| parser::parse(&t)).expect("parses");
+            let Ok(program) = lexer::lex(&src).and_then(|t| parser::parse(&t)) else { return src };
             let errors = checker::check(&program).err().unwrap_or_default();
             let missing = errors.into_iter().find(|error| error.code == Some("missing-copy"));
             let Some(missing) = missing else { return src };
