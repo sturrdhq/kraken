@@ -20,6 +20,10 @@ A loop can read a channel to its end, small maps are faster again, and freed mem
 - **Small maps take less time, and maps with two entries also less memory.** A map grows from one entry to two now, and not to four at once. If most maps with entries of the same size grow in a program, new ones begin with more room. On Linux with x86-64, building maps with two to four entries takes about 20 to 35% less time with numbers as keys, and about 5 to 30% less with texts. Maps with two entries take about 30% less memory, and trees whose nodes have two entries are looked up in up to 70% less time. What got worse: if most maps in a program have three entries and the others one, they take about 8% more memory, and about 10% less time. On Linux with x86-64, looking up trees with two or three entries in each node backwards takes about 10% more time. On a Mac, maps with one entry take about 5% more time in a program where other maps have grown.
 - **Freed memory is also used for values of another size.** The first time that many small maps grow in step, a program takes about 35 to 45% less memory for them. If it throws away many texts and then makes new ones of another length, it takes up to about 70% less memory.
 
+### Repaired
+
+- **JSON with an enum called `parser`, `level` or `name`:** the compiler stopped with a bug message, because the code that the library makes for JSON uses these names too. Now every name works.
+
 ## 0.7.0
 
 Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.
