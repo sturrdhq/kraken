@@ -782,22 +782,37 @@ mod tests {
     fn no_file_goes_after_a_build_has_found_it() {
         let cache = Cache::new("race");
         let (mut found, mut gone) = (0, 0);
-        for round in 0..2000 {
+        // Which thread comes first depends on how soon the system wakes it, and on a busy computer that can be the same one
+        // each time. So the one that has won starts a microsecond later in the next round, which keeps them close together.
+        let mut build_waits = 0_i64;
+        let wait = |micros: i64| {
+            let start = Instant::now();
+            while (start.elapsed().as_micros() as i64) < micros {
+                thread::yield_now();
+            }
+        };
+        for round in 0..20_000 {
+            if round >= 2000 && found > 0 && gone > 0 {
+                break;
+            }
             let file = cache.file(&format!("runtime-{round}.o"), 1, DAY * 6);
             let one = all_kept(&cache.0.0).pop().unwrap();
             let start = std::sync::Barrier::new(2);
             let (is_there, is_deleted) = thread::scope(|scope| {
                 let build = scope.spawn(|| {
                     start.wait();
+                    wait(build_waits);
                     has(&file)
                 });
                 start.wait();
+                wait(-build_waits);
                 let is_deleted = one.delete();
                 (build.join().unwrap(), is_deleted)
             });
             assert!(!is_there || !is_deleted && file.is_file(), "round {round}");
             found += u32::from(is_there);
             gone += u32::from(is_deleted);
+            build_waits += i64::from(is_there) - i64::from(is_deleted);
             for name in cache.left() {
                 fs::remove_file(cache.0.0.join(name)).unwrap();
             }
