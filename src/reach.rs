@@ -870,6 +870,10 @@ mod tests {
             // from a module that counts by itself.
             ("std/sync::Mutex", Kind::Network),
             ("std/sync::Shared", Kind::Network),
+            // The same for what was meant for a task that can't start, because all others wait for each other. Only on the Mac:
+            // closing a connection reads what is still waiting there with `recvmsg`.
+            ("std/sync::spawn1", Kind::Network),
+            ("std/sync::spawn2", Kind::Network),
         ];
         // What the list has although the C code calls nothing for it.
         let more_in_list = [
