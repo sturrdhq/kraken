@@ -2223,8 +2223,25 @@ fn main() {
 //>   |
 //> 3 |     print(names.back())
 //>   |                 ^^^^
-//>   = help: this is `.last()` in Kraken:
+//>   = help: this is `.last()` in Kraken, and it gives `none` for an empty list:
 //>               print(names.last())
+
+=== the end of a list, which is a place in C++
+fn main() {
+    let names = [str("Ada"), str("Grace")]
+    print(names.end())
+}
+//> error: `[str]` has no method `end`
+//>  --> main.kr:3:17
+//>   |
+//> 3 |     print(names.end())
+//>   |                 ^^^
+//>   = help: did you mean `last`?
+//=
+fn main() {
+    let names = [str("Ada"), str("Grace")]
+    print(names.last())
+}
 
 === a number for the last item of an empty list
 fn main() {

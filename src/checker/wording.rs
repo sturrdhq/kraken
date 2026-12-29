@@ -463,10 +463,15 @@ impl<'a> FnChecker<'a> {
             ));
         }
         let is_known = |other: &str| built_in_methods(ty).any(|known| known == other) || own.iter().any(|(known, _)| *known == other);
-        if let Some(end) = name_of_end(name, is_known).filter(|_| !own.is_empty()) {
-            return found.with_help(format!("did you mean `{end}`?"));
+        if let Some(end) = name_of_end(name, is_known) {
+            // Elsewhere, `begin` and `end` are places, and the `peek` of a queue is its first item.
+            if !own.is_empty() || matches!(name.as_str(), "begin" | "end" | "peek") {
+                return found.with_help(format!("did you mean `{end}`?"));
+            }
+            let help = format!("this is `.{end}()` in Kraken, and it gives `none` for an empty list");
+            return found.with_help(help).with_change(method.span, end);
         }
-        if let Some(here) = own_method(ty, name).or_else(|| name_of_end(name, is_known)).filter(|_| own.is_empty()) {
+        if let Some(here) = own_method(ty, name).filter(|_| own.is_empty()) {
             return found.with_help(format!("this is `.{here}()` in Kraken")).with_change(method.span, here);
         }
         if matches!(ty.behind_pointers(), Type::Map(..)) && matches!(name.as_str(), "put" | "set" | "insert") {
