@@ -15,7 +15,7 @@ use super::generics::{Rewrite, mentions, type_params_of};
 use super::stmts::is_assignable;
 use super::traits::is_name_of;
 use super::wording::{count, or_similar, short};
-use super::{FnChecker, is_builtin_type};
+use super::{FnChecker, is_builtin_type, json};
 
 /// The hidden places of default values in a function have the numbers from here on. The others that the checker makes are
 /// smaller.
@@ -26,6 +26,10 @@ pub(super) const FIRST_PLACE: usize = 1 << 16;
 pub(super) fn is_put_in(span: Span) -> bool {
     span.hidden_number().is_some_and(|n| n >= FIRST_PLACE)
 }
+
+/// The same for the ones in the code that reads JSON. A struct in one of them can leave out something as well, and that has
+/// the numbers from `FIRST_PLACE` on.
+const FIRST_IN_JSON: usize = 1 << 20;
 
 /// Before the name of a constant in a default value. In a call, a variable can have the same name as the constant, but none
 /// can have this in its name.
@@ -96,6 +100,28 @@ pub(super) struct Defaults<'r> {
     pub(super) values: &'r HashMap<Span, Option<Expr>>,
     /// The number of the next hidden place in this function.
     pub(super) next: &'r mut usize,
+}
+
+/// Puts the default values into the code that reads JSON, where names stand for them.
+pub(super) struct PutIn<'v, 'r> {
+    values: &'v [&'r Expr],
+    next: usize,
+}
+
+impl<'v, 'r> PutIn<'v, 'r> {
+    pub(super) fn new(values: &'v [&'r Expr]) -> Self {
+        Self { values, next: FIRST_IN_JSON }
+    }
+}
+
+impl Rewrite for PutIn<'_, '_> {
+    fn expr(&mut self, expr: &mut Expr) {
+        let ExprKind::Ident(name) = &expr.kind else { return };
+        let Some(value) = json::default_number(name).and_then(|i| self.values.get(i)) else { return };
+        let place = expr.span;
+        *expr = Expr::clone(value);
+        Copies { next: &mut self.next }.move_to(expr, place);
+    }
 }
 
 impl Rewrite for Defaults<'_> {

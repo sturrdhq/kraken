@@ -10,7 +10,7 @@
 use super::*;
 use super::calls::results;
 use super::chains::{Chains, ListCall, Places, name_the_chains};
-use super::defaults::{self, Defaults, LeftOut};
+use super::defaults::{self, Defaults, LeftOut, PutIn};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
@@ -1502,11 +1502,13 @@ impl<'p> ProgramChecker<'p> {
         };
         self.write_out_json_types(ty, made.way());
         let start = MADE_CODE + self.made_code;
-        let Some((mut body, types, len)) = json::body(&self.registry, made, ty, variant, start) else {
+        let Some((mut body, types, values, len)) = json::body(&self.registry, made, ty, variant, &mut decl.params, start) else {
             return;
         };
         self.made_code += len;
         walk_block(&mut body, &mut OfLibrary);
+        // After the names of the library: a constant of the program in one of them can have the same name.
+        walk_block(&mut body, &mut PutIn::new(&values));
         decl.body = body;
         env.extend(types);
     }

@@ -10,8 +10,12 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### New
 
-- **Default values**, for the parameters of a function and the fields of a struct: with `fn connect(host: &str, port: int = 8080, tls: bool = false)`, you can write `connect("a")`, or `connect("a", tls: true)` to leave out only `port`. With `struct Options { host: str, port: int = 8080 }`, `Options(host: "a")` is enough. The value can be a number, a text, a constant, `none`, or a list, a map or a struct made of these, but no call of a function. The program is the same as with the value written out, so it costs nothing.
+- **Default values**, for the parameters of a function and the fields of a struct: with `fn connect(host: &str, port: int = 8080, tls: bool = false)`, you can write `connect("a")`, or `connect("a", tls: true)` to leave out only `port`. With `struct Options { host: str, port: int = 8080 }`, `Options(host: "a")` is enough. The value can be a number, a text, a constant, `none`, or a list, a map or a struct made of these, but no call of a function. The program is the same as with the value written out, so it costs nothing. In JSON, a field that is missing in the text gets its default value; if `fields()` says `OmitEmpty` or `OmitNone` for it, a missing one is still empty or `none`.
 - **A pointer to a number is read where a number is needed**: with `r: &int`, you can write `r + 1`, `xs[r]`, `if r > 3` and `let n: int = r`, or give `r` to a function that takes an `int`. The same goes for all other numbers, `bool` and `char`. `*r + 1` still works, and the program is the same. Changing the number still needs the `*`, as in `*n += 1`, so everybody sees that it changes something outside. Two pointers beside each other, as in `a == b`, stay pointers.
+
+### Repaired
+
+- **JSON with a type called `parser`, `level` or `value`:** the compiler stopped with a bug message if a struct or an enum in the JSON had the same name as something in the code that the library makes. Now every name works.
 
 ## 0.7.0
 
