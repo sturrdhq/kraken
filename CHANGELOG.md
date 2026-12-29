@@ -10,8 +10,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Faster
 
-- **Reading JSON of an unknown shape into a `Json` is faster and can need less memory.** On Linux with an AMD processor, short messages and lists of many small objects take about 30% less time, a file with many numbers in small objects 45% less, and one with long texts 25% less. A list whose objects all have the same names needs up to 55% less memory. Writing a `Json` with many names takes up to 15% less time. The values and the messages for wrong texts are the same.
-  - A text that is only `true`, `false` or `null` takes up to 5% more time to read, and `true` and `false` to write.
+- **Reading JSON of an unknown shape into a `Json` is faster and can need less memory.** On Linux with an AMD processor, short messages and lists of many small objects take about 25% less time, a file with many numbers in small objects 35% less, and one with long texts 20% less. A list whose objects all have the same names needs up to 55% less memory. Writing a `Json` with many names takes about 10% less time, and up to 35% less if the file is large. The values and the messages for wrong texts are the same.
+  - In a program with many functions, a text that is only `true`, `false` or `null` takes up to 10% more time to read. Writing only `true` or `false` takes about 5% more there, and in a small program only `[]` about 7% more.
 
 ## 0.7.0
 
