@@ -16735,6 +16735,42 @@ fn plan_loop_region_hoists(
     result
 }
 
+/// Whether some way through `f` from the start of `from` reads `var` before anything gives it a new value, so what is in it
+/// there still counts.
+fn is_read_before_set(f: &IrFunction, from: BlockId, var: LocalId) -> bool {
+    let mut seen = HashSet::from([from]);
+    let mut open = vec![from];
+    'blocks: while let Some(at) = open.pop() {
+        let bb = &f.blocks[at];
+        for inst in &bb.insts {
+            let mut is_read = false;
+            visit_inst_reads(inst, &mut |id| is_read |= id == var);
+            if is_read {
+                return true;
+            }
+            // At the end of what they go through, these leave the variables of a round as they are.
+            let may_leave = matches!(
+                inst,
+                IrInst::MapNext { .. } | IrInst::TextNext { .. } | IrInst::SplitNext { .. } | IrInst::LinesNext { .. }
+            );
+            let mut is_set = false;
+            visit_inst_defs(inst, &mut |id| is_set |= id == var);
+            if is_set && !may_leave {
+                continue 'blocks;
+            }
+        }
+        let mut is_read = false;
+        visit_term_reads(&bb.term, &mut |id| is_read |= id == var);
+        if is_read {
+            return true;
+        }
+        let mut targets = Vec::new();
+        term_targets(&bb.term, &mut targets);
+        open.extend(targets.into_iter().filter(|target| seen.insert(*target)));
+    }
+    false
+}
+
 /// Checks whether a validated `LoopHoistRegion` can be soundly outlined into a `static inline`
 /// helper taking hoisted buffers as `restrict` parameters (which Clang lowers to LLVM `noalias`).
 #[allow(clippy::too_many_arguments)]
@@ -16869,7 +16905,9 @@ fn plan_loop_outline(
             continue;
         }
         let is_live_in = reads_in.contains(&id) && defs_out.contains(&id);
-        let is_live_out = defs_in.contains(&id) && reads_out.contains(&id);
+        // Read outside, or by the loop itself the next time it starts, in a later round of a loop around it.
+        let is_live_out = defs_in.contains(&id)
+            && (reads_out.contains(&id) || is_live_in && is_read_before_set(f, exit_bb, id));
 
         if is_live_in || is_live_out {
             if addr_taken.contains(&id)

@@ -1,0 +1,226 @@
+struct Spot {
+    x: int
+    y: int
+}
+
+// Counts over all rows, and only the inner loop uses the count.
+fn every_third(rows: &[[int]]) -> int {
+    let mut seen = 0
+    let mut sum = 0
+    for row in rows {
+        for x in row {
+            seen += 1
+            if seen % 3 == 0 {
+                sum += x
+            }
+        }
+    }
+    return sum
+}
+
+// Three loops, and the count goes on over all of them.
+fn every_fifth(rows: &[[int]], times: int) -> int {
+    let mut seen = 0
+    let mut sum = 0
+    for _ in 0..times {
+        for row in rows {
+            for x in row {
+                seen += 1
+                if seen % 5 == 0 {
+                    sum += x
+                }
+            }
+        }
+    }
+    return sum
+}
+
+// Only one way through the inner loop changes it.
+fn lowest_wins(xs: &[int], ys: &[int]) -> int {
+    let mut a = 3
+    let mut c = 0
+    for i in 1..xs.len() {
+        for y in ys {
+            if y >= xs[i] {
+                a = 6
+                if c < a {
+                    a = c
+                }
+                c -= i as int
+            }
+        }
+    }
+    return a
+}
+
+// A `bool`, a `float` and a `u8`, each only used in the inner loop.
+fn turns(rows: &[[int]]) -> int {
+    let mut is_on = false
+    let mut sum = 0
+    for row in rows {
+        for x in row {
+            is_on = !is_on
+            if is_on {
+                sum += x
+            }
+        }
+    }
+    return sum
+}
+
+fn halves(rows: &[[float]]) -> float {
+    let mut weight = 1.0
+    let mut sum = 0.0
+    for row in rows {
+        for x in row {
+            sum += x * weight
+            weight = weight / 2.0
+        }
+    }
+    return sum
+}
+
+fn wraps(rows: &[[u8]]) -> int {
+    let mut last: u8 = 0
+    let mut rises = 0
+    for row in rows {
+        for x in row {
+            if x > last {
+                rises += 1
+            }
+            last = x
+        }
+    }
+    return rises
+}
+
+// The outer loop leaves the inner one early.
+fn until_big(rows: &[[int]], big: int) -> int {
+    let mut seen = 0
+    let mut sum = 0
+    for row in rows {
+        for x in row {
+            seen += 1
+            if x * seen > big {
+                break
+            }
+            if seen % 2 == 0 {
+                sum += x
+            }
+        }
+    }
+    return sum
+}
+
+// The outer loop sets it again, but not in every round.
+fn starts_again(rows: &[[int]]) -> int {
+    let mut seen = 0
+    let mut sum = 0
+    for i in 0..rows.len() {
+        if i % 2 == 0 {
+            seen = 0
+        }
+        for x in rows[i] {
+            seen += 1
+            sum += x * (seen % 4)
+        }
+    }
+    return sum
+}
+
+// The outer loop is a `while`, and the inner one goes over numbers.
+fn in_a_while(xs: &[int], rounds: int) -> int {
+    let mut seen = 0
+    let mut sum = 0
+    let mut left = rounds
+    while left > 0 {
+        for i in 0..xs.len() {
+            seen += xs[i]
+            if seen % 2 == 1 {
+                sum += seen
+            }
+        }
+        left -= 1
+    }
+    return sum
+}
+
+// The inner loop is a `while`.
+fn while_in_for(xs: &[int], rounds: int) -> int {
+    let mut seen = 0
+    let mut sum = 0
+    for _ in 0..rounds {
+        let mut i = 0
+        while i < xs.len() as int {
+            seen += xs[i]
+            if seen % 2 == 1 {
+                sum += seen
+            }
+            i += 1
+        }
+    }
+    return sum
+}
+
+// It writes to the list as well.
+fn numbers_all(rows: &mut [[int]]) {
+    let mut next = 0
+    for i in 0..rows.len() {
+        for j in 0..rows[i].len() {
+            next += 1
+            rows[i][j] = next
+        }
+    }
+}
+
+// Fields of a struct outside.
+fn walks(rows: &[[int]]) -> int {
+    let mut spot = Spot(x: 1, y: 2)
+    let mut sum = 0
+    for row in rows {
+        for x in row {
+            spot.x += x
+            if spot.x % 2 == 0 {
+                spot.y += 1
+                sum += spot.y
+            }
+        }
+    }
+    return sum
+}
+
+// Bytes of a text.
+fn words(lines: &[str]) -> int {
+    let mut in_word = false
+    let mut count = 0
+    for line in lines {
+        let bytes = line.bytes()
+        for b in bytes {
+            let is_letter = b != 32
+            if is_letter && !in_word {
+                count += 1
+            }
+            in_word = is_letter
+        }
+    }
+    return count
+}
+
+fn main() {
+    let rows = [[1, 2], [3, 4], [5, 6, 7], [], [8]]
+    print("every_third", every_third(&rows))
+    print("every_fifth", every_fifth(&rows, 4))
+    print("lowest_wins", lowest_wins(&[14, 14, 10], &[16, 31, 9]))
+    print("turns", turns(&rows))
+    print("halves", halves(&[[1.0, 2.0], [3.0], [4.0, 5.0]]))
+    print("wraps", wraps(&[[1, 5], [3, 4], [2, 9, 200]]))
+    print("until_big", until_big(&rows, 25))
+    print("starts_again", starts_again(&rows))
+    print("in_a_while", in_a_while(&[1, 2, 4], 5))
+    print("while_in_for", while_in_for(&[1, 2, 4], 5))
+    let mut table = [[0, 0], [0], [0, 0, 0]]
+    numbers_all(&mut table)
+    print("numbers_all", table)
+    print("walks", walks(&rows))
+    print("words", words(&["one two", "three", " four"]))
+}
