@@ -154,7 +154,7 @@ print(names.min() else "nobody")
 
 - `min` and `max` work for numbers, characters and text.
 - `first()` lends you the item in the list, so it is an `&int?`. `max()` gives you the number itself, so it is an `int?`. A text is lent by both: `&str?`.
-- `sum` gives the type of the items. If the result is too large for it, the same happens as with [`+`](ref-integers.md). The sum of a `[u8]` is a `u8`, so for many bytes write `data.map(|b| *b as int).sum()`.
+- `sum` gives the type of the items. If the result is too large for it, the same happens as with [`+`](ref-integers.md). The sum of a `[u8]` is a `u8`, so for many bytes write `data.map(|b| b as int).sum()`.
 - `min` and `max` leave out `nan`, unless there is nothing else.
 - To put texts together, use [`join`](#join). To compare two values, write `a.max(b)`.
 
