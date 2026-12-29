@@ -48,7 +48,7 @@ try none
 try some 11
 close 11
 wait TimedOut
-closed 12
+close 12
 wait none
 wait NoSender
 panic none
