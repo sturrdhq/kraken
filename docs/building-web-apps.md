@@ -203,10 +203,7 @@ fn order(jobs: &Sender[str], request: &Request) -> Response {
 }
 
 fn work_on(jobs: &Receiver[str]) {
-    while true {
-        let what = jobs.recv() else { return }
-        print("done:", what)
-    }
+    for what in jobs { print("done:", what) }
 }
 
 fn main() fails str {

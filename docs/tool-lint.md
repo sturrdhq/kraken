@@ -115,6 +115,10 @@ A letter with an `as u8` that isn't needed: `b == '0' as u8`. A [letter of one b
 
 A range such as `text[i..i + 1]` that can cut a character with several bytes in half, which is a [panic](ref-panics.md). Use [`slice`](ref-text.md#slice).
 
+### waits-forever
+
+A loop over a channel that never ends, because the same function still has an open sender: `for x in c.receiver`, without `c.sender.close()` before it. The help shows the line to write. `--fix` doesn't write it, because only you know whether the loop should end. The warning only comes if it is certain.
+
 ### closes-right-away
 
 A value that [closes itself](ref-closing.md) and is held by no variable, so it closes at once. Write `let _guard = ...` to keep it.

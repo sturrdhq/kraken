@@ -66,11 +66,7 @@ fn count(out: Sender[int]) {
 fn main() {
     let numbers = sync.channel[int](8)
     sync.spawn1(count, numbers.sender)
-
-    while true {
-        let n = numbers.receiver.recv() else { break }
-        print(n)
-    }
+    for n in numbers.receiver { print(n) }
 }
 //> 1
 //> 2
@@ -78,7 +74,8 @@ fn main() {
 ```
 
 - The `8` is the room in the queue. If it is full, `send` waits, so a fast task can't fill the memory.
-- When all senders are gone, `recv` gives what is left, and then `none`. Here that happens when `count` returns.
+- `for n in numbers.receiver` waits for each value. It ends when all senders are gone and everything is read. Here that happens after `count` returns.
+- [`recv`](std-sync.md#receiverrecv) takes a single value, or gives `none` at the end. Use it if you need only one, as in `let first = numbers.receiver.recv() else 0`.
 - When all receivers are gone, `send` gives `false`.
 
 | Want to | Send | Receive |
@@ -142,8 +139,7 @@ struct Job { id: int, n: int }
 struct Done { id: int, square: int }
 
 fn work(jobs: Receiver[Job], results: Sender[Done]) {
-    while true {
-        let job = jobs.recv() else { break }
+    for job in jobs {
         let _ = results.send(Done(id: job.id, square: job.n * job.n))
     }
 }
@@ -160,16 +156,13 @@ fn main() {
     jobs.sender.close()
 
     let mut squares = [0; 6]
-    while true {
-        let done = results.receiver.recv() else { break }
-        squares[done.id] = done.square
-    }
+    for done in results.receiver { squares[done.id] = done.square }
     print(squares)
 }
 //> [1, 4, 9, 16, 25, 36]
 ```
 
-> **Close the senders that you don't need.** `main` keeps the first sender of each channel. Without the two `close()` lines, the tasks and `main` would wait for each other forever.
+> **Close the senders that you don't need.** `main` keeps the first sender of each channel. Without the two `close()` lines, the loops would never end, and the tasks and `main` would wait for each other forever. [`kraken lint`](tool-lint.md#waits-forever) finds such a loop if the same function still has the sender.
 
 ## Read the same value
 
@@ -194,7 +187,7 @@ fn main() {
     prices.sender.close()
 
     let mut total = 0
-    while true { total += prices.receiver.recv() else { break } }
+    for cost in prices.receiver { total += cost }
     print(total, pricing.get().currency)
 }
 //> 385 EUR

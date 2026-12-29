@@ -37,6 +37,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `thread::spawn(move \|\| f(x)).join()` | [`sync.spawn(\|\| f(x)).wait()`](std-sync.md#wait-for-a-result) |
 | `RUST_BACKTRACE=1` | Nothing: a [panic](ref-panics.md#what-it-looks-like) always lists the functions |
 | `Arc<T>`, `Mutex<T>` | `Shared[T]`, `Mutex[T]` |
+| `for x in &rx` | [`for x in c.receiver`](ref-loops.md#over-a-channel). The receiver still works after it |
 | `Arc::clone(&x)`, `tx.clone()` | [`x.share()`](std-sync.md#share), only on things that are made to be shared |
 | `format!("{x}")` | `f"{x}"` |
 
@@ -76,6 +77,7 @@ fn main() {
 | `[]T`, `map[K]V` | `[T]`, `[K: V]` |
 | `go f(x)` | `sync.spawn(\|\| f(x))` |
 | `make(chan T, 8)` | `sync.channel[T](8)`, with a sender and a receiver |
+| `for x := range ch`, `close(ch)` | [`for x in c.receiver`](ref-loops.md#over-a-channel), `c.sender.close()` |
 | `defer f.Close()` | Nothing: a file closes itself |
 | Capital letter to export | `pub` |
 | `func Total[T Shape](x []T)` | `fn total[T: Shape](x: &[T])` |
