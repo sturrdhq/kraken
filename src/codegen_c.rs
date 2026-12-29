@@ -7243,9 +7243,11 @@ impl<'a> CGenerator<'a> {
     /// A parameter of `f` in C. If it is the address of a large value, nobody else has that value, and the function keeps no
     /// pointer to it.
     ///
-    /// `static 1` tells clang that everything a `&` points to can be read as long as the function runs, as rustc does with
-    /// `dereferenceable`. So it may read a neighbour in an array before it knows whether the program needs it, and an `if`
-    /// becomes a calculation without a guess: a search on a board of 7 x 6 takes 367 instead of 396 M cycles (Rust: 210).
+    /// `KR_READABLE` is `static 1` on x86-64. It tells clang that everything a `&` points to can be read as long as the
+    /// function runs, as rustc does with `dereferenceable`. So it may read a neighbour in an array before it knows whether the
+    /// program needs it, and an `if` becomes a calculation without a guess: a search on a board of 7 x 6 takes 93 instead of
+    /// 108 ms. On ARM it is empty, because there the calculation can take longer than the guess: a hash map written in Kraken
+    /// took 246 instead of 186 M cycles.
     ///
     /// This is true for every `&` of Kraken, because a borrow lasts until the call is over, and nothing else can free or
     /// change the value until then. A task can't have a `&` from outside, and what a `Mutex` or `Shared` holds isn't in the
@@ -7264,7 +7266,7 @@ impl<'a> CGenerator<'a> {
             return format!("{} v{id}", self.param_type(f, ty));
         }
         let to = self.c_type(inner);
-        if *mutable { format!("{to} v{id}[restrict static 1]") } else { format!("{to} const v{id}[static 1]") }
+        if *mutable { format!("{to} v{id}[restrict KR_READABLE]") } else { format!("{to} const v{id}[KR_READABLE]") }
     }
 
     /// In the code of `f`, which starts at `start`: makes `v3` stand for the value behind the address `p3`, and `v5` for the
