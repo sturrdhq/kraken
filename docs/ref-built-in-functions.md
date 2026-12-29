@@ -107,7 +107,7 @@ fn main() {
 //> true false true
 ```
 
-It needs pointers, because a copy of a value has a place of its own. For parts of a list or a text, both have to be equally long too: `same_place(&xs[..2], &xs)` is false for a list of three. An empty list or text has no place of its own, so two empty ones count as the same.
+It needs pointers, because a copy of a value has a place of its own. For parts of a list or a text, both have to be equally long too: `same_place(xs[..2], &xs)` is false for a list of three. An empty list or text has no place of its own, so two empty ones count as the same.
 
 ## read_file
 
