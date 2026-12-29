@@ -435,6 +435,9 @@ impl Rewrite for Chains<'_> {
     }
 }
 
+/// The programs run on the same kind of processor as the compiler.
+const IS_X86: bool = cfg!(target_arch = "x86_64");
+
 impl Chain {
     fn written_out(self, end: End, span: Span) -> Block {
         let name = self.steps[0].name.span;
@@ -475,6 +478,13 @@ impl Chain {
         let usize_ = Type::Int(IntType::Usize);
         let zero = || ExprKind::Literal(Literal::Int { value: 0, suffix: None });
         let flag = |is: bool| ExprKind::Literal(Literal::Bool(is));
+        // The best number of what a filter lets through. ARM is fastest with a number for each item, and the one to start
+        // with stands for an item that the filter leaves out. Then clang takes several at once, if the numbers that were let
+        // through are counted. x86-64 is faster with a jump.
+        let has_filter = self.steps.iter().any(|step| step.call.op == ListFn::Filter);
+        let is_best = matches!((&end, last.call.op), (End::Function, ListFn::Total(TotalOp::Min | TotalOp::Max)));
+        let is_filtered = is_best && has_filter && last.call.item.is_numeric();
+        let is_counted = is_filtered && !IS_X86;
         let start = match (&end, last.call.op) {
             (End::Loop(..), _) => None,
             (_, ListFn::Filter | ListFn::Map) => {
@@ -487,9 +497,10 @@ impl Chain {
             (_, ListFn::Total(TotalOp::Sum)) => Some((last.call.item.clone(), new.start_of(None, &last.call.item))),
             (_, ListFn::Total(op)) => {
                 let item = last.call.item.clone();
-                let (start, no) = (new.start_of(Some(op), &item), new.expr(flag(false)));
-                let start = new.expr(start);
-                before.extend([new.let_(true, &best, Some(item.clone()), start), new.let_(true, &is_some, None, no)]);
+                let start = new.start_of(Some(op), &item);
+                let (start, no) = (new.expr(start), new.expr(if is_counted { zero() } else { flag(false) }));
+                let ty = if is_counted { usize_ } else { Type::Bool };
+                before.extend([new.let_(true, &best, Some(item.clone()), start), new.let_(true, &is_some, Some(ty), no)]);
                 Some((Type::Optional(Box::new(item)), ExprKind::Literal(Literal::None)))
             }
         };
@@ -511,6 +522,8 @@ impl Chain {
         let mut used = Vec::new();
         let mut round = Vec::new();
         let mut at = 0;
+        // `outside` is what comes before each `if` of a filter.
+        let (mut first_in_round, mut outside) = (Vec::new(), Vec::new());
         for (number, step) in self.steps.into_iter().enumerate() {
             new.name = step.name.span;
             let Some(f) = step.f else { continue };
@@ -519,7 +532,8 @@ impl Chain {
                 ExprKind::Closure(_) if holds => {
                     let variables = format!("{OF_CLOSURE}{}{}", step.name.name, mark(name, number));
                     let start = new.expr(flag(false));
-                    round.push(new.let_(true, &variables, None, start));
+                    let variable = new.let_(true, &variables, None, start);
+                    if is_filtered { &mut first_in_round } else { &mut round }.push(variable);
                     uses = Some(new.name(&variables));
                     used.push(variables);
                     f
@@ -542,6 +556,7 @@ impl Chain {
                     at += 1;
                     round.push(new.let_(false, &item(at), Some(step.call.item), called));
                 }
+                ListFn::Filter if is_counted => outside.push((std::mem::take(&mut round), called)),
                 ListFn::Filter => {
                     let not = new.unary(UnaryOp::Not, called);
                     let next = new.stmt(StmtKind::Continue);
@@ -594,9 +609,39 @@ impl Chain {
                     if last.call.item.is_numeric() {
                         // The best number so far starts with one that no item can be worse than. So clang can take
                         // several items at once.
+                        let mut value = value;
+                        if is_counted {
+                            let let_through = format!("the number{}", mark(name, 0));
+                            round.extend([new.assign(&let_through, value), new.add_one(&is_some)]);
+                            while let Some((before_filter, is_through)) = outside.pop() {
+                                let then = std::mem::replace(&mut round, before_filter);
+                                round.push(new.if_(is_through, then));
+                            }
+                            let start = new.start_of(Some(op), &last.call.item);
+                            let start = new.expr(start);
+                            first_in_round.push(new.let_(true, &let_through, Some(last.call.item.clone()), start));
+                            value = new.ident(&let_through);
+                        } else if is_filtered {
+                            let (there, first) = (new.ident(&is_some), new.ident(&item(at)));
+                            let is_first = new.unary(UnaryOp::Not, there);
+                            let next = new.stmt(StmtKind::Continue);
+                            let then = vec![new.assign(&best, first), new.assign(&is_some, yes), next];
+                            round.push(new.if_(is_first, then));
+                        } else {
+                            round.push(new.assign(&is_some, yes));
+                        }
                         let so_far = new.ident(&best);
                         let better = new.method(so_far, op.name(), vec![value]);
-                        round.extend([new.assign(&best, better), new.assign(&is_some, yes)]);
+                        let mut better = new.assign(&best, better);
+                        // x86-64 needs several instructions for the better one of two floats, and a new best one is rare.
+                        if IS_X86 && matches!(last.call.item, Type::Float(_)) {
+                            let sign = if op == TotalOp::Min { BinaryOp::Lt } else { BinaryOp::Gt };
+                            let (so_far, new_one) = (new.ident(&best), new.ident(&item(at)));
+                            let stays = new.binary(sign, so_far, new_one);
+                            let changes = new.unary(UnaryOp::Not, stays);
+                            better = new.if_(changes, vec![better]);
+                        }
+                        round.push(better);
                     } else {
                         let sign = if op == TotalOp::Min { BinaryOp::Lt } else { BinaryOp::Gt };
                         let (there, new_one, so_far) = (new.ident(&is_some), new.ident(&item(at)), new.ident(&best));
@@ -616,13 +661,18 @@ impl Chain {
             },
         }
         round.extend(new.reads(&used));
+        round.splice(..0, first_in_round);
         // The check of generic code notes by this place whether the items are copied.
         over.span = place;
         let body = Block { stmts: round, span: body_span };
         let binding = Ident { name: item(0), span: name };
         before.push(new.stmt(StmtKind::For { binding, value: None, iter: over, body }));
         if matches!((has_result, last.call.op), (true, ListFn::Total(TotalOp::Min | TotalOp::Max))) {
-            let (cond, value) = (new.ident(&is_some), new.ident(&best));
+            let (mut cond, value) = (new.ident(&is_some), new.ident(&best));
+            if is_counted {
+                let none = new.expr(zero());
+                cond = new.binary(BinaryOp::Gt, cond, none);
+            }
             let then = vec![new.assign(&result, value)];
             before.push(new.if_(cond, then));
         }

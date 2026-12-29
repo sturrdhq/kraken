@@ -1265,6 +1265,92 @@ fn main() {
 //> 9 24
 //> 17 3
 //> 24 1
+=== totals_behind_filters
+struct Item { name: str, price: float, count: int }
+
+fn numbers() -> [int] { return [7, 0, -3, 12, 0, 5] }
+
+fn main() {
+    let xs = numbers()
+    // Only the filter keeps this from dividing by zero.
+    print(
+        xs.filter(|x| x != 0).map(|x| 100 / x).max(),
+        xs.filter(|x| x != 0).map(|x| 100 / x).min(),
+    )
+    print(
+        xs.filter(|x| x > 100).max(),
+        xs.filter(|x| x > 100).map(|x| x * 2).min() else -1,
+        xs[..0].filter(|x| x > 0).max(),
+    )
+    print(xs.filter(|x| x > 0).filter(|x| x < 10).map(|x| x + 1).filter(|x| x % 2 == 0).max())
+    // The number that the loop starts with is a number like any other.
+    let ends = [i64.min, i64.max]
+    print(ends.filter(|x| x < 0).max(), ends.filter(|x| x > 0).min(), ends.filter(|x| x == 0).max())
+    let small: [u8] = [0, 255, 7]
+    print(
+        small.filter(|x| x == 0).max(),
+        small.filter(|x| x == 255).min(),
+        small.filter(|x| x > 0).min(),
+    )
+    let nan = 0.0 / 0.0
+    let floats = [nan, 1.5, -2.5, nan, 0.5]
+    print(
+        floats.filter(|x| x < 1.0).max(),
+        floats.filter(|x| x > 100.0).max(),
+        floats.filter(|x| x.is_nan()).max(),
+    )
+    print(
+        floats.map(|x| x * 2.0).max(),
+        floats.map(|x| x * 2.0).min(),
+        floats.filter(|x| x != 1.5).min(),
+    )
+    let zeros = [-0.0, 0.0, -0.0]
+    print(
+        1.0 / (zeros.map(|x| x).max() else 1.0),
+        1.0 / (zeros.filter(|x| x == 0.0).min() else 1.0),
+    )
+    print(
+        1.0 / (zeros.filter(|x| x == 0.0).max() else 1.0),
+        1.0 / (zeros[..1].filter(|x| x == 0.0).max() else 1.0),
+    )
+    let mut asked = 0
+    let mut taken = 0
+    let best = xs
+        .filter(|x| {
+            asked += 1
+            return x > 4
+        })
+        .map(|x| {
+            taken += 1
+            return x * 10
+        })
+        .max()
+    print(best, asked, taken)
+    let items = [
+        Item(name: "pen", price: 1.5, count: 3),
+        Item(name: "ink", price: 9.25, count: 0),
+        Item(name: "cup", price: 4.0, count: 8),
+    ]
+    let wanted = "cup pen"
+    let rate = 2.0
+    print(
+        items.filter(|i| wanted.contains(&i.name)).map(|i| i.price * rate).max(),
+        items.filter(|i| i.count > 0).map(|i| i.name.len()).min(),
+    )
+    print(items.filter(|i| i.count > 5).map(|i| (i.name.byte(0) else 0) as int).max(), wanted, rate)
+}
+//> 20 -33
+//> none -1 none
+//> 8
+//> -9223372036854775808 9223372036854775807 none
+//> 0 255 7
+//> 0.5 none nan
+//> 3 -5 -2.5
+//> inf -inf
+//> inf -inf
+//> 120 6 3
+//> 8 3
+//> 99 cup pen 2
 === totals_in_generic_code
 fn largest[T](xs: &[T]) -> &T? { return xs.max() }
 
