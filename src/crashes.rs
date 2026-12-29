@@ -264,6 +264,7 @@ fn can_be_seen(inst: &IrInst) -> bool {
         | IrInst::Unary { .. }
         | IrInst::Binary { .. }
         | IrInst::EqBehind { .. }
+        | IrInst::SamePlace { .. }
         | IrInst::Cast { .. }
         | IrInst::AddrOf { .. }
         | IrInst::LoadPlace { .. }
@@ -568,6 +569,7 @@ impl<'a> Crashes<'a> {
             IrInst::Const { .. }
             | IrInst::CopyLocal { .. }
             | IrInst::SetFlag { .. }
+            | IrInst::SamePlace { .. }
             | IrInst::Cast { .. }
             | IrInst::MakeStruct { .. }
             | IrInst::MakeEnum { .. }

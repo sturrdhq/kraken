@@ -227,11 +227,11 @@ Editors start this by themselves. See [Editors](tool-editors.md).
 ```json
 {
   "severity": "error",
-  "message": "cannot assign to `count` because it is not mutable",
+  "message": "cannot change `count`, because it was made without `mut`",
   "file": "src/main.kr", "line": 3, "column": 5, "end_line": 3, "end_column": 10,
-  "labels": [{ "file": "src/main.kr", "line": 2, "column": 9, "message": "declared without `mut`" }],
+  "labels": [{ "file": "src/main.kr", "line": 2, "column": 9, "message": "made without `mut`" }],
   "notes": [],
-  "help": "write `let mut count`",
+  "help": "write `let mut`:\n    let mut count = 0",
   "rule": null,
   "code": "not-mutable"
 }

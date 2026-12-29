@@ -1383,8 +1383,6 @@ fn work(team: &Team, users: &[User], user: &User) {
     take(*users[0])
     take(**user)
     print(*users[0].name, (*team.lead).name)
-    let last = *users[0]
-    print(last.name)
 }
 
 fn main() {
@@ -1434,26 +1432,18 @@ fn main() {
 //>    = help: `team.lead` is the `User` itself, so leave out the `*`:
 //>                print(*users[0].name, team.lead.name)
 //>
-//> error: cannot use `*` on `users[0]`, because it isn't a pointer
-//>   --> main.kr:14:16
-//>    |
-//> 14 |     let last = *users[0]
-//>    |                ^^^^^^^^^
-//>    = help: `users[0]` is the `User` itself, so leave out the `*`, and give a copy of it:
-//>                let last = users[0].copy()
-//>
 //> error: cannot use `*` on `text`, because it isn't a pointer
-//>   --> main.kr:21:10
+//>   --> main.kr:19:10
 //>    |
-//> 21 |     look(*text)
+//> 19 |     look(*text)
 //>    |          ^^^^^
 //>    = help: `text` is the `str` itself, and a `&str` points at it, so write a `&` and not a `*`:
 //>                look(&text)
 //>
 //> error: cannot use `*` on `ada`, because it isn't a pointer
-//>   --> main.kr:23:10
+//>   --> main.kr:21:10
 //>    |
-//> 23 |     take(*ada)
+//> 21 |     take(*ada)
 //>    |          ^^^^
 //>    = help: `ada` is the `User` itself, so leave out the `*`:
 //>                take(ada)
@@ -1771,23 +1761,23 @@ fn main() {
 //>    = help: to change the values in `xs`, loop with `for i, x in &mut xs`:
 //>                for i, x in &mut xs { grow(x) }
 //>
-//> error: cannot assign to `x` because it is not mutable
+//> error: cannot change `x`, because it was not made with `let mut`
 //>   --> main.kr:15:19
 //>    |
 //> 15 |     for x in xs { x = 5 }
 //>    |         -         ^
 //>    |         |
-//>    |         declared without `mut`
+//>    |         made here
 //>    = help: to change the values in `xs`, loop with `for x in &mut xs`:
 //>                for x in &mut xs { *x = 5 }
 //>
-//> error: cannot assign to `x` because it is not mutable
+//> error: cannot change `x`, because it was not made with `let mut`
 //>   --> main.kr:16:19
 //>    |
 //> 16 |     for x in xs { x += 1 }
 //>    |         -         ^
 //>    |         |
-//>    |         declared without `mut`
+//>    |         made here
 //>    = help: to change the values in `xs`, loop with `for x in &mut xs`:
 //>                for x in &mut xs { *x += 1 }
 //>
@@ -1824,13 +1814,13 @@ fn main() {
 //>    = help: to change the values in `team.users`, loop with `for user in &mut team.users`:
 //>                for user in &mut team.users { grow(&mut user.age) }
 //>
-//> error: cannot assign to `user` because it is not mutable
+//> error: cannot change `user`, because it was not made with `let mut`
 //>   --> main.kr:22:30
 //>    |
 //> 22 |     for user in team.users { user = User(name: "ben", age: 2) }
 //>    |         ----                 ^^^^
 //>    |         |
-//>    |         declared without `mut`
+//>    |         made here
 //>    = help: to change the values in `team.users`, loop with `for user in &mut team.users`:
 //>                for user in &mut team.users { *user = User(name: "ben", age: 2) }
 //>
@@ -1956,7 +1946,7 @@ fn main() {
 //> ...
 //> 11 |         grow(n)
 //>    |              ^ expected `&mut int`, found `int`
-//>    = help: to change what is in `most`, write `if let n = &mut most`. Then `n` is a `&mut int`, and `*n` is its value. To change only a copy, write `let mut n = n` first
+//>    = help: to change what is in `most`, write `if let n = &mut most`. Then `n` is a `&mut int`, and `*n` is its value. To change only `n`, write `if let mut n = most`
 //=
 fn grow(n: &mut int) { *n += 1 }
 
@@ -1976,8 +1966,7 @@ fn main() {
         grow(n)
         print(*n)
     }
-    if let n = most {
-        let mut n = n
+    if let mut n = most {
         grow(&mut n)
         print(n)
     }
@@ -2253,3 +2242,2814 @@ fn main() {
 //>   |                          ^
 //>   = help: before the `else` is a `&int`, which only points at the value, so add `.copy()` to get the `int` itself:
 //>               print(xs.last().copy() else 0)
+
+=== changing something in a loop
+struct User {
+    name: str
+    age: int
+    fn older(&mut self) { self.age += 1 }
+}
+
+fn main() {
+    let mut users = [User(name: "ada", age: 1)]
+    for user in users { user.age = 5 }
+    for user in users { user.older() }
+    for user in users { user.age += 1; print(user.name) }
+    let mut grid = [[1, 2], [3]]
+    for row in grid { row.push(1) }
+    for row in grid { row[0] = 1 }
+    for row in grid { for x in row { x += 1 } }
+    let mut ages = ["ada": User(name: "ada", age: 1)]
+    for name, user in ages { user.age = 7 }
+    let mut best: User? = User(name: "ada", age: 1)
+    if let user = best { user.age = 7 }
+    print(users, grid, ages)
+}
+//> error: cannot change what `user` points at, because `user` is a `&`
+//>  --> main.kr:9:25
+//>   |
+//> 9 |     for user in users { user.age = 5 }
+//>   |         ----            ^^^^^^^^
+//>   |         |
+//>   |         can only read
+//>   = help: to change the values in `users`, loop with `for user in &mut users`:
+//>               for user in &mut users { user.age = 5 }
+//>
+//> error: cannot change what `user` points at with `.older()`, because `user` is a `&`
+//>   --> main.kr:10:25
+//>    |
+//> 10 |     for user in users { user.older() }
+//>    |         ----            ^^^^
+//>    |         |
+//>    |         can only read
+//>    = help: to change the values in `users`, loop with `for user in &mut users`:
+//>                for user in &mut users { user.older() }
+//>
+//> error: cannot change what `user` points at, because `user` is a `&`
+//>   --> main.kr:11:25
+//>    |
+//> 11 |     for user in users { user.age += 1; print(user.name) }
+//>    |         ----            ^^^^^^^^
+//>    |         |
+//>    |         can only read
+//>    = help: to change the values in `users`, loop with `for user in &mut users`:
+//>                for user in &mut users { user.age += 1; print(user.name) }
+//>
+//> error: cannot change what `row` points at with `.push()`, because `row` is a `&`
+//>   --> main.kr:13:23
+//>    |
+//> 13 |     for row in grid { row.push(1) }
+//>    |         ---           ^^^
+//>    |         |
+//>    |         can only read
+//>    = help: to change the values in `grid`, loop with `for row in &mut grid`:
+//>                for row in &mut grid { row.push(1) }
+//>
+//> error: cannot change what `row` points at, because `row` is a `&`
+//>   --> main.kr:14:23
+//>    |
+//> 14 |     for row in grid { row[0] = 1 }
+//>    |         ---           ^^^^^^
+//>    |         |
+//>    |         can only read
+//>    = help: to change the values in `grid`, loop with `for row in &mut grid`:
+//>                for row in &mut grid { row[0] = 1 }
+//>
+//> error: cannot change `x`, because it was not made with `let mut`
+//>   --> main.kr:15:38
+//>    |
+//> 15 |     for row in grid { for x in row { x += 1 } }
+//>    |                           -          ^
+//>    |                           |
+//>    |                           made here
+//>    = help: to change the values in `grid`, loop with `for row in &mut grid`:
+//>                for row in &mut grid { for x in row { *x += 1 } }
+//>
+//> error: cannot change what `user` points at, because `user` is a `&`
+//>   --> main.kr:17:30
+//>    |
+//> 17 |     for name, user in ages { user.age = 7 }
+//>    |               ----           ^^^^^^^^
+//>    |               |
+//>    |               can only read
+//>    = help: to change the values in `ages`, loop with `for name, user in &mut ages`:
+//>                for name, user in &mut ages { user.age = 7 }
+//>
+//> error: cannot change `user`, because it was made without `mut`
+//>   --> main.kr:19:26
+//>    |
+//> 19 |     if let user = best { user.age = 7 }
+//>    |            ----          ^^^^^^^^
+//>    |            |
+//>    |            made without `mut`
+//>    = help: to change what is in `best`, write `if let user = &mut best`:
+//>                if let user = &mut best { user.age = 7 }
+
+=== one pointer for another
+struct User { name: str, age: int }
+
+fn follow(a: &mut int, b: &mut int) { a = b }
+
+fn replace(a: &mut User, b: &mut User) { a = b }
+
+fn main() {
+    let mut n = 1
+    let mut m = 2
+    follow(&mut n, &mut m)
+    let mut ada = User(name: "ada", age: 1)
+    let mut ben = User(name: "ben", age: 2)
+    replace(&mut ada, &mut ben)
+}
+//> error: cannot change `a`, because it is a parameter
+//>  --> main.kr:3:39
+//>   |
+//> 3 | fn follow(a: &mut int, b: &mut int) { a = b }
+//>   |           -                           ^
+//>   |           |
+//>   |           made here
+//>   = help: to change what `a` points at, write `*a = *b`. To let `a` point at something else, write `let mut a = a` first
+//>
+//> error: cannot change `a`, because it is a parameter
+//>  --> main.kr:5:42
+//>   |
+//> 5 | fn replace(a: &mut User, b: &mut User) { a = b }
+//>   |            -                             ^
+//>   |            |
+//>   |            made here
+//>   = help: to change what `a` points at, write `*a = (*b).copy()`. To let `a` point at something else, write `let mut a = a` first
+//=
+struct User { name: str, age: int }
+
+fn follow(a: &mut int, b: &mut int) { *a = *b }
+
+fn replace(a: &mut User, b: &mut User) { *a = (*b).copy() }
+
+fn older(a: &mut User, b: &mut User) {
+    let mut a = a
+    if a.age < b.age { a = b }
+    a.age += 1
+}
+
+fn main() {
+    let mut n = 1
+    let mut m = 2
+    follow(&mut n, &mut m)
+    let mut ada = User(name: "ada", age: 1)
+    let mut ben = User(name: "ben", age: 2)
+    replace(&mut ada, &mut ben)
+    older(&mut ada, &mut ben)
+    print(n, ada.name, ben.age)
+}
+
+=== a pointer that can be none
+fn set(n: &mut int?) { n = 5 }
+
+fn clear(n: &mut int?) { n = none }
+
+fn main() {
+    let mut n = 1
+    set(&mut n)
+    clear(&mut n)
+}
+//> error: cannot change `n`, because it is a parameter
+//>  --> main.kr:1:24
+//>   |
+//> 1 | fn set(n: &mut int?) { n = 5 }
+//>   |        -               ^
+//>   |        |
+//>   |        made here
+//>   = help: a `&mut int?` is a pointer that can be `none`. If the `int?` behind a pointer has to change, use the type `&mut (int?)`, and write `*n = 5`
+//>
+//> error: cannot change `n`, because it is a parameter
+//>  --> main.kr:3:26
+//>   |
+//> 3 | fn clear(n: &mut int?) { n = none }
+//>   |          -               ^
+//>   |          |
+//>   |          made here
+//>   = help: a `&mut int?` is a pointer that can be `none`. If the `int?` behind a pointer has to change, use the type `&mut (int?)`, and write `*n = none`. To let `n` point at something else, write `let mut n = n` first
+//=
+fn set(n: &mut (int?)) { *n = 5 }
+
+fn clear(n: &mut (int?)) { *n = none }
+
+fn first(n: &mut int?) {
+    let mut n = n
+    n = none
+    print(n == none)
+}
+
+fn main() {
+    let mut n: int? = 1
+    set(&mut n)
+    clear(&mut n)
+    let mut m = 1
+    first(&mut m)
+}
+
+=== a pointer to a pointer
+fn follow(place: &mut &int from n, n: &int) { place = n }
+
+fn first(place: &mut &int from xs, xs: &[int]) { place = &xs[0] }
+
+fn main() {
+    let xs = [1, 2]
+    let mut place = &xs[1]
+    first(&mut place, &xs)
+    follow(&mut place, &xs[1])
+    print(place)
+}
+//> error: type mismatch: expected `&mut &int`, found `&int`
+//>  --> main.kr:1:55
+//>   |
+//> 1 | fn follow(place: &mut &int from n, n: &int) { place = n }
+//>   |                                                       ^
+//>   = help: to change what `place` points at, write a `*` in front:
+//>               fn follow(place: &mut &int from n, n: &int) { *place = n }
+//>
+//> error: type mismatch: expected `&mut &int`, found `&int`
+//>  --> main.kr:3:58
+//>   |
+//> 3 | fn first(place: &mut &int from xs, xs: &[int]) { place = &xs[0] }
+//>   |                                                          ^^^^^^
+//>   = help: to change what `place` points at, write a `*` in front:
+//>               fn first(place: &mut &int from xs, xs: &[int]) { *place = &xs[0] }
+
+=== a star in a call of a generic function
+fn count[T](xs: &[T]) -> int { return xs.len() as int }
+
+fn show[T](x: &T) { print(x) }
+
+fn main() {
+    let xs = [1, 2]
+    let n = 5
+    print(count(*xs), count(*[1, 2]), count[int](*xs))
+    show(*n)
+}
+//> error: cannot use `*` on `xs`, because it isn't a pointer
+//>  --> main.kr:8:17
+//>   |
+//> 8 |     print(count(*xs), count(*[1, 2]), count[int](*xs))
+//>   |                 ^^^
+//>   = help: `xs` is the `[int]` itself, and a `&[int]` points at it, so write a `&` and not a `*`:
+//>               print(count(&xs), count(*[1, 2]), count[int](*xs))
+//>
+//> error: cannot use `*` on `[1, 2]`, because it isn't a pointer
+//>  --> main.kr:8:29
+//>   |
+//> 8 |     print(count(*xs), count(*[1, 2]), count[int](*xs))
+//>   |                             ^^^^^^^
+//>   = help: `[1, 2]` is the `[int]` itself, and a `&[int]` points at it, so write a `&` and not a `*`:
+//>               print(count(*xs), count(&[1, 2]), count[int](*xs))
+//>
+//> error: cannot use `*` on `xs`, because it isn't a pointer
+//>  --> main.kr:8:50
+//>   |
+//> 8 |     print(count(*xs), count(*[1, 2]), count[int](*xs))
+//>   |                                                  ^^^
+//>   = help: `xs` is the `[int]` itself, and a `&[int]` points at it, so write a `&` and not a `*`:
+//>               print(count(*xs), count(*[1, 2]), count[int](&xs))
+//>
+//> error: cannot use `*` on `n`, because it isn't a pointer
+//>  --> main.kr:9:10
+//>   |
+//> 9 |     show(*n)
+//>   |          ^^
+//>   = help: `n` is the `int` itself, and a `&int` points at it, so write a `&` and not a `*`:
+//>               show(&n)
+
+=== a value that moved into something that changes
+struct User { name: str, age: int }
+
+struct Team { lead: User }
+
+fn main() {
+    let mut team = Team(lead: User(name: "ada", age: 1))
+    let mut lead = team.lead
+    lead.age = 5
+    print(team.lead.age)
+    let first = User(name: "ben", age: 2)
+    let mut second = first
+    second.age = 6
+    print(first.age)
+}
+//> error: `team.lead` was already moved
+//>  --> main.kr:9:11
+//>   |
+//> 7 |     let mut lead = team.lead
+//>   |                    --------- moved here
+//> 8 |     lead.age = 5
+//> 9 |     print(team.lead.age)
+//>   |           ^^^^^^^^^^^^^ used here after move
+//>   = note: each `User` has one owner at a time, and since then that isn't `team.lead` any more
+//>   = help: to change `team.lead` itself through `lead`, write `&mut team.lead` there. To change only a copy, write `team.lead.copy()` there
+//>
+//> error: `first` was already moved
+//>   --> main.kr:13:11
+//>    |
+//> 11 |     let mut second = first
+//>    |                      ----- moved here
+//> 12 |     second.age = 6
+//> 13 |     print(first.age)
+//>    |           ^^^^^ used here after move
+//>    = note: each `User` has one owner at a time, and since then that isn't `first` any more
+//>    = help: to change `first` itself through `second`, write `&mut first` there, and make `first` with `let mut`. To change only a copy, write `first.copy()` there
+//=
+struct User { name: str, age: int }
+
+struct Team { lead: User }
+
+fn main() {
+    let mut team = Team(lead: User(name: "ada", age: 1))
+    let mut own = team.lead.copy()
+    own.age = 4
+    let lead = &mut team.lead
+    lead.age = 5
+    print(team.lead.age, own.age)
+    let mut first = User(name: "ben", age: 2)
+    let mut other = first.copy()
+    other.age = 7
+    let second = &mut first
+    second.age = 6
+    print(first.age, other.age)
+}
+
+=== a division of whole numbers
+fn half(x: float) -> float { return x / 2.0 }
+
+fn main() {
+    let sum = 7
+    let count = 2
+    let average: float = sum / count
+    let part: float = 1 / 2
+    let percent: float = sum * 100 / count + 1
+    print(average, part, percent, half(sum / count), 1.5 * (sum / count))
+}
+//> error: type mismatch: expected `float`, found `int`
+//>  --> main.kr:6:26
+//>   |
+//> 6 |     let average: float = sum / count
+//>   |                          ^^^^^^^^^^^
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, write `sum as float / count as float`. If it isn't needed, convert the whole result with `as float`
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>  --> main.kr:7:23
+//>   |
+//> 7 |     let part: float = 1 / 2
+//>   |                       ^^^^^
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, write `1.0 / 2.0`. If it isn't needed, convert the whole result with `as float`
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>  --> main.kr:8:26
+//>   |
+//> 8 |     let percent: float = sum * 100 / count + 1
+//>   |                          ^^^^^^^^^^^^^^^^^^^^^
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, convert the numbers around the `/` first, each with `as float`. If it isn't needed, convert the whole result with `as float`
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>  --> main.kr:9:40
+//>   |
+//> 1 | fn half(x: float) -> float { return x / 2.0 }
+//>   |         -------- parameter takes `float`
+//> ...
+//> 9 |     print(average, part, percent, half(sum / count), 1.5 * (sum / count))
+//>   |                                        ^^^^^^^^^^^ expected `float`, found `int`
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, write `sum as float / count as float`. If it isn't needed, convert the whole result with `as float`
+//>
+//> error: cannot apply `*` to `float` and `int`
+//>  --> main.kr:9:54
+//>   |
+//> 9 |     print(average, part, percent, half(sum / count), 1.5 * (sum / count))
+//>   |                                                      ^^^^^^^^^^^^^^^^^^^
+//>   = help: a `/` with two whole numbers leaves out what is after the point. To keep it, write `sum as float / count as float`. If it isn't needed, convert the whole result with `as float`
+//=
+fn half(x: float) -> float { return x / 2.0 }
+
+fn main() {
+    let sum = 7
+    let count = 2
+    let average: float = sum as float / count as float
+    let part: float = 1.0 / 2.0
+    let percent: float = sum as float * 100.0 / count as float + 1.0
+    let whole = (sum / count) as float
+    print(average, part, percent, half(whole), 1.5 * whole)
+}
+
+=== a number with a point where a whole one is needed
+fn show(n: int) { print(n) }
+
+fn main() {
+    let x = 1.5
+    show(x)
+    let n: int = 2.5
+    let area: int = x * 2.0
+    let xs = [1, 2]
+    print(n, area, xs[x])
+}
+//> error: type mismatch: expected `int`, found `float`
+//>  --> main.kr:5:10
+//>   |
+//> 1 | fn show(n: int) { print(n) }
+//>   |         ------ parameter takes `int`
+//> ...
+//> 5 |     show(x)
+//>   |          ^ expected `int`, found `float`
+//>   = help: `int` is for whole numbers, and `x as int` leaves out what is after the point. To keep it, use the type `float` instead
+//>
+//> error: type mismatch: expected `int`, found `float`
+//>  --> main.kr:6:18
+//>   |
+//> 6 |     let n: int = 2.5
+//>   |                  ^^^
+//>   = help: `int` is for whole numbers, and `as int` leaves out what is after the point. To keep it, use the type `float` instead
+//>
+//> error: type mismatch: expected `int`, found `float`
+//>  --> main.kr:7:21
+//>   |
+//> 7 |     let area: int = x * 2.0
+//>   |                     ^^^^^^^
+//>   = help: `int` is for whole numbers, and `as int` leaves out what is after the point. To keep it, use the type `float` instead
+//>
+//> error: list index must be an integer, found `float`
+//>  --> main.kr:9:23
+//>   |
+//> 9 |     print(n, area, xs[x])
+//>   |                       ^
+//>   = help: an index is a whole number, and `as int` leaves out what is after the point:
+//>               print(n, area, xs[x as int])
+//=
+fn show(n: int) { print(n) }
+
+fn main() {
+    let x = 1.5
+    show(x as int)
+    let n: float = 2.5
+    let area: int = (x * 2.0) as int
+    let xs = [1, 2]
+    print(n, area, xs[x as int])
+    print(2.5 as int)
+}
+
+=== a condition that can be none
+fn main() {
+    let ready: bool? = true
+    if ready { print("ready") }
+}
+//> error: `if` condition must be `bool`, found `bool?`
+//>  --> main.kr:3:8
+//>   |
+//> 3 |     if ready { print("ready") }
+//>   |        ^^^^^
+//>   = help: `ready` can be `true`, `false` or `none`. Write `(ready else false)` if `none` counts as `false`, or `ready.is_some()` to ask whether there is a value
+//=
+fn main() {
+    let ready: bool? = true
+    if (ready else false) { print("ready") }
+    if ready.is_some() { print("known") }
+    let other: bool? = none
+    print(other)
+}
+
+=== changing variables without mut
+struct User { name: str, age: int }
+
+fn main() {
+    let count = 0
+    count += 1
+    let names = [str("a")]
+    names.push("b")
+    let user = User(name: "a", age: 1)
+    user.age = 2
+    let ages: [str: int] = [:]
+    ages["a"] = 1
+    let n = 1
+    let p = &mut n
+    if let m = names.pop() { m.push('c') }
+    print(count, names, user.age, ages, p)
+}
+//> error: cannot change `count`, because it was made without `mut`
+//>  --> main.kr:5:5
+//>   |
+//> 4 |     let count = 0
+//>   |         ----- made without `mut`
+//> 5 |     count += 1
+//>   |     ^^^^^
+//>   = help: write `let mut`:
+//>               let mut count = 0
+//>
+//> error: cannot change `names` with `.push()`, because `names` was made without `mut`
+//>  --> main.kr:7:5
+//>   |
+//> 6 |     let names = [str("a")]
+//>   |         ----- made without `mut`
+//> 7 |     names.push("b")
+//>   |     ^^^^^
+//>   = help: write `let mut`:
+//>               let mut names = [str("a")]
+//>
+//> error: cannot change `user`, because it was made without `mut`
+//>  --> main.kr:9:5
+//>   |
+//> 8 |     let user = User(name: "a", age: 1)
+//>   |         ---- made without `mut`
+//> 9 |     user.age = 2
+//>   |     ^^^^^^^^
+//>   = help: write `let mut`:
+//>               let mut user = User(name: "a", age: 1)
+//>
+//> error: cannot change `ages`, because it was made without `mut`
+//>   --> main.kr:11:5
+//>    |
+//> 10 |     let ages: [str: int] = [:]
+//>    |         ---- made without `mut`
+//> 11 |     ages["a"] = 1
+//>    |     ^^^^^^^^^
+//>    = help: write `let mut`:
+//>                let mut ages: [str: int] = [:]
+//>
+//> error: cannot use `&mut` on `n`, because it was made without `mut`
+//>   --> main.kr:13:13
+//>    |
+//> 12 |     let n = 1
+//>    |         - made without `mut`
+//> 13 |     let p = &mut n
+//>    |             ^^^^^^
+//>    = help: write `let mut`:
+//>                let mut n = 1
+//>
+//> error: cannot change `names` with `.pop()`, because `names` was made without `mut`
+//>   --> main.kr:14:16
+//>    |
+//>  6 |     let names = [str("a")]
+//>    |         ----- made without `mut`
+//> ...
+//> 14 |     if let m = names.pop() { m.push('c') }
+//>    |                ^^^^^
+//>    = help: write `let mut`:
+//>                let mut names = [str("a")]
+//>
+//> error: cannot change `m` with `.push()`, because `m` was made without `mut`
+//>   --> main.kr:14:30
+//>    |
+//> 14 |     if let m = names.pop() { m.push('c') }
+//>    |            -                 ^
+//>    |            |
+//>    |            made without `mut`
+//>    = help: write `let mut`:
+//>                if let mut m = names.pop() { m.push('c') }
+
+=== changing a parameter
+struct User { name: str, age: int }
+
+fn next(n: int) -> int {
+    n += 1
+    return n
+}
+
+fn add(names: [str]) -> [str] {
+    names.push("a")
+    return names
+}
+
+fn main() {
+    for i in 0..3 { i += 1 }
+    let twice = |x: int| { x *= 2; x }
+    print(next(1), add([]), twice(1))
+}
+//> error: cannot change `n`, because it is a parameter
+//>  --> main.kr:4:5
+//>   |
+//> 3 | fn next(n: int) -> int {
+//>   |         - made here
+//> 4 |     n += 1
+//>   |     ^
+//>   = help: make a variable from it first: `let mut n = n`. To change the value of the caller instead, take `n: &mut int`
+//>
+//> error: cannot change `names` with `.push()`, because `names` is a parameter
+//>  --> main.kr:9:5
+//>   |
+//> 8 | fn add(names: [str]) -> [str] {
+//>   |        ----- made here
+//> 9 |     names.push("a")
+//>   |     ^^^^^
+//>   = help: make a variable from it first: `let mut names = names`. To change the value of the caller instead, take `names: &mut [str]`
+//>
+//> error: cannot change `i`, because it was not made with `let mut`
+//>   --> main.kr:14:21
+//>    |
+//> 14 |     for i in 0..3 { i += 1 }
+//>    |         -           ^
+//>    |         |
+//>    |         made here
+//>    = help: make a variable from it first: `let mut i = i`
+//>
+//> error: cannot change `x`, because it was not made with `let mut`
+//>   --> main.kr:15:28
+//>    |
+//> 15 |     let twice = |x: int| { x *= 2; x }
+//>    |                  -         ^
+//>    |                  |
+//>    |                  made here
+//>    = help: make a variable from it first: `let mut x = x`
+//=
+struct User { name: str, age: int }
+
+fn next(n: int) -> int {
+    let mut n = n
+    n += 1
+    return n
+}
+
+fn next_of_caller(n: &mut int) { *n += 1 }
+
+fn add(names: [str]) -> [str] {
+    let mut names = names
+    names.push("a")
+    return names
+}
+
+fn add_for_caller(names: &mut [str]) { names.push("a") }
+
+fn main() {
+    for i in 0..3 {
+        let mut i = i
+        i += 1
+        print(i)
+    }
+    let twice = |x: int| {
+        let mut x = x
+        x *= 2
+        x
+    }
+    let mut n = 1
+    next_of_caller(&mut n)
+    let mut names = add([])
+    add_for_caller(&mut names)
+    print(next(1), names, twice(1))
+}
+
+=== changing something behind a pointer that reads
+struct User { name: str, age: int }
+
+fn older(user: &User) { user.age += 1 }
+
+fn add(names: &[str]) { names.push("a") }
+
+fn main() {
+    let mut user = User(name: "a", age: 1)
+    older(&user)
+    add(&[])
+}
+//> error: cannot change what `user` points at, because `user` is a `&`
+//>  --> main.kr:3:25
+//>   |
+//> 3 | fn older(user: &User) { user.age += 1 }
+//>   |          ----           ^^^^^^^^
+//>   |          |
+//>   |          can only read
+//>   = help: take `user: &mut User`, and pass it with `&mut`
+//>
+//> error: cannot change what `names` points at with `.push()`, because `names` is a `&`
+//>  --> main.kr:5:25
+//>   |
+//> 5 | fn add(names: &[str]) { names.push("a") }
+//>   |        -----            ^^^^^
+//>   |        |
+//>   |        can only read
+//>   = help: take `names: &mut [str]`, and pass it with `&mut`
+//=
+struct User { name: str, age: int }
+
+fn older(user: &mut User) { user.age += 1 }
+
+fn add(names: &mut [str]) { names.push("a") }
+
+fn main() {
+    let mut user = User(name: "a", age: 1)
+    older(&mut user)
+    let mut names: [str] = []
+    add(&mut names)
+    print(user.age, names)
+}
+
+=== a pointer that has to change something
+fn main() {
+    let mut names = ["a"]
+    let all = &names
+    all.push("b")
+    print(names)
+}
+//> error: cannot change what `all` points at with `.push()`, because `all` is a `&`
+//>  --> main.kr:4:5
+//>   |
+//> 3 |     let all = &names
+//>   |         --- can only read
+//> 4 |     all.push("b")
+//>   |     ^^^
+//>   = help: point at `names` with `&mut`:
+//>               let all = &mut names
+
+=== numbers of different types
+fn half(x: float) -> float { return x / 2.0 }
+
+fn show(n: int) { print(n) }
+
+fn main() {
+    let names = ["a", "b"]
+    let n = 3
+    let x = 1.5
+    let small: i32 = 7
+    print(half(n), half(2), half(-2), half(n + 1))
+    show(names.len())
+    show(names.len() * 2)
+    show(names.len() - (names.len() + 1) / 2)
+    let byte: u8 = n
+    print(x * n, n / x, names.len() + n, small - n, byte)
+    print(n < names.len(), n == x)
+    let mut sum = 0
+    sum += names.len()
+    show(true)
+    show('a')
+    print(sum)
+}
+
+fn letter_of(byte: u8) {
+    let letter: char = byte
+    print(letter)
+}
+//> error: type mismatch: expected `float`, found `int`
+//>   --> main.kr:10:16
+//>    |
+//>  1 | fn half(x: float) -> float { return x / 2.0 }
+//>    |         -------- parameter takes `float`
+//> ...
+//> 10 |     print(half(n), half(2), half(-2), half(n + 1))
+//>    |                ^ expected `float`, found `int`
+//>    = help: numbers of different types never mix by themselves, so convert it with `as float`:
+//>                print(half(n as float), half(2), half(-2), half(n + 1))
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>   --> main.kr:10:25
+//>    |
+//>  1 | fn half(x: float) -> float { return x / 2.0 }
+//>    |         -------- parameter takes `float`
+//> ...
+//> 10 |     print(half(n), half(2), half(-2), half(n + 1))
+//>    |                         ^ expected `float`, found `int`
+//>    = help: a number of type `float` has a point:
+//>                print(half(n), half(2.0), half(-2), half(n + 1))
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>   --> main.kr:10:34
+//>    |
+//>  1 | fn half(x: float) -> float { return x / 2.0 }
+//>    |         -------- parameter takes `float`
+//> ...
+//> 10 |     print(half(n), half(2), half(-2), half(n + 1))
+//>    |                                  ^^ expected `float`, found `int`
+//>    = help: a number of type `float` has a point:
+//>                print(half(n), half(2), half(-2.0), half(n + 1))
+//>
+//> error: type mismatch: expected `float`, found `int`
+//>   --> main.kr:10:44
+//>    |
+//>  1 | fn half(x: float) -> float { return x / 2.0 }
+//>    |         -------- parameter takes `float`
+//> ...
+//> 10 |     print(half(n), half(2), half(-2), half(n + 1))
+//>    |                                            ^^^^^ expected `float`, found `int`
+//>    = help: numbers of different types never mix by themselves, so convert it with `as float`:
+//>                print(half(n), half(2), half(-2), half((n + 1) as float))
+//>
+//> error: type mismatch: expected `int`, found `usize`
+//>   --> main.kr:11:10
+//>    |
+//>  3 | fn show(n: int) { print(n) }
+//>    |         ------ parameter takes `int`
+//> ...
+//> 11 |     show(names.len())
+//>    |          ^^^^^^^^^^^ expected `int`, found `usize`
+//>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
+//>                show(names.len() as int)
+//>
+//> error: type mismatch: expected `int`, found `usize`
+//>   --> main.kr:12:10
+//>    |
+//>  3 | fn show(n: int) { print(n) }
+//>    |         ------ parameter takes `int`
+//> ...
+//> 12 |     show(names.len() * 2)
+//>    |          ^^^^^^^^^^^^^^^ expected `int`, found `usize`
+//>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
+//>                show(names.len() as int * 2)
+//>
+//> error: type mismatch: expected `int`, found `usize`
+//>   --> main.kr:13:10
+//>    |
+//>  3 | fn show(n: int) { print(n) }
+//>    |         ------ parameter takes `int`
+//> ...
+//> 13 |     show(names.len() - (names.len() + 1) / 2)
+//>    |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `int`, found `usize`
+//>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
+//>                show(names.len() as int - ((names.len() + 1) / 2) as int)
+//>
+//> error: type mismatch: expected `u8`, found `int`
+//>   --> main.kr:14:20
+//>    |
+//> 14 |     let byte: u8 = n
+//>    |                    ^
+//>    = help: numbers of different types never mix by themselves, so convert it with `as u8`. A number that doesn't fit becomes another one:
+//>                let byte: u8 = n as u8
+//>
+//> error: cannot apply `*` to `float` and `int`
+//>   --> main.kr:15:11
+//>    |
+//> 15 |     print(x * n, n / x, names.len() + n, small - n, byte)
+//>    |           ^^^^^
+//>    = help: numbers of different types never mix by themselves, so convert it with `as float`:
+//>                print(x * n as float, n / x, names.len() + n, small - n, byte)
+//>
+//> error: cannot apply `/` to `int` and `float`
+//>   --> main.kr:15:18
+//>    |
+//> 15 |     print(x * n, n / x, names.len() + n, small - n, byte)
+//>    |                  ^^^^^
+//>    = help: numbers of different types never mix by themselves, so convert it with `as float`:
+//>                print(x * n, n as float / x, names.len() + n, small - n, byte)
+//>
+//> error: cannot apply `+` to `usize` and `int`
+//>   --> main.kr:15:25
+//>    |
+//> 15 |     print(x * n, n / x, names.len() + n, small - n, byte)
+//>    |                         ^^^^^^^^^^^^^^^
+//>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
+//>                print(x * n, n / x, names.len() as int + n, small - n, byte)
+//>
+//> error: cannot apply `-` to `i32` and `int`
+//>   --> main.kr:15:42
+//>    |
+//> 15 |     print(x * n, n / x, names.len() + n, small - n, byte)
+//>    |                                          ^^^^^^^^^
+//>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
+//>                print(x * n, n / x, names.len() + n, small as int - n, byte)
+//>
+//> error: cannot compare `int` and `usize` with `<`
+//>   --> main.kr:16:11
+//>    |
+//> 16 |     print(n < names.len(), n == x)
+//>    |           ^^^^^^^^^^^^^^^
+//>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
+//>                print(n < names.len() as int, n == x)
+//>
+//> error: cannot compare `int` and `float` with `==`
+//>   --> main.kr:16:28
+//>    |
+//> 16 |     print(n < names.len(), n == x)
+//>    |                            ^^^^^^
+//>    = help: numbers of different types never mix by themselves, so convert it with `as float`:
+//>                print(n < names.len(), n as float == x)
+//>
+//> error: cannot apply `+=` to `int` and `usize`
+//>   --> main.kr:18:5
+//>    |
+//> 18 |     sum += names.len()
+//>    |     ^^^^^^^^^^^^^^^^^^
+//>    = help: numbers of different types never mix by themselves, so convert it with `as int`:
+//>                sum += names.len() as int
+//>
+//> error: type mismatch: expected `int`, found `bool`
+//>   --> main.kr:19:10
+//>    |
+//>  3 | fn show(n: int) { print(n) }
+//>    |         ------ parameter takes `int`
+//> ...
+//> 19 |     show(true)
+//>    |          ^^^^ expected `int`, found `bool`
+//>    = help: `as` makes a 1 of `true` and a 0 of `false`:
+//>                show(true as int)
+//>
+//> error: type mismatch: expected `int`, found `char`
+//>   --> main.kr:20:10
+//>    |
+//>  3 | fn show(n: int) { print(n) }
+//>    |         ------ parameter takes `int`
+//> ...
+//> 20 |     show('a')
+//>    |          ^^^ expected `int`, found `char`
+//>    = help: each letter has a number, and `as` gives it:
+//>                show('a' as int)
+//>
+//> error: type mismatch: expected `char`, found `u8`
+//>   --> main.kr:25:24
+//>    |
+//> 25 |     let letter: char = byte
+//>    |                        ^^^^
+//>    = help: a `u8` is the number of a letter, and `as char` gives the letter:
+//>                let letter: char = byte as char
+
+=== a number where a text is needed
+struct User { name: str }
+
+fn title(name: str) { print(name) }
+
+fn view(name: &str) { print(name) }
+
+fn main() {
+    let n = 3
+    title(n)
+    title(1.5)
+    view(n * 2)
+    view(true)
+    let user = User(name: n)
+    let name: str = 'a'
+    print(user.name, name)
+}
+//> error: type mismatch: expected `str`, found `int`
+//>  --> main.kr:9:11
+//>   |
+//> 3 | fn title(name: str) { print(name) }
+//>   |          --------- parameter takes `str`
+//> ...
+//> 9 |     title(n)
+//>   |           ^ expected `str`, found `int`
+//>   = help: make a text of it:
+//>               title(f"{n}")
+//>
+//> error: type mismatch: expected `str`, found `float`
+//>   --> main.kr:10:11
+//>    |
+//>  3 | fn title(name: str) { print(name) }
+//>    |          --------- parameter takes `str`
+//> ...
+//> 10 |     title(1.5)
+//>    |           ^^^ expected `str`, found `float`
+//>    = help: make a text of it:
+//>                title(f"{1.5}")
+//>
+//> error: type mismatch: expected `&str`, found `int`
+//>   --> main.kr:11:10
+//>    |
+//>  5 | fn view(name: &str) { print(name) }
+//>    |         ---------- parameter takes `&str`
+//> ...
+//> 11 |     view(n * 2)
+//>    |          ^^^^^ expected `&str`, found `int`
+//>    = help: make a text of it:
+//>                view(f"{n * 2}")
+//>
+//> error: type mismatch: expected `&str`, found `bool`
+//>   --> main.kr:12:10
+//>    |
+//>  5 | fn view(name: &str) { print(name) }
+//>    |         ---------- parameter takes `&str`
+//> ...
+//> 12 |     view(true)
+//>    |          ^^^^ expected `&str`, found `bool`
+//>    = help: make a text of it:
+//>                view(f"{true}")
+//>
+//> error: type mismatch: expected `str`, found `int`
+//>   --> main.kr:13:27
+//>    |
+//> 13 |     let user = User(name: n)
+//>    |                           ^
+//>    = help: make a text of it:
+//>                let user = User(name: f"{n}")
+//>
+//> error: type mismatch: expected `str`, found `char`
+//>   --> main.kr:14:21
+//>    |
+//> 14 |     let name: str = 'a'
+//>    |                     ^^^
+//>    = help: one letter isn't a text, so make one of it:
+//>                let name: str = "a"
+
+=== a text where a number is needed
+fn show(n: int) { print(n) }
+
+fn main() {
+    let name = str("5")
+    show("5")
+    show(name)
+    let price: float = "1.5"
+    let other: float = name
+    print(price, other, name.len() == "5", "7" > 5)
+}
+//> error: type mismatch: expected `int`, found `&str`
+//>  --> main.kr:5:10
+//>   |
+//> 1 | fn show(n: int) { print(n) }
+//>   |         ------ parameter takes `int`
+//> ...
+//> 5 |     show("5")
+//>   |          ^^^ expected `int`, found `&str`
+//>   = help: in quotes it is a text, and a number has none:
+//>               show(5)
+//>
+//> error: type mismatch: expected `int`, found `str`
+//>  --> main.kr:6:10
+//>   |
+//> 1 | fn show(n: int) { print(n) }
+//>   |         ------ parameter takes `int`
+//> ...
+//> 6 |     show(name)
+//>   |          ^^^^ expected `int`, found `str`
+//>   = help: `name` can be a text without a number in it, so say what to use then:
+//>               show(name.parse_int() else 0)
+//>
+//> error: type mismatch: expected `float`, found `&str`
+//>  --> main.kr:7:24
+//>   |
+//> 7 |     let price: float = "1.5"
+//>   |                        ^^^^^
+//>   = help: in quotes it is a text, and a number has none:
+//>               let price: float = 1.5
+//>
+//> error: type mismatch: expected `float`, found `str`
+//>  --> main.kr:8:24
+//>   |
+//> 8 |     let other: float = name
+//>   |                        ^^^^
+//>   = help: `name` can be a text without a number in it, so say what to use then:
+//>               let other: float = name.parse_float() else 0.0
+//>
+//> error: cannot compare `usize` and `&str` with `==`
+//>  --> main.kr:9:25
+//>   |
+//> 9 |     print(price, other, name.len() == "5", "7" > 5)
+//>   |                         ^^^^^^^^^^^^^^^^^
+//>   = help: in quotes it is a text, and a number has none:
+//>               print(price, other, name.len() == 5, "7" > 5)
+//>
+//> error: cannot compare `&str` and `int` with `>`
+//>  --> main.kr:9:44
+//>   |
+//> 9 |     print(price, other, name.len() == "5", "7" > 5)
+//>   |                                            ^^^^^^^
+//>   = help: in quotes it is a text, and a number has none:
+//>               print(price, other, name.len() == "5", 7 > 5)
+
+=== putting text together with plus
+fn main() {
+    let name = str("Ann")
+    let age = 30
+    let short = f"{name}"
+    print("Hello " + name)
+    print("Hello " + name + ", you are " + age + " years old")
+    print(name + age)
+    print(age + 1 + " years")
+    print(f"{name}: " + age + '!')
+    print(short + "\n" + (age + 1))
+}
+//> error: cannot apply `+` to `&str` and `str`
+//>  --> main.kr:5:11
+//>   |
+//> 5 |     print("Hello " + name)
+//>   |           ^^^^^^^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"Hello {name}")
+//>
+//> error: cannot apply `+` to `&str` and `str`
+//>  --> main.kr:6:11
+//>   |
+//> 6 |     print("Hello " + name + ", you are " + age + " years old")
+//>   |           ^^^^^^^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"Hello {name}, you are {age} years old")
+//>
+//> error: cannot apply `+` to `str` and `int`
+//>  --> main.kr:7:11
+//>   |
+//> 7 |     print(name + age)
+//>   |           ^^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"{name}{age}")
+//>
+//> error: cannot apply `+` to `int` and `&str`
+//>  --> main.kr:8:11
+//>   |
+//> 8 |     print(age + 1 + " years")
+//>   |           ^^^^^^^^^^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"{age + 1} years")
+//>
+//> error: cannot apply `+` to `str` and `int`
+//>  --> main.kr:9:11
+//>   |
+//> 9 |     print(f"{name}: " + age + '!')
+//>   |           ^^^^^^^^^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"{name}: {age}{'!'}")
+//>
+//> error: cannot apply `+` to `str` and `&str`
+//>   --> main.kr:10:11
+//>    |
+//> 10 |     print(short + "\n" + (age + 1))
+//>    |           ^^^^^^^^^^^^
+//>    = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>                print(f"{short}\n{(age + 1)}")
+
+=== adding to a text with plus
+fn main() {
+    let name = str("Ann")
+    let mut text = str("a")
+    text += "b"
+    text += name
+    text += 'c'
+    text += 5
+    print(text)
+}
+//> error: cannot apply `+=` to `str` and `&str`
+//>  --> main.kr:4:5
+//>   |
+//> 4 |     text += "b"
+//>   |     ^^^^^^^^^^^
+//>   = help: `push_str` puts something at the end of a text:
+//>               text.push_str("b")
+//>
+//> error: cannot apply `+=` to `str` and `str`
+//>  --> main.kr:5:5
+//>   |
+//> 5 |     text += name
+//>   |     ^^^^^^^^^^^^
+//>   = help: `push_str` puts something at the end of a text:
+//>               text.push_str(&name)
+//>
+//> error: cannot apply `+=` to `str` and `char`
+//>  --> main.kr:6:5
+//>   |
+//> 6 |     text += 'c'
+//>   |     ^^^^^^^^^^^
+//>   = help: `push` puts something at the end of a text:
+//>               text.push('c')
+//>
+//> error: cannot apply `+=` to `str` and `int`
+//>  --> main.kr:7:5
+//>   |
+//> 7 |     text += 5
+//>   |     ^^^^^^^^^
+//>   = help: `push_str` puts something at the end of a text:
+//>               text.push_str(f"{5}")
+
+=== comparing a text with a number
+fn main() {
+    let name = str("5")
+    let n = 5
+    print(name == n, n != name)
+}
+//> error: cannot compare `str` and `int` with `==`
+//>  --> main.kr:4:11
+//>   |
+//> 4 |     print(name == n, n != name)
+//>   |           ^^^^^^^^^
+//>   = help: a text and a number are never the same, so compare it with a text:
+//>               print(name == f"{n}", n != name)
+//>
+//> error: cannot compare `int` and `str` with `!=`
+//>  --> main.kr:4:22
+//>   |
+//> 4 |     print(name == n, n != name)
+//>   |                      ^^^^^^^^^
+//>   = help: a text and a number are never the same, so compare it with a text:
+//>               print(name == n, f"{n}" != name)
+
+=== a condition that is not a bool
+fn find(n: int) -> int? { return n }
+
+fn main() {
+    let n = 3
+    let x = 1.5
+    let name = str("a")
+    let ages = ["a": 1]
+    if n { print(1) }
+    if n & 1 { print(1) }
+    if x { print(1) }
+    if name { print(1) }
+    if ages { print(1) }
+    if find(1) { print(1) }
+    while n { break }
+    print(n ? 1 : 2)
+    assert(n)
+}
+//> error: `if` condition must be `bool`, found `int`
+//>  --> main.kr:8:8
+//>   |
+//> 8 |     if n { print(1) }
+//>   |        ^
+//>   = help: a number is neither `true` nor `false`, so compare it:
+//>               if n != 0 { print(1) }
+//>
+//> error: `if` condition must be `bool`, found `int`
+//>  --> main.kr:9:8
+//>   |
+//> 9 |     if n & 1 { print(1) }
+//>   |        ^^^^^
+//>   = help: a number is neither `true` nor `false`, so compare it:
+//>               if (n & 1) != 0 { print(1) }
+//>
+//> error: `if` condition must be `bool`, found `float`
+//>   --> main.kr:10:8
+//>    |
+//> 10 |     if x { print(1) }
+//>    |        ^
+//>    = help: a number is neither `true` nor `false`, so compare it:
+//>                if x != 0.0 { print(1) }
+//>
+//> error: `if` condition must be `bool`, found `str`
+//>   --> main.kr:11:8
+//>    |
+//> 11 |     if name { print(1) }
+//>    |        ^^^^
+//>    = help: ask whether there is something in it:
+//>                if !name.is_empty() { print(1) }
+//>
+//> error: `if` condition must be `bool`, found `[&str: int]`
+//>   --> main.kr:12:8
+//>    |
+//> 12 |     if ages { print(1) }
+//>    |        ^^^^
+//>    = help: ask whether there is something in it:
+//>                if !ages.is_empty() { print(1) }
+//>
+//> error: `if` condition must be `bool`, found `int?`
+//>   --> main.kr:13:8
+//>    |
+//> 13 |     if find(1) { print(1) }
+//>    |        ^^^^^^^
+//>    = help: ask whether there is a value:
+//>                if find(1).is_some() { print(1) }
+//>
+//> error: `while` condition must be `bool`, found `int`
+//>   --> main.kr:14:11
+//>    |
+//> 14 |     while n { break }
+//>    |           ^
+//>    = help: a number is neither `true` nor `false`, so compare it:
+//>                while n != 0 { break }
+//>
+//> error: the condition before `?` must be `bool`, found `int`
+//>   --> main.kr:15:11
+//>    |
+//> 15 |     print(n ? 1 : 2)
+//>    |           ^
+//>    = help: a number is neither `true` nor `false`, so compare it:
+//>                print(n != 0 ? 1 : 2)
+//>
+//> error: `assert` condition must be `bool`, found `int`
+//>   --> main.kr:16:12
+//>    |
+//> 16 |     assert(n)
+//>    |            ^
+//>    = help: a number is neither `true` nor `false`, so compare it:
+//>                assert(n != 0)
+
+=== something that can be none
+fn find(n: int) -> int? { return n }
+
+fn show(n: int) { print(n) }
+
+fn main() {
+    let names = ["a", "b"]
+    let n: int = find(1)
+    show(find(2))
+    print(find(3) + 1, 2 * find(3), find(4) == 4, n)
+}
+//> error: type mismatch: expected `int`, found `int?`
+//>  --> main.kr:7:18
+//>   |
+//> 7 |     let n: int = find(1)
+//>   |                  ^^^^^^^
+//>   = help: `find(1)` can be `none`, so say what to use then:
+//>               let n: int = find(1) else 0
+//>
+//> error: type mismatch: expected `int`, found `int?`
+//>  --> main.kr:8:10
+//>   |
+//> 3 | fn show(n: int) { print(n) }
+//>   |         ------ parameter takes `int`
+//> ...
+//> 8 |     show(find(2))
+//>   |          ^^^^^^^ expected `int`, found `int?`
+//>   = help: `find(2)` can be `none`, so say what to use then:
+//>               show(find(2) else 0)
+//>
+//> error: cannot apply `+` to `int?` and `int`
+//>  --> main.kr:9:11
+//>   |
+//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, n)
+//>   |           ^^^^^^^^^^^
+//>   = help: `find(3)` can be `none`, so say what to use then:
+//>               print((find(3) else 0) + 1, 2 * find(3), find(4) == 4, n)
+//>
+//> error: cannot apply `*` to `int` and `int?`
+//>  --> main.kr:9:24
+//>   |
+//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, n)
+//>   |                        ^^^^^^^^^^^
+//>   = help: `find(3)` can be `none`, so say what to use then:
+//>               print(find(3) + 1, 2 * (find(3) else 0), find(4) == 4, n)
+//>
+//> error: cannot compare `int?` and `int` with `==`
+//>  --> main.kr:9:37
+//>   |
+//> 9 |     print(find(3) + 1, 2 * find(3), find(4) == 4, n)
+//>   |                                     ^^^^^^^^^^^^
+//>   = help: `find(4)` can be `none`, so say what to use then:
+//>               print(find(3) + 1, 2 * find(3), (find(4) else 0) == 4, n)
+
+=== a function without a return
+fn next(n: int) -> int { n + 1 }
+
+fn name() -> str { "Ann" }
+
+fn find(n: int) -> int? {
+    if n > 0 { print(n); n } else { return none }
+}
+
+fn load(n: int) -> int fails str {
+    if n > 3 { fail "too large" }
+    n;
+}
+
+fn main() { print(next(1), name(), find(1), load(1) else 0) }
+//> error: `next` can finish without returning a value
+//>  --> main.kr:1:26
+//>   |
+//> 1 | fn next(n: int) -> int { n + 1 }
+//>   |                    ---   ^^^^^ this value isn't returned
+//>   |                    |
+//>   |                    must return `int`
+//>   = help: a function only gives back a value with `return`, so write it before the value:
+//>               fn next(n: int) -> int { return n + 1 }
+//>
+//> error: `name` can finish without returning a value
+//>  --> main.kr:3:20
+//>   |
+//> 3 | fn name() -> str { "Ann" }
+//>   |              ---   ^^^^^ this value isn't returned
+//>   |              |
+//>   |              must return `str`
+//>   = help: a function only gives back a value with `return`, so write it before the value:
+//>               fn name() -> str { return "Ann" }
+//>
+//> error: `find` can finish without returning a value
+//>  --> main.kr:6:26
+//>   |
+//> 5 | fn find(n: int) -> int? {
+//>   |                    ---- must return `int?`
+//> 6 |     if n > 0 { print(n); n } else { return none }
+//>   |                          ^ this value isn't returned
+//>   = help: a function only gives back a value with `return`, so write it before the value:
+//>               if n > 0 { print(n); return n } else { return none }
+//>
+//> error: `load` can finish without returning a value
+//>   --> main.kr:11:5
+//>    |
+//>  9 | fn load(n: int) -> int fails str {
+//>    |                    --- must return `int`
+//> 10 |     if n > 3 { fail "too large" }
+//> 11 |     n;
+//>    |     ^ this value isn't returned
+//>    = help: a function only gives back a value with `return`, so write it before the value:
+//>                return n;
+
+=== a function that returns in some cases
+fn sign(n: int) -> int {
+    if n > 0 { return 1 }
+}
+
+fn size(n: int) -> int {
+    if n > 9 { return 1 } else if n > 5 { return 2 } else { print(n) }
+}
+
+fn kind(n: int) -> str {
+    when n {
+        1 { return "one" }
+        2 { print(n) }
+        _ { return "many" }
+    }
+}
+
+fn first(xs: &[int]) -> int {
+    for x in xs { return x }
+}
+
+fn half(n: int?) -> int {
+    if let n = n { return n / 2 }
+}
+
+fn wait(n: int) -> int { while true { if n > 3 { break } } }
+
+fn count(n: int) -> int {
+    let mut n = n
+    while n < 3 { n += 1 }
+}
+
+fn nothing() -> int {}
+
+fn main() { print(sign(1), size(1), kind(1), first(&[1]), half(1), wait(4), count(1), nothing()) }
+//> error: `sign` can finish without returning a value
+//>  --> main.kr:2:8
+//>   |
+//> 1 | fn sign(n: int) -> int {
+//>   |                    --- must return `int`
+//> 2 |     if n > 0 { return 1 }
+//>   |        ^^^^^ if this is `false`, nothing is returned
+//>   = help: add a `return` with a value of type `int` after the `if`
+//>
+//> error: `size` can finish without returning a value
+//>  --> main.kr:6:61
+//>   |
+//> 5 | fn size(n: int) -> int {
+//>   |                    --- must return `int`
+//> 6 |     if n > 9 { return 1 } else if n > 5 { return 2 } else { print(n) }
+//>   |                                                             ^^^^^^^^ nothing is returned after this
+//>   = help: add a `return` with a value of type `int` after it
+//>
+//> error: `kind` can finish without returning a value
+//>   --> main.kr:12:13
+//>    |
+//>  9 | fn kind(n: int) -> str {
+//>    |                    --- must return `str`
+//> ...
+//> 12 |         2 { print(n) }
+//>    |             ^^^^^^^^ nothing is returned after this
+//>    = help: add a `return` with a value of type `str` after it
+//>
+//> error: `first` can finish without returning a value
+//>   --> main.kr:18:14
+//>    |
+//> 17 | fn first(xs: &[int]) -> int {
+//>    |                         --- must return `int`
+//> 18 |     for x in xs { return x }
+//>    |              ^^ after the last item, nothing is returned
+//>    = help: add a `return` with a value of type `int` after the loop
+//>
+//> error: `half` can finish without returning a value
+//>   --> main.kr:22:8
+//>    |
+//> 21 | fn half(n: int?) -> int {
+//>    |                     --- must return `int`
+//> 22 |     if let n = n { return n / 2 }
+//>    |        ^^^^^^^^^ if this is `none`, nothing is returned
+//>    = help: add a `return` with a value of type `int` after the `if`
+//>
+//> error: `wait` can finish without returning a value
+//>   --> main.kr:25:32
+//>    |
+//> 25 | fn wait(n: int) -> int { while true { if n > 3 { break } } }
+//>    |                    ---         ^^^^ after a `break` in this loop, nothing is returned
+//>    |                    |
+//>    |                    must return `int`
+//>    = help: add a `return` with a value of type `int` after the loop
+//>
+//> error: `count` can finish without returning a value
+//>   --> main.kr:29:11
+//>    |
+//> 27 | fn count(n: int) -> int {
+//>    |                     --- must return `int`
+//> 28 |     let mut n = n
+//> 29 |     while n < 3 { n += 1 }
+//>    |           ^^^^^ when this is `false`, nothing is returned
+//>    = help: add a `return` with a value of type `int` after the loop
+//>
+//> error: `nothing` can finish without returning a value
+//>   --> main.kr:32:21
+//>    |
+//> 32 | fn nothing() -> int {}
+//>    |                 --- ^^ nothing is returned here
+//>    |                 |
+//>    |                 must return `int`
+//>    = help: add a `return` with a value of type `int`
+//=
+fn sign(n: int) -> int {
+    if n > 0 { return 1 }
+    return 0
+}
+
+fn size(n: int) -> int {
+    if n > 9 { return 1 } else if n > 5 { return 2 } else { print(n); return 3 }
+}
+
+fn kind(n: int) -> str {
+    when n {
+        1 { return "one" }
+        2 { print(n); return "two" }
+        _ { return "many" }
+    }
+}
+
+fn first(xs: &[int]) -> int {
+    for x in xs { return x }
+    return 0
+}
+
+fn half(n: int?) -> int {
+    if let n = n { return n / 2 }
+    return 0
+}
+
+fn wait(n: int) -> int {
+    while true { if n > 3 { break } }
+    return n
+}
+
+fn count(n: int) -> int {
+    let mut n = n
+    while n < 3 { n += 1 }
+    return n
+}
+
+fn nothing() -> int { return 0 }
+
+fn main() { print(sign(1), size(1), kind(1), first(&[1]), half(1), wait(4), count(1), nothing()) }
+
+=== keeping what a function without a result gives
+fn hello() { print("hello") }
+
+fn main() {
+    let a = print(1)
+    let mut b = hello()
+    let mut xs = [1, 2]
+    let _ = xs.push(3)
+    print(xs)
+}
+//> error: `print` does not return a value
+//>  --> main.kr:4:13
+//>   |
+//> 4 |     let a = print(1)
+//>   |             ^^^^^^^^
+//>   = help: there is nothing to keep, so leave out the `let`:
+//>               print(1)
+//>
+//> error: `hello` does not return a value
+//>  --> main.kr:5:17
+//>   |
+//> 1 | fn hello() { print("hello") }
+//>   |    ----- returns nothing
+//> ...
+//> 5 |     let mut b = hello()
+//>   |                 ^^^^^^^
+//>   = help: there is nothing to keep, so leave out the `let`:
+//>               hello()
+//>
+//> error: `push` does not return a value
+//>  --> main.kr:7:13
+//>   |
+//> 7 |     let _ = xs.push(3)
+//>   |             ^^^^^^^^^^
+//>   = help: there is nothing to keep, so leave out the `let`:
+//>               xs.push(3)
+
+=== using something after it moved
+struct User { name: str, age: int }
+
+fn take(names: [str]) -> int { return names.len() as int }
+
+fn main() {
+    let names = [str("a")]
+    print(take(names))
+    print(names)
+    let user = User(name: "a", age: 1)
+    let other = user
+    print(user.age, other.age)
+    let text = str("a")
+    for i in 0..3 { print(i, take([text])) }
+}
+//> error: `names` was already moved
+//>  --> main.kr:8:11
+//>   |
+//> 7 |     print(take(names))
+//>   |                ----- moved here
+//> 8 |     print(names)
+//>   |           ^^^^^ used here after move
+//>   = note: each `[str]` has one owner at a time, and since then that isn't `names` any more
+//>   = help: write `&names` there if it only has to be read, or give a copy away:
+//>               print(take(names.copy()))
+//>
+//> error: `user` was already moved
+//>   --> main.kr:11:11
+//>    |
+//> 10 |     let other = user
+//>    |                 ---- moved here
+//> 11 |     print(user.age, other.age)
+//>    |           ^^^^ used here after move
+//>    = note: each `User` has one owner at a time, and since then that isn't `user` any more
+//>    = help: write `&user` there if it only has to be read, or give a copy away:
+//>                let other = user.copy()
+//>
+//> error: `text` may have already been moved
+//>   --> main.kr:13:36
+//>    |
+//> 13 |     for i in 0..3 { print(i, take([text])) }
+//>    |                                    ^^^^ moved in a previous loop iteration
+//>    = note: each `str` has one owner at a time, and since then that isn't `text` any more
+//>    = help: write `&text` there if it only has to be read, or give a copy away:
+//>                for i in 0..3 { print(i, take([text.copy()])) }
+
+=== growing a list while something points into it
+fn first(names: &[str]) -> &str { return &names[0] }
+
+fn main() {
+    let mut all = [str("a")]
+    let one = first(&all)
+    all.push("b")
+    print(one)
+    let mut ages: [str: int] = ["a": 1]
+    for name, age in &ages { ages[f"{name}b"] = age + 1 }
+    let mut text = str("ab")
+    let part = &text
+    text.push_str("c")
+    print(part)
+}
+//> error: cannot push into `all` while it is borrowed
+//>  --> main.kr:6:5
+//>   |
+//> 5 |     let one = first(&all)
+//>   |               ----------- borrow starts here
+//> 6 |     all.push("b")
+//>   |     ^^^^^^^^^^^^^ modified here
+//> 7 |     print(one)
+//>   |           --- borrow is still used here
+//>   = note: `all` can get another place in memory then, and `one` would point at the old one
+//>   = help: finish using `one` before calling `all.push`
+//>
+//> error: cannot mutate `ages` while it is borrowed
+//>  --> main.kr:9:30
+//>   |
+//> 9 |     for name, age in &ages { ages[f"{name}b"] = age + 1 }
+//>   |                      -----   ^^^^^^^^^^^^^^^^ modified here
+//>   |                      |
+//>   |                      borrow starts here
+//>
+//> error: cannot mutably borrow `text` while it is borrowed
+//>   --> main.kr:12:5
+//>    |
+//> 11 |     let part = &text
+//>    |                ----- borrow starts here
+//> 12 |     text.push_str("c")
+//>    |     ^^^^ mutably borrowed here
+//> 13 |     print(part)
+//>    |           ---- borrow is still used here
+//>    = help: finish using `part` before mutably borrowing `text`
+//=
+fn first(names: &[str]) -> &str { return &names[0] }
+
+fn main() {
+    let mut all = [str("a")]
+    let one = first(&all).copy()
+    all.push("b")
+    print(one)
+    let mut text = str("ab")
+    let part = text.copy()
+    text.push_str("c")
+    print(part)
+}
+
+=== giving back a pointer to a variable of the function
+struct User { name: str }
+
+fn made() -> &str {
+    let text = str("a")
+    return &text
+}
+
+fn user() -> &User {
+    let user = User(name: "a")
+    return &user
+}
+
+fn main() { print(made(), user().name) }
+//> error: cannot return a borrow of local variable `text`
+//>  --> main.kr:5:12
+//>   |
+//> 4 |     let text = str("a")
+//>   |         ---- dropped when `made` returns
+//> 5 |     return &text
+//>   |            ^^^^^ returns a borrow of `text`
+//>   = help: give back the `str` itself, and not a pointer to it:
+//>               fn made() -> str {
+//>                   let text = str("a")
+//>                   return text
+//>
+//> error: cannot return a borrow of local variable `user`
+//>   --> main.kr:10:12
+//>    |
+//>  9 |     let user = User(name: "a")
+//>    |         ---- dropped when `user` returns
+//> 10 |     return &user
+//>    |            ^^^^^ returns a borrow of `user`
+//>    = help: give back the `User` itself, and not a pointer to it:
+//>                fn user() -> User {
+//>                    let user = User(name: "a")
+//>                    return user
+
+=== a call that can fail
+struct User { name: str }
+
+fn load(id: int) -> int fails str {
+    if id > 3 { fail "too large" }
+    return id
+}
+
+fn save(id: int) fails str { if id > 3 { fail "too large" } }
+
+fn find(id: int) -> User fails str { return User(name: f"{try load(id)}") }
+
+fn both(id: int) -> int fails str {
+    save(id)
+    let n = load(id)
+    return load(id) + n
+}
+
+fn plain(id: int) -> int { return load(id) }
+
+fn main() {
+    save(1)
+    let n = load(1)
+    let user = find(1)
+    print(n, load(2), load(3) + 1, user.name, plain(1), both(1) else 0)
+}
+//> error: unhandled error from `save`
+//>   --> main.kr:13:5
+//>    |
+//>  8 | fn save(id: int) fails str { if id > 3 { fail "too large" } }
+//>    |                        --- can fail with `str`
+//> ...
+//> 13 |     save(id)
+//>    |     ^^^^^^^^ error is not handled here
+//>    = help: handle it here with `else err { ... }`, or give it to whoever calls `both` with a `try`:
+//>                try save(id)
+//>
+//> error: unhandled error from `load`
+//>   --> main.kr:14:13
+//>    |
+//>  3 | fn load(id: int) -> int fails str {
+//>    |                               --- can fail with `str`
+//> ...
+//> 14 |     let n = load(id)
+//>    |             ^^^^^^^^ error is not handled here
+//>    = help: handle it here with `else err { ... }`, or give it to whoever calls `both` with a `try`:
+//>                let n = try load(id)
+//>
+//> error: unhandled error from `load`
+//>   --> main.kr:15:12
+//>    |
+//>  3 | fn load(id: int) -> int fails str {
+//>    |                               --- can fail with `str`
+//> ...
+//> 15 |     return load(id) + n
+//>    |            ^^^^^^^^ error is not handled here
+//>    = help: handle it here with `else err { ... }`, or give it to whoever calls `both` with a `try`:
+//>                return (try load(id)) + n
+//>
+//> error: unhandled error from `load`
+//>   --> main.kr:18:35
+//>    |
+//>  3 | fn load(id: int) -> int fails str {
+//>    |                               --- can fail with `str`
+//> ...
+//> 18 | fn plain(id: int) -> int { return load(id) }
+//>    |                                   ^^^^^^^^ error is not handled here
+//>    = help: say what happens if it fails, or add `fails str` to `plain` and write `try` here:
+//>                fn plain(id: int) -> int { return load(id) else 0 }
+//>
+//> error: unhandled error from `save`
+//>   --> main.kr:21:5
+//>    |
+//>  8 | fn save(id: int) fails str { if id > 3 { fail "too large" } }
+//>    |                        --- can fail with `str`
+//> ...
+//> 21 |     save(1)
+//>    |     ^^^^^^^ error is not handled here
+//>    = help: say what happens if it fails:
+//>                save(1) else err { print(err) }
+//>
+//> error: unhandled error from `load`
+//>   --> main.kr:22:13
+//>    |
+//>  3 | fn load(id: int) -> int fails str {
+//>    |                               --- can fail with `str`
+//> ...
+//> 22 |     let n = load(1)
+//>    |             ^^^^^^^ error is not handled here
+//>    = help: say what happens if it fails:
+//>                let n = load(1) else 0
+//>
+//> error: unhandled error from `find`
+//>   --> main.kr:23:16
+//>    |
+//> 10 | fn find(id: int) -> User fails str { return User(name: f"{try load(id)}") }
+//>    |                                --- can fail with `str`
+//> ...
+//> 23 |     let user = find(1)
+//>    |                ^^^^^^^ error is not handled here
+//>    = help: say what happens if it fails:
+//>                let user = find(1) else err { print(err); return }
+//>
+//> error: unhandled error from `load`
+//>   --> main.kr:24:14
+//>    |
+//>  3 | fn load(id: int) -> int fails str {
+//>    |                               --- can fail with `str`
+//> ...
+//> 24 |     print(n, load(2), load(3) + 1, user.name, plain(1), both(1) else 0)
+//>    |              ^^^^^^^ error is not handled here
+//>    = help: say what happens if it fails:
+//>                print(n, (load(2) else 0), load(3) + 1, user.name, plain(1), both(1) else 0)
+//>
+//> error: unhandled error from `load`
+//>   --> main.kr:24:23
+//>    |
+//>  3 | fn load(id: int) -> int fails str {
+//>    |                               --- can fail with `str`
+//> ...
+//> 24 |     print(n, load(2), load(3) + 1, user.name, plain(1), both(1) else 0)
+//>    |                       ^^^^^^^ error is not handled here
+//>    = help: say what happens if it fails:
+//>                print(n, load(2), (load(3) else 0) + 1, user.name, plain(1), both(1) else 0)
+
+=== using what can be none
+struct User { name: str, age: int }
+
+fn find(id: int) -> User? { return id > 0 ? User(name: "a", age: id) : none }
+
+fn main() {
+    let user = find(1)
+    print(user.name)
+}
+//> error: cannot access `.name` on optional value `user`
+//>  --> main.kr:7:16
+//>   |
+//> 6 |     let user = find(1)
+//>   |         ---- has type `User?` (may be `none`)
+//> 7 |     print(user.name)
+//>   |                ^^^^ `user` can be `none` here
+//>   = help: say what happens if it is `none`:
+//>               let user = find(1) else { return }
+
+=== an if without an else that has to give a value
+fn main() {
+    let n = 3
+    let x = if n > 1 { 1 }
+    print(x)
+}
+//> error: this `if` has to give a value, so it needs an `else`
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     let x = if n > 1 { 1 }
+//>   |             ^^^^^^^^^^^^^^
+//>   = help: add `else { ... }` with the value for when the condition is false
+//=
+fn main() {
+    let n = 3
+    let x = if n > 1 { 1 } else { 0 }
+    print(x)
+}
+
+=== a list that needs no iterator
+fn main() {
+    let xs = [1, 2]
+    print(xs.iter().map(|x| x + 1).collect())
+}
+//> error: `[int]` has no method `iter`
+//>  --> main.kr:3:14
+//>   |
+//> 3 |     print(xs.iter().map(|x| x + 1).collect())
+//>   |              ^^^^
+//>   = help: leave out `.iter()`: `map` and `filter` work with a list and give one back
+//=
+fn main() {
+    let xs = [1, 2]
+    // Instead of xs.iter().map(...) and .collect():
+    print(xs.map(|x| x + 1), xs.filter(|x| x > 1))
+}
+
+=== nothing says what it holds
+fn main() {
+    let xs = []
+    let ages = [:]
+    let best = none
+    print(xs, ages, best)
+}
+//> error: nothing says what this `[]` will hold
+//>  --> main.kr:2:14
+//>   |
+//> 2 |     let xs = []
+//>   |              ^^
+//>   = help: say it with a type, such as:
+//>               let xs: [int] = []
+//>
+//> error: nothing says what this `[:]` will hold
+//>  --> main.kr:3:16
+//>   |
+//> 3 |     let ages = [:]
+//>   |                ^^^
+//>   = help: say it with a type, such as:
+//>               let ages: [str: int] = [:]
+//>
+//> error: nothing says what could be here instead of `none`
+//>  --> main.kr:4:16
+//>   |
+//> 4 |     let best = none
+//>   |                ^^^^
+//>   = help: say it with a type, such as:
+//>               let best: int? = none
+
+=== two with the same name
+struct User { name: str, name: int }
+
+struct User { id: int }
+
+enum Color { Red, Red }
+
+fn add(a: int, a: int) -> int { return a }
+
+fn add(b: int) -> int { return b }
+
+fn main() {
+    let c = Color.Red
+    when c { Red { print(1) } Red { print(2) } }
+}
+//> error: there are two types called `User`
+//>  --> main.kr:3:8
+//>   |
+//> 1 | struct User { name: str, name: int }
+//>   |        ---- first defined here
+//> 2 |
+//> 3 | struct User { id: int }
+//>   |        ^^^^
+//>
+//> error: `User` has two fields called `name`
+//>  --> main.kr:1:26
+//>   |
+//> 1 | struct User { name: str, name: int }
+//>   |               ----       ^^^^
+//>   |               |
+//>   |               first defined here
+//>
+//> error: `Color` has two variants called `Red`
+//>  --> main.kr:5:19
+//>   |
+//> 5 | enum Color { Red, Red }
+//>   |              ---  ^^^
+//>   |              |
+//>   |              first defined here
+//>
+//> error: `add` has two parameters called `a`
+//>  --> main.kr:7:16
+//>   |
+//> 7 | fn add(a: int, a: int) -> int { return a }
+//>   |        -       ^
+//>   |        |
+//>   |        first defined here
+//>
+//> error: there are two functions called `add`
+//>  --> main.kr:9:4
+//>   |
+//> 7 | fn add(a: int, a: int) -> int { return a }
+//>   |    --- first defined here
+//> 8 |
+//> 9 | fn add(b: int) -> int { return b }
+//>   |    ^^^
+//>
+//> error: there are two arms for `Red`
+//>   --> main.kr:13:31
+//>    |
+//> 13 |     when c { Red { print(1) } Red { print(2) } }
+//>    |              ---              ^^^
+//>    |              |
+//>    |              first arm here
+//=
+struct User { name: str }
+
+enum Color { Red }
+
+fn add(a: int, b: int) -> int { return a + b }
+
+fn main() {
+    let c = Color.Red
+    when c { Red { print(1) } }
+}
+
+=== too many arguments or names
+fn add(a: int, b: int) -> int { return a + b }
+
+fn main() {
+    let mut xs = [1]
+    xs.push()
+    xs.push(1, 2)
+    xs.insert(index: 0, item: 3)
+    print(add(1), add(1, 2, 3))
+    assert()
+}
+//> error: `.push(item)` takes 1 argument, found 0
+//>  --> main.kr:5:5
+//>   |
+//> 5 |     xs.push()
+//>   |     ^^^^^^^^^
+//>
+//> error: `.push(item)` takes 1 argument, found 2
+//>  --> main.kr:6:5
+//>   |
+//> 6 |     xs.push(1, 2)
+//>   |     ^^^^^^^^^^^^^
+//>
+//> error: the arguments of `.insert(index, item)` are written without names
+//>  --> main.kr:7:5
+//>   |
+//> 7 |     xs.insert(index: 0, item: 3)
+//>   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: leave out the names:
+//>               xs.insert(0, 3)
+//>
+//> error: `add` takes 2 arguments, found 1
+//>  --> main.kr:8:11
+//>   |
+//> 1 | fn add(a: int, b: int) -> int { return a + b }
+//>   |    --- defined here
+//> ...
+//> 8 |     print(add(1), add(1, 2, 3))
+//>   |           ^^^^^^
+//>
+//> error: `add` takes 2 arguments, found 3
+//>  --> main.kr:8:19
+//>   |
+//> 1 | fn add(a: int, b: int) -> int { return a + b }
+//>   |    --- defined here
+//> ...
+//> 8 |     print(add(1), add(1, 2, 3))
+//>   |                   ^^^^^^^^^^^^
+//>
+//> error: `assert` takes 1 or 2 arguments, found 0
+//>  --> main.kr:9:5
+//>   |
+//> 9 |     assert()
+//>   |     ^^^^^^^^
+//>   = help: write what has to be true, and if you like a text for when it isn't: `assert(n > 0, "n is too small")`
+//=
+fn add(a: int, b: int) -> int { return a + b }
+
+fn main() {
+    let mut xs = [1]
+    xs.push(1)
+    xs.insert(0, 3)
+    print(add(1, 2))
+    let n = 1
+    assert(n > 0, "n is too small")
+}
+
+=== names from a library
+fn main() {
+    print(math.sin(2.0))
+    print(cos(2.0))
+    write_file("a.txt", "a") else _ {}
+}
+//> error: cannot find variable `math`
+//>  --> main.kr:2:11
+//>   |
+//> 2 |     print(math.sin(2.0))
+//>   |           ^^^^
+//>   = help: `math` is a library. To use it, write `import "std/math"` at the top of the file
+//>
+//> error: cannot find function `cos`
+//>  --> main.kr:3:11
+//>   |
+//> 3 |     print(cos(2.0))
+//>   |           ^^^
+//>   = help: it is in a library: write `import "std/math"` at the top of the file, and `math.cos(...)`
+//>
+//> error: cannot find function `write_file`
+//>  --> main.kr:4:5
+//>   |
+//> 4 |     write_file("a.txt", "a") else _ {}
+//>   |     ^^^^^^^^^^
+//>   = help: it is in a library: write `import "std/fs"` at the top of the file, and `fs.write_file(...)`
+//=
+import "std/fs"
+import "std/math"
+
+fn main() {
+    print(math.sin(2.0))
+    print(math.cos(2.0))
+    fs.write_file("a.txt", "a") else _ {}
+}
+
+=== a pointer to the variable of a loop
+struct User { name: str }
+
+fn bump(n: &mut int) { *n += 1 }
+
+fn rename(user: &mut User) { user.name = "new" }
+
+fn main() {
+    let xs = [1, 2]
+    for x in xs { bump(&mut x) }
+    let mut users = [User(name: "a")]
+    for user in users { rename(&mut user) }
+    print(xs, users)
+}
+//> error: cannot use `&mut` on `x`, because it was not made with `let mut`
+//>  --> main.kr:9:24
+//>   |
+//> 9 |     for x in xs { bump(&mut x) }
+//>   |         -              ^^^^^^
+//>   |         |
+//>   |         made here
+//>   = help: to change the values in `xs`, loop with `for x in &mut xs`, and make `xs` with `let mut`:
+//>               let mut xs = [1, 2]
+//>               for x in &mut xs { bump(x) }
+//>
+//> error: cannot use `&mut` on `user`, because it was not made with `let mut`
+//>   --> main.kr:11:32
+//>    |
+//> 11 |     for user in users { rename(&mut user) }
+//>    |         ----                   ^^^^^^^^^
+//>    |         |
+//>    |         made here
+//>    = help: to change the values in `users`, loop with `for user in &mut users`:
+//>                for user in &mut users { rename(user) }
+
+=== a loop over an iterator
+struct Count { n: int
+    fn next(&mut self) -> int? {
+        self.n += 1
+        return self.n < 4 ? self.n : none
+    }
+}
+
+fn main() {
+    let count = Count(n: 0)
+    for x in count {
+        x += 1
+        print(x)
+    }
+    print(count.n)
+}
+//> error: cannot change `x`, because it was not made with `let mut`
+//>   --> main.kr:11:9
+//>    |
+//> 10 |     for x in count {
+//>    |         - made here
+//> 11 |         x += 1
+//>    |         ^
+//>    = help: make a variable from it first: `let mut x = x`
+//>
+//> error: `count` was already moved
+//>   --> main.kr:14:11
+//>    |
+//> 10 |     for x in count {
+//>    |              ----- moved here
+//> ...
+//> 14 |     print(count.n)
+//>    |           ^^^^^ used here after move
+//>    = note: each `Count` has one owner at a time, and since then that isn't `count` any more
+//>    = help: this loop changes `count`. To go on with `count` after it, write `&mut count` there, and make `count` with `let mut`. To change only a copy, write `count.copy()` there
+//=
+struct Count { n: int
+    fn next(&mut self) -> int? {
+        self.n += 1
+        return self.n < 4 ? self.n : none
+    }
+}
+
+fn main() {
+    let mut count = Count(n: 0)
+    for x in count.copy() {
+        let mut x = x
+        x += 1
+        print(x)
+    }
+    for x in &mut count { print(x) }
+    print(count.n)
+}
+
+=== a field and a method without self
+struct User { age: int
+    fn get(&self) -> int { return age }
+
+    fn show(&self) { print(get()) }
+
+    fn birthday(&mut self) {
+        age += 1
+        age = 9
+    }
+
+    fn new() -> User { return User(age: 0) }
+
+    fn other() -> User { return new() }
+}
+
+fn main() {
+    let mut user = User(age: 1)
+    user.birthday()
+    user.show()
+}
+//> error: cannot find variable `age`
+//>  --> main.kr:2:35
+//>   |
+//> 2 |     fn get(&self) -> int { return age }
+//>   |                                   ^^^
+//>   = help: `age` is a field of `self`:
+//>               fn get(&self) -> int { return self.age }
+//>
+//> error: cannot find function `get`
+//>  --> main.kr:4:28
+//>   |
+//> 4 |     fn show(&self) { print(get()) }
+//>   |                            ^^^
+//>   = help: `get` is a method of `self`:
+//>               fn show(&self) { print(self.get()) }
+//>
+//> error: cannot find variable `age`
+//>  --> main.kr:7:9
+//>   |
+//> 7 |         age += 1
+//>   |         ^^^
+//>   = help: `age` is a field of `self`:
+//>               self.age += 1
+//>
+//> error: cannot find variable `age`
+//>  --> main.kr:8:9
+//>   |
+//> 8 |         age = 9
+//>   |         ^^^
+//>   = help: `age` is a field of `self`:
+//>               self.age = 9
+//>
+//> error: cannot find function `new`
+//>   --> main.kr:13:33
+//>    |
+//> 13 |     fn other() -> User { return new() }
+//>    |                                 ^^^
+//>    = help: `new` is a function of `User`:
+//>                fn other() -> User { return User.new() }
+
+=== a field in a function that has no self
+struct User { age: int
+    fn show() { print(age) }
+}
+
+fn main() { User.show() }
+//> error: cannot find variable `age`
+//>  --> main.kr:2:23
+//>   |
+//> 2 |     fn show() { print(age) }
+//>   |                       ^^^
+//>   = help: `age` is a field, and this function has no `self`. Take `&self` as its first parameter, and write `self.age`
+//=
+struct User { age: int
+    fn show(&self) { print(self.age) }
+}
+
+fn main() {
+    let user = User(age: 1)
+    user.show()
+}
+
+=== an item that is not there
+fn main() {
+    let xs = [10, 20]
+    print(xs[xs.index_of(&30)])
+}
+//> error: list index must be an integer, found `usize?`
+//>  --> main.kr:3:14
+//>   |
+//> 3 |     print(xs[xs.index_of(&30)])
+//>   |              ^^^^^^^^^^^^^^^^
+//>   = help: `xs.index_of(&30)` can be `none`, and then there is no such item. Ask first, with `if let i = ... { ... }`
+//=
+fn main() {
+    let xs = [10, 20]
+    if let i = xs.index_of(&30) { print(xs[i]) } else { print("none") }
+}
+
+=== a value that can be none, in a loop
+struct User { name: str }
+
+fn find(id: int) -> User? {
+    if id == 2 { return none }
+    return User(name: "a")
+}
+
+fn main() {
+    for id in [1, 2, 3] {
+        let user = find(id)
+        print(user.name)
+    }
+}
+//> error: cannot access `.name` on optional value `user`
+//>   --> main.kr:11:20
+//>    |
+//> 10 |         let user = find(id)
+//>    |             ---- has type `User?` (may be `none`)
+//> 11 |         print(user.name)
+//>    |                    ^^^^ `user` can be `none` here
+//>    = help: say what happens if it is `none`, such as `let user = ... else { continue }` to go on with the next round
+//=
+struct User { name: str }
+
+fn find(id: int) -> User? {
+    if id == 2 { return none }
+    return User(name: "a")
+}
+
+fn main() {
+    for id in [1, 2, 3] {
+        let user = find(id) else { continue }
+        print(user.name)
+    }
+}
+
+=== taking a value out of a list
+fn main() {
+    let mut xs = [2, 1, 3]
+    xs.Remove(2)
+    print(xs)
+}
+//> error: `[int]` has no method `Remove`
+//>  --> main.kr:3:8
+//>   |
+//> 3 |     xs.Remove(2)
+//>   |        ^^^^^^
+//>   = help: `xs.remove(i)` takes out the item with the number `i`. To take out a value, look for it first: `if let i = xs.index_of(&value) { xs.remove(i) }`
+//=
+fn main() {
+    let mut xs = [2, 1, 3]
+    let value = 2
+    if let i = xs.index_of(&value) { xs.remove(i) }
+    print(xs)
+}
+
+=== the number of a letter
+fn main() {
+    let c = '5'
+    let digit: int = c
+    let code: int = 'a'
+    print(digit, code)
+}
+//> error: type mismatch: expected `int`, found `char`
+//>  --> main.kr:3:22
+//>   |
+//> 3 |     let digit: int = c
+//>   |                      ^
+//>   = help: each letter has a number, and `c as int` gives it: for `'5'` it is 53. To get the 5, write `c as int - '0' as int`
+//>
+//> error: type mismatch: expected `int`, found `char`
+//>  --> main.kr:4:21
+//>   |
+//> 4 |     let code: int = 'a'
+//>   |                     ^^^
+//>   = help: each letter has a number, and `as` gives it:
+//>               let code: int = 'a' as int
+//=
+fn main() {
+    let c = '5'
+    let digit: int = c as int - '0' as int
+    let code: int = 'a' as int
+    print(digit, code)
+}
+
+=== the largest item of a list
+fn main() {
+    let xs = [1, 9, 3]
+    print(max(xs), min(xs))
+}
+//> error: cannot find function `max`
+//>  --> main.kr:3:11
+//>   |
+//> 3 |     print(max(xs), min(xs))
+//>   |           ^^^
+//>   = help: `a.max(b)` is the larger one of two numbers. For a list, go over it with a `for`, and keep the largest one
+//>
+//> error: cannot find function `min`
+//>  --> main.kr:3:20
+//>   |
+//> 3 |     print(max(xs), min(xs))
+//>   |                    ^^^
+//>   = help: `a.min(b)` is the smaller one of two numbers. For a list, go over it with a `for`, and keep the smallest one
+//=
+fn main() {
+    let xs = [1, 9, 3]
+    let mut a = xs[0]
+    let mut b = xs[0]
+    for x in xs {
+        a = a.max(x)
+        b = b.min(x)
+    }
+    print(a, b, a.max(b), a.min(b))
+}
+
+=== a number of any kind
+fn main() {
+    let a: number = 2
+    let b: number = 2.5
+    print(a, b)
+}
+//> error: cannot find type `number`
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     let a: number = 2
+//>   |            ^^^^^^
+//>   = help: a whole number has the type `int`, and a number with a point has the type `float`
+//>
+//> error: cannot find type `number`
+//>  --> main.kr:3:12
+//>   |
+//> 3 |     let b: number = 2.5
+//>   |            ^^^^^^
+//>   = help: a whole number has the type `int`, and a number with a point has the type `float`
+//=
+fn main() {
+    let a: int = 2
+    let b: float = 2.5
+    print(a, b)
+}
+
+=== a printed text from C
+fn main() {
+    let n = 5
+    printf("n is %d\n", n)
+    println("n is {}", n)
+}
+//> error: cannot find function `printf`
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     printf("n is %d\n", n)
+//>   |     ^^^^^^
+//>   = help: a text with values in it starts with an `f`: `print(f"n is {n}")`
+//>
+//> error: cannot find function `println`
+//>  --> main.kr:4:5
+//>   |
+//> 4 |     println("n is {}", n)
+//>   |     ^^^^^^^
+//>   = help: a text with values in it starts with an `f`: `print(f"n is {n}")`
+//=
+fn main() {
+    let n = 5
+    print(f"n is {n}")
+}
+
+=== a printed line from C
+fn main() {
+    printf("hi\n")
+    printf("ho")
+}
+//> error: cannot find function `printf`
+//>  --> main.kr:2:5
+//>   |
+//> 2 |     printf("hi\n")
+//>   |     ^^^^^^
+//>   = help: this is `print` in Kraken, and it ends the line by itself:
+//>               print("hi")
+//>
+//> error: cannot find function `printf`
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     printf("ho")
+//>   |     ^^^^^^
+//>   = help: this is `print` in Kraken, and it ends the line by itself:
+//>               print("ho")
+
+=== changing the items of a part
+fn bump(n: &mut int) { *n += 1 }
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    for x in xs[0..2] { x += 1 }
+    for x in xs[0..2] { bump(&mut x) }
+    print(xs)
+}
+//> error: cannot change `x`, because it was not made with `let mut`
+//>  --> main.kr:5:25
+//>   |
+//> 5 |     for x in xs[0..2] { x += 1 }
+//>   |         -               ^
+//>   |         |
+//>   |         made here
+//>   = help: `x` comes from `xs[0..2]`, and a part of a list can only be read. To change the items, go over their numbers, and change them through the list itself. To change only a copy, write `let mut x = x` first
+//>
+//> error: cannot use `&mut` on `x`, because it was not made with `let mut`
+//>  --> main.kr:6:30
+//>   |
+//> 6 |     for x in xs[0..2] { bump(&mut x) }
+//>   |         -                    ^^^^^^
+//>   |         |
+//>   |         made here
+//>   = help: `x` comes from `xs[0..2]`, and a part of a list can only be read. To change the items, go over their numbers, and change them through the list itself. To change only a copy, write `let mut x = x` first
+//=
+fn bump(n: &mut int) { *n += 1 }
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    for i in 0..2 { bump(&mut xs[i]) }
+    for x in xs[0..2] {
+        let mut x = x
+        x += 1
+        print(x)
+    }
+    print(xs)
+}
+
+=== a text and a value with no space between them
+fn main() {
+    let b = 5
+    print("5" + 3)
+    print("a\n" + b)
+    print("a" + "b" + b + "c")
+}
+//> error: cannot apply `+` to `&str` and `int`
+//>  --> main.kr:3:11
+//>   |
+//> 3 |     print("5" + 3)
+//>   |           ^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"5{3}")
+//>
+//> error: cannot apply `+` to `&str` and `int`
+//>  --> main.kr:4:11
+//>   |
+//> 4 |     print("a\n" + b)
+//>   |           ^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"a\n{b}")
+//>
+//> error: cannot apply `+` to `&str` and `&str`
+//>  --> main.kr:5:11
+//>   |
+//> 5 |     print("a" + "b" + b + "c")
+//>   |           ^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               print(f"ab{b}c")
+
+=== a value that moved into a variable without mut, which changes
+struct User { name: str, age: int }
+
+fn main() {
+    let kai = User(name: "kai", age: 1)
+    let old = kai
+    old.age = 5
+    print(kai.age)
+    let list = [1]
+    let more = list
+    print(list)
+    more.push(2)
+    let words = [str("a")]
+    let others = words
+    others.push("b")
+    print(words)
+}
+//> error: cannot change `old`, because it was made without `mut`
+//>  --> main.kr:6:5
+//>   |
+//> 5 |     let old = kai
+//>   |         --- made without `mut`
+//> 6 |     old.age = 5
+//>   |     ^^^^^^^
+//>   = help: write `let mut`:
+//>               let mut old = kai
+//>
+//> error: `kai` was already moved
+//>  --> main.kr:7:11
+//>   |
+//> 5 |     let old = kai
+//>   |               --- moved here
+//> 6 |     old.age = 5
+//> 7 |     print(kai.age)
+//>   |           ^^^ used here after move
+//>   = note: each `User` has one owner at a time, and since then that isn't `kai` any more
+//>   = help: to change `kai` itself through `old`, write `&mut kai` there, and make `kai` with `let mut`. To change only a copy, write `kai.copy()` there
+//>
+//> error: `list` was already moved
+//>   --> main.kr:10:11
+//>    |
+//>  9 |     let more = list
+//>    |                ---- moved here
+//> 10 |     print(list)
+//>    |           ^^^^ used here after move
+//>    = note: each `[int]` has one owner at a time, and since then that isn't `list` any more
+//>    = help: write `&list` there if it only has to be read, or give a copy away:
+//>                let more = list.copy()
+//>
+//> error: cannot change `more` with `.push()`, because `more` was made without `mut`
+//>   --> main.kr:11:5
+//>    |
+//>  9 |     let more = list
+//>    |         ---- made without `mut`
+//> 10 |     print(list)
+//> 11 |     more.push(2)
+//>    |     ^^^^
+//>    = help: to change `list` itself through `more`, write `&mut list` there, and make `list` with `let mut`. To change only a copy, write `let mut` and `list.copy()`
+//>
+//> error: cannot change `others` with `.push()`, because `others` was made without `mut`
+//>   --> main.kr:14:5
+//>    |
+//> 13 |     let others = words
+//>    |         ------ made without `mut`
+//> 14 |     others.push("b")
+//>    |     ^^^^^^
+//>    = help: write `let mut`:
+//>                let mut others = words
+//>
+//> error: `words` was already moved
+//>   --> main.kr:15:11
+//>    |
+//> 13 |     let others = words
+//>    |                  ----- moved here
+//> 14 |     others.push("b")
+//> 15 |     print(words)
+//>    |           ^^^^^ used here after move
+//>    = note: each `[str]` has one owner at a time, and since then that isn't `words` any more
+//>    = help: to change `words` itself through `others`, write `&mut words` there, and make `words` with `let mut`. To change only a copy, write `words.copy()` there
+//=
+struct User { name: str, age: int }
+
+fn main() {
+    let mut kai = User(name: "kai", age: 1)
+    let mut old = kai.copy()
+    old.age = 5
+    let same = &mut kai
+    same.age = 6
+    print(kai.age, old.age)
+    let mut list = [1]
+    let more = list.copy()
+    let same = &list
+    print(more, same)
+    let all = &mut list
+    all.push(2)
+    print(list)
+    let mut words = [str("a")]
+    let mut others = words.copy()
+    others.push("b")
+    let these = &mut words
+    these.push("c")
+    print(words, others)
+}
+
+=== a pointer that should point at something else
+fn main() {
+    let mut a = [1]
+    let mut b = [2]
+    let mut p = &mut a
+    p = &b
+    p.push(9)
+    print(a, b)
+    let mut n = 1
+    let mut m = 2
+    let small = &mut n
+    small = &m
+    print(n, m)
+}
+//> error: type mismatch: expected `&mut [int]`, found `&[int]`
+//>  --> main.kr:5:9
+//>   |
+//> 5 |     p = &b
+//>   |         ^^
+//>   = help: to let `p` point at `b`, write `&mut b`. To change what `p` points at, write `*p = b.copy()`
+//>
+//> error: type mismatch: expected `&mut int`, found `&int`
+//>   --> main.kr:11:13
+//>    |
+//> 11 |     small = &m
+//>    |             ^^
+//>    = help: to let `small` point at `m`, write `&mut m`, and make `small` with `let mut`. To change what `small` points at, write `*small = m`
+//=
+fn main() {
+    let mut a = [1]
+    let mut b = [2]
+    let mut p = &mut a
+    p = &mut b
+    p.push(9)
+    p = &mut a
+    *p = b.copy()
+    print(a, b)
+    let mut n = 1
+    let mut m = 2
+    let mut small = &mut n
+    small = &mut m
+    *small = 3
+    small = &mut n
+    *small = m
+    print(n, m)
+}
+
+=== a star on something that can be none
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let o = find(2)
+    if let x = *o { print(x) }
+    let y = *o else 0
+    if o != none { print(*o, y) }
+}
+//> error: cannot dereference optional `int?` directly
+//>  --> main.kr:8:16
+//>   |
+//> 7 |     let o = find(2)
+//>   |         - has type `int?` (may be `none`)
+//> 8 |     if let x = *o { print(x) }
+//>   |                ^^ `o` can be `none` here
+//>   = help: `o` is the `int?` itself, so leave out the `*`:
+//>               if let x = o { print(x) }
+//>
+//> error: cannot dereference optional `int?` directly
+//>  --> main.kr:9:13
+//>   |
+//> 7 |     let o = find(2)
+//>   |         - has type `int?` (may be `none`)
+//> 8 |     if let x = *o { print(x) }
+//> 9 |     let y = *o else 0
+//>   |             ^^ `o` can be `none` here
+//>   = help: `o` is the `int?` itself, so leave out the `*`:
+//>               let y = o else 0
+//>
+//> error: cannot dereference optional `int?` directly
+//>   --> main.kr:10:26
+//>    |
+//>  7 |     let o = find(2)
+//>    |         - has type `int?` (may be `none`)
+//> ...
+//> 10 |     if o != none { print(*o, y) }
+//>    |                          ^^ `o` can be `none` here
+//>    = help: ask for the `none` and get the value in one step: `if let o = o { ... }`, or `let o = o else { return }`
+//=
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let o = find(2)
+    if let x = o { print(x) }
+    let y = o else 0
+    if let o = o { print(o, y) }
+    let o = o else { return }
+    print(o * 2)
+}
+
+=== a star on a list
+fn main() {
+    let a = [1, 2]
+    let p = *a
+    let users = [User(name: "kai")]
+    let last = *users[0]
+    print(p, a, last.name)
+}
+
+struct User { name: str }
+//> error: cannot use `*` on `a`, because it isn't a pointer
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     let p = *a
+//>   |             ^^
+//>   = help: `a` is the `[int]` itself. To only read it, write `&a`. For a copy of its own, write `a.copy()`
+//>
+//> error: cannot use `*` on `users[0]`, because it isn't a pointer
+//>  --> main.kr:5:16
+//>   |
+//> 5 |     let last = *users[0]
+//>   |                ^^^^^^^^^
+//>   = help: `users[0]` is the `User` itself. To only read it, write `&users[0]`. For a copy of its own, write `users[0].copy()`
+//=
+fn main() {
+    let a = [1, 2]
+    let p = &a
+    let own: [int] = a.copy()
+    let users = [User(name: "kai")]
+    let last = &users[0]
+    let user = users[0].copy()
+    print(p, own, a, last.name, user.name)
+}
+
+struct User { name: str }
+
+=== a star on a pointer that is given on
+struct User { name: str, age: int }
+
+fn older(user: &mut User) { user.age += 1 }
+
+fn twice(user: &mut User) {
+    older(*user)
+    older(user)
+}
+
+fn main() {
+    let mut kai = User(name: "kai", age: 1)
+    twice(&mut kai)
+    print(kai.age)
+}
+//> error: type mismatch: expected `&mut User`, found `User`
+//>  --> main.kr:6:11
+//>   |
+//> 3 | fn older(user: &mut User) { user.age += 1 }
+//>   |          --------------- parameter takes `&mut User`
+//> ...
+//> 6 |     older(*user)
+//>   |           ^^^^^ expected `&mut User`, found `User`
+//>   = help: the `*` reads the value, and a pointer to it is needed here, so leave out the `*`:
+//>               older(user)

@@ -345,26 +345,26 @@ impl<'a> FnLowerer<'a> {
         true
     }
 
-    fn size(&mut self, value: u128) -> LocalId {
+    pub(super) fn size(&mut self, value: u128) -> LocalId {
         let dst = self.new_local("_size", Type::Int(IntType::Usize));
         self.emit(IrInst::Const { dst, value: IrConst::Int(value, false, IntType::Usize) });
         dst
     }
 
     /// A calculation with sizes that can't overflow.
-    fn compute(&mut self, op: BinaryOp, left: LocalId, right: LocalId) -> LocalId {
+    pub(super) fn compute(&mut self, op: BinaryOp, left: LocalId, right: LocalId) -> LocalId {
         let dst = self.new_local("_size", Type::Int(IntType::Usize));
         self.emit(IrInst::Binary { dst, op, left, right, at: Span::default() });
         dst
     }
 
-    fn go_on_if(&mut self, op: BinaryOp, left: LocalId, right: LocalId, other_bb: BlockId) {
+    pub(super) fn go_on_if(&mut self, op: BinaryOp, left: LocalId, right: LocalId, other_bb: BlockId) {
         let cond = self.new_local("_gok", Type::Bool);
         self.emit(IrInst::Binary { dst: cond, op, left, right, at: Span::default() });
         self.emit_guard_check(cond, other_bb);
     }
 
-    fn as_size(&mut self, value: LocalId, int: IntType) -> LocalId {
+    pub(super) fn as_size(&mut self, value: LocalId, int: IntType) -> LocalId {
         if int == IntType::Usize {
             return value;
         }
@@ -374,7 +374,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `value` as a size. Goes to `slow_bb` if it is below 0.
-    fn not_negative(&mut self, value: LocalId, int: IntType, slow_bb: BlockId) -> LocalId {
+    pub(super) fn not_negative(&mut self, value: LocalId, int: IntType, slow_bb: BlockId) -> LocalId {
         if int.is_signed() {
             let zero = self.new_local("_zero", Type::Int(int));
             self.emit(IrInst::Const { dst: zero, value: IrConst::Int(0, false, int) });
@@ -383,16 +383,18 @@ impl<'a> FnLowerer<'a> {
         self.as_size(value, int)
     }
 
-    fn length_of(&mut self, bytes: LocalId) -> LocalId {
+    pub(super) fn length_of(&mut self, bytes: LocalId) -> LocalId {
         let (of, is_ref) = match &self.locals[bytes].ty {
             Type::Ref { inner, .. } => (&**inner, true),
             ty => (ty, false),
         };
-        if let Type::Array(_, len) = of {
-            return self.size(*len as u128);
-        }
+        let elem_ty = match of {
+            Type::Array(_, len) => return self.size(*len as u128),
+            Type::List(item) => (**item).clone(),
+            _ => unreachable!("only lists and arrays have a length here"),
+        };
         let dst = self.new_local("_glen", Type::Int(IntType::Usize));
-        self.emit(IrInst::ListLen { dst, list: bytes, elem_ty: Type::Int(IntType::U8), is_ref });
+        self.emit(IrInst::ListLen { dst, list: bytes, elem_ty, is_ref });
         dst
     }
 }

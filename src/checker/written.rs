@@ -11,7 +11,7 @@ pub(super) fn at(place: usize) -> Span {
 }
 
 /// True if this was written with brackets around it.
-fn has_brackets(expr: &Expr) -> bool {
+pub(super) fn has_brackets(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Binary { left: first, .. }
         | ExprKind::Ternary { cond: first, .. }
@@ -24,7 +24,7 @@ fn has_brackets(expr: &Expr) -> bool {
 }
 
 /// True if a sign such as `*` in front of this counts for all of it.
-fn is_one(expr: &Expr) -> bool {
+pub(super) fn is_one(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Unary { .. }) || is_one_with_dot(expr)
 }
 
@@ -38,7 +38,8 @@ pub(super) fn is_one_with_dot(expr: &Expr) -> bool {
     }
 }
 
-fn around(value: &Expr, before: &str, after: &str) -> Edits {
+/// Puts `before` and `after` around a value.
+pub(super) fn around(value: &Expr, before: &str, after: &str) -> Edits {
     let both = [(at(value.span.start), before.to_string()), (at(value.span.end), after.to_string())];
     both.into_iter().filter(|(_, text)| !text.is_empty()).collect()
 }
@@ -56,12 +57,18 @@ pub(super) fn in_front(value: &Expr, sign: &str) -> Edits {
     }
 }
 
+/// Puts `after` behind a value, such as `.copy()` or ` as int`, and brackets around the value if it needs them there.
+pub(super) fn behind(value: &Expr, before: &str, after: &str) -> Edits {
+    let is_word = matches!(value.kind, ExprKind::Literal(_) | ExprKind::Cast { .. }) || is_one(value);
+    match if after.starts_with('.') { is_one_with_dot(value) } else { is_word } {
+        true => around(value, before, after),
+        false => around(value, &format!("{before}("), &format!("){after}")),
+    }
+}
+
 /// Writes `.copy()` behind a value.
 pub(super) fn copied(value: &Expr) -> Edits {
-    match is_one_with_dot(value) {
-        true => around(value, "", ".copy()"),
-        false => around(value, "(", ").copy()"),
-    }
+    behind(value, "", ".copy()")
 }
 
 /// Writes `.copy()` behind what a `&mut` leads to.

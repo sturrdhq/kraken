@@ -36,7 +36,7 @@ impl Equatable for C {
 }
 
 fn main() {}
-//> duplicate function `C.equals`
+//> there are two functions called `C.equals`
 //> `==` can only follow one of them, so leave the other one out
 
 === equals_that_calls_itself
@@ -91,3 +91,16 @@ fn main() {
     print(f(&1, &1))
 }
 //> `int` has no function of its own for this
+
+=== the_trait_must_not_either
+struct User { id: int }
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return self != other }
+}
+
+fn main() {
+    print(User(id: 1) == User(id: 2))
+}
+//> `equals` calls itself directly, which would loop forever
+//> compare the fields instead. To ask whether both are the same value in memory, write `same_place(self, other)`

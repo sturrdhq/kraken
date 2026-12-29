@@ -39,7 +39,9 @@ pub(crate) fn programs(file: &str) -> Vec<(&str, String, String)> {
         let want: Vec<String> = want.iter().map(line).collect();
         (name, code.join("\n"), want.join("\n"))
     };
-    file.split("=== ").skip(1).map(program).collect()
+    // Code can have a `===` too, and some files start with the first program.
+    let parts = file.split("\n=== ").enumerate();
+    parts.filter_map(|(i, part)| if i == 0 { part.strip_prefix("=== ") } else { Some(part) }).map(program).collect()
 }
 
 /// Every way we know to hide where a borrow comes from: through a method, a `from` that
@@ -859,7 +861,7 @@ fn main() {{ let a = {}{middle}{} }}",
         )
     };
     check_ok(&nest("id(B(v: ", "1", "))"));
-    check_err(&nest("L.Cons(id(", "L.Nil", "))"), "cannot infer type parameter `T` for `L`");
+    check_err(&nest("L.Cons(id(", "L.Nil", "))"), "nothing says what `T` is in this call of `L`");
 }
 
 /// With a limit that is far too low, a program either gets the same result as without it, or the error
@@ -1299,7 +1301,7 @@ fn rejects_invalid_top_level_decls_void_mapkey_and_main_sig() {
     check_err("fn main() fails int { fail 1 }", "`main` can only fail with `str`, found `i64`");
     check_err(
         "struct A { x: int }\nstruct A {}\nfn f() { let a = A(1) }\n",
-        "duplicate type `A`",
+        "there are two types called `A`",
     );
     check_err(
         "struct A { x: int }\nfn A() -> int { return 1 }\n",
@@ -1433,7 +1435,7 @@ fn bad(p: &Node) {
     *q = 10
 }
 "#,
-        "through a read-only `&` borrow",
+        "cannot use `&mut` on what `p` points at, because `p` is a `&`",
         );
         check_err(
             r#"
@@ -1442,7 +1444,7 @@ fn bad(p: &&mut Node) {
 p.value = 10
 }
 "#,
-        "through a read-only `&` borrow",
+        "cannot change this, because it is behind a `&`",
         );
     }
 
@@ -1642,7 +1644,7 @@ fn bad() {
     fn rejects_missing_return_else_without_a_value_and_bad_break() {
         check_err(
             "fn bad(flag: bool) -> int {\n  if flag { return 1 }\n}\n",
-        "does not return a value on every path",
+        "can finish without returning a value",
     );
     check_err(
         "fn bad(x: int?) {\n  let y = x else { print(1) }\n  print(y)\n}\n",
@@ -3787,11 +3789,6 @@ fn main() { print(1) }";
 fn suggestions_can_be_compiled() {
     let all = programs(include_str!("../../tests/programs/suggestions.txt"));
     assert!(all.len() > 17);
-    let compiles = |name: &str, src: &str| {
-        let (program, registry, errors) = project_in(&format!("--- main.kr\n{src}")).check();
-        assert!(errors.is_empty(), "{name}: {:?}\n{src}", errors.iter().map(|e| &e.message).collect::<Vec<_>>());
-        crate::codegen_c::tests::must_compile(&program, &registry);
-    };
     for (name, src, want) in all {
         let (src, after) = src.split_once("\n//=\n").map_or((src.as_str(), None), |(src, after)| (src, Some(after)));
         let project = project_in(&format!("--- main.kr\n{src}"));
@@ -3805,23 +3802,245 @@ fn suggestions_can_be_compiled() {
             compiles(name, &with_changes(src, &errors));
             continue;
         };
-        compiles(name, after);
-        for help in errors.iter().filter_map(|error| error.help.as_ref()) {
-            let (code, text): (Vec<&str>, Vec<&str>) = help.lines().partition(|line| line.starts_with("    "));
-            let text = text.join("\n");
-            let in_text = text.split('`').skip(1).step_by(2);
-            let missing = code.into_iter().map(str::trim).chain(in_text).find(|part| part.split("...").any(|part| !after.contains(part.trim())));
-            assert_eq!(missing, None, "{name}: this isn't in the program that does what the help says");
+        follows(name, after, &errors);
+    }
+}
+
+fn compiles(name: &str, src: &str) {
+    let (program, registry, errors) = project_in(&format!("--- main.kr\n{src}")).check();
+    assert!(errors.is_empty(), "{name}: {:?}\n{src}", errors.iter().map(|e| &e.message).collect::<Vec<_>>());
+    crate::codegen_c::tests::must_compile(&program, &registry);
+}
+
+/// Compiles the program that somebody writes after reading `errors`. All code from their helps has to be in it.
+fn follows(name: &str, after: &str, errors: &[Diagnostic]) {
+    compiles(name, after);
+    for help in errors.iter().filter_map(|error| error.help.as_ref()) {
+        let (code, text): (Vec<&str>, Vec<&str>) = help.lines().partition(|line| line.starts_with("    "));
+        let text = text.join("\n");
+        let in_text = text.split('`').skip(1).step_by(2);
+        let missing = code.into_iter().map(str::trim).chain(in_text).find(|part| part.split("...").any(|part| !after.contains(part.trim())));
+        assert_eq!(missing, None, "{name}: this isn't in the program that does what the help says");
+    }
+}
+
+/// Mistakes of people who come from another language. Each program is repaired by copying the lines that the messages show,
+/// until it compiles. Where one of them says it in words, the file has the program that somebody would write then.
+#[test]
+fn slips_lead_to_a_program() {
+    let all = programs(include_str!("../../tests/programs/slips.txt"));
+    assert!(all.len() > 8);
+    for (name, src, want) in all {
+        let (src, after) = src.split_once("\n//=\n").map_or((src.as_str(), None), |(src, after)| (src, Some(after)));
+        let (mut src, mut said) = (src.to_string(), Vec::new());
+        loop {
+            let project = project_in(&format!("--- main.kr\n{src}"));
+            let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();
+            if errors.is_empty() {
+                let (program, registry, found) = project.check();
+                if found.is_empty() {
+                    crate::codegen_c::tests::must_compile(&program, &registry);
+                    break;
+                }
+                errors = found;
+            }
+            said.extend(errors.iter().map(|error| project.render(error)));
+            if let Some(after) = after {
+                follows(name, after, &errors);
+                break;
+            }
+            let copied = with_shown_lines(&src, &errors);
+            assert!(copied != src, "{name}: nothing to copy\n{}", said.join("\n\n"));
+            src = copied;
+        }
+        let said = said.join("\n\n").replace("/no-such-folder/", "");
+        let said: Vec<&str> = said.lines().map(str::trim_end).collect();
+        assert_eq!(said.join("\n"), want, "{name}");
+    }
+}
+
+/// The program after somebody copied each line that a message shows over the line that it marks.
+fn with_shown_lines(src: &str, errors: &[Diagnostic]) -> String {
+    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    for error in errors {
+        let help = error.help.as_deref().unwrap_or_default();
+        let shown: Vec<&str> = help.lines().filter_map(|line| line.strip_prefix("    ")).collect();
+        let line = &mut lines[src[..error.span.start].matches('\n').count()];
+        if let [new] = shown[..] {
+            *line = format!("{}{}", " ".repeat(line.len() - line.trim_start().len()), new.trim());
         }
     }
+    lines.join("\n")
 }
 
 /// The program after all changes that the messages suggest.
 fn with_changes(src: &str, errors: &[Diagnostic]) -> String {
     let mut changes: Vec<(Span, String)> = errors.iter().flat_map(|error| error.change.clone()).collect();
     changes.sort_by_key(|(span, _)| std::cmp::Reverse((span.start, span.end)));
+    // Two mistakes can have one repair, such as one `mut`.
+    changes.dedup();
     changes.into_iter().fold(src.to_string(), |mut out, (span, text)| {
         out.replace_range(span.start..span.end, &text);
         out
     })
+}
+
+/// A line that is only a value which nobody uses is a mistake: the end of a long expression on a line of its own, which
+/// is then a closure or a calculation of its own, or `==` written for `=`.
+#[test]
+fn a_line_with_a_value_that_nobody_uses_is_refused() {
+    let program = |line: &str| {
+        format!(
+            "struct Point {{ x: int }}\nfn small(x: int) -> bool {{ return x < 10 }}\n\
+             fn main() {{\n    let mut count = 0\n    let x = 5\n    let p = Point(x: 1)\n    let found = small(x)\n{line}\n    \
+             print(found, count, x, p.x)\n}}\n"
+        )
+    };
+    let other = "leave it out, or use it".to_string();
+    for (line, what, help) in [
+        ("    count == 1", "comparison", "to give `count` a new value, write `=` instead of `==`".to_string()),
+        ("    p.x == 2", "comparison", "to give `p.x` a new value, write `=` instead of `==`".to_string()),
+        // An item of a list that is made on the spot, and a call, can't get a new value.
+        ("    [x][0] == 2", "comparison", other.clone()),
+        ("    small(x) == true", "comparison", other.clone()),
+        ("    small", "name", "to call it, write its values in `( )` after `small`".to_string()),
+        ("    (x + 1) * 2", "calculation", other.clone()),
+        ("    [x, 1]", "list", other.clone()),
+        ("    [\"a\": x]", "map", other.clone()),
+        ("    x", "name", other.clone()),
+        ("    p.x", "field", other.clone()),
+        ("    \"text\"", "text", other.clone()),
+        ("    f\"{x}\"", "text", other.clone()),
+        ("    x as float", "calculation", other.clone()),
+        ("    |y: int| y + x", "closure", other.clone()),
+        ("    x > 1 && found", "condition", other.clone()),
+        ("    found ? 1 : 2", "calculation", other.clone()),
+        // The first line of a block has no line before it to go on with.
+        ("    if found {\n        -x\n    }", "calculation", other.clone()),
+        ("    if found { 1 } else { 2 }", "value", other.clone()),
+    ] {
+        let src = program(line);
+        let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+        let errors = check(&program).expect_err(&src);
+        let found: Vec<_> = errors.iter().filter(|e| e.code == Some("unused-value")).collect();
+        assert!(!found.is_empty(), "{line}: {errors:?}");
+        assert_eq!((&found[0].message[..], found[0].help.as_deref()), (&format!("nothing uses this {what}")[..], Some(&help[..])), "{line}");
+    }
+    // A line that starts with an operator was probably meant as the end of the line before. The lines to copy are the
+    // two with the operator at the end of the first one.
+    let all = |src: &str| {
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        check(&program).expect_err(src)
+    };
+    let changed = |src: &str, found: &Diagnostic| {
+        let mut out = src.to_string();
+        let mut change = found.change.clone();
+        change.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        change.iter().for_each(|(span, new)| out.replace_range(span.start..span.end, new));
+        out
+    };
+    // In `- x * 2`, the `-` belongs to the first value only.
+    for (line, op) in [
+        ("        || small(x + 1)", "||"),
+        ("        - x", "-"),
+        ("        &x", "&"),
+        ("        - x * 2", "-"),
+        ("        - x + 1", "-"),
+        ("        - (x + 1) * 2", "-"),
+        ("        - x as float", "-"),
+    ] {
+        let src = program(line);
+        let found = all(&src).into_iter().find(|e| e.code == Some("unused-value")).expect(line);
+        assert_eq!((&found.message[..], found.help.as_deref()), ("this line does nothing", Some(&format!("to go on with the line before, put the `{op}` at its end")[..])), "{line}");
+        let labels: Vec<_> = found.labels.iter().map(|l| (&src[l.span.start..l.span.end], &l.message[..])).collect();
+        assert_eq!(labels, [(line.trim_start(), "so this is a line of its own"), (")", "the line ends here")], "{line}");
+        let joined = format!("    let found = small(x) {op}\n        {}", line.trim_start().strip_prefix(op).unwrap().trim_start());
+        assert!(changed(&src, &found).contains(&joined), "{line}: {}", changed(&src, &found));
+    }
+    // Joining helps only if the line before can go on: not after a value alone such as `print(x)`, whose line would
+    // then do nothing either, nor after `break` or a loop. But a line that is the end of the one before it can go on.
+    for (before, want) in [
+        ("    print(x)", "nothing uses this calculation"),
+        ("    for i in 0..2 { print(i) }", "nothing uses this calculation"),
+        ("    if found { print(x) }", "nothing uses this calculation"),
+        ("        - 1", "this line does nothing"),
+    ] {
+        let src = program(&format!("{before}\n        - x"));
+        let found: Vec<_> = all(&src).into_iter().filter(|e| e.code == Some("unused-value")).map(|e| e.message).collect();
+        assert_eq!(found.last().map(String::as_str), Some(want), "{before}");
+    }
+    // The last line of a function that gives a value needs a `return`. The error that a `return` is missing says so,
+    // once, and this one is quiet. But if the function can't get to its end, that error doesn't come, and this one does.
+    let codes = |src: &str| all(src).into_iter().map(|e| e.code).collect::<Vec<_>>();
+    let main = "\nfn main() { print(f(1, true)) }\n";
+    for (body, want) in [
+        ("    let y = x * 2\n    y + 1", "missing-return"),
+        ("    if x > 1 { x } else if x < 0 { 0 - x } else { 1 }", "missing-return"),
+        ("    if c { 5 } else { 6 }", "missing-return"),
+        ("    x > 1 ? x : 1", "missing-return"),
+        ("    return 3\n    if c { 5 }", "unused-value"),
+    ] {
+        assert_eq!(codes(&format!("fn f(x: int, c: bool) -> int {{\n{body}\n}}{main}")), [Some(want)], "{body}");
+    }
+    // After a line that leaves, a `return` in front of the line would never be reached: it goes on with the line before.
+    for (head, body, joined, call) in [
+        ("fn f(x: int) -> int {", "    return x * 2\n        - 1", "    return x * 2 -\n        1", "f(1)"),
+        ("fn f(x: int) -> int fails int {", "    fail 3\n        - 1", "    fail 3 -\n        1", "f(1) else 0"),
+    ] {
+        let src = format!("{head}\n{body}\n}}\nfn main() {{ print({call}) }}\n");
+        let found = all(&src);
+        assert_eq!(found.iter().map(|e| (&e.message[..], e.help.as_deref())).collect::<Vec<_>>(), [("this line does nothing", Some("to go on with the line before, put the `-` at its end"))], "{body}");
+        assert!(changed(&src, &found[0]).contains(joined), "{body}: {}", changed(&src, &found[0]));
+    }
+    // The same after a value that ends with `}`, but then there are no lines to copy.
+    let found = all("fn main() {\n    let x = 5\n    let y = if x > 1 { 1 } else { 2 }\n        - x\n    print(y)\n}\n");
+    assert_eq!((&found[0].message[..], found[0].change.len()), ("this line does nothing", 0));
+    // After a line that leaves, nobody gets the value of the last line of a block either.
+    for src in [
+        "fn main() {\n    let f = |x: int| {\n        return x * 2\n            - 1\n    }\n    print(f(1))\n}\n",
+        "fn f(c: bool) -> int {\n    let y = if c {\n        return 5\n            - 1\n    } else { 2 }\n    return y\n}\nfn main() { print(f(true)) }\n",
+    ] {
+        let found: Vec<_> = all(src).into_iter().map(|e| e.message).collect();
+        assert_eq!(found, ["this line does nothing"], "{src}");
+    }
+    // A constant and a function can't get a new value. In a test, a comparison alone was meant as a check.
+    let errors = |src: &str| all(src).into_iter().map(|e| (e.message, e.help)).collect::<Vec<_>>();
+    let first_help = |src: &str| errors(src).remove(0).1;
+    let constant = first_help("const N: int = 1\nfn main() {\n    print(N)\n    N == 1\n}\n");
+    assert_eq!(constant.as_deref(), Some("leave it out, or use it"));
+    let call = first_help("fn go() { print(1) }\nfn main() {\n    go\n}\n");
+    assert_eq!(call.as_deref(), Some("to call it, write `go()`"));
+    for line in ["a == 1", "a != 1", "a > 1 && a < 3", "!(a > 1)"] {
+        let test = first_help(&format!("fn main() {{}}\ntest \"one\" {{\n    let a = 1\n    {line}\n}}\n"));
+        assert_eq!(test.as_deref(), Some("to check it, write `assert(` in front of it and `)` after it"), "{line}");
+    }
+    // A value of another type gets the same error alone, which says to add a `return` after it.
+    let found = errors("fn f(x: int) -> int {\n    print(x)\n    \"one\"\n}\nfn main() { print(f(1)) }\n");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].0.contains("can finish without returning a value"), "{found:?}");
+    // `none` alone, and a last line with `;` in an `else` block that has to give a value, have errors of their own that
+    // say more.
+    let first = |src: &str| errors(src).remove(0);
+    let none = first("fn main() {\n    let mut n = 0\n    n += 1\n    none\n    print(n)\n}\n");
+    assert_eq!(none.0, "nothing says what could be here instead of `none`");
+    let with_semi = "fn may() -> int fails int { fail 1 }\nfn main() {\n    let mut a = 1\n    let n = may() else e {\n        a = e\n        0;\n    }\n    print(a, n)\n}\n";
+    assert_eq!(errors(with_semi).into_iter().map(|e| e.0).collect::<Vec<_>>(), ["this block has to give a value of type `i64`, or leave"]);
+    // Without the `;`, the last line is the value of the block.
+    check_ok(&with_semi.replace("0;", "0"));
+    // A value that closes itself doesn't close on such a line either, but at the end of its block.
+    let src = "struct Lock {\n    id: int\n    auto fn close(self) { print(self.id) }\n}\nstruct Holder { lock: Lock }\n\
+               fn main() {\n    let a = Lock(id: 1)\n    let h = Holder(lock: Lock(id: 2))\n    a\n    h.lock\n    print(3)\n}\n";
+    let found: Vec<String> = errors(src).into_iter().map(|e| e.0).collect();
+    assert_eq!(found, ["nothing uses this name", "nothing uses this field"]);
+    // In a closure, the last line is the value already.
+    check_ok("fn main() {\n    let f = |x: int| {\n        let y = x * 2\n        y + 1\n    }\n    print(f(1))\n}\n");
+    // A call does something, also with `try`, `else` or `? :` around it, and so does the value that a block gives.
+    check_ok(
+        "fn note(x: int) -> int {\n    print(x)\n    return x\n}\nfn ready(x: int) -> bool { return note(x) > 0 }\n\
+         fn half(x: int) -> int fails str {\n    if x % 2 == 1 { fail \"odd\" }\n    return x / 2\n}\n\
+         fn twice(x: int) -> int fails str {\n    try half(x)\n    note(x)\n    return x * 2\n}\n\
+         fn main() {\n    let found = note(1) > 0\n    note(2)\n    found ? note(3) : note(4)\n    found && ready(5)\n    \
+         \"7\".parse_int() else 0\n    let y = if found { 1 } else { 2 }\n    let z = when y {\n        1 { \"one\" }\n        _ { \"other\" }\n    }\n    \
+         let add = |a: int| a + y\n    if found { note(6) } else { note(7) }\n    print(z, add(1), twice(2) else 0)\n}\n",
+    );
 }

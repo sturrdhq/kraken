@@ -182,7 +182,7 @@ struct Foo {}
 
 impl Bar for Foo {
     fn bar(&self) -> int { return 1 }
-    fn bar(&self) -> int { return 2 }   //! E0201 duplicate function `Foo.bar`
+    fn bar(&self) -> int { return 2 }   //! E0201 there are two functions called `Foo.bar`
 }
 
 fn main() { print(Foo().bar()) }

@@ -134,7 +134,7 @@ fn main() {
         return u.age
     }))
 }
-//> cannot assign through a read-only `&` borrow
+//> cannot change what `u` points at, because `u` is a `&`
 
 === something_outside_is_given_away
 fn main() {
@@ -193,7 +193,7 @@ fn main() { print([1, 2].map(3)) }
 
 === nothing_at_all
 fn main() { print([1, 2].filter()) }
-//> `.filter(f)` expects 1 positional argument
+//> `.filter(f)` takes 1 argument, found 0
 
 === pointers_are_no_list_of_texts
 fn main() {
@@ -363,13 +363,13 @@ fn main() {
     let xs = [1, 2]
     xs.retain(|x| x > 1)
 }
-//> cannot call `.retain()` on `xs` because it is not mutable
+//> cannot change `xs` with `.retain()`, because `xs` was made without `mut`
 
 === sort_behind_a_reading_pointer
 fn sorted(xs: &[int]) { xs.sort_by(|a, b| a < b) }
 
 fn main() { sorted(&[2, 1]) }
-//> cannot call `.sort_by()` through a read-only `&` borrow
+//> cannot change what `xs` points at with `.sort_by()`, because `xs` is a `&`
 
 === retain_on_an_array
 fn main() {
@@ -397,7 +397,7 @@ fn main() {
     let mut xs = [1, 2]
     xs.retain()
 }
-//> `.retain(f)` expects 1 positional argument
+//> `.retain(f)` takes 1 argument, found 0
 
 === retain_with_a_value
 fn main() {

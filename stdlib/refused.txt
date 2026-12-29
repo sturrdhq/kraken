@@ -303,7 +303,7 @@ fn main() {
     let values = [2, 1]
     sort(&mut values)
 }
-//> cannot borrow `values` as `&mut` because it is not mutable
+//> cannot use `&mut` on `values`, because it was made without `mut`
 
 === map_changed_in_its_loop
 import BTreeMap from "collections"
@@ -410,7 +410,7 @@ fn main() {
     a.insert(1, 1)
     for e in a.entries() { *e.value = 2 }
 }
-//> cannot assign through a read-only `&` borrow
+//> cannot change this, because it is behind a `&`
 
 === map_keys_need_an_order
 import BTreeMap from "collections"

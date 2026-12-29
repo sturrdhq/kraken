@@ -1,3 +1,4 @@
+use super::wording::NEEDS_MUT;
 use super::*;
 
 /// What a `&` can do with the data of an entry.
@@ -865,6 +866,10 @@ impl<'a> FnChecker<'a> {
             return found.with_some_help(other);
         }
         let var = &self.vars[id];
+        let found = match needs_more_room(action) {
+            true => found.with_note(format!("`{label}` can get another place in memory then, and `{}` would point at the old one", var.name)),
+            false => found,
+        };
         let value = self.first_values.get(&var.decl_span).filter(|value| value.span == start);
         let copied = value.and_then(|value| match &value.kind {
             ExprKind::Unary { op: UnaryOp::Ref, expr } if matches!(expr.kind, ExprKind::Index { .. }) => {
@@ -1334,8 +1339,64 @@ impl<'a> FnChecker<'a> {
         if self.registry.result_of_task(ty).is_some() {
             return found.with_help("a task gives its result once: keep it in a variable");
         }
-        let help = self.help_after_closure(name, ty, moved_at, span);
-        found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
+        if let Some(help) = self.help_after_closure(name, ty, moved_at, span) {
+            return found.with_help(help);
+        }
+        let found = found.with_note(format!("each `{ty}` has one owner at a time, and since then that isn't `{name}` any more"));
+        // The whole name moved there, and not something that has it.
+        let is_name = !moved_at.is_hidden() && moved_at.end - moved_at.start == name.len();
+        if let Some(new) = self.changing_owner(moved_at).filter(|_| is_name) {
+            let make = self.and_let_mut(name);
+            // A loop over an iterator changes it, and nobody wrote the variable that has it then.
+            let itself = match new == generics::ITERATOR {
+                true => format!("this loop changes `{name}`. To go on with `{name}` after it, write `&mut {name}` there{make}"),
+                false => format!("to change `{name}` itself through `{new}`, write `&mut {name}` there{make}"),
+            };
+            return found.with_help(match self.registry.can_explicit_copy(ty) {
+                true => format!("{itself}. To change only a copy, write `{name}.copy()` there"),
+                false => itself,
+            });
+        }
+        if is_name && self.registry.can_explicit_copy(ty) {
+            let help = format!("write `&{name}` there if it only has to be read, or give a copy away");
+            return found.with_help(help).with_change(Span::new(moved_at.end, moved_at.end), ".copy()");
+        }
+        found.with_help(format!("borrow it with `&{name}`{copy}"))
+    }
+
+    /// The variable made from the value at `moved_at`, if it changes: it has its `mut`, or an error says that the `mut` is
+    /// missing. It can stand for a copy, or for the value itself.
+    fn changing_owner(&self, moved_at: Span) -> Option<&str> {
+        let (place, _) = self.first_values.iter().find(|(_, value)| value.span == moved_at)?;
+        let needs_mut = |d: &Diagnostic| d.labels.iter().any(|label| label.span == *place && label.message == NEEDS_MUT);
+        let owner = self.vars.iter().find(|var| var.decl_span == *place)?;
+        (owner.is_mut || self.diagnostics.iter().any(needs_mut)).then_some(owner.name.as_str())
+    }
+
+    /// What `&mut name` needs as well, if the variable at its start was made without `mut`.
+    fn and_let_mut(&self, name: &str) -> String {
+        let root = name.split('.').next().and_then(|root| self.lookup_var(root)).map(|id| &self.vars[id]);
+        match root.filter(|root| !root.is_mut && !matches!(root.ty, Type::Ref { .. })) {
+            Some(root) => format!(", and make `{}` with `let mut`", root.name),
+            None => String::new(),
+        }
+    }
+
+    /// What to write for a variable made at `decl_span` without its `mut`, if a `ty` moved into it and is used again. Then a copy
+    /// can be meant, or the value itself.
+    pub(super) fn copy_or_itself(&self, new: &str, ty: &Type, decl_span: Span) -> Option<String> {
+        let value = self.first_values.get(&decl_span)?;
+        let name = value.text_before_dot()?;
+        let is_moved = |d: &Diagnostic| {
+            matches!(d.code, Some("use-after-move" | "use-after-conditional-move")) && d.labels.iter().any(|label| label.span == value.span)
+        };
+        if !self.diagnostics.iter().any(is_moved) || !self.registry.can_explicit_copy(ty) {
+            return None;
+        }
+        let make = self.and_let_mut(&name);
+        Some(format!(
+            "to change `{name}` itself through `{new}`, write `&mut {name}` there{make}. To change only a copy, write `let mut` and `{name}.copy()`"
+        ))
     }
 
     /// What helps if a closure took `name` at `moved_at`, and it is used at `span` after that. This is outside of the
@@ -1690,6 +1751,12 @@ pub(super) struct ActiveLock {
 /// `p.a.b` for the variable `p` and the fields `a` and `b`.
 pub(super) fn place_name(root: &str, fields: &[String]) -> String {
     [&[root.to_string()], fields].concat().join(".")
+}
+
+/// Whether a list, a map or a text can grow through this.
+fn needs_more_room(action: &str) -> bool {
+    let method = action.split(' ').next().unwrap_or(action);
+    ["push", "push_str", "insert", "append", "extend", "reserve", "get_or_insert"].contains(&method)
 }
 
 /// How an error about a borrow says what is done here, and what has to wait for the borrow to end.

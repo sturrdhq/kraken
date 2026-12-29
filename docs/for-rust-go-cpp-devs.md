@@ -39,6 +39,8 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `Arc::clone(&x)`, `tx.clone()` | [`x.share()`](std-sync.md#share), only on things that are made to be shared |
 | `format!("{x}")` | `f"{x}"` |
 
+**A function always needs `return`.** The last line isn't the result by itself: `fn next(n: int) -> int { return n + 1 }`. Write `return` in a closure with several lines too. A block that gives a value, such as in an `if`, ends with the value itself, as in Rust.
+
 **No lifetimes.** Where Rust needs `'a`, you name the parameter that a borrow comes from:
 
 ```kraken

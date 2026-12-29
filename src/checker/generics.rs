@@ -590,9 +590,20 @@ pub(super) enum Hold {
 }
 
 /// The variable that holds the iterator. No name in a program can have spaces in it.
-const ITERATOR: &str = "the iterator of this loop";
+pub(super) const ITERATOR: &str = "the iterator of this loop";
 /// The variable with the number of the next round.
 const COUNT: &str = "the number of the next round";
+
+/// Whether `value` is what a loop over an iterator gives to its own variables, and nothing that the program says.
+pub(super) fn is_from_iterator(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Ident(name) => name == ITERATOR || name == COUNT,
+        ExprKind::ElseBlock { expr, .. } => is_from_iterator(expr),
+        ExprKind::Call { callee, .. } => is_from_iterator(callee),
+        ExprKind::Field { object, .. } => is_from_iterator(object),
+        _ => false,
+    }
+}
 
 /// Writes out loops that call `next`, so that every rule for borrows, moves and closing comes from
 /// code that could also be written by hand:
@@ -2639,7 +2650,7 @@ impl<'a> FnChecker<'a> {
                 Some(param) => format!("write what type `{0}` has: `|{0}: int| ..`", param.name.name),
                 None => format!("specify it in brackets: `{what}[{blanks}]`"),
             };
-            let found = Diagnostic::error(format!("cannot infer type parameter `{missing}` for `{what}`"), site)
+            let found = Diagnostic::error(format!("nothing says what `{missing}` is in this call of `{what}`"), site)
                 .with_code("unknown-type-argument")
                 .with_help(help);
             self.report(why.unwrap_or(found));
@@ -2951,6 +2962,12 @@ impl<'a> FnChecker<'a> {
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
+        for (param, arg) in t.decl.params.iter().skip(usize::from(has_receiver)).zip(args) {
+            let is_read = matches!(param.ty.kind, TypeKind::Ref { mutable: false, .. });
+            if is_read && matches!(arg.value.kind, ExprKind::Unary { op: UnaryOp::Deref, .. }) {
+                self.stars_for_reads.insert(arg.value.span);
+            }
+        }
         let mut in_brackets = Vec::new();
         if let Some(written) = written {
             if !nothing::can_end_after(t.decl, written.len())
@@ -3384,7 +3401,8 @@ impl<'a> FnChecker<'a> {
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
         let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
-        let (problem, code) = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
+        let is_built_in = is_builtin_function(&name.name) || [BUILTIN_ASSERT, REPLACE, SAME_PLACE].contains(&&*name.name);
+        let (problem, code) = if is_built_in {
             (built_in(&name.name), "not-a-value")
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
@@ -3394,7 +3412,7 @@ impl<'a> FnChecker<'a> {
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
-        } else if matches!(name.name.as_str(), "assert" | "replace") {
+        } else if matches!(name.name.as_str(), "assert" | "replace" | "same_place") {
             (built_in(&name.name), "not-a-value")
         } else {
             return None;
