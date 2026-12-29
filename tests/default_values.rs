@@ -18,7 +18,7 @@ fn the_program_is_the_same_as_with_the_values_written_out() {
 
 #[test]
 fn mistakes_with_default_values_say_what_to_write() {
-    must_be_refused(include_str!("programs/defaults_refused.txt"), 37);
+    must_be_refused(include_str!("programs/defaults_refused.txt"), 38);
 }
 
 /// The line below the help has to be a program that works.
