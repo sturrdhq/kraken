@@ -797,7 +797,10 @@ typedef struct KrAllocState {
     size_t slab_next;
     struct KrPlace* place; /* NULL until the thread needs one */
     size_t cut_class;      /* where `kr_slab_from_lists` goes on, less 1 */
+    uint32_t map_wait;     /* new maps left before one is counted, see map.h */
+    uint32_t map_random;
 } KrAllocState;
+#define KR_HAS_ALLOC_STATE
 
 /* Lists that a thread doesn't need now. Threads share a place if there are more
  * than KR_PLACES of them. */
@@ -1575,17 +1578,8 @@ KR_UNUSED KR_NOINLINE static void kr_large_free(void* ptr, size_t bytes) {
 }
 #endif
 
-KR_UNUSED static inline void* kr_xmalloc(size_t size) {
-    if (size == 0) return NULL;
-    if (size > KR_SMALL_MAX) {
-#if defined(__APPLE__)
-        if (size >= KR_LARGE) return kr_large_new(size, KR_LARGE_STAYS);
-#endif
-        void* p = malloc(size);
-        if (!p) kr_fatal("out of memory");
-        return p;
-    }
-    KrAllocState* st = kr_tls_here();
+/* `size` is 1 to KR_SMALL_MAX. */
+KR_UNUSED static inline void* kr_xmalloc_small(KrAllocState* st, size_t size) {
     size_t c = (size + 15u) >> 4;
     KrClass* cl = &st->cls[c];
     void* f = cl->head;
@@ -1604,6 +1598,24 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
         return p;
     }
     return kr_alloc_slow(st, c);
+}
+
+KR_UNUSED static inline void* kr_xmalloc(size_t size) {
+    if (size == 0) return NULL;
+    if (size > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        if (size >= KR_LARGE) return kr_large_new(size, KR_LARGE_STAYS);
+#endif
+        void* p = malloc(size);
+        if (!p) kr_fatal("out of memory");
+        return p;
+    }
+    return kr_xmalloc_small(kr_tls_here(), size);
+}
+
+/* For a caller that needs the state of its thread too. Finding it takes time on macOS. */
+KR_UNUSED static inline void* kr_xmalloc_on(KrAllocState* st, size_t size) {
+    return size <= KR_SMALL_MAX ? kr_xmalloc_small(st, size) : kr_xmalloc(size);
 }
 
 KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
@@ -1675,6 +1687,25 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     return q;
 }
 
+#endif
+
+#if !defined(KR_HAS_ALLOC_STATE)
+/* Only what the maps need, see map.h. */
+typedef struct KrAllocState {
+    uint32_t map_wait;
+    uint32_t map_random;
+} KrAllocState;
+
+static _Thread_local KrAllocState kr_tls;
+#if defined(KR_TASKS)
+KR_THREAD_DATA(KrAllocState, kr_tls_here, &kr_tls)
+#else
+#define kr_tls_here() (&kr_tls)
+#endif
+KR_UNUSED static inline void* kr_xmalloc_on(KrAllocState* st, size_t size) {
+    (void)st;
+    return kr_xmalloc(size);
+}
 #endif
 
 /* ============================================================================

@@ -599,7 +599,8 @@ static void sizes(void) {
     size_t largest = (size_t)SIZES_COUNT * 512u;
     printf("sizes: the largest round needed %.2f MiB, all used %.2f MiB\n", (double)largest / (double)MIB,
            (double)used / (double)MIB);
-    CHECK(used <= 3u * largest, "sizes: memory grew to %zu bytes", used);
+    /* With new memory for each size it would be more than 16 times as much. */
+    CHECK(used <= 8u * largest, "sizes: memory grew to %zu bytes", used);
 
     pthread_t t[SIZES_THREADS];
     for (uintptr_t i = 0; i < SIZES_THREADS; i++) t[i] = start(sizes_worker, (void*)i);

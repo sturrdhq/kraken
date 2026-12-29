@@ -22,7 +22,7 @@
  *
  * Most maps in a tree have one entry, so a table with large entries starts with 1 slot. The
  * next one has 2, or 4 if a map with entries of this size has already got more than two. If
- * nearly all maps grow, new ones begin with 2 or 4 slots at once, see kr_map_few. Up to 8 slots,
+ * nearly all maps grow, new ones begin with 2 or 4 slots at once, see KR_MAP_COUNTED. Up to 8 slots,
  * all tables have the same salt and one group. So when such a table grows, every entry keeps its
  * slot and its mark, and no key is hashed again.
  *
@@ -99,69 +99,98 @@ KR_UNUSED KR_NOINLINE static uint64_t kr_map_new_salt(void) {
 
 KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + kr_map_marks(cap); }
 
-/* The most slots that a map with entries of this size, in units of 8 bytes, has needed: 0 for at most 1, then 2, and 4 for more.
- * Larger entries share the last place. Several tasks can read and write it at once, so that is always done with atomic
- * operations. If one of them overwrites a 4 with a 2, the next map with a third entry repairs it. */
-KR_UNUSED static unsigned char kr_map_needed[33];
+/* What a program knows about its maps, for each size of an entry in units of 8 bytes. Larger entries share the last place.
+ * Several tasks can read and write it at once, so that is always done with atomic operations. A write that gets lost only
+ * makes the next tables a bit too small or too large. */
+typedef struct KrMapSizes {
+    unsigned char needed[33]; /* the most slots that a map needed: 0 for at most 1, then 2, and 4 for more */
+    unsigned char first[33];  /* how many slots new maps begin with, or 0 for 1 slot, if no map has grown yet */
+    /* The share of new maps that grow, where 65,536 is all of them. It changes more often than the rest. */
+    _Alignas(128) uint16_t grew[33];
+} KrMapSizes;
 
-KR_UNUSED static inline size_t kr_map_size(size_t entry) { return entry < 256u ? entry >> 3 : 32u; }
+KR_UNUSED static KrMapSizes kr_map_sizes;
 
-/* What a thread has seen of the maps with entries of one size. */
-typedef struct KrMapStart {
-    uint16_t grew; /* the share of maps that needed more than 1 slot, where 65,536 is all of them */
-    bool more;     /* whether new maps begin with more than 1 slot */
-    uint8_t turn;
-} KrMapStart;
+#define KR_MAP_KNOWN(what, entry) (&kr_map_sizes.what[(entry) < 256u ? (entry) >> 3 : 32u])
+#define KR_MAP_GET(what, entry) __atomic_load_n(KR_MAP_KNOWN(what, entry), __ATOMIC_RELAXED)
+#define KR_MAP_SET(what, entry, n) __atomic_store_n(KR_MAP_KNOWN(what, entry), n, __ATOMIC_RELAXED)
 
-typedef struct KrMapStarts {
-    KrMapStart of[33];
-} KrMapStarts;
-
-static _Thread_local KrMapStarts kr_map_starts;
-#if defined(KR_TASKS)
-KR_THREAD_DATA(KrMapStarts, kr_map_starts_here, &kr_map_starts)
-#else
-#define kr_map_starts_here() (&kr_map_starts)
-#endif
-
-/* How many slots a table with less than 4 slots gets next, if a map with entries of this size has already grown.
+/* In a program where most maps have one entry, 1 slot needs a third of the memory of 4. In one where most have more, it is a
+ * table that each map makes and gives back for nothing. So a program counts how many of its maps grow. If it is 3 of 4, new
+ * ones begin with 2 or 4 slots, until it is less than 3 of 5.
  *
- * In a program where most maps have one entry, 1 slot needs a third of the memory of 4. In one where most have more, it is a
- * table that each map makes and gives back for nothing. So each thread counts: if 3 of 4 maps grew, new ones begin with 2
- * or 4 slots. They do that until less than half of them grow. To notice that, every 16th map still begins with 1 slot. */
-KR_UNUSED KR_NOINLINE static size_t kr_map_few(size_t cap, size_t entry) {
-    unsigned char* needed = &kr_map_needed[kr_map_size(entry)];
-    if (cap == 2u) {
-        __atomic_store_n(needed, 4u, __ATOMIC_RELAXED);
-        return 4u;
-    }
-    size_t more = __atomic_load_n(needed, __ATOMIC_RELAXED);
-    if (more == 0) {
-        more = 2u;
-        __atomic_store_n(needed, 2u, __ATOMIC_RELAXED);
-    }
-    KrMapStart* start = &kr_map_starts_here()->of[kr_map_size(entry)];
-    if (cap == 1u) {
-        unsigned grew = start->grew + 1024u;
-        start->grew = (uint16_t)(grew < 65535u ? grew : 65535u);
-        if (grew >= 49152u) start->more = true;
-        return more;
-    }
-    if (start->more && (++start->turn & 15u) != 0) return more;
-    start->grew = (uint16_t)(start->grew - (start->grew >> 6));
-    if (start->grew < 32768u) start->more = false;
-    return 1u;
+ * Counting costs time, so only about every 128th map is counted. It begins with 1 slot in any case, and its table has a sign: the
+ * last mark, which has no slot, is KR_MAP_COUNTED. That is "empty" too. If the table grows, wherever that happens, the map is
+ * counted as one that grew. A copy has no sign, because nobody counted its beginning. */
+#define KR_MAP_COUNTED 0xFEu
+
+KR_UNUSED KR_NOINLINE static void kr_map_count(KrAllocState* st, size_t entry) {
+    /* Not always the same number, because the maps of a program can take turns. */
+    st->map_random = st->map_random * 1103515245u + 12345u;
+    st->map_wait = 64u + (st->map_random >> 16 & 127u);
+    unsigned grew = KR_MAP_GET(grew, entry);
+    grew -= grew >> 7;
+    KR_MAP_SET(grew, entry, (uint16_t)grew);
+    if (grew < 39322u && KR_MAP_GET(first, entry) > 1u) KR_MAP_SET(first, entry, 1u);
 }
 
-/* How many slots the next table gets. If many slots are only removed and not full, the same number is enough. */
+KR_UNUSED KR_NOINLINE static void kr_map_count_grown(size_t entry) {
+    unsigned grew = KR_MAP_GET(grew, entry) + 512u;
+    KR_MAP_SET(grew, entry, (uint16_t)(grew < 65535u ? grew : 65535u));
+    if (grew >= 49152u) KR_MAP_SET(first, entry, KR_MAP_GET(needed, entry));
+}
+
+/* How many slots come after 1 or 2: 2, or 4 if a map with entries of this size has already needed more than 2. */
+KR_UNUSED KR_NOINLINE static size_t kr_map_few(size_t cap, size_t entry) {
+    size_t needed = KR_MAP_GET(needed, entry);
+    if (needed == 0) {
+        needed = 2u;
+        KR_MAP_SET(needed, entry, 2u);
+        KR_MAP_SET(first, entry, 1u);
+    }
+    if (cap == 2u && needed == 2u) {
+        needed = 4u;
+        KR_MAP_SET(needed, entry, 4u);
+        if (KR_MAP_GET(first, entry) == 2u) KR_MAP_SET(first, entry, 4u);
+    }
+    return needed;
+}
+
+/* How many slots the next table gets, or 0 if `kr_map_begin` decides. If many slots are only removed and not full, the same
+ * number is enough. */
 KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len, size_t entry) {
     if (cap < 4u) {
         /* With small entries, 4 slots need hardly more memory than 1. */
         if (entry < 16u) return 4u;
-        if (cap == 0 && __atomic_load_n(&kr_map_needed[kr_map_size(entry)], __ATOMIC_RELAXED) == 0) return 1u;
-        return kr_map_few(cap, entry);
+        return cap == 0 ? 0 : kr_map_few(cap, entry);
     }
     return len >= kr_map_room(cap) / 2u ? cap * 2u : cap;
+}
+
+/* How many slots a copy gets. Every entry keeps its slot. The original can have more slots than it needs, because most maps of
+ * the program do. And 2 slots are only for programs without larger maps, as a third entry would need another table. */
+KR_UNUSED static inline size_t kr_map_copy_cap(const uint8_t* marks, size_t cap, size_t len, size_t entry) {
+    if (entry < 16u || cap >= 8u || cap == 1u) return cap;
+    if (len == 1u && marks[0] < KR_MAP_REMOVED && KR_MAP_GET(first, entry) > 1u) return 1u;
+    return cap == 2u && KR_MAP_GET(needed, entry) == 4u ? 4u : cap;
+}
+
+/* The last of the 8 marks of a table with less than 8 slots. */
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define KR_MAP_LAST 0xFFULL
+#else
+#define KR_MAP_LAST (0xFFULL << 56)
+#endif
+
+KR_UNUSED static inline void kr_map_copy_marks(uint8_t* to, const uint8_t* from, size_t cap) {
+    if (cap >= 8u) {
+        memcpy(to, from, kr_map_marks(cap));
+        return;
+    }
+    uint64_t marks;
+    memcpy(&marks, from, 8u);
+    marks |= KR_MAP_LAST;
+    memcpy(to, &marks, 8u);
 }
 
 /* The slots of the first table, if nothing else is known about the map. */
@@ -312,6 +341,27 @@ KR_UNUSED static inline void kr_map_move(uint8_t* to, const uint8_t* from, size_
     if ((entry & 1u) != 0) to[at] = from[at];
 }
 
+/* The first table of a map that gets its first entry. It has as many slots as the last maps needed. */
+KR_UNUSED KR_NOINLINE static uint8_t* kr_map_begin(void* map, size_t entry) {
+    size_t cap = KR_MAP_GET(first, entry);
+    uint64_t marks = ~0ULL;
+    KrAllocState* st = kr_tls_here();
+    if (cap == 0) {
+        cap = 1u;
+    } else if (KR_UNLIKELY(st->map_wait-- == 0)) {
+        kr_map_count(st, entry);
+        marks ^= (uint64_t)(KR_MAP_EMPTY ^ KR_MAP_COUNTED) * (KR_MAP_LAST / 0xFFu);
+        cap = 1u;
+    }
+    uint8_t* entries = (uint8_t*)kr_xmalloc_on(st, kr_map_bytes(cap, entry));
+    memcpy(entries + cap * entry, &marks, 8u);
+    kr_map_write(map, offsetof(KrMapAny, cap), cap);
+    kr_map_write(map, offsetof(KrMapAny, len), 1u);
+    kr_map_write(map, offsetof(KrMapAny, left), cap - 1u);
+    memcpy(map, &entries, sizeof(entries));
+    return entries + cap * entry;
+}
+
 /* A larger table for one with less than 8 slots, with up to 8 of them. Every entry keeps its slot. With `add`, `len`
  * already counts one more entry. The table was full then, or there was none, so the next slot is the new entry's. */
 KR_UNUSED KR_NOINLINE static uint8_t* kr_map_widen(void* map, size_t entry, size_t cap, bool add) {
@@ -320,6 +370,8 @@ KR_UNUSED KR_NOINLINE static uint8_t* kr_map_widen(void* map, size_t entry, size
     uint64_t marks = ~0ULL;
     if (m.cap != 0) {
         memcpy(&marks, (const uint8_t*)m.entries + m.cap * entry, 8u);
+        if (KR_UNLIKELY((marks & KR_MAP_LAST) != KR_MAP_LAST)) kr_map_count_grown(entry);
+        marks |= KR_MAP_LAST;
         kr_map_move(entries, (const uint8_t*)m.entries, m.cap * entry);
         kr_map_free(m.entries, m.cap, entry);
     }
