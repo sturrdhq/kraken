@@ -25,7 +25,7 @@ use crate::types::{
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 24] = [
+const OF_LIBRARY: [&str; 25] = [
     "Json",
     "Items",
     "Members",
@@ -33,6 +33,7 @@ const OF_LIBRARY: [&str; 24] = [
     "skip_members",
     "reader",
     "read_value",
+    "any_value",
     "write_value",
     "pretty_value",
     "read_variant",
@@ -1180,7 +1181,7 @@ impl<'r> Code<'r> {
             Type::Char => ("parser.character()".to_string(), None),
             Type::Float(FloatType::F64) => ("parser.float()".to_string(), None),
             Type::Float(FloatType::F32) => ("parser.float32()".to_string(), None),
-            Type::Enum(_) if is_json(ty) => (format!("parser.value(level + {depth})"), None),
+            Type::Enum(_) if is_json(ty) => (format!("any_value(parser, level + {depth})"), None),
             Type::Int(int) => {
                 let what = literal(&described(*int));
                 match (int, range_of(*int)) {

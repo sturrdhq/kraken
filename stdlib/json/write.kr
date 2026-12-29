@@ -61,6 +61,7 @@ fn write(value: &Json, pretty: bool) -> str {
     return out
 }
 
+/// Writes a value without spaces. `depth` is how many are around it.
 fn write_compact(out: &mut str, value: &Json, depth: int) {
     if depth >= 64 {
         write_deep(out, value, false, depth as usize)
@@ -94,21 +95,20 @@ fn write_compact(out: &mut str, value: &Json, depth: int) {
                 out.push_str("{}")
                 return
             }
-            out.push('{')
-            write_text(out, &members[0].name)
-            out.push(':')
+            add_name(out, 123u8, &members[0].name)
             let next = depth + 1
             write_compact(out, &members[0].value, next)
             for i in 1..len {
-                out.push(',')
-                write_text(out, &members[i].name)
-                out.push(':')
+                add_name(out, 44u8, &members[i].name)
                 write_compact(out, &members[i].value, next)
             }
             out.push('}')
         }
     }
 }
+
+/// Adds a name in quotes, with the byte `before` in front of it and a colon after it. The body is C code of the compiler.
+fn add_name(_out: &mut str, _before: u8, _name: &str) {}
 
 fn write_pretty(out: &mut str, value: &Json, depth: int) {
     if depth >= 64 {

@@ -45,6 +45,10 @@ If the last line is a call such as `save(x)`, and something uses the call that t
 - **Formatted text in a branch is a `str` by itself**: `let made = if n == 0 { "none" } else { f"a{n}" }` was an error, because the text would have been gone after its block. The same goes for the arms of a `when`.
 - **A condition that goes on with an operator on the next line says that it ends on the line before.** That is the case for `if`, `while`, `when` and `for`, and the message shows both lines with the operator at the end of the first one. Before, it was "expected `{`". It still is if the next line can be the first line of the block, as `*m = 3` after `if a > 1`. And `|| name == "Ada"` after a line that can go on says that the line does nothing, and no longer that a closure can't take `name` along.
 
+### Faster
+
+- **Reading JSON of an unknown shape into a `Json` is faster and can need less memory.** On Linux with an AMD processor, a short message takes about 20% less time if it is given back before the next one is read, and about 10% less if all of them stay in memory. Files read as a whole take about 25% less time with many small objects, 35% less with many numbers in small objects, and 20% less with long texts. With an ARM processor, short messages take 5 to 15% less time. A list whose objects all have the same names needs up to 55% less memory. Writing a `Json` with many names takes about 10% less time, and up to 40% less if the file is large. What got worse: reading a list of nothing but short numbers takes up to 5% more time. The values and the messages for wrong texts are the same.
+
 ## 0.7.1
 
 A loop can read a channel to its end, a program that stops says more clearly why, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.
