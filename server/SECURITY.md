@@ -26,7 +26,8 @@ Only root can give each job a user of its own. So the launcher does the jobs of 
 - Only root and `site` can open the socket, and the launcher asks Linux who the other side is.
 - A job gets one of the two places when its whole request is there. A request has 2 seconds to arrive, and 8 can be open at once.
 - Each request is read by a process of its own. The first process of the launcher never touches what the website sends, so the website can't stop it. It ends everything that takes too long.
-- `site` is another user number at each start, and can have at most 320 processes and threads. So the website can't use up what the launcher needs to end a job.
+- `site` is another user number at each start. The launcher gives it the folder of the database, but only if that belonged to root or to an earlier `site`. If anybody else owns the folder, the website doesn't start. So a disk that is mounted there later needs root as its owner, and two containers can't use it at the same time.
+- `site` can have at most 320 processes and threads. So the website can't use up what the launcher needs to end a job.
 - The folder of a job is in `/run/jobs`, where only root can make something. A helper with the user of the job empties it, and root only deletes the empty folder. So a link or a very deep folder of a job never leads root anywhere.
 - The user of a job is used again only when all its processes have ended and its folder is gone.
 - The launcher keeps 5 of the rights of root: to give a folder away, to open it, to end processes, and to change the user and the group.

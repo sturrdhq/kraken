@@ -622,10 +622,31 @@ static void close_pipes(Door* d) {
     d->from = d->to = -1;
 }
 
-/* Starts what is missing. Says if there are enough. */
+/* Cleans up after a door that didn't end well. The place stays taken until then, also if there is no process for this
+ * yet. */
+static bool start_cleaning(Door* d) {
+    d->pid = start();
+    if (d->pid == 0) {
+        close_from(3);
+        if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) give_up("PR_SET_CHILD_SUBREAPER");
+        _exit(clean_up(d->uid) ? 0 : 1);
+    }
+    if (d->pid < 0) {
+        d->pid = 0;
+        return false;
+    }
+    d->until = now_ms() + CLEAN_MS;
+    return true;
+}
+
+/* Starts what is missing. If it says no, somebody has to call it again soon. */
 static bool open_doors(int listening) {
     for (int i = 0; i < DOORS; i++) {
         if (doors[i].pid != 0) continue;
+        if (doors[i].cleaning) {
+            if (!start_cleaning(&doors[i])) return false;
+            continue;
+        }
         int from[2], to[2];
         if (pipe2(from, O_CLOEXEC) != 0) return false;
         if (pipe2(to, O_CLOEXEC) != 0) {
@@ -685,24 +706,14 @@ static void listen_to(Door* d) {
     }
 }
 
-/* If a door with a job didn't end well, somebody else has to clean up. */
+/* If a door with a job didn't end well, another process has to clean up. */
 static void door_ended(Door* d, int code) {
     bool well = WIFEXITED(code) && WEXITSTATUS(code) == 0;
     close_pipes(d);
     if (d->uid != 0 && !well && !d->cleaning) {
         say("job %u did not end well, cleaning up", (unsigned)d->uid);
-        pid_t pid = start();
-        if (pid == 0) {
-            close_from(3);
-            if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) give_up("PR_SET_CHILD_SUBREAPER");
-            _exit(clean_up(d->uid) ? 0 : 1);
-        }
-        if (pid > 0) {
-            *d = (Door){.pid = pid, .from = -1, .to = -1, .uid = d->uid, .cleaning = true};
-            d->until = now_ms() + CLEAN_MS;
-            return;
-        }
-        say("could not clean up: %s", strerror(errno));
+        *d = (Door){.from = -1, .to = -1, .uid = d->uid, .cleaning = true};
+        return; /* `open_doors` starts it */
     }
     if (d->uid != 0 && !well) {
         say("the folder of job %u is still there, and its user isn't used again", (unsigned)d->uid);
@@ -738,7 +749,11 @@ static void give_data(void) {
     int in = open(DATA, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
     if (in < 0 || fstat(in, &st) != 0) give_up(DATA);
-    if (!was_of_site(st.st_uid) || fchown(in, site_user, site_user) != 0) give_up(DATA);
+    if (!was_of_site(st.st_uid)) {
+        say(DATA " belongs to user %u, and not to root", (unsigned)st.st_uid);
+        _exit(1);
+    }
+    if (fchown(in, site_user, site_user) != 0) give_up(DATA);
     static const char* const FILES[] = {"site.db", "site.db-wal", "site.db-shm", "site.db-journal"};
     for (size_t i = 0; i < COUNT(FILES); i++) {
         if (fstatat(in, FILES[i], &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
@@ -836,7 +851,7 @@ int main(int argc, char** argv) {
     bool enough = true;
     for (;;) {
         bool now_enough = open_doors(listening);
-        if (enough && !now_enough) say("could not start a process for requests: %s", strerror(errno));
+        if (enough && !now_enough) say("could not start a process, trying again: %s", strerror(errno));
         enough = now_enough;
         give_places();
 

@@ -211,6 +211,8 @@ check "the website can end in peace, and its exit code counts" "$code $((($(date
 start /bin/sh -c 'sleep 1; kill -9 $$'; wait "$launcher"; check "a website that is killed ends the launcher" $? 137; launcher=
 launcher /nowhere >/dev/null 2>&1; check "a website that isn't there" $? 1
 as 10001 launcher /bin/true >/dev/null 2>&1; check "it has to start as root" $? 1
+chown 1000 /var/lib/kraken-site; launcher /bin/true >"$top/log" 2>&1; check "a database folder of somebody else" "$? $(cat "$top/log")" "1 launcher: /var/lib/kraken-site belongs to user 1000, and not to root"
+chown 0 /var/lib/kraken-site
 
 # ---- how long one program takes, for the person who reads this ----
 start /bin/sleep 600
@@ -222,4 +224,4 @@ echo "        one program: $(times direct) ms with the sandbox alone, $(times th
 stop
 
 echo "$good of $((good + red)) passed"
-[ $red = 0 ] && [ $good -ge 57 ]
+[ $red = 0 ] && [ $good -ge 58 ]
