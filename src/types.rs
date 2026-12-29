@@ -820,7 +820,7 @@ impl TotalOp {
     pub fn result(self, item: &Type, copies: bool) -> Type {
         match (self, item) {
             (Self::Sum, _) => item.clone(),
-            (_, Type::Int(_) | Type::Float(_) | Type::Char) if copies => Type::Optional(Box::new(item.clone())),
+            (_, Type::Int(_) | Type::Float(_) | Type::Char | Type::StrView) if copies => Type::Optional(Box::new(item.clone())),
             _ => Type::Optional(Box::new(Type::make_ref(false, item.clone()))),
         }
     }

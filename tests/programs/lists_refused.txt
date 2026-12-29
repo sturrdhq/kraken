@@ -769,35 +769,47 @@ fn main() { let ages = ["Ada": 36]
 print(ages.last()) }
 //> `[&str: int]` has no method `last`
 
-=== sum_of_items_that_are_no_numbers
-struct User { age: int }
-fn main() {
-    print(["a", "b"].sum())
-    print([true, false].sum())
-    print([User(age: 1)].sum())
-}
+=== sum_of_texts
+fn main() { print(["a", "b"].sum()) }
 //> `.sum()` adds up numbers, and the items of this list are `&str`
+
+=== sum_of_answers
+fn main() { print([true, false].sum()) }
 //> `.sum()` adds up numbers, and the items of this list are `bool`
+
+=== sum_of_users
+struct User { age: int }
+fn main() { print([User(age: 1)].sum()) }
 //> `.sum()` adds up numbers, and the items of this list are `User`
 
-=== largest_of_items_without_an_order
+=== largest_user
 struct User { age: int }
-fn main() {
-    let users = [User(age: 1)]
-    print(users.max())
-    print([true].min())
-}
-//> `.max()` needs items with an order, and `User` has no `<`
-//> `.min()` needs items with an order, and `bool` has no `<`
+fn main() { print([User(age: 1)].max() == none) }
+//> `.max()` works for numbers, `char` and text, and `User` has no order
+
+=== smallest_answer
+fn main() { print([true].min()) }
+//> `.min()` works for numbers, `char` and text, and `bool` has no order
 
 === largest_of_a_list_and_a_number
-fn main() {
-    let xs = [1, 2]
-    print(xs.max(5))
-    print(xs.sum(0))
-}
+fn main() { print([1, 2].max(5)) }
 //> `.max()` of a list takes no arguments
+
+=== sum_from_a_start
+fn main() { print([1, 2].sum(0)) }
 //> `.sum()` of a list takes no arguments
+
+=== largest_of_nothing
+fn main() { print([].max()) }
+//> ?
+
+=== smallest_letter_as_a_pointer
+fn main() {
+    let letters = ['b', 'a']
+    let first: &char? = letters.min()
+    print(first)
+}
+//> ?
 
 === largest_text_while_the_list_changes
 fn main() {
@@ -820,7 +832,7 @@ fn main() { print(top()) }
 struct User { age: int }
 fn largest[T](xs: &[T]) -> &T? { return xs.max() }
 fn main() { print(largest(&[User(age: 1)]) == none) }
-//> `.max()` needs items with an order, and `User` has no `<`
+//> `.max()` works for numbers, `char` and text, and `User` has no order
 
 === largest_of_a_map
 fn main() { let ages = ["Ada": 36]

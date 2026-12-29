@@ -354,8 +354,8 @@ pub const METHODS: &[Method] = &[
     method(On::Numbers, "sum", "sum() -> T", false, "All items added up, with `+`. 0 if there are none."),
     method(On::Ordered, "min", "min() -> T?", false, "The smallest item, or `none` if there are no items. A `nan` doesn't count."),
     method(On::Ordered, "max", "max() -> T?", false, "The largest item, or `none` if there are no items. A `nan` doesn't count."),
-    method(On::Texts, "min", "min() -> &T?", false, "Borrows the first text in the order of `<`, or `none` if there are no items."),
-    method(On::Texts, "max", "max() -> &T?", false, "Borrows the last text in the order of `<`, or `none` if there are no items."),
+    method(On::Texts, "min", "min() -> &str?", false, "Borrows the first text in the order of `<`, or `none` if there are no items."),
+    method(On::Texts, "max", "max() -> &str?", false, "Borrows the last text in the order of `<`, or `none` if there are no items."),
     method(
         On::List,
         "retain",
@@ -7620,6 +7620,7 @@ impl Walker {
             ("min" | "max", Ty::List(item) | Ty::Array(item, _)) if is_number(&item) || *item == Ty::named("char") => {
                 Ty::opt(item.settled())
             }
+            ("min" | "max", Ty::List(item) | Ty::Array(item, _)) if item.receiver() == On::Text => Ty::opt(Ty::view()),
             ("min" | "max", Ty::List(item) | Ty::Array(item, _)) => Ty::opt(Ty::reference(false, *item)),
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
             ("get_or_insert", Ty::Map(_, value)) => Ty::reference(true, *value),

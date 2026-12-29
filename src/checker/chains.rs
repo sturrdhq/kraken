@@ -33,6 +33,8 @@ pub(super) enum ListFn {
     /// `.len()` and `.is_empty()` behind a `filter` or a `map`.
     Len,
     IsEmpty,
+    /// `.sum()`, `.min()` and `.max()` behind one, for items that a loop can keep: numbers, `char` and `&str`.
+    Total(TotalOp),
 }
 
 impl ListFn {
@@ -101,9 +103,18 @@ impl<'a> FnChecker<'a> {
             return None;
         };
         let before = self.findings.list_calls.get(&object.span).filter(|call| call.op.is_step()).cloned();
+        let total = TotalOp::method(&method.name).filter(|_| args.is_empty());
         let op = match (&method.name[..], &before) {
             ("len", Some(_)) if args.is_empty() => ListFn::Len,
             ("is_empty", Some(_)) if args.is_empty() => ListFn::IsEmpty,
+            (_, Some(before)) if total.is_some() => {
+                let op = total?;
+                let fits = before.item.is_numeric() || op != TotalOp::Sum && matches!(before.item, Type::Char | Type::StrView);
+                if !fits || !self.copies_item(&before.item, method.span.hidden(0)) {
+                    return None;
+                }
+                ListFn::Total(op)
+            }
             (name, _) => ListFn::of(name)?,
         };
         let pointers = std::iter::successors(Some(&recv.ty), |ty| match ty {
@@ -123,6 +134,7 @@ impl<'a> FnChecker<'a> {
         let given = match op {
             ListFn::Len => Type::Int(IntType::Usize),
             ListFn::IsEmpty => Type::Bool,
+            ListFn::Total(op) => op.result(&call.item, true),
             _ => self.check_item_fn(&mut call, method, (object.span, before.is_some()), args, expected, span)?,
         };
         if given.is_error() {
@@ -197,7 +209,7 @@ impl<'a> FnChecker<'a> {
                 if call.op == ListFn::Filter { Type::List(item) } else { Type::Optional(item) }
             }
             ListFn::Any | ListFn::All => Type::Bool,
-            ListFn::Count | ListFn::Len | ListFn::IsEmpty => Type::Int(IntType::Usize),
+            ListFn::Count | ListFn::Len | ListFn::IsEmpty | ListFn::Total(_) => Type::Int(IntType::Usize),
         })
     }
 
@@ -430,6 +442,8 @@ impl Chain {
         let mut new = Writer { name, count: 9 };
         let item = |number: usize| format!("the item{}", mark(name, number));
         let (list, result) = (format!("the list{}", mark(name, 0)), format!("the result{}", mark(name, 0)));
+        // For `min` and `max`.
+        let (best, is_some) = (format!("the best{}", mark(name, 0)), format!("the first is there{}", mark(name, 0)));
 
         // The list, as the loop goes over it.
         let first = &self.steps[0].call;
@@ -470,6 +484,14 @@ impl Chain {
             (_, ListFn::Count | ListFn::Len) => Some((usize_, zero())),
             (_, ListFn::Any) => Some((Type::Bool, flag(false))),
             (_, ListFn::All | ListFn::IsEmpty) => Some((Type::Bool, flag(true))),
+            (_, ListFn::Total(TotalOp::Sum)) => Some((last.call.item.clone(), new.start_of(None, &last.call.item))),
+            (_, ListFn::Total(op)) => {
+                let item = last.call.item.clone();
+                let (start, no) = (new.start_of(Some(op), &item), new.expr(flag(false)));
+                let start = new.expr(start);
+                before.extend([new.let_(true, &best, Some(item.clone()), start), new.let_(true, &is_some, None, no)]);
+                Some((Type::Optional(Box::new(item)), ExprKind::Literal(Literal::None)))
+            }
         };
         let has_result = start.is_some();
         if let Some((ty, value)) = start {
@@ -562,6 +584,29 @@ impl Chain {
                     round.push(new.stmt(StmtKind::Expr { expr: push, has_semi: true }));
                 }
                 ListFn::Len => round.push(new.add_one(&result)),
+                ListFn::Total(TotalOp::Sum) => {
+                    let (target, value) = (new.ident(&result), new.ident(&item(at)));
+                    round.push(new.stmt(StmtKind::Assign { target, op: AssignOp::AddAssign, value }));
+                }
+                ListFn::Total(op) => {
+                    let value = new.ident(&item(at));
+                    let yes = new.expr(flag(true));
+                    if last.call.item.is_numeric() {
+                        // The best number so far starts with one that no item can be worse than. So clang can take
+                        // several items at once.
+                        let so_far = new.ident(&best);
+                        let better = new.method(so_far, op.name(), vec![value]);
+                        round.extend([new.assign(&best, better), new.assign(&is_some, yes)]);
+                    } else {
+                        let sign = if op == TotalOp::Min { BinaryOp::Lt } else { BinaryOp::Gt };
+                        let (there, new_one, so_far) = (new.ident(&is_some), new.ident(&item(at)), new.ident(&best));
+                        let is_first = new.unary(UnaryOp::Not, there);
+                        let is_better = new.binary(sign, new_one, so_far);
+                        let cond = new.binary(BinaryOp::Or, is_first, is_better);
+                        let then = vec![new.assign(&best, value), new.assign(&is_some, yes)];
+                        round.push(new.if_(cond, then));
+                    }
+                }
                 ListFn::IsEmpty => {
                     let value = new.expr(flag(false));
                     round.push(new.assign(&result, value));
@@ -576,6 +621,11 @@ impl Chain {
         let body = Block { stmts: round, span: body_span };
         let binding = Ident { name: item(0), span: name };
         before.push(new.stmt(StmtKind::For { binding, value: None, iter: over, body }));
+        if matches!((has_result, last.call.op), (true, ListFn::Total(TotalOp::Min | TotalOp::Max))) {
+            let (cond, value) = (new.ident(&is_some), new.ident(&best));
+            let then = vec![new.assign(&result, value)];
+            before.push(new.if_(cond, then));
+        }
         if has_result {
             let expr = new.ident(&result);
             before.push(new.stmt(StmtKind::Expr { expr, has_semi: false }));
@@ -647,6 +697,32 @@ impl Writer {
 
     fn unary(&mut self, op: UnaryOp, expr: Expr) -> Expr {
         self.expr(ExprKind::Unary { op, expr: Box::new(expr) })
+    }
+
+    fn binary(&mut self, op: BinaryOp, left: Expr, right: Expr) -> Expr {
+        self.expr(ExprKind::Binary { left: Box::new(left), op, right: Box::new(right) })
+    }
+
+    /// The first value of a sum, or the number that every other one is smaller (`min`) or larger than. For floats that is a
+    /// nan, which `min` and `max` leave out.
+    fn start_of(&mut self, op: Option<TotalOp>, item: &Type) -> ExprKind {
+        let int = |value: u128| ExprKind::Literal(Literal::Int { value, suffix: None });
+        let zero = || ExprKind::Literal(Literal::Float { value: 0.0, single: 0.0, suffix: None });
+        match (op, item) {
+            (None | Some(TotalOp::Sum), Type::Float(_)) => zero(),
+            (_, Type::Float(_)) => {
+                let (a, b) = (self.expr(zero()), self.expr(zero()));
+                self.binary(BinaryOp::Div, a, b).kind
+            }
+            (Some(TotalOp::Min), Type::Int(ty)) => int(ty.max_unsigned()),
+            (Some(TotalOp::Max), Type::Int(ty)) if ty.is_signed() => {
+                let least = self.expr(int(ty.max_neg_magnitude()));
+                self.unary(UnaryOp::Neg, least).kind
+            }
+            (_, Type::Char) => ExprKind::Literal(Literal::Char('\0')),
+            (_, Type::StrView) => ExprKind::Literal(Literal::Str(String::new())),
+            _ => int(0),
+        }
     }
 
     fn method(&mut self, object: Expr, name: &str, args: Vec<Expr>) -> Expr {

@@ -3527,7 +3527,11 @@ impl<'a> CGenerator<'a> {
                 let some = if is_nullable_pointer(&opt) {
                     format!("{place} = _best;")
                 } else {
-                    let value = if *item == Type::Str { "kr_str_as_view(_best)".to_string() } else { self.ref_to(item, "*_best") };
+                    let value = match item {
+                        _ if by_value => "*_best".to_string(),
+                        Type::Str => "kr_str_as_view(_best)".to_string(),
+                        _ => self.ref_to(item, "*_best"),
+                    };
                     self.put_some(&opt, &place, &value)
                 };
                 (format!("const {ct}* _best = &_xs[0]; for (size_t _i = 1; _i < _n; _i++) if ({is_better}) _best = &_xs[_i];"), some)
@@ -3543,7 +3547,9 @@ impl<'a> CGenerator<'a> {
         };
         let none = match &opt {
             opt if is_nullable_pointer(opt) => format!("{place} = NULL;"),
-            opt if *item == Type::Str => format!("{place}.val.ptr = NULL; {}", self.put_none(opt, &place)),
+            opt if *opt == Type::Optional(Box::new(Type::StrView)) => {
+                format!("{place}.val.ptr = NULL; {}", self.put_none(opt, &place))
+            }
             opt => self.put_none(opt, &place),
         };
         writeln!(self.out, "    {{ {items} if (_n > 0) {{ {best} {some} }} else {{ {none} }} }}").unwrap();

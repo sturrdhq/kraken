@@ -1101,9 +1101,9 @@ fn main() {
     let wide: [u64] = [1, u64.max - 1]
     print(wide.sum(), wide.min(), wide.max())
     let long: [i128] = [i128.min, i128.max]
-    print(long.sum(), long.min() == i128.min, long.max() == i128.max)
+    print(long.sum(), long.min(), long.max())
     let longest: [u128] = [u128.max - 5, 5]
-    print(longest.sum() == u128.max, longest.min(), longest.max() == u128.max - 5)
+    print(longest.sum() == u128.max, longest.min(), longest.max())
     let few: [u32] = [u32.max, 0]
     print(few.sum(), few.min(), few.max())
     let halves: [f32] = [0.5, 1.5, -2.25]
@@ -1118,26 +1118,28 @@ fn main() {
 //> 0 -128 127
 //> -1 -32768 32767
 //> 18446744073709551615 1 18446744073709551614
-//> -1 true true
-//> true 5 true
+//> -1 -170141183460469231731687303715884105728 170141183460469231731687303715884105727
+//> true 5 340282366920938463463374607431768211450
 //> 4294967295 0 4294967295
 //> -0.25 -2.25 1.5
 //> 'a' 'é'
 === the_largest_float_of_lists_of_every_length
 fn by_hand(xs: &[f64], most: bool) -> f64? {
     let mut best = xs.first().copy() else { return none }
-    for x in xs[1..] { best = if most { best.max(*x) } else { best.min(*x) } }
+    for x in xs[1..] { best = if most { best.max(x) } else { best.min(x) } }
     return best
 }
 
 fn same(a: f64?, b: f64?) -> bool {
     let a = a else { return b.is_none() }
     let b = b else { return false }
-    return a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()
+    if a.is_nan() || b.is_nan() { return a.is_nan() && b.is_nan() }
+    // 1 / 0.0 and 1 / -0.0 are different.
+    return a == b && 1.0 / a == 1.0 / b
 }
 
 fn main() {
-    let special = [f64.nan, f64.infinity, -f64.infinity, 0.0, -0.0, 1.0, -1.0]
+    let special = [f64.nan, f64.inf, -f64.inf, 0.0, -0.0, 1.0, -1.0]
     let mut wrong = 0
     let mut tried = 0
     let mut seed: u64 = 1
@@ -1156,8 +1158,8 @@ fn main() {
         }
     }
     print(tried, wrong)
-    print([-0.0, 0.0].max().string(), [0.0, -0.0].min().string(), [f64.nan, 2.0, f64.nan].min(), [f64.nan].max())
-    let mut zeros: [f32] = [-0.0; 40].copy()
+    print([-0.0, 0.0].max(), [0.0, -0.0].min(), [f64.nan, 2.0, f64.nan].min(), [f64.nan].max())
+    let mut zeros: [f32; 40] = [-0.0; 40]
     print(zeros.max(), zeros.min())
     zeros[39] = 0.0
     print(zeros.max(), zeros.min(), zeros.sum())
@@ -1226,8 +1228,8 @@ fn main() {
     let mut own = made(20)
     let mut rounds = 0
     while own.sum() > 0 {
-        let most = own.max() else break
-        let at = own.index_of(most) else break
+        let most = own.max() else { break }
+        let at = own.index_of(most) else { break }
         own.remove(at)
         rounds += 1
     }

@@ -3886,4 +3886,23 @@ fn main() {
     print(["a", "b"].sum())
     print([User(age: 1)].min() == none)
 }
-//> 
+//> error: `.max()` of a list takes no arguments
+//>  --> main.kr:5:11
+//>   |
+//> 5 |     print(xs.max(5))
+//>   |           ^^^^^^^^^
+//>   = help: `xs.max()` is the largest item of the list. For two numbers, it is `a.max(b)`
+//>
+//> error: `.sum()` adds up numbers, and the items of this list are `&str`
+//>  --> main.kr:6:11
+//>   |
+//> 6 |     print(["a", "b"].sum())
+//>   |           ^^^^^^^^^^^^^^^^
+//>   = help: to put texts together, use `.join("")`
+//>
+//> error: `.min()` works for numbers, `char` and text, and `User` has no order
+//>  --> main.kr:7:11
+//>   |
+//> 7 |     print([User(age: 1)].min() == none)
+//>   |           ^^^^^^^^^^^^^^^^^^^^
+//>   = help: say which number of each `User` you mean: `.map(|x| x.age).min()`
