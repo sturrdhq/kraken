@@ -66,7 +66,7 @@ pub(crate) use generics::{replace_self, type_to_expr};
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
-use quoted::{Values, becomes_str, gives_only_quoted, known_so_far, points_to_text, quoted_fits, value_of};
+use quoted::{Values, becomes_str, gives_only_quoted, is_gone_after_block, known_so_far, points_to_text, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::{copied_by, has_only_quoted, is_key_to_read};
 pub(crate) use traits::is_name_of;
