@@ -1075,6 +1075,13 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_ITS_OWN)
 #define KR_ITS_OWN * restrict
 #endif
+#if !defined(KR_READABLE)
+#if defined(__x86_64__)
+#define KR_READABLE static 1
+#else
+#define KR_READABLE
+#endif
+#endif
 #if defined(__has_attribute)
 #if __has_attribute(not_tail_called)
 #define KR_KEEPS_CALLER __attribute__((not_tail_called))

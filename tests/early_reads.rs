@@ -1,5 +1,5 @@
-//! Clang may read everything that a `&` points to as long as the function runs (`static 1`, see `param` in src/codegen_c.rs). So
-//! nothing that a program frees in that time may be read too early.
+//! On x86-64, clang may read everything that a `&` points to as long as the function runs (`KR_READABLE`, see `param` in
+//! src/codegen_c.rs). So nothing that a program frees in that time may be read too early.
 
 mod common;
 
@@ -10,8 +10,9 @@ use std::{env, fs, process};
 use common::limit::InTime;
 use common::text;
 
-/// The C compiler with the settings of a release build. With `-fno-inline`, every function keeps its parameters.
-const CLANG: [&str; 7] = [
+/// The C compiler with the settings of a release build. With `-fno-inline`, every function keeps its parameters. And every
+/// processor gets the promise here, not only x86-64.
+const CLANG: [&str; 8] = [
     "-std=c11",
     "-fwrapv",
     "-fexceptions",
@@ -19,6 +20,7 @@ const CLANG: [&str; 7] = [
     "-O3",
     "-fno-inline",
     "-DKR_PLAIN_MALLOC",
+    "-DKR_READABLE=static 1",
 ];
 
 const MANIFEST: &str = "[package]
@@ -77,8 +79,8 @@ const FENCE: (&str, &str) = ("fence.h", include_str!("early_reads/fence.h"));
 fn a_freed_value_is_not_read_early() {
     let folder = Folder::new("freed", &[FENCE, ("main.kr", include_str!("early_reads/main.kr"))]);
     let code = folder.kraken(&["emit-c", "main.kr"]);
-    assert!(code.contains("kr_fn_cut(KrS_Node v0[restrict static 1], bool v1)"));
-    assert!(code.contains("kr_fn_with_other_owner(KrS_Room const v0[static 1], "));
+    assert!(code.contains("kr_fn_cut(KrS_Node v0[restrict KR_READABLE], bool v1)"));
+    assert!(code.contains("kr_fn_with_other_owner(KrS_Room const v0[KR_READABLE], "));
     // The panic in there is caught, but the exit code still tells about it.
     let want = "1\n3 -1 3\n0 0\n3\n5\ncloses 10\n10\n1\ncloses 4\ntrue\ncloses 6\ncloses 2\n";
     assert_eq!(folder.run_fenced(&code), (Some(1), want.to_string()));
@@ -110,6 +112,27 @@ int main(int argc, char** argv) {{
     let folder = Folder::new("fence", &[FENCE]);
     assert_eq!(folder.run_fenced(&program("")), (Some(0), "7\n".to_string()));
     assert_eq!(folder.run_fenced(&program("static 1")), (None, String::new()));
+}
+
+/// On ARM, some programs got slower with it.
+#[test]
+fn only_x86_64_is_told_that_a_borrow_can_be_read() {
+    let folder = Folder::new("kinds", &[("main.kr", include_str!("early_reads/main.kr"))]);
+    let code = folder.kraken(&["emit-c", "main.kr"]);
+    let start = code.find("#if !defined(KR_READABLE)").expect("the promise");
+    let end = start + code[start..].find("#endif\n#endif\n").expect("its end") + "#endif\n#endif\n".len();
+    fs::write(folder.0.join("kinds.c"), format!("{}long f(long const v[KR_READABLE]);\n", &code[start..end])).expect("the C code");
+    let want = [
+        ("x86_64-linux-gnu", "long f(long const v[static 1]);"),
+        ("x86_64-apple-darwin", "long f(long const v[static 1]);"),
+        ("aarch64-linux-gnu", "long f(long const v[]);"),
+        ("arm64-apple-darwin", "long f(long const v[]);"),
+    ];
+    for (computer, line) in want {
+        let out = folder.run(Command::new("clang").args(["-E", "-P", &format!("--target={computer}"), "kinds.c"]));
+        assert!(out.status.success(), "{computer}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout).trim(), line, "{computer}");
+    }
 }
 
 #[test]
