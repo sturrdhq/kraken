@@ -554,10 +554,22 @@ fn main() { print(add(1)) }
 ```
 
 ```text
-error: `add` needs `b`
+error: `add` takes 2 arguments, found 1
 ```
 
-**Fix:** Compare it with the signature. Only a parameter with a [default value](ref-functions.md#default-values) can be left out.
+If the function has [default values](ref-functions.md#default-values), the message names the parameter that is missing:
+
+```kraken error
+fn connect(host: &str, port: int = 8080) { print(host, port) }
+
+fn main() { connect() }
+```
+
+```text
+error: `connect` needs `host`
+```
+
+**Fix:** Compare it with the signature. Only a parameter with a default value can be left out.
 
 ### default-value
 
