@@ -246,6 +246,21 @@ KR_UNUSED KR_NOINLINE static uint8_t* kr_map_widen(void* map, size_t entry, size
     return entries + cap * entry;
 }
 
+/* Gives an empty map the table that it has after `count` entries, so that a map literal makes only one. */
+KR_UNUSED KR_NOINLINE static void kr_map_make_room(void* map, size_t entry, size_t count) {
+    size_t cap = kr_map_grown(0, 0, entry);
+    while (kr_map_room(cap) < count) cap *= 2u;
+    void* entries = kr_map_table(cap, entry);
+    memcpy(map, &entries, sizeof(entries));
+    kr_map_write(map, offsetof(KrMapAny, cap), cap);
+    kr_map_write(map, offsetof(KrMapAny, left), kr_map_room(cap));
+}
+
+/* The same, if the table that comes with the first entry is too small. Both sizes are known in the program. */
+KR_UNUSED static inline void kr_map_with_room(void* map, size_t entry, size_t count) {
+    if (count > kr_map_room(kr_map_grown(0, 0, entry))) kr_map_make_room(map, entry, count);
+}
+
 /* The full slots of a group, as 8 bits, in the order in which this run goes through a group.
  *
  * New entries take the lowest free slot of a group, so a small map has its entries in the order in which they came.
