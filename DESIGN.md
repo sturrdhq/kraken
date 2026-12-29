@@ -343,7 +343,7 @@ fn main() {
 - **`.copy()` gives a `str` there** however many pointers lead to the text: `word` can be a `&str`, a `&&str` or a `&mut str`. Where no `str` is needed, a copy of a `&&str` is a `&str`.
 - **A `str` is never copied.** `greet(name)` with a `str` gives it away, so using `name` later is an error. `greet(name.copy())` keeps it. `kraken lint` says where a copy isn't needed.
 - **Without a type, it stays a `&str`:** `let x = "a"`, `["a", "b"]`, and `id("a")` in `fn id[T](x: T)`. So to change a text later, write `let mut out = str("")` or `let mut out: str = ""`.
-- **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`.
+- **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`. Formatted text next to one is a new `str` and needs no copy, wherever it stands.
 - **Where the text is only read, it needs no copy:** `name == "Ada"`, `ages[word]`, `ages[word] += 1`, `names.contains(word)` and `when &name { "Ada" { .. } }` use the text where it is. Only `names == ["Ada"]` makes the list first. `ages[word.copy()] = 1` needs one, because the key can be new.
 - **A text in quotes works as a `&&str` too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
 

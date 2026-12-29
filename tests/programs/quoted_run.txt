@@ -566,3 +566,30 @@ fn main() {
 //> tside y
 //> 2
 //> 1 "two, which is long enough too" one text that is long enough
+
+=== formatted_text_follows_a_later_value
+fn own(n: int) -> str { return str(n * 2) }
+
+fn name(n: int) -> str {
+    let made = when n { 0 { "none" } 1 { f"a{n}" } _ { own(n) } }
+    return made
+}
+
+fn main() {
+    for n in 0..3 { print(name(n)) }
+    let n = 4
+    let mut all = ["x", f"y{n}", own(n)]
+    all[1].push('!')
+    print(all)
+    let mut one = n > 3 ? (n > 5 ? "big" : f"about {n}") : own(n)
+    one.push('.')
+    print(one)
+    let by_name = ["a": f"{n}", "b": own(n)]
+    print(by_name["a"], by_name["b"])
+}
+//> none
+//> a1
+//> 4
+//> ["x", "y4!", "8"]
+//> about 4.
+//> 4 8

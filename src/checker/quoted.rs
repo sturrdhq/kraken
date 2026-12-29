@@ -330,7 +330,9 @@ impl<'a> FnChecker<'a> {
         let Values { quoted, others, branches, .. } = before();
         let places = quoted.into_iter().chain(branches);
         self.findings.expr_types.extend(places.map(|place| (place, Type::Str)));
-        others.into_iter().for_each(|other| self.copy_text(&Type::Str, &Type::StrView, other));
+        // Formatted text makes a `str` by itself, if one is needed.
+        let to_copy = others.into_iter().filter(|other| !matches!(other.kind, ExprKind::Format(_)));
+        to_copy.for_each(|other| self.copy_text(&Type::Str, &Type::StrView, other));
         *ty = Type::Str;
         true
     }
