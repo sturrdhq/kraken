@@ -10133,7 +10133,9 @@ impl<'a> CGenerator<'a> {
             IrInst::ListTotal { dst, op, list, array, elem_ty, is_ref, at } => {
                 let hoisted = self.func.hoisted_bufs.get(list).filter(|hb| array.is_none() && !hb.is_str && hb.is_ref == *is_ref);
                 let (data, len) = match (array, hoisted) {
-                    (Some(len), _) => (format!("v{list}->data"), format!("(size_t){len}")),
+                    // In C, an array without items has no `data`.
+                    (Some(0), _) => ("NULL".to_string(), "0".to_string()),
+                    (Some(len), _) => (format!("v{list}->data"), len.to_string()),
                     (None, Some(hb)) => (hb.ptr_name.clone(), hb.len_name.clone()),
                     (None, None) => {
                         let list = self.fields_of(*list, *is_ref);
