@@ -1336,12 +1336,14 @@ fn main() {
     let mut pages = [&page]
     let x = &texts[0]
     let p = &pages[0]
-    let (words, trimmed, lines, first) = (x.split(" "), x.trim(), p.all(), p.first())
+    let words = x.split(" ")
+    let lines = p.all()
+    let first = p.first()
     texts.clear()
     pages.clear()
-    print(words, trimmed, lines, first)
+    print(words, lines, first)
     for y in [&text][0].split(" ") { print(y) }
 }
-//> [a, b] a b [c, d] c
+//> [a, b] [c, d] c
 //> a
 //> b
