@@ -280,6 +280,11 @@ fn main() {
 === if_let_with_the_type_of_the_number
 fn made() -> [int] { return [7, 8] }
 
+fn front(xs: &mut [int]) -> &mut int? {
+    if xs.is_empty() { return none }
+    return &mut xs[0]
+}
+
 fn largest(xs: &[int]) -> int {
     if let mut best: int = xs.get(0) {
         for x in xs { if x > best { best = x } }
@@ -302,7 +307,7 @@ fn main() {
         xs.push(first + 1)
         print(first, xs)
     }
-    if let first: int = xs.get_mut(0) { print(first * 2) }
+    if let first: int = front(&mut xs) { print(first * 2) }
     let next = if let n: int = xs.get(5) {
         n
     } else if let n: int = made().get(1) {
