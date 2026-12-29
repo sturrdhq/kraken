@@ -1031,9 +1031,13 @@ pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
     lower_with_tests(program, registry, false)
 }
 
-/// The place of the operator between two values: the first text after `left` that isn't a space.
+/// The place of the operator between two values: the first text after `left` that isn't a space. In code that the checker
+/// has written, as for `xs.map(f).sum()`, it is the place that the code was written for.
 fn operator_between(left: &Expr, right: &Expr) -> Span {
-    Span::new(left.span.end, right.span.start)
+    match left.span.is_hidden() {
+        true => left.span.shown(),
+        false => Span::new(left.span.end, right.span.start),
+    }
 }
 
 /// Lowers a validated Kraken AST including top-level `test` blocks for `kraken test`.
