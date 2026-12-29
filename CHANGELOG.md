@@ -14,6 +14,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **More lines that start with an operator get the message about the line before.** That is also the case after a line that starts with `-`, `*`, `&` or `||` itself. A line with `?` and the line with `:` after it give one message and not two, and so does a line that goes on in brackets over more lines. And `* b` after `let y = a` says that the line does nothing, and no longer that `b` isn't a pointer.
 - **`for x in c.receiver` reads a channel to its end.** The loop ends when all senders are closed and everything is read, as `while true` with `recv() else { break }` does. The receiver can still be used after the loop.
+  - `kraken lint` says so if such a loop waits forever, because the same function still has a sender itself, and shows the line that closes it. It only does if that is certain.
 
 ## 0.7.0
 
