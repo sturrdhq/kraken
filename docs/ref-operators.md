@@ -60,7 +60,7 @@ print(7.0 / 2.0, -7.5 % 2.0, 1.0 / 0.0)
 - `==` compares the content: every field of a struct, every item of a list, every entry of a map. A type can have [its own rule](ref-methods.md#equals).
 - `<` and the others work on numbers, characters and text. Text is compared byte by byte.
 - `str` and `&str` can be compared with each other: `name == "Ada"`.
-- Between two pointers, such as two `&User`, `==` asks if they lead to the same place. To compare what is there, write `*a == *b`. Pointers to text and `&[T]` compare their content.
+- Two pointers are equal if their values are: `&a == &b` gives the same as `a == b`. That also goes for pointers in a list, a struct or a map. [`same_place`](ref-built-in-functions.md#same_place) asks if two pointers lead to the same place in memory.
 - `nan` isn't equal to anything, also not to itself. Use [`is_nan`](ref-floats.md#is_nan).
 
 ```kraken
@@ -71,7 +71,7 @@ fn main() {
     let b = Point(x: 1, y: 2)
     let pa = &a
     let pb = &b
-    print(a == b, *pa == *pb, pa == pb, pa == pa)
+    print(a == b, pa == pb, same_place(pa, pb), same_place(pa, pa))
 }
 //> true true false true
 ```

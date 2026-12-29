@@ -93,6 +93,14 @@ A text that is [copied by itself](ref-text.md#where-a-str-is-needed), but for no
 
 A function of the library that has a new name, such as `clone_handle`, which is called [`share`](std-sync.md#share) now. Both are the same function. `--fix` changes it.
 
+### pointer-equality
+
+`==` or `!=` between two pointers, in a project whose `kraken.toml` names a Kraken before 0.7. There, it asked if both lead to the same place in memory. Now it compares the values. `--fix` writes [`same_place(a, b)`](ref-built-in-functions.md#same_place), which does what `==` did before.
+
+It also shows values with pointers inside, such as `a.next == b.next` for a field `next: &Node?`, or `users.contains(&user)` for a list of the type `[&User]`. These have no `--fix`: if you need the place, compare the pointers one by one.
+
+If the values are what you want, write `kraken = "0.7"` in [`kraken.toml`](tool-project.md), and the warnings go away.
+
 ### long-else
 
 A block after `else` that only gives a value: `load() else _ { 0 }`. Write `load() else 0`. `--fix` does it, if there is no comment in the block.
