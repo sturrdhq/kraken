@@ -123,6 +123,8 @@ fn main() {
         "0.1000000000000000055511151231257827", "true", "false", "null", "\"\"", "\"a\"",
         "\"é\\n\"", "\"a text of thirty-two letters now\"", "{}", "[]", "{ }", "[ ]", "[[]]",
         "[{}]",
+        // These go through `taken`, which copies the value as bytes. The search for leaks sees whether each one is freed once.
+        "[1]", "[\"a long text of more than 23 bytes\"]", "{\"a\": [1]}",
     ]
     let mut wrong = 0
     for text in &texts {
