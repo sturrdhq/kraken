@@ -89,7 +89,7 @@ fn with_a_queue() fails str {
     let asked = sync.spawn(|| ask_and_stop(port, [str("/job"), str("/job")]))
     print(ended(server, listener))
     print(queue.wait())
-    asked.wait()
+    let _ = asked.wait()
 }
 
 fn clean_up() -> int { while true { sync.sleep_ms(60000) } }
@@ -103,7 +103,8 @@ fn ask(port: u16, path: &str) -> net.TcpStream fails str {
     return stream
 }
 
-fn ask_and_stop(port: u16, paths: [str]) {
+/// Whether the server could be stopped.
+fn ask_and_stop(port: u16, paths: [str]) -> bool {
     let mut open: [net.TcpStream] = []
     for path in &paths {
         let stream = ask(port, path) else err {
@@ -114,11 +115,12 @@ fn ask_and_stop(port: u16, paths: [str]) {
     }
     net.stop() else err {
         print(err)
-        return
+        return false
     }
     // If they closed at once, `wait` could return `Ready`.
     sync.sleep_ms(300)
     open.clear()
+    return true
 }
 
 fn ended(server: ServerWith[Sender[str]], listener: net.TcpListener) -> str {
@@ -157,7 +159,7 @@ fn run(paths: [str]) fails str {
         if all.contains(what) { print(what) }
     }
     // The leak checker of clang doesn't find what a task that still sleeps has in its variables.
-    asked.wait()
+    let _ = asked.wait()
 }
 
 fn main() fails str {
