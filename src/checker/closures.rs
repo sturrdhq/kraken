@@ -276,6 +276,7 @@ impl<'a> FnChecker<'a> {
         true
     }
 
+    #[inline(never)]
     pub(super) fn check_closure(&mut self, closure: &'a Closure, expected: Option<&Type>, span: Span) -> ExprInfo {
         let expected = expected.map(Type::in_sum);
         let Some((can_change, wanted)) = expected.and_then(Type::as_closure) else {

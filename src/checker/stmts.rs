@@ -97,7 +97,7 @@ impl<'a> FnChecker<'a> {
             let span = block.stmts.last().map_or(block.span, |s| s.span);
             self.leave(first_var, &tail_info.borrowed_vars, Way::End, span);
             if !expect_value && self.return_type != Type::Void {
-                self.open_ends.insert(block.span, std::mem::replace(&mut self.last_type, Type::Void));
+                self.has_open_end(block.span);
             }
         }
 
@@ -218,7 +218,7 @@ impl<'a> FnChecker<'a> {
                     val_info.ty = Type::Error;
                 }
                 if val_info.ty == Type::Void {
-                    self.report(self.keeps_nothing(value, stmt.span));
+                    self.report_made(|this| this.keeps_nothing(value, stmt.span));
                     val_info.ty = Type::Error;
                 }
                 self.needs_value(&mut val_info, value);
@@ -295,10 +295,7 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut info, expr);
                 self.closure_fails(&info.ty);
                 if err_ty == Type::Unknown && !info.ty.is_error() && !generics::is_known(&info.ty) {
-                    let found = Diagnostic::error("nothing says what type this error has", expr.span)
-                        .with_code("closure-gives")
-                        .with_help("give the value a name with a type first, such as `let y: int? = none`");
-                    self.report(found);
+                    self.open_error(expr.span);
                     return true;
                 }
                 self.check_type_for(&err_ty, &mut info, expr, Wanted::Here);
@@ -475,6 +472,75 @@ impl<'a> FnChecker<'a> {
         self.report(found.with_some_help(help));
     }
 
+    /// Notes what the last statement gives in the block at `span`, where the function goes on.
+    #[inline(never)]
+    fn has_open_end(&mut self, span: Span) {
+        let last = std::mem::replace(&mut self.last_type, Type::Void);
+        self.open_ends.insert(span, last);
+    }
+
+    /// Reports that `target` can't change, and says whether the help shows where its pointer comes from.
+    #[cold]
+    #[inline(never)]
+    fn cannot_assign(&mut self, target: &Expr, ty: &Type, place: &PlaceInfo) -> bool {
+        let mut found = self.cannot_change(Change::Assign, Some(place), target.span);
+        let mut has_help = false;
+        if matches!(target.kind, ExprKind::Ident(_))
+            && !matches!(ty, Type::Ref { mutable: true, .. })
+            && let Some((help, change)) = place.root.and_then(|id| self.needs_source(id, Some(target), true))
+        {
+            (found.help, found.change, has_help) = (Some(help), change, true);
+        }
+        self.report(found);
+        has_help
+    }
+
+    /// Explains an assignment to `target`, a pointer of the type `ty`, that is meant for what it points at. If this is true,
+    /// the type of the `value` needs no error of its own.
+    #[inline(never)]
+    fn is_explained(
+        &mut self,
+        target: &Expr,
+        ty: &Type,
+        place: &PlaceInfo,
+        (value, given): (&Expr, &Type),
+        has_help: bool,
+    ) -> bool {
+        if !matches!(ty, Type::Ref { .. } | Type::Optional(_)) {
+            return false;
+        }
+        let mut is_explained = false;
+        if let Some(help) = self.two_pointers(target, ty, given, value).filter(|_| !place.mutable) {
+            let first = self.diagnostics.iter_mut().rfind(|d| d.span == target.span && d.code == Some("not-mutable"));
+            if let Some(first) = first {
+                (first.help, first.change) = (Some(help), Vec::new());
+            }
+            // A number for a `&mut int?` is the same mistake once more.
+            is_explained = self.kind != BodyKind::Alone && given != ty;
+        }
+        let given = if is_explained { &Type::Error } else { given };
+        if self.is_meant_behind(ty, given, value) {
+            // That the pointer itself can't change is the same mistake. If nothing behind it can, that is the only one.
+            self.take_back(target.span, &["not-mutable"]);
+            if place.mutable || !place.through_immutable_ref {
+                let found = self.changes_behind(target, ty, given, value);
+                self.report(found);
+            }
+            return true;
+        }
+        is_explained || has_help && matches!(ty, Type::Ref { inner, .. } if **inner == *given)
+    }
+
+    /// Reports a `fail` with a value that can be of several types, in a closure.
+    #[cold]
+    #[inline(never)]
+    fn open_error(&mut self, span: Span) {
+        let found = Diagnostic::error("nothing says what type this error has", span)
+            .with_code("closure-gives")
+            .with_help("give the value a name with a type first, such as `let y: int? = none`");
+        self.report(found);
+    }
+
     pub(super) fn check_assign_stmt(
         &mut self,
         target: &'a Expr,
@@ -532,9 +598,8 @@ impl<'a> FnChecker<'a> {
                 let mut v_info = self.check_expr(value, Some(&v_ty));
                 self.needs_value(&mut v_info, value);
                 if self.is_meant_behind(&v_ty, &v_info.ty, value) {
-                    let found = self.points_or_changes(target, &v_ty, &v_info.ty, value);
-                    self.report(found);
-                    v_info = ExprInfo { diverges: v_info.diverges, ..ExprInfo::error() };
+                    self.report_made(|this| this.points_or_changes(target, &v_ty, &v_info.ty, value));
+                    v_info.become_error();
                 }
                 self.check_value_type(&v_ty, &mut v_info, value);
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
@@ -622,14 +687,7 @@ impl<'a> FnChecker<'a> {
         if place.is_temporary() {
             self.cannot_assign_to_new(target, Some(&place));
         } else if !place.mutable {
-            let mut found = self.cannot_change(Change::Assign, Some(&place), target.span);
-            if matches!(target.kind, ExprKind::Ident(_))
-                && !matches!(target_info.ty, Type::Ref { mutable: true, .. })
-                && let Some((help, change)) = place.root.and_then(|id| self.needs_source(id, Some(target), true))
-            {
-                (found.help, found.change, has_help) = (Some(help), change, true);
-            }
-            self.report(found);
+            has_help = self.cannot_assign(target, &target_info.ty, &place);
         }
 
         // A closure has a pointer to it, so it has to be there when the closure is made.
@@ -690,26 +748,8 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut val_info, value);
 
         if op == AssignOp::Assign {
-            if let Some(help) = self.two_pointers(target, &target_info.ty, &val_info.ty, value).filter(|_| !place.mutable) {
-                let first = self.diagnostics.iter_mut().rfind(|d| d.span == target.span && d.code == Some("not-mutable"));
-                if let Some(first) = first {
-                    (first.help, first.change) = (Some(help), Vec::new());
-                }
-                // A number for a `&mut int?` is the same mistake once more.
-                if self.kind != BodyKind::Alone && val_info.ty != target_info.ty {
-                    val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
-                }
-            }
-            if self.is_meant_behind(&target_info.ty, &val_info.ty, value) {
-                // That the pointer itself can't change is the same mistake. If nothing behind it can, that is the only one.
-                self.take_back(target.span, &["not-mutable"]);
-                if place.mutable || !place.through_immutable_ref {
-                    let found = self.changes_behind(target, &target_info.ty, &val_info.ty, value);
-                    self.report(found);
-                }
-                val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
-            } else if has_help && matches!(&target_info.ty, Type::Ref { inner, .. } if **inner == val_info.ty) {
-                val_info = ExprInfo { diverges: val_info.diverges, ..ExprInfo::error() };
+            if self.is_explained(target, &target_info.ty, &place, (value, &val_info.ty), has_help) {
+                val_info.become_error();
             }
             self.check_value_type(&target_info.ty, &mut val_info, value);
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
@@ -857,7 +897,7 @@ impl<'a> FnChecker<'a> {
             self.needs_value(&mut cond_info, cond);
             self.close_temps(open);
             if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
-                self.report(self.wrong_condition("`while` condition", &cond_info.ty, cond));
+                self.wrong_condition("`while` condition", &cond_info.ty, cond);
             }
             // Capture state right after condition evaluates (the loop can exit here when `cond` is false).
             let mut cond_end = self.snapshot_vars();
