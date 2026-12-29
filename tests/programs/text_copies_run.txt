@@ -42,9 +42,21 @@ fn owned(s: &str) -> str? { return s.is_empty() ? none : s.copy() }
 fn main() {
     let own = str("a")
     let view = "a"
-    print(own == (maybe("a") else "none"), own == (maybe("") else NAME), own == (risky("a") else "none"))
-    print(view == (maybe("a") else "none"), own == (owned("a") else "none"), view == (owned("") else NAME.copy()))
-    print((maybe("a") else "none") == own, own != (maybe("") else { "a" }), own == (owned("") else own.copy()))
+    print(
+        own == (maybe("a") else "none"),
+        own == (maybe("") else NAME),
+        own == (risky("a") else "none"),
+    )
+    print(
+        view == (maybe("a") else "none"),
+        own == (owned("a") else "none"),
+        view == (owned("") else NAME.copy()),
+    )
+    print(
+        (maybe("a") else "none") == own,
+        own != (maybe("") else { "a" }),
+        own == (owned("") else own.copy()),
+    )
 }
 //> true false true
 //> true true false
@@ -105,7 +117,16 @@ fn main() {
     counter.add("q")
     counter.add("q")
     print(counter.again(), counter.again(), counter.seen["q"], counter.last)
-    print(m.len(), m["Ada"], m["Bob"], m["x"], m["y"], m[&key], m["other"], m["given away, and long enough for the heap"])
+    print(
+        m.len(),
+        m["Ada"],
+        m["Bob"],
+        m["x"],
+        m["y"],
+        m[&key],
+        m["other"],
+        m["given away, and long enough for the heap"],
+    )
 }
 //> {"Ada": 2} Ada
 //> User(name: "Bob", n: 2)
@@ -174,7 +195,119 @@ fn main() {
         let user = User(name: text.copy())
         print(user.name, m[user.name])
     }
+    let mut first = &mut a
+    print(count(&mut m, &mut first), a)
+}
+
+fn count(m: &mut [str: int], text: &mut &mut str) -> str {
+    *m.get_or_insert(text.copy(), 0) += 1
+    text.push('.')
+    *m.get_or_insert(text.copy(), text.len() as int) += 1
+    let both = [text.copy(), "quoted"]
+    return f"{both} {m.len()} {m[text.copy()]}"
 }
 //> ["one that is long enough for the heap!", "two"] one that is long enough for the heap? two
 //> one that is long enough for the heap? 2
 //> two 2
+//> ["one that is long enough for the heap?.", "quoted"] 3 39 one that is long enough for the heap?.
+
+=== keys_from_several_branches
+struct User { name: str, nick: &str }
+
+enum Kind { One, Two, Three }
+
+fn text(n: int) -> str { return f" a text that is long enough for the heap {n} " }
+
+fn add(m: &mut [str: int], kind: Kind, own: str, view: &str, change: &mut str, both: &&str) {
+    let yes = m.len() % 2 == 0
+    *m.get_or_insert(yes ? own.trim().copy() : own.copy(), 0) += 1
+    *m.get_or_insert(yes ? own.copy() : own.trim().copy(), 0) += 1
+    *m.get_or_insert(if yes { view.copy() } else { own.copy() }, 0) += 1
+    *m.get_or_insert(
+        if yes { own.copy() } else if m.len() > 3 { view.copy() } else { "quoted" },
+        0,
+    ) += 1
+    *m.get_or_insert(
+        when kind {
+            One { own.copy() }
+            Two { view.copy() }
+            Three { "quoted" }
+        },
+        0,
+    ) += 1
+    *m.get_or_insert(yes ? (m.len() > 2 ? view.copy() : own.copy()) : "quoted", 0) += 1
+    *m.get_or_insert(yes ? change.copy() : view.copy(), 0) += 1
+    *m.get_or_insert(yes ? view.copy() : change.copy(), 0) += 1
+    *m.get_or_insert(yes ? change.copy() : own.copy(), 0) += 1
+    *m.get_or_insert(yes ? both.copy() : view.copy(), 0) += 1
+    *m.get_or_insert(yes ? both.copy() : own.copy(), 0) += 1
+    *m.get_or_insert(yes ? view.copy() : both.copy(), 0) += 1
+    change.push('!')
+    let user = User(name: own.copy(), nick: view)
+    *m.get_or_insert(yes ? user.name.copy() : user.nick.copy(), 0) += 1
+    *m.get_or_insert(yes ? user.name.copy() : own.copy(), 0) += 1
+    change.push_str(user.name[..2])
+    *m.get_or_insert(user.name, 0) += 1
+    let names = [own.copy()]
+    *m.get_or_insert(names.get(0).copy() else view.copy(), 0) += 1
+    *m.get_or_insert(names.get(1).copy() else own.copy(), 0) += 1
+    // The last use of both, and only one of them is taken.
+    let other = view.copy()
+    *m.get_or_insert(yes ? own.copy() : other.copy(), 0) += 1
+}
+
+fn main() {
+    let mut m: [str: int] = [:]
+    let mut change = text(3)
+    for i in 0..12 {
+        let kind = when i % 3 {
+            0 { Kind.One }
+            1 { Kind.Two }
+            _ { Kind.Three }
+        }
+        let view = text(i / 2)
+        add(&mut m, kind, text(i % 4), &view, &mut change, &view[1..])
+    }
+    let mut keys: [str] = []
+    let mut all = 0
+    for name, n in &m {
+        keys.push(f"{name}={n}")
+        all += n
+    }
+    for i in 0..keys.len() {
+        for j in i + 1..keys.len() {
+            if keys[j] < keys[i] { keys.swap(i, j) }
+        }
+    }
+    for key in &keys { print(key) }
+    print(all, m.len())
+}
+//>  a text that is long enough for the heap 0 =34
+//>  a text that is long enough for the heap 1 =34
+//>  a text that is long enough for the heap 2 =34
+//>  a text that is long enough for the heap 3 ! a! a! a! a! a! a! a! a! a! a! a=1
+//>  a text that is long enough for the heap 3 ! a! a! a! a! a! a! a! a! a! a=2
+//>  a text that is long enough for the heap 3 ! a! a! a! a! a! a! a! a! a=1
+//>  a text that is long enough for the heap 3 ! a! a! a! a! a! a! a! a=2
+//>  a text that is long enough for the heap 3 ! a! a! a! a! a! a! a=1
+//>  a text that is long enough for the heap 3 ! a! a! a! a! a! a=1
+//>  a text that is long enough for the heap 3 ! a! a! a! a! a=2
+//>  a text that is long enough for the heap 3 ! a! a! a! a=2
+//>  a text that is long enough for the heap 3 ! a! a! a=2
+//>  a text that is long enough for the heap 3 ! a! a=1
+//>  a text that is long enough for the heap 3 ! a=2
+//>  a text that is long enough for the heap 3 =38
+//>  a text that is long enough for the heap 4 =9
+//>  a text that is long enough for the heap 5 =10
+//> a text that is long enough for the heap 0 =4
+//> a text that is long enough for the heap 0=3
+//> a text that is long enough for the heap 1 =3
+//> a text that is long enough for the heap 1=3
+//> a text that is long enough for the heap 2 =4
+//> a text that is long enough for the heap 2=3
+//> a text that is long enough for the heap 3 =2
+//> a text that is long enough for the heap 3=3
+//> a text that is long enough for the heap 4 =3
+//> a text that is long enough for the heap 5 =3
+//> quoted=9
+//> 216 28

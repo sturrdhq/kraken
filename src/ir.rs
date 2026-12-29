@@ -6482,7 +6482,7 @@ impl<'a> FnLowerer<'a> {
     fn value_to_compare(&mut self, mut id: LocalId) -> LocalId {
         match self.locals[id].ty.behind_pointers() {
             Type::Str if self.locals[id].ty == Type::Str => return self.view_of_text(id),
-            Type::Str => return self.coerce_if_needed(id, &Type::StrView),
+            Type::Str => return self.view_behind_pointers(id),
             ty if is_bytes(ty) => {
                 let ty = self.locals[id].ty.clone();
                 if !matches!(ty, Type::Ref { .. }) {
@@ -6502,6 +6502,18 @@ impl<'a> FnLowerer<'a> {
             id = dst;
         }
         id
+    }
+
+    /// The text that `id` leads to, however many pointers there are: a `&mut &mut str` too.
+    fn view_behind_pointers(&mut self, mut id: LocalId) -> LocalId {
+        while let Type::Ref { inner, .. } = self.locals[id].ty.clone()
+            && matches!(*inner, Type::Ref { .. })
+        {
+            let dst = self.new_local("_text_load", *inner);
+            self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(id) });
+            id = dst;
+        }
+        self.coerce_if_needed(id, &Type::StrView)
     }
 
     /// Goes to `arm_bb` if the optional `opt` has a value in the range of `pattern`.
@@ -8920,7 +8932,7 @@ impl<'a> FnLowerer<'a> {
         }
         let key = self.lower_expr(expr, None)?;
         if self.locals[key].ty != Type::Str {
-            return Some(self.coerce_if_needed(key, &Type::StrView));
+            return Some(self.view_behind_pointers(key));
         }
         let view = self.new_local("_kview", Type::StrView);
         self.emit(IrInst::StrAsView { dst: view, str_val: key, is_ref: false });

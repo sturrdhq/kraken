@@ -8,7 +8,7 @@ const RUN: &str = include_str!("programs/text_copies_run.txt");
 
 #[test]
 fn copies_of_texts_give_the_right_values() {
-    must_run(RUN, 4);
+    must_run(RUN, 5);
 }
 
 #[test]
