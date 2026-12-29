@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{must_be_refused, must_be_the_same, must_run};
+use common::{Source, must_be_refused, must_be_the_same, must_run, text};
 
 /// Where a line needs a `*` without the rule, the line with it is in a comment `//~` below.
 const RUN: &str = include_str!("programs/numbers_read_run.txt");
