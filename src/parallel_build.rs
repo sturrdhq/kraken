@@ -1190,8 +1190,9 @@ typedef enum KrParse {
 typedef struct KrAt {
     const char* file;
     unsigned line;
-    unsigned col : 30;
+    unsigned col : 29;
     unsigned below : 2;
+    unsigned with_last : 1;
 } KrAt;
 
 /* Runtime symbols defined once in cached runtime.o */

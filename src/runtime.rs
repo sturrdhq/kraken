@@ -257,9 +257,11 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char*
 typedef struct KrAt {
     const char* file;
     unsigned line;
-    unsigned col : 30;
+    unsigned col : 29;
     /* Which numbers of the check can be negative: 1 for the index or the start of a part, 2 for the end of a part. */
     unsigned below : 2;
+    /* The part was written with `..=`, and its end is one more than the last position. */
+    unsigned with_last : 1;
 } KrAt;
 
 /* Crashes with a message about a failed check. `at` can be NULL. */
@@ -333,11 +335,21 @@ KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more,
     kr_panic_room(more, one, many, at);
 }
 
+#define KR_DOTS(at) ((at) != NULL && (at)->with_last != 0u ? "..=" : "..")
+
+/* The end of a part, as it is in the program. With `..=`, `to` is one more if the last position was below 2^62, and the
+ * same if not. So only 2^62 itself is shown wrong, as one less. */
+KR_UNUSED static inline size_t kr_written_end(size_t to, const KrAt* at) {
+    return at != NULL && at->with_last != 0u && to <= SIZE_MAX / 4u + 1u ? to - 1u : to;
+}
+
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
-    if (from <= len && to <= len) KR_PANIC_SHOW(at, "list part starts at %zu, but ends at %zu", from, to);
+    bool is_inside = from <= len && to <= len;
+    to = kr_written_end(to, at);
+    if (is_inside) KR_PANIC_SHOW(at, "list part starts at %zu, but ends at %zu", from, to);
     const char* sign_from = kr_sign(&from, KR_BELOW(at, 1u));
     const char* sign_to = kr_sign(&to, KR_BELOW(at, 2u));
-    KR_PANIC_SHOW(at, "list part out of bounds: %s%zu..%s%zu, len %zu", sign_from, from, sign_to, to, len);
+    KR_PANIC_SHOW(at, "list part out of bounds: %s%zu%s%s%zu, len %zu", sign_from, from, KR_DOTS(at), sign_to, to, len);
 }
 
 #if defined(KR_TASKS)
@@ -1841,18 +1853,19 @@ KR_UNUSED static inline KrOpt_strview kr_strview_slice_opt(KrStrView s, size_t s
 
 /* `from..to` isn't a part of the text `s`: it's too long, it's the wrong way round, or it cuts a character in two. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_text_part(KrStrView s, size_t from, size_t to, const KrAt* at) {
+    size_t written = kr_written_end(to, at);
     if (from > s.len || to > s.len) {
         const char* sign_from = kr_sign(&from, KR_BELOW(at, 1u));
-        const char* sign_to = kr_sign(&to, KR_BELOW(at, 2u));
-        KR_PANIC_SHOW(at, "text part out of bounds: %s%zu..%s%zu, len %zu", sign_from, from, sign_to, to, s.len);
+        const char* sign_to = kr_sign(&written, KR_BELOW(at, 2u));
+        KR_PANIC_SHOW(at, "text part out of bounds: %s%zu%s%s%zu, len %zu", sign_from, from, KR_DOTS(at), sign_to, written, s.len);
     }
-    if (from > to) KR_PANIC_SHOW(at, "text part starts at %zu, but ends at %zu", from, to);
+    if (from > to) KR_PANIC_SHOW(at, "text part starts at %zu, but ends at %zu", from, written);
     bool is_start = !kr_is_utf8_boundary(s.ptr, s.len, from);
     size_t first = is_start ? from : to;
     size_t end = first;
     while (!kr_is_utf8_boundary(s.ptr, s.len, first)) first--;
     while (!kr_is_utf8_boundary(s.ptr, s.len, end)) end++;
-    KR_PANIC_SHOW(at, "text part %zu..%zu %s in the middle of `%.*s` (bytes %zu..%zu)", from, to, is_start ? "starts" : "ends",
+    KR_PANIC_SHOW(at, "text part %zu%s%zu %s in the middle of `%.*s` (bytes %zu..%zu)", from, KR_DOTS(at), written, is_start ? "starts" : "ends",
         (int)(end - first), (const char*)s.ptr + first, first, end);
 }
 
@@ -3037,9 +3050,11 @@ pub const KR_AT_TYPE: &str = "\
 typedef struct KrAt {
     const char* file;
     unsigned line;
-    unsigned col : 30;
+    unsigned col : 29;
     /* Which numbers of the check can be negative: 1 for the index or the start of a part, 2 for the end of a part. */
     unsigned below : 2;
+    /* The part was written with `..=`, and its end is one more than the last position. */
+    unsigned with_last : 1;
 } KrAt;
 ";
 

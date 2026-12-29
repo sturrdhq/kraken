@@ -781,6 +781,8 @@ struct Check {
     number: usize,
     /// Which of its numbers can be negative, as `below` in `KrAt`.
     below: u8,
+    /// It is a part with `..=`.
+    with_last: bool,
 }
 
 struct CGenerator<'a> {
@@ -7976,7 +7978,7 @@ impl<'a> CGenerator<'a> {
             return "NULL".into();
         }
         let mut checks = self.checks.borrow_mut();
-        let next = Check { number: checks.len(), below: 0 };
+        let next = Check { number: checks.len(), below: 0, with_last: false };
         let number = checks.entry(at).or_insert(next).number;
         format!("&kr_at_{}[{number}]", self.checks_of)
     }
@@ -7989,6 +7991,16 @@ impl<'a> CGenerator<'a> {
             for (i, number) in numbers.iter().enumerate() {
                 check.below |= u8::from(can_be_negative(self.local_type(*number))) << i;
             }
+        }
+        place
+    }
+
+    /// The same for a part that can have a `..=`, with the type of its last position.
+    fn at_part(&self, at: Span, numbers: &[LocalId], last: Option<IntType>) -> String {
+        let place = self.at_index(at, numbers);
+        if let (Some(last), Some(check)) = (last, self.checks.borrow_mut().get_mut(&at)) {
+            check.with_last = true;
+            check.below |= u8::from(can_be_negative(&Type::Int(last))) << 1;
         }
         place
     }
@@ -8027,7 +8039,7 @@ impl<'a> CGenerator<'a> {
                     rest = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
                 }
                 let (line, col) = file.line_col(at.start - start + text.len() - rest.len());
-                writeln!(self.out, "    {{\"{}\", {line}, {col}, {}}},", escape_c_str(&file.name), check.below).unwrap();
+                writeln!(self.out, "    {{\"{}\", {line}, {col}, {}, {}}},", escape_c_str(&file.name), check.below, u8::from(check.with_last)).unwrap();
             }
             self.out.push_str("};\n");
         }
@@ -10499,6 +10511,7 @@ impl<'a> CGenerator<'a> {
                 is_ref,
                 start,
                 end,
+                last,
                 checked_opt,
                 at,
             } => {
@@ -10510,10 +10523,10 @@ impl<'a> CGenerator<'a> {
                 };
                 let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
                 let to = emit_index_to_size_t(&f.locals[*end].ty, *end);
-                let at = if *checked_opt { String::new() } else { format!(", {}", self.at_index(*at, &[*start, *end])) };
+                let at = if *checked_opt { String::new() } else { format!(", {}", self.at_part(*at, &[*start, *end], *last)) };
                 writeln!(self.out, "    v{dst} = {fn_name}({vw}, {from}, {to}{at});").unwrap();
             }
-            IrInst::ListSlice { dst, list, start, end, checked_opt, at } => {
+            IrInst::ListSlice { dst, list, start, end, last, checked_opt, at } => {
                 let m = self.mangle(item_of(behind_refs(self.local_type(*list))));
                 let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
                 let to = match end {
@@ -10528,7 +10541,7 @@ impl<'a> CGenerator<'a> {
                     format!("if ({fits}) {{ {some} }} else {{ {none} }}")
                 } else {
                     let numbers: Vec<LocalId> = [Some(*start), *end].into_iter().flatten().collect();
-                    let at = self.at_index(*at, &numbers);
+                    let at = self.at_part(*at, &numbers, *last);
                     format!("if (KR_UNLIKELY(!({fits}))) kr_panic_part(_from, _to, v{list}.len, {at}); v{dst} = {part};")
                 };
                 writeln!(self.out, "    {{ size_t _from = {from}; size_t _to = {to}; {make} }}").unwrap();
