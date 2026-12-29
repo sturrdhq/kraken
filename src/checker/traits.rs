@@ -48,7 +48,7 @@ fn other_type_params(f: &FnDecl, at: Span, has: usize) -> Difference {
 }
 
 /// The program with a name for every function of an `impl`, if it doesn't come from `names::join`.
-pub(super) fn with_names(program: &Program) -> Option<Program> {
+pub(crate) fn with_names(program: &Program) -> Option<Program> {
     let lacks_name = |item: &Item| match item {
         Item::Impl(i) => i.functions.iter().any(|f| !f.name.name.contains(IN_MODULE)),
         _ => false,

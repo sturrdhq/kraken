@@ -184,7 +184,10 @@ fn written_out(code: &str) -> String {
 /// The same C code, where a place in the program such as `main.kr:4:12` has only its line: the long form moves what comes after it.
 /// The message of an `assert` has the condition as it is written, so that is left out.
 fn without_columns(code: &str) -> String {
-    let without_condition = |line: &str| line.split_once("\"assertion failed: ").map(|(before, _)| format!("{before}\"assertion failed"));
+    let without_condition = |line: &str| {
+        let (before, rest) = line.split_once("\"assertion failed: ")?;
+        Some(format!("{before}\"assertion failed\", {}", rest.rsplit_once("\", ")?.1))
+    };
     // The list of all places has them as `{"main.kr", 4, 12},`.
     let place = |line: &str| Some(format!("line {}", line.trim_start().strip_prefix("{\"main.kr\", ")?.split_once(", ")?.0));
     let code: Vec<_> = code.lines().map(|line| place(line).or_else(|| without_condition(line)).unwrap_or_else(|| line.to_string())).collect();

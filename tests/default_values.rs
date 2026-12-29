@@ -18,7 +18,7 @@ fn the_program_is_the_same_as_with_the_values_written_out() {
 
 #[test]
 fn mistakes_with_default_values_say_what_to_write() {
-    must_be_refused(include_str!("programs/defaults_refused.txt"), 38);
+    must_be_refused(include_str!("programs/defaults_refused.txt"), 41);
 }
 
 /// The line below the help has to be a program that works.
@@ -42,4 +42,58 @@ fn the_help_shows_the_right_line() {
         let out = program(right).kraken(&["run"]);
         assert_eq!(text(&out.stdout), printed, "{}", text(&out.stderr));
     }
+}
+
+/// The help has the names that the program uses: with the module in front, or the one after `as`.
+#[test]
+fn the_help_knows_the_names_of_other_modules() {
+    let net = "pub enum Kind { Plain, Safe }\n\npub struct Box[T] { pub item: T }\n\npub struct Opts { pub port: int = 1, pub host: str }\n\npub fn connect(host: &str, port: int = 8080) -> int { return port + host.len() as int }\n";
+    let imports = "import \"net\"\nimport \"net\" as web\nimport { connect, connect as dial, connect as contact, Opts, Opts as Settings, Opts as Conf } from \"net\"\n\n";
+    let check = |code: &str, command: &str| {
+        let source = Source::new("the_help_knows_the_names", &format!("{imports}{code}\n"));
+        std::fs::write(source.0.join("net.kr"), net).expect("the module");
+        let out = source.kraken(&[command]);
+        (text(&out.stdout), text(&out.stderr))
+    };
+    for (wrong, right) in [
+        ("fn main() { print([\"a\"].map(net.connect)) }", "fn main() { print([\"a\"].map(|host| net.connect(host))) }"),
+        ("fn main() { print([\"a\"].map(dial)) }", "fn main() { print([\"a\"].map(|host| dial(host))) }"),
+    ] {
+        let found = check(wrong, "check").1;
+        assert!(found.lines().any(|line| line.trim() == right), "{right}\n{found}");
+        assert_eq!(check(right, "run"), ("[8081]\n".to_string(), String::new()));
+    }
+    for (wrong, help) in [
+        ("fn work() { print(net.Opts(port: 2)) }", "write it too: `net.Opts(port: 2, host: ...)`"),
+        ("fn work() { print(Opts(port: 2)) }", "write it too: `Opts(port: 2, host: ...)`"),
+        ("fn work() { print(Opts()) }", "write it too: `Opts(host: ...)`"),
+        ("fn work() { print(connect(port: 2, host: \"a\")) }", "the same order as the parameters: `connect(host: \"a\", port: 2)`"),
+        ("fn pick() -> net.Kind { return net.Kind.Plain }\n\nfn work(k: net.Kind = pick()) {}", "`k: net.Kind? = none`, and call it in the function: `let k = k else pick()`"),
+        ("fn made() -> net.Box[int] { return net.Box(item: 1) }\n\nfn work(k: &net.Box[int] = &made()) {}", "`k: &net.Box[int]? = none`, and call it in the function: `let k = k else &made()`"),
+    ] {
+        let found = check(&format!("{wrong}\n\nfn main() {{ work() }}"), "check").1;
+        assert!(found.contains(help), "{help}\n{found}");
+    }
+    // Another name from an `as` can be as long as the real one.
+    for (wrong, message) in [
+        ("print(Settings(port: 2))", "needs `host`"),
+        ("print(Conf(port: 2))", "needs `host`"),
+        ("print(web.Opts(port: 2))", "needs `host`"),
+        ("print(contact(port: 2, host: \"a\"))", "the arguments have the same order as the parameters\n"),
+        ("print(web.connect(port: 2, host: \"a\"))", "the arguments have the same order as the parameters\n"),
+    ] {
+        let found = check(&format!("fn main() {{ {wrong} }}"), "check").1;
+        assert!(found.contains(message) && !found.contains("write it too"), "{found}");
+    }
+    let found = check("fn work(o: Conf = made()) {}\n\nfn made() -> Conf { return Conf(host: \"a\") }\n\nfn main() { work() }", "check").1;
+    assert!(found.contains("help:") && !found.contains("Opts"), "{found}");
+}
+
+/// Without anything generic, only the functions and tests that changed are kept beside the program.
+#[test]
+fn a_test_can_leave_out_what_has_a_default_value() {
+    let connect = "struct Options { host: str, port: int = 8080 }\n\nfn connect(host: &str, port: int = 8080) -> int { return port + host.len() as int }\n\nfn twice() -> int { return connect(\"a\") * 2 }\n\n";
+    let tests = "test \"nothing is left out\" { assert(connect(\"a\", 1) == 2) }\n\ntest \"a parameter\" { assert(connect(\"a\") == 8081) }\n\ntest \"a function\" { assert(twice() == 16162) }\n\ntest \"a field\" { assert(Options(host: \"a\").port == 8080) }\n";
+    let out = Source::new("a_test_can_leave_out", &format!("{connect}{tests}")).kraken(&["test"]);
+    assert!(out.status.success() && text(&out.stdout).contains("4 passed"), "{}{}", text(&out.stdout), text(&out.stderr));
 }

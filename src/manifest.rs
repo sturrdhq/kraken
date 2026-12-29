@@ -239,6 +239,7 @@ pub fn in_file(root: PathBuf, path: PathBuf, text: &str, mistakes: Vec<Diagnosti
             items: Vec::new(),
             lengths: Vec::new(),
             file_starts: Vec::new(),
+            renamed: Default::default(),
         },
         imports: Vec::new(),
         errors: Vec::new(),

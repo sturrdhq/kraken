@@ -111,6 +111,7 @@ impl<'p> ProgramChecker<'p> {
 
     pub(super) fn check_program(&mut self, program: &'p Program) {
         self.registry.file_starts.clone_from(&program.file_starts);
+        self.registry.renamed.clone_from(&program.renamed);
         self.collect_type_names(program);
         // The types below can have a constant as the length of an array.
         self.collect_consts(program);
@@ -162,7 +163,15 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             }
             if !self.is_generic(f) && !f.is_c {
-                checked.extend(self.check_function(f, &HashMap::new()));
+                let mut decl = self.check_function(f, &HashMap::new());
+                if let Some(same) = decl.as_mut().filter(|decl| **decl == *f) {
+                    // `let m: [int: Hold[str]] = [:]` stays as it is, but the later stages need `Hold[str]`.
+                    let used = self.types_in(&mut same.body);
+                    self.types_in_brackets.extend(used);
+                    same.body.stmts = Vec::new();
+                    self.registry.as_written.insert(f.key());
+                }
+                checked.extend(decl);
             }
         }
         let mut test_idx = 0usize;
@@ -176,7 +185,7 @@ impl<'p> ProgramChecker<'p> {
         if self.has_new_names() {
             self.finish_generics(program, checked);
         } else {
-            self.finish_loops(program, checked);
+            self.finish_loops(checked);
         }
         if let Some(found) = self.over_limit.take() {
             self.diagnostics = found;
