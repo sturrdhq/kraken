@@ -17,6 +17,7 @@ mod c_calls_back;
 mod c_structs;
 mod c_types;
 mod closing;
+mod closure_return;
 mod closures;
 mod calls;
 mod chains;
@@ -1047,6 +1048,10 @@ struct FnChecker<'a> {
     open_results: Vec<String>,
     /// The bodies of the closures that can give nothing, although nobody has said yet what they give.
     can_give_nothing: HashSet<Span>,
+    /// The bodies of the closures that own what they use and whose place doesn't say whether they give a value.
+    open_closures: HashSet<Span>,
+    /// The bodies of the closures in a call whose value nobody uses, see `closure_return`.
+    in_unused_calls: HashSet<Span>,
     /// The function that a call gets and that gives nothing, so that the call gives nothing either. The key is the place
     /// of the name in front of the brackets.
     gives_nothing_because: HashMap<Span, Span>,
@@ -1143,6 +1148,8 @@ impl<'a> FnChecker<'a> {
             probed: HashMap::new(),
             open_results: Vec::new(),
             can_give_nothing: HashSet::new(),
+            open_closures: HashSet::new(),
+            in_unused_calls: HashSet::new(),
             gives_nothing_because: HashMap::new(),
             cannot_fail_because: HashMap::new(),
             has_nothing: env.values().any(|ty| *ty == Type::Void),

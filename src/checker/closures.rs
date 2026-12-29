@@ -43,6 +43,8 @@ pub(super) struct Around {
     pub(super) given_away: Vec<GivenAway>,
     /// Where the value at the end of its body is.
     pub(super) result: Option<Span>,
+    /// Its body, if that stands in `{ }`. Then only a `return` gives a value.
+    pub(super) block: Option<Span>,
     /// The types of what it gives, and of the error that it can fail with.
     pub(super) gives: Option<Type>,
     pub(super) fails: Option<Type>,
@@ -81,6 +83,7 @@ impl Around {
             named: Vec::new(),
             given_away: Vec::new(),
             result,
+            block: closure.is_block.then_some(closure.body.span),
             gives: None,
             fails: None,
             leads_to: Gives::default(),
@@ -467,7 +470,7 @@ impl<'a> FnChecker<'a> {
                 let at = body.stmts.last().map_or(body.span, |stmt| stmt.span);
                 let found = Diagnostic::error(message, at)
                     .with_code("missing-return")
-                    .with_help("end it with the value, or with `return` and the value");
+                    .with_help("write `return` and the value at the end");
                 self.report(found);
             }
             self.leave(first_var, &[], Way::End, body.span);

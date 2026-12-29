@@ -75,7 +75,7 @@ fn ends_with_block(expr: &Expr) -> bool {
 
 /// What a line that is only this value makes, if it does nothing else. A call does something, also with `try`, `else`
 /// or `? :` around it, and so do `if`, `when` and a block, whose own lines are checked one by one.
-fn useless(expr: &Expr) -> Option<&'static str> {
+pub(super) fn useless(expr: &Expr) -> Option<&'static str> {
     let does_something = |e: &Expr| useless(e).is_none();
     let what = match &expr.kind {
         ExprKind::Call { .. }
