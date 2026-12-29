@@ -200,13 +200,29 @@ KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, ui
     return KR_LIKELY(open != 0) ? at + kr_map_first(open) : kr_map_place_more(marks, cap, hash);
 }
 
+/* Writes the mark of a slot that is taken now. The next search reads all 8 marks of its group at once, and a processor
+ * waits for a byte that was just written by itself, longest if the table is in new memory. So in a table with one group,
+ * all 8 marks are written together. */
+KR_UNUSED static inline void kr_map_mark(uint8_t* marks, size_t cap, size_t slot, uint64_t hash) {
+    if (cap > 8u) {
+        marks[slot] = (uint8_t)(hash >> 57);
+        return;
+    }
+    size_t at = slot * 8u;
+    uint64_t group = (kr_map_group(marks, 0) & ~(0xffULL << at)) | hash >> 57 << at;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    group = __builtin_bswap64(group);
+#endif
+    memcpy(marks, &group, 8u);
+}
+
 /* Finds a place and marks it as full. If the table has to grow first, it gives KR_MAP_NOWHERE. */
 KR_UNUSED static inline size_t kr_map_take(uint8_t* marks, size_t cap, uint64_t hash, size_t* left) {
     size_t slot = kr_map_place(marks, cap, hash);
     size_t empty = marks[slot] == KR_MAP_EMPTY;
     if (KR_UNLIKELY(*left < empty)) return KR_MAP_NOWHERE;
     *left -= empty;
-    marks[slot] = (uint8_t)(hash >> 57);
+    kr_map_mark(marks, cap, slot, hash);
     return slot;
 }
 

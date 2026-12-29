@@ -4345,7 +4345,7 @@ impl<'a> CGenerator<'a> {
              \x20           hash = {hash};\n\
              \x20       }}\n\
              \x20       uint8_t* marks = kr_map_widen(map, entry, cap, add);\n\
-             \x20       if (add) marks[m.len] = (uint8_t)(hash >> 57);\n\
+             \x20       if (add) kr_map_mark(marks, cap, m.len, hash);\n\
              \x20       return m.len;\n\
              \x20   }}\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
