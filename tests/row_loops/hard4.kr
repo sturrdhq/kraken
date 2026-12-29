@@ -1,0 +1,62 @@
+// Loops with at least 64 turns, in which a row, or the list of rows, changes its length or its place in memory; and sums at the limit of 64.
+import "std/sync"
+struct Table { rows: [[int]], more: [[int]], at: int
+    fn grow(&mut self, i: int) { self.rows[i].push(7) }
+    fn cut(&mut self, i: int) { self.rows[i].truncate(70) }
+    fn own(&mut self, i: int, k: int) -> int { let mut s = 0; for j in 0..90 { s += self.rows[i][j]; if j == 66 { self.cut(k) } }; return s }
+    fn other(&mut self, i: int, k: int) -> int { let mut s = 0; for j in 0..90 { s += self.rows[i][j]; if j % 9 == 0 { self.more[k].push(j) } }; return s + self.more[k].len() as int }
+    fn moves(&mut self) -> int { let mut s = 0; for j in 0..90 { s += self.rows[self.at][j]; if j % 40 == 39 { self.at += 1 } }; return s }
+}
+struct Cell { cells: [int], n: int }
+fn make(n: int, w: int) -> [[int]] { let mut m: [[int]] = []; for i in 0..n { let mut r: [int] = []; for j in 0..w { r.push(i * 1000 + j) }; m.push(r) }; return m }
+fn sum(m: &[[int]]) -> int { let mut s = 0; for r in m { for x in r { s = (s * 31 + x) % 1000003 } }; return s }
+fn add_to(m: &mut [[int]], k: int) { m[k].push(5) }
+fn shorten(r: &mut [int]) { if r.len() > 65 { r.truncate(65) } }
+fn pushes(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..100 { c[k].push(j); s += c[i][j] }; return s + sum(&c) }
+fn pops(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { s += c[i][j]; c[k].pop() }; return s + sum(&c) }
+fn truncates(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { if j == 65 { c[k].truncate(66) }; s += c[i][j] }; return s }
+fn clears(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { if j == 70 { c[k].clear() }; s += c[i][j] }; return s }
+fn new_row(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { if j == 70 { c[k] = [1, 2, 3] }; s += c[i][j] }; return s }
+fn swaps_rows(i: int, k: int) -> int { let mut c = make(3, 100); c[2].truncate(75); let mut s = 0; for j in 0..80 { if j == 64 { c.swap(k, 2) }; s += c[i][j] }; return s }
+fn replaces(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { if j == 64 { s += replace(&mut c[k], []).len() as int }; s += c[i][j] }; return s }
+fn more_rows(i: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { c.push([j]); s += c[i][j] }; return s + c.len() as int }
+fn less_rows(i: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { if j == 77 { c.pop() }; s += c[i][j] }; return s }
+fn insert_row(i: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { if j % 30 == 29 { c.insert(0, make(1, 100)[0].copy()) }; s += c[i][j] }; return s }
+fn by_function(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { add_to(&mut c, k); s += c[i][j] }; return s + sum(&c) }
+fn by_pointer(c: &mut [[int]], i: int, k: int) -> int { let mut s = 0; for j in 0..80 { if j == 60 { add_to(c, k) }; s += c[i][j] }; return s }
+fn by_row(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { if j == 64 { shorten(&mut c[k]) }; s += c[i][j] }; return s }
+fn by_name(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { { let r = &mut c[k]; if j == 64 { r.truncate(65) } }; s += c[i][j] }; return s }
+fn by_loop(i: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..80 { s += c[i][j]; let mut n = 0; while n < 1 { if j == 64 { c[i].clear() }; n += 1 } }; return s }
+fn by_let(i: int, k: int) -> int { let mut c: [[int]?] = [make(1, 100)[0].copy(), none, make(1, 90)[0].copy()]; let mut s = 0; for j in 0..80 { if let r = &mut c[i] { s += r[j]; if j == 66 && k == i { r.clear() } } else { s += 1 } }; return s }
+fn deep(i: int, k: int) -> int { let mut d = [make(3, 100), make(3, 100)]; let mut s = 0; for j in 0..80 { if j == 70 { d[k].pop() }; s += d[i][2][j] }; return s }
+fn deep_item(i: int, k: int) -> int { let mut d = [make(90, 3), make(90, 3)]; let mut s = 0; for j in 0..80 { d[i][j].push(j); s += d[k][j].len() as int; d[k][j].clear() }; return s + sum(&d[0]) }
+fn cells(i: int, k: int) -> int { let mut c: [[Cell]] = []; for a in 0..2 { let mut r: [Cell] = []; for b in 0..90 { r.push(Cell(cells: [b, a], n: b)) }; c.push(r) }; let mut s = 0; for j in 0..80 { c[i][j].cells.push(1); s += c[k][j].cells.len() as int + c[k][j].n; c[k][j].n += 1 }; return s }
+fn field_list(i: int, k: int) -> int { let mut c = [Cell(cells: make(1, 90)[0].copy(), n: 0), Cell(cells: make(1, 90)[0].copy(), n: 0)]; let mut s = 0; for j in 0..80 { c[i].n += 1; s += c[k].cells[j]; if j == 66 { c[i].cells.clear() } }; return s + c[i].n }
+fn field_other(i: int, k: int) -> int { let mut c = [Cell(cells: make(1, 90)[0].copy(), n: 0), Cell(cells: make(1, 90)[0].copy(), n: 0)]; let mut s = 0; for j in 0..80 { c[i].n += j; s += c[k].cells[j] }; return s + c[i].n + c[k].n }
+fn changes_end(i: int, n: int) -> int { let mut c = make(3, 100); let mut n = n; let mut s = 0; for j in 0..n { n -= 1; s += c[i][j]; c[i][j] = n }; return s + sum(&c) + n }
+fn length_in_it(i: int, k: int) -> int { let mut c = make(3, 100); let mut s = 0; for j in 0..c[i].len() { s += c[i].len() as int + c[i][j]; c[k][j] += 1 }; return s + sum(&c) }
+fn aliased_sum(i: int, k: int, l: int) -> int { let mut c = make(3, 100); for j in 0..80 { c[k][l] += c[i][j] }; return sum(&c) }
+fn at_limit(i: int, a: int, n: int) -> int { let m = make(3, 200); let mut s = 0; for j in a..n { s += m[i][j] }; return s }
+fn at_limit_last(i: int, a: int, n: int) -> int { let m = make(3, 200); let mut s = 0; for j in a..=n { s += m[i][j] }; return s }
+fn at_limit_u8(i: int, a: u8, n: u8) -> int { let m = make(3, 256); let mut s = 0; for j in a..=n { s += m[i][j] }; return s }
+fn at_limit_i8(i: int, a: i8, n: i8) -> int { let m = make(3, 100); let mut s = 0; for j in a..=n { s += m[i][j] }; return s }
+fn at_limit_u64(i: int, a: u64, n: u64) -> int { let m = make(3, 200); let mut s = 0; for j in a..n { s += m[i][j] }; return s }
+fn sum_u8(i: int, y: u8) -> u8 { let m = make(300, 90); let mut s: u8 = 0; for j in 0..80 { s = s ^ (m[y + 1][j] & 255) as u8 }; return s ^ i as u8 }
+fn main() {
+    for i in -1..4 {
+        for k in 0..3 {
+            print("pushes", i, k, sync.catch_panic(|| pushes(i, k))); print("pops", i, k, sync.catch_panic(|| pops(i, k))); print("truncates", i, k, sync.catch_panic(|| truncates(i, k))); print("clears", i, k, sync.catch_panic(|| clears(i, k)))
+            print("new_row", i, k, sync.catch_panic(|| new_row(i, k))); print("swaps_rows", i, k, sync.catch_panic(|| swaps_rows(i, k))); print("replaces", i, k, sync.catch_panic(|| replaces(i, k))); print("by_function", i, k, sync.catch_panic(|| by_function(i, k)))
+            print("by_pointer", i, k, sync.catch_panic(|| { let mut c = make(3, 100); return by_pointer(&mut c, i, k) + sum(&c) })); print("by_row", i, k, sync.catch_panic(|| by_row(i, k))); print("by_name", i, k, sync.catch_panic(|| by_name(i, k))); print("by_let", i, k, sync.catch_panic(|| by_let(i, k)))
+            print("deep", i, k, sync.catch_panic(|| deep(i, k))); print("deep_item", i, k, sync.catch_panic(|| deep_item(i, k))); print("cells", i, k, sync.catch_panic(|| cells(i, k))); print("field_list", i, k, sync.catch_panic(|| field_list(i, k))); print("field_other", i, k, sync.catch_panic(|| field_other(i, k)))
+            print("length_in_it", i, k, sync.catch_panic(|| length_in_it(i, k))); for l in [0, 79, 99, 100] { print("aliased_sum", i, k, l, sync.catch_panic(|| aliased_sum(i, k, l))) }
+            print("own", i, k, sync.catch_panic(|| { let mut t = Table(rows: make(3, 90), more: make(3, 1), at: 0); return t.own(i, k) })); print("other", i, k, sync.catch_panic(|| { let mut t = Table(rows: make(3, 90), more: make(3, 1), at: i); return t.other(i, k) * 1000 + t.moves() }))
+        }
+        print("more_rows", i, sync.catch_panic(|| more_rows(i))); print("less_rows", i, sync.catch_panic(|| less_rows(i))); print("insert_row", i, sync.catch_panic(|| insert_row(i))); print("by_loop", i, sync.catch_panic(|| by_loop(i))); print("changes_end", i, sync.catch_panic(|| changes_end(i, 90)), sync.catch_panic(|| changes_end(i, 101)))
+        for a in [int.min, -64, -1, 0, 1, 100, 136, 137, 199, 200, int.max - 64, int.max] { for n in [int.min, -1, 0, 1, 62, 63, 64, 65, 163, 164, 165, 199, 200, 201, int.max - 1, int.max] { if n < 1000 || a > 135 { print("at_limit", i, a, n, sync.catch_panic(|| at_limit(i, a, n)), sync.catch_panic(|| at_limit_last(i, a, n))) } } }
+        for a in [0u8, 1, 190, 191, 192, 193, 255] { for n in [0u8, 62, 63, 64, 65, 254, 255] { print("at_limit_u8", i, a, n, sync.catch_panic(|| at_limit_u8(i, a, n))) } }
+        for a in [i8.min, -1i8, 0, 1, 62, 63, 64, 65] { for n in [i8.min, -1i8, 0, 62, 63, 64, 65, 99, 100, 126, 127] { print("at_limit_i8", i, a, n, sync.catch_panic(|| at_limit_i8(i, a, n))) } }
+        for a in [0u64, 136, 137, 9223372036854775807, u64.max - 64, u64.max] { for n in [0u64, 63, 64, 200, 201, 9223372036854775808, u64.max] { if n < 1000 || a > 135 { print("at_limit_u64", i, a, n, sync.catch_panic(|| at_limit_u64(i, a, n))) } } }
+    }
+    for y in [0u8, 1, 254, 255] { print("sum_u8", y, sync.catch_panic(|| sum_u8(1, y))) }
+}

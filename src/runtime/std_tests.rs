@@ -24,6 +24,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
+const WIDE_TEST: &str = include_str!("../../scripts/runtime/wide_test.c");
 const FLOAT_TEST: &str = include_str!("../../scripts/runtime/float_test.c");
 const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
 const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
@@ -869,6 +870,16 @@ fn check_sha256(bin: &PathBuf) {
 }
 
 #[test]
+fn numbers_of_128_bits_are_divided_and_multiplied_right() {
+    let dir = &TempDir::new("wide");
+    std::thread::scope(|s| {
+        for (name, flags) in [("wide_fast", &["-O3"][..]), ("wide_checked", SANITIZE)] {
+            s.spawn(move || println!("{name}: {}", run(&dir.build(name, WIDE_TEST, flags), &[])));
+        }
+    });
+}
+
+#[test]
 fn text_and_bytes_give_the_right_answers() {
     let dir = &TempDir::new("text");
     std::thread::scope(|s| {
@@ -1513,18 +1524,21 @@ fn mistakes_with_tasks_end_with_a_message() {
     let bin = &dir.build("panics", SYNC_TEST, flags);
     // Here the task has moved between threads, on a stack that others have used.
     let moved = &dir.build("moved", TASKS_TEST, flags);
+    let all_wait = |open: usize| {
+        format!(
+            "too many tasks: {open} are open, and each of them waits for another one to end. Start fewer at the same \
+             time, or allow more with `sync.set_task_limit`"
+        )
+    };
+    let (two, three) = (all_wait(2), all_wait(3));
+    let one = "too many tasks: 1 is open, and it waits for another one to end. Start fewer at the same time, or allow \
+               more with `sync.set_task_limit`";
     std::thread::scope(|s| {
         for (what, message) in [
             ("twice", "this task waits for a lock that it holds itself"),
             ("other", "could not unlock"),
-            (
-                "all",
-                "too many tasks: all of them wait to start another one",
-            ),
-            (
-                "behind",
-                "too many tasks: all of them wait to start another one",
-            ),
+            ("all", three.as_str()),
+            ("behind", one), // the other one has ended, and the limit is lower now
             ("wait", "a task cannot wait until every task has ended"),
             ("none", "could not start a thread"),
             ("none_os", "could not start a thread"),
@@ -1546,23 +1560,11 @@ fn mistakes_with_tasks_end_with_a_message() {
             ("os_stack", "stack overflow"),
             ("os_arrays", "stack overflow"),
             ("os_wait", "a task cannot wait until every task has ended"),
-            (
-                "last_place",
-                "too many tasks: all of them wait to start another one",
-            ),
+            ("last_place", two.as_str()),
             // It is a different moment each time.
-            (
-                "places",
-                "too many tasks: all of them wait to start another one",
-            ),
-            (
-                "places",
-                "too many tasks: all of them wait to start another one",
-            ),
-            (
-                "places",
-                "too many tasks: all of them wait to start another one",
-            ),
+            ("places", three.as_str()),
+            ("places", three.as_str()),
+            ("places", three.as_str()),
         ] {
             s.spawn(move || {
                 let got = outcome(Command::new(moved).args(["panic", what]), b"");

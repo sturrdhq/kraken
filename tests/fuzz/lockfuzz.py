@@ -53,6 +53,10 @@ class Case:
         if r.random()<.25: q.append(g.change())
         if r.random()<.15: q.append(g.leave())
         return '; '.join(q)
+    def before_value(g,x):
+        """`x` in front of a value in the same block: a `return` at its end would leave first, and then nothing would use the value."""
+        head,_,last=x.rpartition('; ')
+        return f'{head}; if {g.on()} {{ {last} }}' if head and last in('return','break','continue') else x
     def maybe(g,d):
         """`r` gets a new value on some of the paths."""
         r=g.r; k=r.randrange(10); x=g.some(d)
@@ -60,8 +64,8 @@ class Case:
         if k<5: return f'if {g.on()} {{ {x} }} else {{ {g.some(d) if r.random()<.6 else g.look()} }}'
         if k==5: return f'when e_of(way, {r.randrange(3)}) {{\nYes(_) {{ {x} }}\nNo {{ {g.look()} }}\n}}'
         if k==6: v=g.new('i'); g.loop+=1; x=g.some(d); g.loop-=1; return f'let mut {v} = 0\nwhile {v} < 2 && {g.on()} {{ {v} += 1; {x} }}'
-        if k==7: return f'let {g.new("y")} = {g.on()} {r.choice(["&&","||"])} {{ {x}; true }}'
-        if k==8: return f'let {g.new("y")} = o_of(way, {r.randrange(3)}) else ({{ {x}; 0 }})'
+        if k==7: return f'let {g.new("y")} = {g.on()} {r.choice(["&&","||"])} {{ {g.before_value(x)}; true }}'
+        if k==8: return f'let {g.new("y")} = o_of(way, {r.randrange(3)}) else ({{ {g.before_value(x)}; 0 }})'
         v=g.new('i'); g.loop+=1; x=g.some(d); g.loop-=1; return f'for {v} in 0..way {{ {x} }}'
     def stmt(g,d):
         r=g.r; k=r.random()
@@ -85,7 +89,7 @@ class Case:
             x,y=two(); return r.choice([f'see(&{p}.t, {x}, {y})',f'list(&{p}.xs, {x}, {y})',f'see({p}.text(), {x}, {y})',f'see(&{p}.xs[1], {x}, {y})',f'change({p}, {x}, {y})',f'change(&mut *{p}, {x}, {y})',f'{p}.read({x}, {y})',f'{p}.put({x}, {y})'])
         v=g.new('v')
         if k<12:
-            x,y=two(); return r.choice([f'let {v} = Q(a: &{p}.t, n: {x}, m: {y})\ns({v}.a)',f'let {v} = L(l: &{p}.xs, n: {x})\nall({v}.l)',f'let {v} = W(r: {p}, n: {x})\n{v}.r.wipe()',f'print(&{p}.t, {x}, {y})',f'let {v} = [&{p}.t, {{ {x}; &zero }}]\ns({v}[0])'])
+            x,y=two(); return r.choice([f'let {v} = Q(a: &{p}.t, n: {x}, m: {y})\ns({v}.a)',f'let {v} = L(l: &{p}.xs, n: {x})\nall({v}.l)',f'let {v} = W(r: {p}, n: {x})\n{v}.r.wipe()',f'print(&{p}.t, {x}, {y})',f'let {v} = [&{p}.t, {{ let _ = {x}; &zero }}]\ns({v}[0])'])
         if k==12: return f'{p}.{r.choice(["xs[%s]","m[%s]"])%g.value(d)} = long(45)'
         x,use=r.choice([(f'&{p}.t',f's({v})'),(f'&{p}.xs',f'all({v})'),(f'&mut *{p}',f'{v}.wipe()'),(f'&mut {p}.t',f'*{v} = long(46)')]); return f'let {v} = {x}\n'+'\n'.join(g.body(d))+f'\n{use}'
     def make_fn(g,i):

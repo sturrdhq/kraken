@@ -669,6 +669,168 @@ fn after_a_mistake() {
     logs(f"{{{a}, {three}, \"many\": {{}}, \"last\": 1}} 5")
 }
 
+// ---- close to the end and far from it ----
+
+struct Spot { x: float, y: float, name: str }
+
+fn times(part: &str, count: int) -> str {
+    let mut text = str("")
+    for _ in 0..count { text.push_str(part) }
+    return text
+}
+
+/// What comes out of a text, or the message.
+fn outcome[T](text: &str) -> str {
+    let value: T = json.parse(text) else err { return err.to_text() }
+    return json.stringify(&value)
+}
+
+/// The same number, name or mistake, close to the end of the text and far from it, with any number of spaces around it. What
+/// comes out, and where a mistake is, can't depend on that.
+fn all_distances() {
+    let end = times(" ", 70)
+    let numbers = [
+        "0", "-0.0", "0.1", "12.99", "5e-1", "1E+22", "1e23", "9007199254740993",
+        "9007199254740993.0", "123456789012345678.5", "0.30000000000000004",
+        "0.1234567890123456789", "1234567890.12345678", "12345678901234567890.5", "1e64", "1e65",
+        "0.1e-65", "0e99", "1e007", "1.7976931348623157e308", "5e-324", "1e-400", "01.5", "-", "1.",
+        "1.e5", "1e", "1e+", "1.5.2", "1.5x", "1e999", "-1e999", "--1", ".5",
+    ]
+    for number in &numbers {
+        let floats = outcome[[float]](f"[{number}{end}]")
+        let any = outcome[Json](f"[{number}{end}]")
+        print(number, "->", &floats)
+        // The end of the text is close, or far away.
+        if floats != outcome[[float]](f"[{number}]") {
+            print("in a short text:", outcome[[float]](f"[{number}]"))
+        }
+        if any != outcome[Json](f"[{number}]") {
+            print("in a short text:", outcome[Json](f"[{number}]"))
+        }
+        if any != floats { print("as any value:", &any) }
+    }
+
+    // Each number of digits behind the point, and what may come after them.
+    let mut right = 0
+    let digits = "1234567890987654321012"
+    for whole in ["0", "-7", "12", "-1234567", "98765432109", "123456789012345678"] {
+        for count in 1..=digits.len() {
+            let number = f"{whole}.{digits[0..count]}"
+            for after in ["", "e3", "E-12", "e+280"] {
+                let value = f"{number}{after}".parse_float() else { continue }
+                let want = json.stringify(&[value, 2.5, value, 0.12345678])
+                let text = f"[{number}{after},2.5,{number}{after},0.12345678]"
+                if outcome[[float]](&text) == want &&
+                    outcome[[float]](f"{text}{end}") == want &&
+                    outcome[Json](&text) == want &&
+                    outcome[Json](f"{text}{end}") == want
+                {
+                    right += 1
+                } else {
+                    print("wrong with", number, after)
+                }
+            }
+            for wrong in ["x", ".5", "e", "e+", "-1", "\u{0}"] {
+                let text = f"[{number}{wrong}"
+                let message = outcome[[float]](&text)
+                if message.starts_with("line 1, column ") &&
+                    outcome[Json](&text) == message &&
+                    outcome[[float]](f"{text}]{end}") == outcome[Json](f"{text}]{end}")
+                {
+                    right += 1
+                } else {
+                    print("wrong with", number, json.stringify(&wrong), message)
+                }
+            }
+        }
+    }
+    print(right, "times right with digits behind the point")
+
+    right = 0
+    for count in 0..150 {
+        for space in [" ", "\t", "\r", "\n"] {
+            let gap = times(space, count)
+            let spot = f"{gap}{{{gap}\"x\"{gap}:{gap}1.5{gap},{gap}\"y\"{gap}:{gap}-2{gap},{gap}\"name\"{gap}:{gap}\"a b\"{gap}}}{gap}"
+            let is_spot = outcome[Spot](&spot) == "{\"x\":1.5,\"y\":-2,\"name\":\"a b\"}"
+            let is_any = outcome[Json](&spot) == "{\"x\":1.5,\"y\":-2,\"name\":\"a b\"}"
+            let column = space == "\n" ? 1 : 1 + count
+            let line = space == "\n" ? 1 + count : 1
+            let is_wrong = outcome[Json](f"{gap}\u{b}{end}") ==
+                f"line {line}, column {column}: expected a value"
+            let is_empty = outcome[Json](&gap) ==
+                f"line {line}, column {column}: expected a value, but the text ended"
+            if is_spot && is_any && is_wrong && is_empty {
+                right += 1
+            } else {
+                print("wrong with", count, "of", json.stringify(&space))
+            }
+        }
+    }
+    print(right, "times right with spaces")
+
+    // Other control characters aren't spaces, wherever they stand.
+    right = 0
+    let parts = [
+        "", "{", "\"x\"", ":", "1.5", ",", "\"y\"", ":", "2", ",", "\"name\"", ":", "\"n\"", "}",
+    ]
+    for count in [0, 1, 70] {
+        for control in ["\u{0}", "\u{1}", "\u{8}", "\u{b}", "\u{c}", "\u{1f}", "\u{7f}", "\u{a0}"] {
+            for place in 0..parts.len() {
+                let mut text = str("")
+                for i in 0..parts.len() {
+                    text.push_str(parts[i])
+                    if i == place { text.push_str(f"{times(" ", count)}{control}") }
+                }
+                let column = text.len() as int -
+                    (text.len() - (text.find(control) else 0)) as int +
+                    1
+                let spot = outcome[Spot](&text)
+                let any = outcome[Json](&text)
+                if spot.starts_with(f"line 1, column {column}: ") && any == spot {
+                    right += 1
+                } else {
+                    print("wrong at", place, "after", count, "spaces:", spot, "|", any)
+                }
+            }
+        }
+    }
+    print(right, "times right with other characters")
+
+    right = 0
+    for count in 0..100 {
+        let mut list = str("[")
+        let mut object = str("{")
+        for i in 0..count {
+            if i > 0 {
+                list.push(',')
+                object.push(',')
+            }
+            list.push_str(f"[{i},[]]")
+            object.push_str(f"\"k{i}\":{{\"v\":{i}}}")
+        }
+        list.push(']')
+        object.push('}')
+        let text = f"[{list},{object},[{list},{object}],{{\"a\":{object},\"b\":{list}}}]"
+        if outcome[Json](&text) == text && outcome[[Json]](&text) == text {
+            right += 1
+        } else {
+            print("wrong with", count, "items")
+        }
+    }
+    print(right, "times right with lists")
+
+    for text in [
+        "{ \"x\": 1, \"y\": 2, \"name\": \"n\" }", "{ \"y\": 2, \"name\": \"n\", \"x\": 1 }",
+        "{ \"x\": 1, \"z\": [ 5, { } ], \"y\": 2, \"name\": \"n\" }",
+        "{ \"x\" : 1 , \"y\" : 2 , \"name\" : \"n\" }", "{ \"x\": 1, \"x\": 2, \"name\": \"n\" }",
+        "{ \"x\": 1, \"y\": 2, \"y\": 2, \"name\": \"n\" }",
+        "{ \"x\": 1, \"y\": 2, \"nam\": \"n\" }", "{ \"x\": 1,", "{ \"x\": 1, ", "{ \"x\": 1, \"y",
+        "{ \"x\": 1, \"y\"", "{ \"x\": 1  \"y\": 2 }", "{ \"x\": 1, , \"y\": 2 }",
+    ] {
+        print(outcome[Spot](text))
+    }
+}
+
 fn main() {
     every_type()
     wrong_texts()
@@ -681,6 +843,7 @@ fn main() {
     several_lines()
     deep_lines()
     after_a_mistake()
+    all_distances()
 }
 
 //> {"i8_":-128,"i16_":-32768,"i32_":2147483647,"int_":-9223372036854775808,"u8_":255,"u16_":65535,"u32_":4294967295,"u64_":18446744073709551615,"us":7,"big":-170141183460469231731687303715884105728,"ubig":340282366920938463463374607431768211455,"f":1.5e+300,"g":1.1,"c":"\n","b":true,"s":"a\"b\\ \u0001 ü 🎉","oi":null,"os":"x","oin":{"x":1,"y":"y"},"ol":[1,2],"ob":false,"li":[1,2,3],"ls":["a",""],"lin":[{"x":5,"y":"z"}],"loi":[1,null,3],"ll":[[1],[]],"los":[null,"q"],"a3":[7,8,9],"as2":["p","q"],"a40":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39],"a0":[],"ms":{"k\n":1},"mi":{"-5":"five"},"min":{"i":{"x":2,"y":""}},"mu":{"9":[1]},"mo":{"n":null},"j":[1,{"a":null}],"oj":null,"lj":[null,4],"p":{"a":1,"b":"b"},"pp":{"a":{"x":3,"y":"w"},"b":[{"a":4,"b":true}]},"n":{"v":1,"kids":[{"v":2,"kids":[],"next":null}],"next":{"v":3,"kids":[],"next":null}},"e":{}}
@@ -895,3 +1058,55 @@ fn main() {
 //> close c
 //> close d
 //> line 1, column 105: expected nothing after the value
+//> 0 -> [0]
+//> -0.0 -> [-0]
+//> 0.1 -> [0.1]
+//> 12.99 -> [12.99]
+//> 5e-1 -> [0.5]
+//> 1E+22 -> [1e+22]
+//> 1e23 -> [1e+23]
+//> 9007199254740993 -> [9007199254740992]
+//> as any value: [9007199254740993]
+//> 9007199254740993.0 -> [9007199254740992]
+//> 123456789012345678.5 -> [1.2345678901234568e+17]
+//> 0.30000000000000004 -> [0.30000000000000004]
+//> 0.1234567890123456789 -> [0.12345678901234568]
+//> 1234567890.12345678 -> [1234567890.1234567]
+//> 12345678901234567890.5 -> [1.2345678901234567e+19]
+//> 1e64 -> [1e+64]
+//> 1e65 -> [1e+65]
+//> 0.1e-65 -> [1e-66]
+//> 0e99 -> [0]
+//> 1e007 -> [10000000]
+//> 1.7976931348623157e308 -> [1.7976931348623157e+308]
+//> 5e-324 -> [5e-324]
+//> 1e-400 -> [0]
+//> 01.5 -> line 1, column 3: a number can't start with `0`
+//> - -> line 1, column 3: expected a digit
+//> 1. -> line 1, column 4: expected a digit
+//> 1.e5 -> line 1, column 4: expected a digit
+//> 1e -> line 1, column 4: expected a digit
+//> 1e+ -> line 1, column 5: expected a digit
+//> 1.5.2 -> line 1, column 5: expected `,` or `]`
+//> 1.5x -> line 1, column 5: expected `,` or `]`
+//> 1e999 -> line 1, column 2: this number is too large
+//> -1e999 -> line 1, column 2: this number is too large
+//> --1 -> line 1, column 3: expected a digit
+//> .5 -> line 1, column 2: expected a value
+//> 1320 times right with digits behind the point
+//> 600 times right with spaces
+//> 336 times right with other characters
+//> 100 times right with lists
+//> {"x":1,"y":2,"name":"n"}
+//> {"x":1,"y":2,"name":"n"}
+//> {"x":1,"y":2,"name":"n"}
+//> {"x":1,"y":2,"name":"n"}
+//> line 1, column 11: `x` is there twice
+//> line 1, column 19: `y` is there twice
+//> line 1, column 1: `name` is missing
+//> line 1, column 10: expected a name in double quotes, but the text ended
+//> line 1, column 11: expected a name in double quotes, but the text ended
+//> line 1, column 13: expected `"`, but the text ended
+//> line 1, column 14: expected `:`, but the text ended
+//> line 1, column 11: expected `,` or `}`
+//> line 1, column 11: expected a name in double quotes

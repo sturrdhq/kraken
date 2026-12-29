@@ -121,7 +121,7 @@ fn main() {
     let n = load(false) else err { if err == "x" { 1 } }
     print(n)
 }
-//> `if` expression used as a value must have an `else` branch
+//> this `if` has to give a value, so it needs an `else`
 === points_into_the_error
 fn main() {
     let t: &str = "ada".strip_prefix("b") else { let own = str("x"); &own }

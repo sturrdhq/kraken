@@ -36,7 +36,7 @@ impl Equatable for C {
 }
 
 fn main() {}
-//> duplicate function `C.equals`
+//> there are two functions called `C.equals`
 //> `==` can only follow one of them, so leave the other one out
 
 === equals_that_calls_itself

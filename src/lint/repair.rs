@@ -331,7 +331,7 @@ impl<'a> Repair<'a> {
         let can_pass_on = error
             .help
             .as_deref()
-            .is_some_and(|help| help.starts_with("use `try "));
+            .is_some_and(|help| help.starts_with("use `try ") || help.contains(crate::checker::TO_CALLER));
         call.map_or(Vec::new(), |_| self.handle(error.span, can_pass_on))
     }
 
@@ -366,10 +366,9 @@ impl<'a> Repair<'a> {
             return vec![first, self.else_block(at, at, "fail err")];
         }
         let mut fixes = Vec::new();
-        if let Some(function) = self.function_at(at) {
-            fixes.push(self.else_block(at, at, &self.way_out(function)));
-        } else if self.is_in_test(at) {
-            fixes.push(self.else_block(at, at, "return"));
+        fixes.extend(self.last_line(at).map(|last| self.else_block(at, at, &last)));
+        if self.is_in_closure(at) {
+            return fixes;
         }
         let error = match self.type_at(at) {
             Some(Ty::Fails(_, error)) => &**error,
@@ -417,9 +416,7 @@ impl<'a> Repair<'a> {
                 edits: vec![edit],
             });
         }
-        let function = self.function_at(inner);
-        if is_try && (function.is_some() || self.is_in_test(inner)) {
-            let last = function.map_or("return".to_string(), |f| self.way_out(f));
+        if is_try && let Some(last) = self.last_line(inner) {
             fixes.push(self.else_block(whole, inner, &last));
         }
         fixes
@@ -502,6 +499,18 @@ impl<'a> Repair<'a> {
         self.program.items.iter().any(is_around)
     }
 
+    fn is_in_closure(&self, at: Span) -> bool {
+        let mut is_there = false;
+        self.each_around(at, &mut |node| {
+            if let Node::Expr(expr) = node
+                && matches!(expr.kind, ExprKind::Closure(_))
+            {
+                is_there |= has(expr.span, at);
+            }
+        });
+        is_there
+    }
+
     /// Where the function around this value says ` fails str`, if it doesn't say so yet. A pointer
     /// also needs a `from`, which only the author can choose.
     fn declare_fails(&self, value: Span, error: &Ty) -> Option<(&'a str, (Span, String))> {
@@ -563,6 +572,20 @@ impl<'a> Repair<'a> {
             safe: false,
             edits,
         }
+    }
+
+    /// The last line of an `else` block for the call at `at`, if there can be one. A `return` in a closure only leaves the
+    /// closure, so the block there gives a value.
+    fn last_line(&self, at: Span) -> Option<String> {
+        if self.is_in_closure(at) {
+            return match self.type_at(at)? {
+                Ty::Fails(ok, _) if **ok == Ty::Void => Some("return".to_string()),
+                Ty::Fails(ok, _) => self.empty_value(ok, 0),
+                _ => None,
+            };
+        }
+        let last = self.function_at(at).map(|function| self.way_out(function));
+        last.or_else(|| self.is_in_test(at).then(|| "return".to_string()))
     }
 
     /// What ends this function early: `return 0`, or `fail 0` if it can fail with another type.
@@ -1483,7 +1506,7 @@ mod tests {
                 _ => Vec::new(),
             })
         };
-        let (repaired, failed) = repair_all(places, " fails ", "Handle the error");
+        let (repaired, failed) = repair_all(places, "unhandled error", "Handle the error");
         assert!(repaired > 15, "{repaired}");
         // An `else` without a name that comes after it is for the `none` then, and the message says so.
         let failed: Vec<String> = failed.into_iter().filter(|text| !text.contains("ambiguous `else`")).collect();
@@ -1526,7 +1549,7 @@ mod tests {
         let is_known = |text: &String| {
             let reasons = [
                 "vs `void`",
-                "does not return a value on every path",
+                "can finish without returning a value",
                 "does not produce a value",
                 "t_as_bool_and_number",
             ];

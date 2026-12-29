@@ -106,10 +106,10 @@ IN_TRAIT, METHOD, ALONE = (lambda f: f['in_trait']), (lambda f: f['has_self'] an
 MISTAKES = {
     'the trait': ('cannot find trait `Nope#`', IN_TRAIT, True), 'the type': ('cannot find type `Nope#`', IN_TRAIT, True),
     'not in the trait': ('the trait `Tt#` has no function `f#`', IN_TRAIT, True), 'other parameters than in the trait': ("`f#` doesn't fit the trait `Tt#`", IN_TRAIT, False),
-    'a second impl': ('there are two `impl Tt# for Host#`', IN_TRAIT, False), 'a second type': ('duplicate type `Host#`', lambda f: f['has_self'], True),
-    'a second method': ('duplicate function `Host#.f#`', METHOD, True), 'a second function': ('duplicate function `f#`', ALONE, True),
+    'a second impl': ('there are two `impl Tt# for Host#`', IN_TRAIT, False), 'a second type': ('there are two types called `Host#`', lambda f: f['has_self'], True),
+    'a second method': ('there are two functions called `Host#.f#`', METHOD, True), 'a second function': ('there are two functions called `f#`', ALONE, True),
     'a type with this name': ('function `Name#` conflicts with existing type `Name#`', ALONE, True), 'the type of a parameter': ('cannot find type `Nope#`', lambda f: True, False),
-    'a parameter twice': ('duplicate parameter', lambda f: True, False), 'the from': ('has no parameter `nope#`', lambda f: True, False),
+    'a parameter twice': ('has two parameters called', lambda f: True, False), 'the from': ('has no parameter `nope#`', lambda f: True, False),
     'the type of the result': ('cannot find type `Nope#`', lambda f: True, False), 'the limit': ('cannot find trait `Nope#`', ALONE, False),
 }
 

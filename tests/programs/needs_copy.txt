@@ -1,0 +1,543 @@
+Programs from before 0.6.1, when every `&str` became a `str` by itself. Now only a text in quotes does. `//!` says every place that
+needs a `.copy()`, and `//>` what the program prints once `kraken lint --fix` has written them.
+
+=== a view where a str is needed
+const CITY = "Lagos"
+
+struct User { name: str, nick: str?, tags: [str] }
+
+struct Pair[A, B] { a: A, b: B }
+
+enum Shape {
+    Named(str)
+    Box(w: int, label: str?)
+}
+
+fn greet(name: str) -> str { return f"hi {name}" }
+
+fn maybe(name: str?) -> str { return name else "nobody" }
+
+fn title(user: &User) -> str {
+    if user.tags.is_empty() { return CITY }
+    return &user.tags[0]
+}
+
+fn risky(line: &str) -> int fails str {
+    if line.contains(" ") { fail line.trim() }
+    return 1
+}
+
+fn reason(line: &str) -> str {
+    risky(line) else e { return e }
+    return "none"
+}
+
+fn id[T](x: T) -> T { return x }
+
+fn first[T](a: T, _b: T) -> T { return a }
+
+fn main() {
+    let line = str("Ada Bo")
+    let view: &str = &line
+    let mut user = User(name: view, nick: line[..3], tags: [view, "x"])
+    for word in line.split(" ") { user.tags.push(word) }
+    print(user.name, user.nick, user.tags)
+    user.name = CITY
+    user.nick = view
+    user.tags[1] = line[4..]
+    print(user.name, user.nick, user.tags, title(&user))
+    print(greet(view), greet(name: &user.name), maybe(view), greet(CITY), user.name)
+    let named = Shape.Named(view)
+    let sized = Shape.Box(w: 2, label: CITY)
+    print(named, sized)
+    let mut copies: [str] = []
+    for name in &user.tags { copies.push(name) }
+    for name in &mut user.tags { copies.push(name) }
+    for name in &["v", "w"] { copies.push(name) }
+    print(copies, reason(" a "))
+    let mut ages: [str: int] = [view: 1]
+    ages[line[..3]] = 2
+    let cities: [str: str] = ["Ada": CITY]
+    print(ages[view], ages["Ada"], cities)
+    let pair: Pair[str, int] = Pair(a: view, b: 1)
+    let same: str = id(first(view, "z"))
+    let one: str = first("b", view)
+    let two: [str] = [first(view, view), first("c", "d")]
+    let old = replace(&mut user.name, view)
+    print(pair.a, same, old, user.name, one, two)
+}
+//! 17:38 expected `str`, found `&str`
+//! 18:12 expected `str`, found `&str`
+//! 22:34 expected `str`, found `&str`
+//! 38:31 expected `str`, found `&str`
+//! 38:43 expected `str?`, found `&str`
+//! 38:61 expected `str`, found `&str`
+//! 39:50 expected `str`, found `&str`
+//! 41:17 expected `str`, found `&str`
+//! 42:17 expected `str?`, found `&str`
+//! 43:20 expected `str`, found `&str`
+//! 45:17 expected `str`, found `&str`
+//! 45:36 expected `str`, found `&str`
+//! 45:55 expected `str?`, found `&str`
+//! 45:68 expected `str`, found `&str`
+//! 46:29 expected `str`, found `&str`
+//! 47:40 expected `str?`, found `&str`
+//! 50:42 expected `str`, found `&str`
+//! 51:46 expected `str`, found `&mut str`
+//! 52:43 expected `str`, found `&str`
+//! 54:33 expected `str`, found `&str`
+//! 55:10 expected `str`, found `&str`
+//! 56:38 expected `str`, found `&str`
+//! 58:40 expected `str`, found `&str`
+//! 59:21 expected `str`, found `&str`
+//! 60:20 expected `str`, found `&str`
+//! 61:23 expected `str`, found `&str`
+//! 62:39 expected `str`, found `&str`
+//> Ada Bo "Ada" ["Ada Bo", "x", "Ada", "Bo"]
+//> Lagos "Ada Bo" ["Ada Bo", "Bo", "Ada", "Bo"] Ada Bo
+//> hi Ada Bo hi Lagos Ada Bo hi Lagos Lagos
+//> Named("Ada Bo") Box(2, "Lagos")
+//> ["Ada Bo", "Bo", "Ada", "Bo", "Ada Bo", "Bo", "Ada", "Bo", "v", "w"] a
+//> 1 2 {"Ada": "Lagos"}
+//> Ada Bo Ada Bo Lagos Ada Bo b ["Ada Bo", "c"]
+
+=== a text that is made of itself
+struct User { name: str, nick: str?, tags: [str] }
+
+fn cut(text: &mut str) { *text = text[1..] }
+
+fn main() {
+    let mut name = str("a name that is long enough for the heap")
+    name = name[2..]
+    name = name.trim()
+    cut(&mut name)
+    let mut user = User(name: name, nick: none, tags: [str("the first tag, which is quite long")])
+    user.name = user.name[1..]
+    user.nick = user.name[..5]
+    user.nick = (&user.nick else "none")[1..]
+    for _ in 0..20 { user.tags.push(&user.tags[0]) }
+    user.tags[0] = &user.tags[20]
+    user.tags[1] = user.tags[1][4..]
+    user.tags.insert(0, &user.tags[1])
+    print(user.name, user.nick, user.tags.len(), user.tags[0], user.tags[1])
+    let mut cities = ["key": str("a value that is long enough")]
+    cities["key"] = cities["key"][2..]
+    cities["other"] = &cities["key"]
+    print(cities.len(), cities["key"], cities["other"])
+}
+//! 3:34 expected `str`, found `&str`
+//! 7:12 expected `str`, found `&str`
+//! 8:12 expected `str`, found `&str`
+//! 11:17 expected `str`, found `&str`
+//! 12:17 expected `str?`, found `&str`
+//! 13:17 expected `str?`, found `&str`
+//! 14:37 expected `str`, found `&str`
+//! 15:20 expected `str`, found `&str`
+//! 16:20 expected `str`, found `&str`
+//! 17:25 expected `str`, found `&str`
+//! 20:21 expected `str`, found `&str`
+//! 21:23 expected `str`, found `&str`
+//> me that is long enough for the heap "e th" 22 first tag, which is quite long the first tag, which is quite long
+//> 2 value that is long enough value that is long enough
+
+=== views in branches
+fn made(n: int) -> str { return f"m{n}" }
+
+fn word(line: &str) -> &str { return line.trim() }
+
+fn main() {
+    let view: &str = "v"
+    for n in 0..3 {
+        let a: str = n == 0 ? view : "x"
+        let b: str = if n == 0 {
+            let text = made(n)
+            text[1..]
+        } else if n == 1 {
+            view
+        } else {
+            word(" w ")
+        }
+        let c: str? = n == 0 ? view : none
+        let d = n == 0 ? made(n) : view
+        let e = n == 0 ? view : made(n)
+        let f = n == 0 ? "x" : (n == 1 ? made(n) : view)
+        let g = when n {
+            0 { "x" }
+            1 { view }
+            _ { made(n) }
+        }
+        let h = [n == 0 ? view : "x", made(n), word(" w ")]
+        let i = ["k": view, "l": made(n)]
+        let mut j = n == 0 ? view : made(n)
+        j.push('+')
+        print(a, b, c, d, e, f, g, h, i["k"], j)
+    }
+    let own = made(1)
+    let all_views = own == "m1" ? view : "x"
+    print(all_views == view, own == (own == view ? view : word("m1")), view != own)
+}
+//! 8:31 expected `str`, found `&str`
+//! 11:13 expected `str`, found `&str`
+//! 13:13 expected `str`, found `&str`
+//! 15:13 expected `str`, found `&str`
+//! 17:32 expected `str?`, found `&str`
+//! 18:36 expected `str`, found `&str`
+//! 19:26 expected `str`, found `&str`
+//! 20:52 expected `str`, found `&str`
+//! 23:17 expected `str`, found `&str`
+//! 26:27 expected `str`, found `&str`
+//! 26:48 expected `str`, found `&str`
+//! 27:23 expected `str`, found `&str`
+//! 28:30 expected `str`, found `&str`
+//> v 0 "v" m0 v x x ["v", "m0", "w"] v v+
+//> x v none v m1 m1 v ["x", "m1", "w"] v m1+
+//> x w none v m2 v m2 ["x", "m2", "w"] v m2+
+//> true true true
+
+=== in closures
+struct User { name: str, tags: [str] }
+
+fn conv(xs: &[str], f: &mut fn(&str) -> str) -> [str] {
+    let mut out: [str] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+fn give(f: &mut fn(str, int)) {
+    for i in 0..3 { f(f"a text that is long enough for the heap {i}", i) }
+}
+
+fn pick(f: &fn() -> str) -> str { return f() }
+
+fn twice(f: &fn(str) -> str, text: &str) -> str { return f(f(text)) }
+
+fn count(xs: &[str], f: &mut fn(&str) -> str? fails str) -> int fails str {
+    let mut n = 0
+    for x in xs { if (try f(x)).is_some() { n += 1 } }
+    return n
+}
+
+fn first(xs: &[str]) -> &str {
+    // The closure gives a `str`, although this function gives a `&str`.
+    let all = conv(xs, |x| { return x })
+    print(all.len())
+    return &xs[0]
+}
+
+fn main() {
+    let xs = [str("one text that is long enough"), str("two, which is long enough too")]
+    let word: &str = "outside"
+    let mut own = str("own text that is long enough for the heap")
+    print(conv(&xs, |x| x))
+    print(conv(&xs, |x| x.starts_with("one") ? word : "short"))
+    print(conv(&xs, |x| if x.starts_with("two") { x } else { &own }))
+    // The variable outside changes in the same call that copies it.
+    print(conv(&xs, |x| {
+        own = x
+        return &own
+    }))
+    print(conv(&xs, |_| {
+        own = own[1..]
+        own[2..]
+    }))
+    let mut user = User(
+        name: "a name that is long enough",
+        tags: ["a tag that is long enough for the heap"],
+    )
+    give(|text, i| {
+        user.tags.push(&user.tags[0])
+        user.tags[0] = text[i as usize..]
+        if i == 1 { user.name = &text }
+        if i == 2 { user.tags.push(text) }
+    })
+    print(user.name, user.tags)
+    print(pick(|| &user.name), pick(|| user.name[2..6]), pick(|| pick(|| word)))
+    print(
+        twice(|t| t[1..], word),
+        twice(
+            |t| {
+                let u: &str = t.trim()
+                u
+            },
+            "  y ",
+        ),
+    )
+    let mut last: str? = none
+    let found = count(&xs, |x| {
+        let before = last.is_some()
+        last = x
+        if x.len() == 0 { fail "empty" }
+        return before ? x : none
+    }) else 9
+    print(found, last, first(&xs))
+}
+
+// Programs with `sync.spawn(|| ..)`, each with what it prints after `//>`.
+//! 15:62 expected `str`, found `&str`
+//! 25:37 expected `str`, found `&str`
+//! 34:25 expected `str`, found `&str`
+//! 35:48 expected `str`, found `&str`
+//! 36:51 expected `str`, found `&str`
+//! 36:62 expected `str`, found `&str`
+//! 39:15 expected `str`, found `&str`
+//! 40:16 expected `str`, found `&str`
+//! 43:15 expected `str`, found `&str`
+//! 44:9 expected `str`, found `&str`
+//! 51:24 expected `str`, found `&str`
+//! 52:24 expected `str`, found `&str`
+//! 53:33 expected `str`, found `&str`
+//! 57:19 expected `str`, found `&str`
+//! 57:40 expected `str`, found `&str`
+//! 57:74 expected `str`, found `&str`
+//! 59:19 expected `str`, found `&str`
+//! 63:17 expected `str`, found `&str`
+//! 71:16 expected `str?`, found `&str`
+//! 73:25 expected `str?`, found `&str`
+//> ["one text that is long enough", "two, which is long enough too"]
+//> ["outside", "short"]
+//> ["own text that is long enough for the heap", "two, which is long enough too"]
+//> ["one text that is long enough", "two, which is long enough too"]
+//> [", which is long enough too", " which is long enough too"]
+//> a text that is long enough for the heap 1 ["text that is long enough for the heap 2", "a tag that is long enough for the heap", "a text that is long enough for the heap 0", " text that is long enough for the heap 1", "a text that is long enough for the heap 2"]
+//> a text that is long enough for the heap 1 text outside
+//> tside y
+//> 2
+//> 1 "two, which is long enough too" one text that is long enough
+
+=== a &str that becomes a str in list functions and tasks
+import "std/sync"
+
+struct User { name: str, tags: [str] }
+
+fn conv(users: &[User], word: &str) -> [str] {
+    return users.map(|u| u.tags.len() > 1 ? &u.name : word)
+}
+
+fn give(name: &str) -> User { return User(name: name, tags: [name, name[2..]]) }
+
+fn main() {
+    let mut names = [
+        str("one long enough for the heap"),
+        str("two long enough for the heap"),
+        str("three"),
+    ]
+    let word: &str = "outside"
+    let own = str("own text that is long enough for the heap")
+    let same: [str] = names.map(|n| n)
+    let parts: [str] = names.map(|n| n[1..])
+    let picked: [str] = names.map(|n| n.len() > 5 ? n : word)
+    let branch: [str] = names.map(|n| if n.len() > 5 { n } else { &own })
+    let early: [str] = names.map(|n| {
+        if n == "three" { return word }
+        return n
+    })
+    let users = names.map(|n| give(n))
+    let made = names.map(|n| User(name: n, tags: []))
+    let trimmed: [str] = names.filter(|n| n.len() > 5).map(|n| n.trim())
+    let one: str = names.find(|n| n.starts_with("two")) else word
+    let caught: str = sync.catch_panic(|| own[4..]) else word
+    let told: str = sync.catch_panic(|| if own.len() > 5 { &own } else { word }) else "x"
+    // The list closes, and what came from it stays.
+    names.retain(|n| n != own)
+    names.sort_by(|a, b| a.len() < b.len())
+    names = ["new"]
+    print(same, parts)
+    print(picked, branch, early)
+    print(users.map(|u| &u.name), users.map(|u| u.tags.len()), made.len(), trimmed)
+    print(one, caught, told, conv(&users, word))
+    let fixed: str = sync.spawn(|| "fixed").wait()
+    let moved = own.copy()
+    let from_task: sync.Task[str] = sync.spawn(|| moved[4..])
+    let again = own.copy()
+    let count = 3
+    let half = sync.spawn_os[str](|| count > 2 ? &again : "x").wait()
+    let user = give(&own)
+    let name = sync.spawn[str](|| {
+        if user.tags.len() > 5 { return "many" }
+        return &user.name
+    })
+    print(fixed, from_task.wait(), half, name.wait(), names)
+}
+//! 6:45 expected `str`, found `&str`
+//! 6:55 expected `str`, found `&str`
+//! 9:49 expected `str`, found `&str`
+//! 9:62 expected `str`, found `&str`
+//! 9:68 expected `str`, found `&str`
+//! 19:37 expected `str`, found `&str`
+//! 20:38 expected `str`, found `&str`
+//! 21:53 expected `str`, found `&str`
+//! 21:57 expected `str`, found `&str`
+//! 22:56 expected `str`, found `&str`
+//! 22:67 expected `str`, found `&str`
+//! 24:34 expected `str`, found `&str`
+//! 25:16 expected `str`, found `&str`
+//! 28:41 expected `str`, found `&str`
+//! 29:64 expected `str`, found `&str`
+//! 30:20 expected `str`, found `&str`
+//! 31:23 expected `str`, found `&str`
+//! 32:21 expected `str`, found `&str`
+//! 41:22 expected `str`, found `&str`
+//! 43:51 expected `str`, found `&str`
+//! 46:50 expected `str`, found `&str`
+//! 50:16 expected `str`, found `&str`
+//> ["one long enough for the heap", "two long enough for the heap", "three"] ["ne long enough for the heap", "wo long enough for the heap", "hree"]
+//> ["one long enough for the heap", "two long enough for the heap", "outside"] ["one long enough for the heap", "two long enough for the heap", "own text that is long enough for the heap"] ["one long enough for the heap", "two long enough for the heap", "outside"]
+//> ["one long enough for the heap", "two long enough for the heap", "three"] [2, 2, 2] 3 ["one long enough for the heap", "two long enough for the heap"]
+//> two long enough for the heap text that is long enough for the heap own text that is long enough for the heap ["one long enough for the heap", "two long enough for the heap", "three"]
+//> fixed text that is long enough for the heap own text that is long enough for the heap own text that is long enough for the heap ["new"]
+
+=== every kind of text that is only pointed to
+const CITY = "Lagos"
+
+struct User { name: str }
+
+fn word(line: &str) -> &str { return line.trim() }
+
+fn main() {
+    let quoted = "in a variable"
+    let own = str("own text")
+    let user = User(name: "Ada")
+    let words = ["a", "b"]
+    let mut all: [str] = []
+    all.push(quoted)
+    all.push(&own)
+    all.push(CITY)
+    all.push(own[4..])
+    all.push(word(" called "))
+    all.push(words[1])
+    all.push(&user.name)
+    all.push("in quotes")
+    all.push(own.len() > 3 ? "both" : "in quotes")
+    print(all)
+}
+//! 13:14 expected `str`, found `&str`
+//! 14:14 expected `str`, found `&str`
+//! 15:14 expected `str`, found `&str`
+//! 16:14 expected `str`, found `&str`
+//! 17:14 expected `str`, found `&str`
+//! 18:14 expected `str`, found `&str`
+//! 19:14 expected `str`, found `&str`
+//> ["in a variable", "own text", "Lagos", "text", "called", "b", "Ada", "in quotes", "both"]
+
+=== every place that keeps a text
+struct User { name: str, nick: str? }
+
+enum Shape {
+    Named(str)
+    Box(label: str)
+}
+
+fn give(text: &str) -> str { return text }
+
+fn maybe(text: &str) -> str? { return text }
+
+fn keep(text: str) -> int { return text.len() as int }
+
+fn risky(text: &str) -> int fails str { fail text }
+
+fn reason(text: &str) -> str {
+    risky(text) else e { return e }
+    return "none"
+}
+
+fn chosen(text: &str, n: int) -> str {
+    return when n {
+        0 { text }
+        1 { "one" }
+        _ { n > 5 ? text : "few" }
+    }
+}
+
+fn main() {
+    let t: &str = "text"
+    let user = User(name: t, nick: t)
+    let mut name: str = t
+    name = t
+    let list: [str] = ["quoted", t]
+    let fixed: [str; 2] = [t, "quoted"]
+    let map: [str: str] = [t: t]
+    let mut ages: [str: int] = [:]
+    ages[t] = 1
+    ages.get_or_insert(t, 3)
+    let missing: str? = none
+    let found: str = missing else t
+    print(user.name, user.nick, name, list, fixed, map, ages, found, reason(t))
+    print(give(t), maybe(t), keep(t), Shape.Named(t), Shape.Box(label: t))
+    print(chosen(t, 0), chosen(t, 1), chosen(t, 2), chosen(t, 6))
+}
+//! 8:37 expected `str`, found `&str`
+//! 10:39 expected `str?`, found `&str`
+//! 14:46 expected `str`, found `&str`
+//! 23:13 expected `str`, found `&str`
+//! 25:21 expected `str`, found `&str`
+//! 31:27 expected `str`, found `&str`
+//! 31:36 expected `str?`, found `&str`
+//! 32:25 expected `str`, found `&str`
+//! 33:12 expected `str`, found `&str`
+//! 34:34 expected `str`, found `&str`
+//! 35:28 expected `str`, found `&str`
+//! 36:28 expected `str`, found `&str`
+//! 36:31 expected `str`, found `&str`
+//! 38:10 expected `str`, found `&str`
+//! 39:24 expected `str`, found `&str`
+//! 41:35 expected `str`, found `&str`
+//! 43:35 expected `str`, found `&str`
+//! 43:51 expected `str`, found `&str`
+//! 43:72 expected `str`, found `&str`
+//> text "text" text ["quoted", "text"] ["text", "quoted"] {"text": "text"} {"text": 1} text text
+//> text "text" 4 Named("text") Box("text")
+//> text one few text
+
+=== looking at a text needs no copy
+struct User { name: str }
+
+fn long(text: &str) -> bool { return text.len() > 3 }
+
+fn main() {
+    let word: &str = "Ada"
+    let mut ages: [str: int] = ["Ada": 1]
+    ages[word] += 1
+    let user = User(name: "Ada")
+    let names: [str] = ["Ada", "Bo"]
+    print(ages[word], ages.get(word), ages.contains(word), names.contains(word))
+    print(user.name == word, word == user.name, long(word), long(&user.name), f"{word}!")
+    let kept: str = f"{word} in a text"
+    let own: str = str(word)
+    let copied: str = word.copy()
+    let mut all: [str] = []
+    all.push(word)
+    print(kept, own, copied, all, ages.remove(word))
+}
+//! 17:14 expected `str`, found `&str`
+//> 2 2 true true
+//> true true false false Ada!
+//> Ada in a text Ada Ada ["Ada"] 2
+
+=== a key that the map keeps
+struct User { name: str }
+
+struct Seen {
+    all: [str: int]
+
+    fn add(&mut self, user: &User) { *self.all.get_or_insert(user.name, 0) += 1 }
+}
+
+fn main() {
+    let mut words: [str: int] = [:]
+    let owned = str("a word that is long enough for the heap")
+    let other = str("other")
+    let names = [str("Ada"), str("Bo")]
+    *words.get_or_insert(owned, 0) += 10
+    *words.get_or_insert(other, 0) += 1
+    for name in &names { *words.get_or_insert(name, 0) += 1 }
+    *words.get_or_insert(names[0], 0) += 5
+    let mut seen = Seen(all: [:])
+    seen.add(&User(name: "Cleo"))
+    print(owned, words[owned], words["other"], words["Ada"], words["Bo"], seen.all)
+}
+//! 6:62 cannot move `str` through a pointer
+//! 16:47 expected `str`, found `&str`
+//! 17:26 cannot move `str` out of a container
+//! 20:11 `owned` was already moved
+//! 20:24 `owned` was already moved
+//> a word that is long enough for the heap 10 1 6 1 {"Cleo": 1}

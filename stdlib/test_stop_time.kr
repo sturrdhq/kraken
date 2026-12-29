@@ -15,7 +15,7 @@ fn hears_late(ms: int) -> int? {
 fn ask(_n: int) -> int? { return net.stopping_ms() }
 
 fn signal() fails str {
-    let out = try exec.run("/bin/kill", &["-TERM", &f"{os.pid()}"], 10000)
+    let out = try exec.run("/bin/kill", &["-TERM", f"{os.pid()}"], 10000)
     if out.code != 0 { fail f"kill: {out.stderr}" }
     let start = clock.monotonic_ns()
     while !net.stopping() {

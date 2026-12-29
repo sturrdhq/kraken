@@ -230,7 +230,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`decode_base64`](std-encoding.md#decode_base64) | `std/encoding` · Returns the bytes that a text from `encode_base64` stands for. |
 | [`decode_base64_url`](std-encoding.md#decode_base64_url) | `std/encoding` · Returns the bytes that a text from `encode_base64_url` stands for. |
 | [`decode_hex`](std-encoding.md#decode_hex) | `std/encoding` · Returns the bytes that these hexadecimal digits stand for. |
-| [`DEFAULT_LEVEL`](std-compress.md#default_level) | `std/compress` · Default compression level (6), balancing speed and compressed size (about 7 ms per MB). |
+| [`DEFAULT_LEVEL`](std-compress.md#default_level) | `std/compress` · Default compression level (6), balancing speed and compressed size. |
 | [`deflate`](std-compress.md#deflate) | `std/compress` · Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files) at the default level (`DEFAULT_LEVEL`, 6). |
 | [`deflate_level`](std-compress.md#deflate_level) | `std/compress` · Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files) at `level` (from `1` fastest to `12` smallest). |
 | [`Delimiter`](std-csv.md#delimiter) | `std/csv` · What is between two values in a row. |
@@ -321,6 +321,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`fill`](std-template.md#fill) | `std/template` · Puts the values into the places of a template. |
 | [`.filter`](ref-lists.md#filter) | A list with the items that f says yes to. |
 | [`.find`](ref-all-methods.md#find) |  |
+| [`.first`](ref-lists.md#first) | A pointer to the first item, or none if the list is empty. |
 | [`float`](ref-floats.md#types) | float is another name for f64. |
 | [`float`](std-random.md#float) | `std/random` · A number from 0 up to 1. |
 | [`.floor`](ref-floats.md#floor) | The next whole number below, as a float. |
@@ -447,6 +448,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 
 | Name | What it is |
 | :--- | :--- |
+| [`.last`](ref-lists.md#last) | A pointer to the last item, or none if the list is empty. |
 | [`.len`](ref-all-methods.md#len) |  |
 | [`lerp`](std-math.md#lerp) | `std/math` · Linearly interpolates between `a` and `b` by factor `t`. |
 | [`let`](ref-variables.md#let) | let name = value makes a variable. |

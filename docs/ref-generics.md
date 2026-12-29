@@ -13,7 +13,7 @@ struct Pair[A, B] {
 fn count[T](xs: &[T], wanted: &T) -> int {
     let mut n = 0
     for x in xs {
-        if *x == *wanted { n += 1 }
+        if x == wanted { n += 1 }
     }
     return n
 }
@@ -104,7 +104,7 @@ There is no trait for `<` or `+`, so a function that needs them has no limit. `=
 ## Pointers in generic code
 
 - A loop over a `&[T]` gives a `&T`, also when `T` is `int`. Write `*x` for the value.
-- `*a == *b` compares two `T`, whatever `T` is.
+- `a == b` compares the values of two `&T`, whatever `T` is.
 - `T` can be a pointer, such as `&str`. So a function that stores or returns a `T` needs a [`from`](ref-from.md), as `push` does above. For types without pointers it has no effect.
 - `x.copy()` gives a `T`.
 

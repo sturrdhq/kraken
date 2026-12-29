@@ -100,19 +100,19 @@ impl<'a> FnChecker<'a> {
 
     /// Makes the values from `before` numbers if the one after them is a number, as in `known ? n : 0` and `[n, 0]`. `ty` is
     /// their type so far. True if they did. A `&mut int` has moved away by then, so it stays a pointer.
-    pub(super) fn follow_number(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values) -> bool {
+    pub(super) fn follow_number(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values<'a>) -> bool {
         let Some(number) = number_behind(ty).filter(|_| !can_change(ty)) else { return false };
         if number != next.in_sum() {
             return false;
         }
         let (number, count) = (number.clone(), count_pointers(ty));
-        let Values { others, branches, has_lent, .. } = before();
-        if has_lent {
+        let Values { others, branches, .. } = before();
+        if others.iter().any(|other| is_lent(other)) {
             return false;
         }
         self.findings.expr_types.extend(branches.into_iter().map(|place| (place, number.clone())));
-        for place in others {
-            self.findings.stars.insert(place, count);
+        for other in others {
+            self.findings.stars.insert(other.span, count);
         }
         *ty = number;
         true

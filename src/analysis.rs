@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
+use crate::checker::{bracket_types, copied_by, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::names::{name_before, without_modules};
@@ -91,6 +91,17 @@ pub struct Method {
     pub doc: &'static str,
     /// True when the method changes the value it's called on.
     pub changes: bool,
+}
+
+/// What the first or the last item is called here, for a `name` from another language or from another type: a list has
+/// `first` and `last`, and a `Deque` has `front` and `back`.
+pub fn name_of_end(name: &str, is_known: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let names = match name {
+        "first" | "front" | "head" | "begin" => ["first", "front"],
+        "last" | "back" | "end" | "peek" => ["last", "back"],
+        _ => return None,
+    };
+    names.into_iter().find(|other| *other != name && is_known(other))
 }
 
 const fn method(
@@ -395,6 +406,20 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::List,
+        "first",
+        "first() -> &T?",
+        false,
+        "Borrows the first item, or `none` if the list is empty.",
+    ),
+    method(
+        On::List,
+        "last",
+        "last() -> &T?",
+        false,
+        "Borrows the last item, or `none` if the list is empty.",
+    ),
+    method(
+        On::List,
         "slice",
         "slice(start: usize, end: usize) -> &[T]?",
         false,
@@ -502,6 +527,20 @@ pub const METHODS: &[Method] = &[
         "get(index: usize) -> &T?",
         false,
         "Borrows an item, or `none` if it's out of range.",
+    ),
+    method(
+        On::Array,
+        "first",
+        "first() -> &T?",
+        false,
+        "Borrows the first item, or `none` if the array is empty.",
+    ),
+    method(
+        On::Array,
+        "last",
+        "last() -> &T?",
+        false,
+        "Borrows the last item, or `none` if the array is empty.",
     ),
     method(
         On::Array,
@@ -676,7 +715,7 @@ pub const METHODS: &[Method] = &[
         "get_or_insert",
         "get_or_insert(key: K, value: V) -> &mut V",
         true,
-        "Borrows the value for a key. If the map doesn't have the key, it gets `value` first. If the keys are `str`, a `&str` works too, and only a new key is copied.",
+        "Borrows the value for a key. If the map doesn't have the key, it gets `value` first. With `str` keys, the copy in `word.copy()` is only made for a new key.",
     ),
     method(
         On::Map,
@@ -1856,10 +1895,12 @@ pub enum GivenText {
     Quoted,
     /// A `str` that the caller gives away.
     Own,
-    /// A `&str` or a `&mut str`, so the text is copied.
-    View,
-    /// A pointer to one of these. The text is copied too.
-    Pointer,
+    /// A `name.copy()`, where `name` is a `str`.
+    Copy,
+    /// A `name.copy()`, where `name` is a `&str` or a `&mut str`.
+    CopyOfView,
+    /// A `name.copy()`, where `name` is a pointer to one of these.
+    CopyOfPointer,
     Unknown,
 }
 
@@ -1906,12 +1947,12 @@ pub struct Analysis {
     pub text_args: Vec<TextArg>,
     /// Each `==`, `!=`, `contains` and `index_of` in the open file, without those that only meet numbers and text.
     pub comparisons: Vec<Comparison>,
-    /// Each `&name` in the open file where a `str` is needed, so the text is copied.
+    /// Each `name.copy()` in the open file where a `str` is needed.
     pub text_copies: Vec<Span>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
     pub text_reads: Vec<Span>,
-    /// Each closure in the open file that a new task gets. It owns what it uses.
-    pub task_closures: Vec<Span>,
+    /// Each closure in the open file for a `&fn` or `&mut fn`. Every other one can be kept, so it owns the texts that it uses.
+    pub lent_closures: Vec<Span>,
     /// The `i` in each `for i, x in list`, and what has to go so that only `x` is left.
     pub numbers: HashMap<SymbolId, Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
@@ -2005,7 +2046,7 @@ impl Analysis {
             text_copies: walker.text_copies,
             comparisons: walker.comparisons,
             text_reads: walker.text_reads,
-            task_closures: walker.task_closures,
+            lent_closures: walker.lent_closures,
             numbers: walker.numbers,
             values: walker.values,
             globals: walker.globals,
@@ -2920,7 +2961,7 @@ struct Walker {
     text_copies: Vec<Span>,
     comparisons: Vec<Comparison>,
     text_reads: Vec<Span>,
-    task_closures: Vec<Span>,
+    lent_closures: Vec<Span>,
     /// True in `expect_to_read`.
     is_reading: bool,
     /// Inside the argument of a parameter `x: T`, where the argument can be what decides the `T`.
@@ -3814,16 +3855,6 @@ impl Walker {
     fn is_exit(&self, value: &Expr) -> bool {
         let item = self.item_named(value);
         item.is_some_and(|id| self.is_from(id, "std/os", "exit"))
-    }
-
-    /// True for `sync.spawn` and `sync.spawn_os`, also with a type in brackets.
-    fn starts_task(&self, callee: &Expr) -> bool {
-        let name = match &callee.kind {
-            ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } => object,
-            _ => callee,
-        };
-        self.item_named(name)
-            .is_some_and(|id| ["spawn", "spawn_os"].iter().any(|name| self.is_from(id, "std/sync", name)))
     }
 
     fn is_from(&self, id: SymbolId, module: &str, name: &str) -> bool {
@@ -5530,10 +5561,6 @@ impl Walker {
             ExprKind::Call { callee, args } => {
                 let ty = self.call(expr, callee, args);
                 self.remember_call(callee, args, &ty);
-                if self.file == 0 && self.starts_task(callee) {
-                    let closures = args.iter().filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_)));
-                    self.task_closures.extend(closures.map(|arg| arg.value.span));
-                }
                 if self.is_exit(callee) {
                     self.function.ends.push(expr.span);
                 }
@@ -5924,6 +5951,10 @@ impl Walker {
                 }
             }
             ExprKind::Call { .. } => {
+                let is_copy = copied_by(expr).is_some_and(|text| matches!(text.kind, ExprKind::Ident(_)));
+                if self.file == 0 && is_copy && !self.is_reading && ty.is_own_text() {
+                    self.text_copies.push(expr.span);
+                }
                 self.expect_call(expr, ty, Before::Nothing);
             }
             ExprKind::Ident(_) | ExprKind::Field { .. } => {
@@ -5946,9 +5977,9 @@ impl Walker {
                 }
             }
             ExprKind::Unary { op: UnaryOp::Ref, expr: text } => {
-                if self.file == 0 && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text() {
-                    let found = if self.is_reading { &mut self.text_reads } else { &mut self.text_copies };
-                    found.push(expr.span);
+                let is_read = self.is_reading && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text();
+                if self.file == 0 && is_read {
+                    self.text_reads.push(expr.span);
                 }
                 self.expect_behind(text, ty);
             }
@@ -6514,12 +6545,16 @@ impl Walker {
             }
             let given = if has_only_quoted(&value.value) {
                 GivenText::Quoted
+            } else if let Some(text) = copied_by(&value.value) {
+                let known = self.values.iter().rev().find(|(at, _)| *at == text.span).map(|(_, ty)| ty);
+                match known {
+                    Some(ty) if *ty == own => GivenText::Copy,
+                    Some(ty) if *ty == Ty::view() || *ty == Ty::reference(true, own.clone()) => GivenText::CopyOfView,
+                    Some(ty) if *ty.target() == own => GivenText::CopyOfPointer,
+                    _ => GivenText::Unknown,
+                }
             } else if *ty == own {
                 GivenText::Own
-            } else if *ty == Ty::view() || *ty == Ty::reference(true, own.clone()) {
-                GivenText::View
-            } else if *ty.target() == own {
-                GivenText::Pointer
             } else {
                 GivenText::Unknown
             };
@@ -7205,6 +7240,11 @@ impl Walker {
         if written.is_empty() || !args.iter().any(|arg| has_closure(&arg.value)) {
             return self.args(args);
         }
+        for (ty, arg) in written.iter().zip(args) {
+            if matches!(ty, Ty::Ref { inner, .. } if matches!(**inner, Ty::Fn(_))) {
+                self.lends(arg);
+            }
+        }
         let mut actual = Vec::new();
         for arg in args {
             actual.push(if has_closure(&arg.value) {
@@ -7246,6 +7286,13 @@ impl Walker {
         actual
     }
 
+    /// The call only uses the closure in `arg` while it runs.
+    fn lends(&mut self, arg: &CallArg) {
+        if self.file == 0 && matches!(arg.value.kind, ExprKind::Closure(_)) {
+            self.lent_closures.push(arg.value.span);
+        }
+    }
+
     /// The arguments of a call to the function or variant `id`.
     fn args_of(
         &mut self,
@@ -7254,6 +7301,10 @@ impl Walker {
         given: &Option<Vec<Ty>>,
         args: &[CallArg],
     ) -> Vec<(Ty, bool)> {
+        // The compiler knows that this one runs its closure right away, although it takes a `fn`.
+        if self.is_from(id, "std/sync", "catch_panic") {
+            args.iter().take(1).for_each(|arg| self.lends(arg));
+        }
         let written = self.symbols[id]
             .params
             .iter()
@@ -7597,7 +7648,8 @@ impl Walker {
             }
             ("pop" | "remove", Ty::List(item)) => Ty::opt(*item),
             ("next_key", Ty::Map(key, _)) => Ty::opt(Ty::reference(false, *key)),
-            ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
+            ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item))
+            | ("first" | "last", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, *item))
             }
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
@@ -7649,6 +7701,7 @@ impl Walker {
             .iter()
             .filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_)))
         {
+            self.lends(arg);
             let told = self
                 .closures
                 .remove(&arg.value.span)
@@ -7748,7 +7801,10 @@ impl Walker {
         {
             known.extend(self.function_names(parent, true));
         }
-        self.suggest(&method.name, &known);
+        match name_of_end(&method.name, |other| known.iter().any(|known| known == other)) {
+            Some(end) => self.help(format!("did you mean `{end}`?")),
+            None => self.suggest(&method.name, &known),
+        }
     }
 
     // --- when ---
@@ -9436,7 +9492,7 @@ pub(crate) mod tests {
             let Some(op) = ListOp::method(m.name) else {
                 // The checker handles these by itself.
                 let own = [
-                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
+                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "first", "last", "slice",
                     "swap", "reserve", "retain",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
@@ -10267,14 +10323,15 @@ fn up() -> Up { return Up(n: 1) }
                 "up1 == up2 -> equals, up1 != up2 -> equals",
             ),
             ("print(*(&up1) == up2)", "*(&up1) == up2 -> equals"),
-            ("print(&up1 == &up2, up1.n == up2.n)", ""),
+            ("print(&up1 == &up2, up1.n == up2.n)", "&up1 == &up2 -> equals"),
+            ("print(same_place(&up1, &up2))", ""),
             (
                 "let xs = [up1]\nprint(xs[..1] != xs[1..], &xs == &xs, xs == xs)",
                 "xs[..1] != xs[1..] -> equals, &xs == &xs -> equals, xs == xs -> equals",
             ),
             (
                 "let xs = [[up1]]\nprint(xs.contains(&xs[0]), xs[0].contains(up2), [&up1].contains(&up2))",
-                "contains -> equals, contains -> equals",
+                "contains -> equals, contains -> equals, contains -> equals",
             ),
             (
                 "let a: Up? = up1\nlet b: [Up]? = none\nprint(a == none, none != a, b == none, (none) == b)",
@@ -10286,7 +10343,7 @@ fn up() -> Up { return Up(n: 1) }
             ),
             (
                 "let xs = [&up1]\nlet a = [1]\nprint(xs == xs, a[..] == a[1..])",
-                "",
+                "xs == xs -> equals",
             ),
         ] {
             assert_eq!(of(body), want, "{body}");
@@ -10733,6 +10790,18 @@ fn main() {
         message.rsplit('`').next().map(String::from)
     }
 
+    /// The program with each `.copy()` that the compiler asks for. One that the parser refuses stays as it is.
+    fn with_copies(mut src: String) -> String {
+        for _ in 0..10 {
+            let Ok(program) = lexer::lex(&src).and_then(|t| parser::parse(&t)) else { return src };
+            let errors = checker::check(&program).err().unwrap_or_default();
+            let missing = errors.into_iter().find(|error| error.code == Some("missing-copy"));
+            let Some(missing) = missing else { return src };
+            src = crate::lint::apply(&src, missing.change);
+        }
+        panic!("still needs a copy: {src}")
+    }
+
     /// Every mix of three branches has the type that the compiler gives it, and so do the generic
     /// calls in them.
     #[test]
@@ -10826,7 +10895,7 @@ fn main() {
                 ]);
             }
             for value in ways {
-                let src = format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n");
+                let src = with_copies(format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n"));
                 let Some(vars) = compare(&src) else { continue };
                 let Some(real) = type_in_checker(&src, "x") else {
                     continue;
@@ -10846,7 +10915,9 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 1546);
+        // 6 of them are like `when n { 0 { view() } 1 { f"a{n}" } _ { own() } }`. 0.6.0 refused them without saying what to
+        // write, and now the compiler asks for the `.copy()` that makes them right.
+        assert_eq!(checked, 1552);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

@@ -723,7 +723,7 @@ fn main() {
 struct Counter {
     seen: [str: int]
 
-    fn add(&mut self, word: &str) { *self.seen.get_or_insert(word, 0) += 1 }
+    fn add(&mut self, word: &str) { *self.seen.get_or_insert(word.copy(), 0) += 1 }
 }
 
 struct Door {
@@ -757,12 +757,12 @@ fn leaves_early() -> usize {
 
 fn main() {
     let mut words: [str: int] = [:]
-    for word in "the cat the dog the end".split(" ") { *words.get_or_insert(word, 0) += 1 }
+    for word in "the cat the dog the end".split(" ") { *words.get_or_insert(word.copy(), 0) += 1 }
     print(words["the"], words["cat"], words.len())
 
     // The variable is still there afterwards.
     let owned = str("the")
-    *words.get_or_insert(owned, 0) += 10
+    *words.get_or_insert(owned.copy(), 0) += 10
     print(owned, words[owned])
 
     let mut groups: [str: [int]] = [:]
@@ -857,3 +857,230 @@ fn main() {
 //> 3 0 7 70
 //> true 0 [4] 9 letters
 //> 0 {"9 letters": [14, 2]} 9 letters
+
+=== first_and_last_of_every_kind_of_list
+struct Team { names: [str], points: [int; 3] }
+
+fn ends(xs: &[int]) -> str {
+    let first = xs.first() else { return "nothing" }
+    let last = xs.last() else { return "no last item" }
+    return f"{first} {last}"
+}
+
+fn newest(team: &Team) -> &str { return team.names.last() else "nobody" }
+
+fn best(team: &mut Team) -> int {
+    team.points[2] += 1
+    let last = team.points.last() else { return 0 }
+    return *last
+}
+
+fn main() {
+    let xs = [10, 20, 30]
+    let one = [7]
+    let empty: [int] = []
+    let fixed: [int; 4] = [1, 2, 3, 4]
+    let nothing: [int; 0] = []
+    print(
+        ends(&xs),
+        ends(&one),
+        ends(&empty),
+        ends(xs[1..]),
+        ends(xs[1..1]),
+        ends(&fixed),
+        ends(fixed[..3]),
+    )
+    print(fixed.first(), fixed.last(), nothing.first(), nothing.last())
+    let mut team = Team(names: [str("Ada"), str("Grace")], points: [1, 2, 3])
+    print(newest(&team))
+    print(best(&mut team), team.points.first())
+    if let first = team.names.first() { print(first, first.len()) }
+    team.names.clear()
+    print(newest(&team), team.names.first(), team.names.last())
+    print(
+        [1, 2, 3].last(),
+        "a b c".split(" ").last(),
+        "a b c".split(" ").first(),
+        "one".bytes().last(),
+    )
+}
+//> 10 30 7 7 nothing 20 30 nothing 1 4 1 3
+//> 1 4 none none
+//> Grace
+//> 4 1
+//> Ada 3
+//> nobody none none
+//> 3 "c" "a" 101
+
+=== first_and_last_in_loops_and_of_items_without_fields
+struct Nothing {}
+
+struct Item { id: int, name: str }
+
+enum Kind { Small, Large(int) }
+
+// Reads both ends in a loop, so the list's memory is only looked up once.
+fn sums(all: &[[int]]) -> int {
+    let mut sum = 0
+    for xs in all {
+        for _ in 0..2 {
+            if let a = xs.first() { sum += *a }
+            if let b = xs.last() { sum += *b * 100 }
+        }
+    }
+    return sum
+}
+
+fn longest(names: &[str], rounds: int) -> int {
+    let mut n = 0
+    for i in 0..rounds {
+        let last = names.last() else "none"
+        n += last.len() as int + i
+    }
+    return n
+}
+
+fn stack(steps: int) -> int {
+    let mut left = [1]
+    let mut sum = 0
+    for i in 0..steps {
+        let top = left.last() else { return -1 }
+        sum += *top
+        if i % 3 != 0 || left.len() == 1 { left.push(i % 10) } else { left.pop() }
+    }
+    return sum
+}
+
+fn main() {
+    print(sums(&[[1, 2, 3], [], [7], [4, 5]]))
+    print(longest(&[str("ab"), str("abcd")], 3), longest(&[], 2))
+    print(stack(20))
+    let nothing = [Nothing(), Nothing()]
+    print(nothing.last() != none, nothing.first() != none)
+    let mut none_left: [Nothing] = []
+    print(none_left.last() != none)
+    none_left.push(Nothing())
+    print(none_left.last() != none, none_left.len())
+    let arrays: [[int; 0]] = [[], []]
+    print(arrays.last() != none)
+    let items = [Item(id: 1, name: "a"), Item(id: 2, name: "b")]
+    if let i = items.last() { print(i.id, i.name) }
+    let kinds = [Kind.Small, Kind.Large(5)]
+    if let k = kinds.last() {
+        when k {
+            Kind.Small { print("small") }
+            Kind.Large(n) { print("large", n) }
+        }
+    }
+    let lists = [[1, 2], [3]]
+    if let l = lists.last() { print(l.len(), l.last(), l.first()) }
+    let flags = [true, false]
+    print(flags.first(), flags.last(), ['x', 'y'].last(), [1.5, 2.5].last())
+    let maybe: [int?] = [1, none]
+    if let m = maybe.last() { print(*m == none) }
+}
+//> 3024
+//> 15 9
+//> 70
+//> true true
+//> false
+//> true 1
+//> true
+//> 2 b
+//> large 5
+//> 1 3 3
+//> true false 'y' 2.5
+//> true
+=== first_and_last_of_items_without_fields
+struct Nothing {}
+
+fn ends(xs: &[Nothing]) -> str { return f"{xs.len()} {xs.first() != none} {xs.last() != none}" }
+
+fn grown(n: int) -> [Nothing] {
+    let mut all: [Nothing] = []
+    all.reserve(8)
+    for _ in 0..n { all.push(Nothing()) }
+    return all
+}
+
+fn main() {
+    print(ends(&grown(0)), ends(&grown(1)), ends(&grown(20)))
+    let three = [Nothing(), Nothing(), Nothing()]
+    let fixed: [Nothing; 3] = [Nothing(), Nothing(), Nothing()]
+    print(ends(&three), ends(three[1..]), ends(three[3..]), ends(three[..1]))
+    print(ends(&fixed), ends(fixed[1..]), ends(fixed[3..]), fixed.last() != none)
+    let mut all = three.copy()
+    all.extend(&three)
+    all.pop()
+    let copy = all.copy()
+    all.clear()
+    print(ends(&copy), ends(&all))
+    let empty: [[int; 0]] = [[], []]
+    print(
+        empty.first() != none,
+        empty.last() != none,
+        empty[..1].last() != none,
+        empty[2..].last() != none,
+    )
+}
+//> 0 false false 1 true true 20 true true
+//> 3 true true 2 true true 0 false false 1 true true
+//> 3 true true 2 true true 0 false false true
+//> 5 true true 0 false false
+//> true true true false
+=== first_and_last_point_into_the_list
+struct User { name: str, age: int, tags: [str] }
+
+fn main() {
+    let mut users = [
+        User(name: str("Ada"), age: 36, tags: [str("math")]),
+        User(name: str("Grace"), age: 85, tags: []),
+    ]
+    let first = users.first() else { return }
+    let same = &users[0]
+    print(first.name, first.tags.last(), same.age == first.age)
+    let last = users.last() else { return }
+    print(last.name, last.tags.last())
+    users.push(User(name: str("Alan"), age: 41, tags: [str("logic"), str("code")]))
+    if let user = users.last() { print(user.age, users.len()) }
+    let taken = users.pop() else { return }
+    print(taken.tags.first(), taken.tags.last(), users.len())
+}
+//> Ada "math" true
+//> Grace none
+//> 41 3
+//> "logic" "code" 2
+
+=== first_and_last_in_generic_code_and_closures
+fn last_of[T](xs: &[T]) -> &T? { return xs.last() }
+
+fn ends[T](xs: &[T], first_wins: fn(&T, &T) -> bool) -> &T? {
+    let first = xs.first() else { return none }
+    let last = xs.last() else { return none }
+    return first_wins(first, last) ? first : last
+}
+
+fn main() {
+    let words = [str("pear"), str("fig")]
+    print(last_of(&words), last_of(&[1.5, 2.5]), last_of([true][..0]))
+    print(ends(&words, |a, b| a.len() > b.len()), ends(&[3, 9], |a, b| *a > *b))
+    let rows = [[1, 2], [3], []]
+    print(rows.map(|row| row.last().copy() else 0), rows.filter(|row| row.first().is_some()).len())
+    let mut stack = [1]
+    while true {
+        let top = stack.last() else { break }
+        let next = *top * 2
+        if next > 20 { break }
+        stack.push(next)
+    }
+    print(stack)
+    let mut sum = 0
+    let steps = [5, 6]
+    for i in 0..3 { sum += (steps.last().copy() else 0) + (steps.first().copy() else 0) + i }
+    print(sum)
+}
+//> "fig" 2.5 none
+//> "pear" 9
+//> [2, 3, 0] 2
+//> [1, 2, 4, 8, 16]
+//> 36

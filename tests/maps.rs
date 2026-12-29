@@ -126,11 +126,11 @@ fn test_NAME(keys: u64) {
         if (x >> 8) % 4 == 0 {
             // A new key gets the value. One that is there keeps its own, and what comes back can change it.
             let made = val_NAME(n + step)
-            if (x >> 12) % 2 == 0 { m.get_or_insert(AMPk, made) } else { m.get_or_insert(key_NAME(n), made) }
+            if (x >> 12) % 2 == 0 { m.get_or_insert(KCOPY, made) } else { m.get_or_insert(key_NAME(n), made) }
             let i = at else pairs.len()
             if at.is_none() { pairs.push(Pair_NAME(k: key_NAME(n), v: val_NAME(n + step))) }
             if (x >> 13) % 2 == 0 {
-                *m.get_or_insert(k, val_NAME(0)) = val_NAME(step)
+                *m.get_or_insert(KCOPY, val_NAME(0)) = val_NAME(step)
                 pairs[i].v = val_NAME(step)
             }
             // First it mostly fills, then it mostly empties, and so on.
@@ -446,7 +446,7 @@ fn values_with_nothing_in_them_do_the_same_as_in_rust() {
     assert_eq!(run_checked(&build(&dir.0, "kraken", &code, &checked)), run(&rust, &[]));
 
     // All entries share one value, so tasks with maps of their own would write to it at the same time.
-    let start = code.find("kr_fn_new_one(KrS_Bell v0[restrict static 1]) {").expect("the function in C");
+    let start = code.find("kr_fn_new_one(KrS_Bell v0[restrict KR_READABLE]) {").expect("the function in C");
     let body = code[start..].split("\n}").next().unwrap();
     assert!(body.contains("(*v1)") && !body.contains("(*v1) ="), "{body}");
 }

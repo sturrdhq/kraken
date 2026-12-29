@@ -33,7 +33,9 @@ fn main() {
 
 ```text
 error: `name` was already moved
-  = help: borrow it with `&name`, or copy it with `name.copy()`
+  = note: each `str` has one owner at a time, and since then that isn't `name` any more
+  = help: write `&name` there if it only has to be read, or give a copy away:
+              save(name.copy())
 ```
 
 These move a value: `let b = a`, passing it to a function that takes a `T`, putting it in a field or a list, and `return`. There are three ways out:
@@ -66,7 +68,7 @@ Everything else moves: `str`, lists, maps, structs, enums and `&mut T`. A struct
 | `&User?`, as from [`get`](ref-lists.md#get) | A `User?` |
 | `[&str]`, or a struct with a `&str` | The same type. The pointers in it still lead to the same text |
 
-A `&mut T` can't be copied. For a copy of what is behind it, write `(*p).copy()`. A type that [closes itself](ref-closing.md) can't be copied at all. Copies are never made without a `.copy()` in the code, so every cost can be seen.
+A `&mut T` can't be copied. For a copy of what is behind it, write `(*p).copy()`. A type that [closes itself](ref-closing.md) can't be copied at all. A value that owns memory is never copied without a `.copy()` in the code, so every cost can be seen. Only text in quotes needs none: `save("Ada")` makes [a `str` by itself](ref-text.md#where-a-str-is-needed).
 
 A copy is a second value: a change to one can't be seen in the other. [`share()`](std-sync.md#share) gives another handle for the same value instead, and only things that are made to be shared have it, [not a struct of your own](ownership-and-borrowing.md#share-a-struct).
 
@@ -97,7 +99,9 @@ fn main() {
 
 ```text
 error: `name` may have already been moved
-  = help: borrow it with `&name`, or copy it with `name.copy()`
+  = note: each `str` has one owner at a time, and since then that isn't `name` any more
+  = help: write `&name` there if it only has to be read, or give a copy away:
+              for _ in 0..2 { save(name.copy()) }
 ```
 
 ```kraken

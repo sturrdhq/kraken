@@ -293,6 +293,7 @@ fn can_be_seen(inst: &IrInst) -> bool {
         | IrInst::Reserve { .. }
         | IrInst::ListLen { .. }
         | IrInst::ListGet { .. }
+        | IrInst::ListEnd { .. }
         | IrInst::ListContains { .. }
         | IrInst::ListJoin { .. }
         | IrInst::ListSwap { .. }
@@ -590,6 +591,7 @@ impl<'a> Crashes<'a> {
             | IrInst::ListInit { .. }
             | IrInst::ListLen { .. }
             | IrInst::ListGet { .. }
+            | IrInst::ListEnd { .. }
             | IrInst::ListJoin { .. }
             | IrInst::ArrayInit { .. }
             | IrInst::ArrayConst { .. }

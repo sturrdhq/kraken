@@ -49,6 +49,7 @@ mod releases;
 mod runtime;
 mod scaffold;
 mod sha256;
+mod slips;
 mod span;
 mod start_values;
 mod stdlib;
