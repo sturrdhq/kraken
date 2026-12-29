@@ -486,7 +486,10 @@ impl<'a> Parser<'a> {
     /// after it, with `open` of them before it.
     fn skip_line(&mut self, open: usize) -> usize {
         let (mut depth, mut questions) = (0usize, open);
-        while !self.is_eof() && !(depth == 0 && self.at_missing_brace()) {
+        while !self.is_eof() {
+            if depth == 0 && self.at_missing_brace() {
+                break;
+            }
             match self.peek_kind() {
                 TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
                 TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if depth == 0 => break,
