@@ -22,7 +22,7 @@ fn main() {
 //> 2.5
 ```
 
-The compiler sees from the call that `T` is `int` or `float`. It makes a fast version for each of them.
+The compiler sees from the call that `T` is `int` or `float`. It makes a fast version for each of them. For lists, [`max`](ref-lists.md#max) does the same already.
 
 ## A type for any type
 

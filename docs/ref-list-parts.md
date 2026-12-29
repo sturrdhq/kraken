@@ -21,18 +21,16 @@ To take a part out of the list, use [`xs.remove_range(a, b)`](ref-lists.md#remov
 A function that only reads a list should take a `&[T]`. Then all of these fit:
 
 ```kraken
-fn sum(xs: &[int]) -> int {
-    let mut total = 0
-    for x in xs { total += x }
-    return total
+fn spread(xs: &[int]) -> int {
+    return (xs.max() else 0) - (xs.min() else 0)
 }
 
 fn main() {
     let list = [1, 2, 3, 4]
     let fixed: [int; 2] = [10, 20]
-    print(sum(&list), sum(&fixed), sum(list[1..3]))
+    print(spread(&list), spread(&fixed), spread(list[1..3]))
 }
-//> 10 30 5
+//> 3 10 1
 ```
 
 Both sides of `? :`, or the blocks of an `if`, can give different ones: `let xs: &[int] = found ? &fixed : list[1..]`.
@@ -41,7 +39,7 @@ A `&[T]` is a pointer and a length. Making one costs nothing, and a loop over it
 
 ## What it can do
 
-It has `[i]`, `==`, `for` loops, and the methods of a list that only read: [`len`](ref-lists.md#len), [`is_empty`](ref-lists.md#is_empty), [`get`](ref-lists.md#get), [`first`](ref-lists.md#first), [`last`](ref-lists.md#last), [`slice`](ref-lists.md#slice), [`contains`](ref-lists.md#contains), [`index_of`](ref-lists.md#index_of) and [`copy`](ref-lists.md#copy), which gives a list.
+It has `[i]`, `==`, `for` loops, and the methods of a list that only read: [`len`](ref-lists.md#len), [`is_empty`](ref-lists.md#is_empty), [`get`](ref-lists.md#get), [`first`](ref-lists.md#first), [`last`](ref-lists.md#last), [`sum`](ref-lists.md#sum), [`min`](ref-lists.md#min), [`max`](ref-lists.md#max), [`slice`](ref-lists.md#slice), [`contains`](ref-lists.md#contains), [`index_of`](ref-lists.md#index_of) and [`copy`](ref-lists.md#copy), which gives a list.
 
 `==` between two of them compares the items.
 

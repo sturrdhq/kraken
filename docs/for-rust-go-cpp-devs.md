@@ -20,6 +20,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `x.unwrap_or_else(\|e\| { log(e); 0 })` | [`x else e { log(e); 0 }`](optionals-and-errors.md#go-on-after-an-error) |
 | `b'a'`, `b"GET"` | [`'a'`](ref-bool-and-char.md#a-letter-as-a-byte) and [`"GET"`](ref-bytes.md#text-in-quotes), where bytes are needed |
 | `str::from_utf8(&data)` | [`data.text()`](ref-bytes.md#text-1) |
+| `xs.iter().sum::<i64>()`, `xs.iter().max()` | [`xs.sum()`, `xs.max()`](ref-lists.md#sum) |
 | `match` | `when` |
 | `.clone()` | `.copy()` |
 | `Box<Node>` | Nothing: `next: Node?` just works |
@@ -128,6 +129,7 @@ fn main() {
 | `operator<<` for a type | [`impl Debug`](ref-traits.md#debug) |
 | A class with virtual functions | A [trait](ref-traits.md), or an [enum](ref-enums.md) for different types in one list |
 | `static_cast<int>(x)` | `x as int` |
+| `std::accumulate`, `std::max_element` | [`xs.sum()`, `xs.max()`](ref-lists.md#sum) |
 
 **Values move by default.** You can't use the old variable after that. The compiler says so.
 

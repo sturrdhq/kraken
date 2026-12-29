@@ -53,6 +53,7 @@ These methods are the same as for a list:
 | [`len`](ref-lists.md#len), [`is_empty`](ref-lists.md#is_empty) | The length |
 | [`get`](ref-lists.md#get), [`first`](ref-lists.md#first), [`last`](ref-lists.md#last), [`slice`](ref-lists.md#slice) | An item or a part, or `none` |
 | [`contains`](ref-lists.md#contains), [`index_of`](ref-lists.md#index_of) | Search |
+| [`sum`](ref-lists.md#sum), [`min`](ref-lists.md#min), [`max`](ref-lists.md#max) | All numbers added up, the smallest and the largest item |
 | [`swap`](ref-lists.md#swap) | Swaps two items |
 | [`sort_by`](ref-lists.md#sort_by) | Sorts the items |
 | [`map`](ref-lists.md#map), [`filter`](ref-lists.md#filter) | A new list |
@@ -66,11 +67,7 @@ A `[u8; N]` can also [read and write numbers](ref-bytes.md#numbers) as a list of
 A function that only reads should take a [`&[T]`](ref-list-parts.md), because lists and fixed arrays of every length fit. To change the items, take a `&mut [T; N]`.
 
 ```kraken
-fn sum(xs: &[int]) -> int {
-    let mut total = 0
-    for x in xs { total += x }
-    return total
-}
+fn average(xs: &[int]) -> int { return xs.sum() / xs.len() as int }
 
 fn reset(xs: &mut [int; 3]) {
     for x in xs { *x = 0 }
@@ -78,10 +75,10 @@ fn reset(xs: &mut [int; 3]) {
 
 fn main() {
     let mut days: [int; 3] = [31, 28, 31]
-    print(sum(&days), sum(&[1, 2]))
+    print(average(&days), average(&[1, 2, 6]))
     reset(&mut days)
     print(days)
 }
-//> 90 3
+//> 30 3
 //> [0, 0, 0]
 ```
