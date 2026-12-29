@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use crate::cache::{self, Needed};
 use crate::clang::{self, clang};
@@ -1963,6 +1963,7 @@ void kr_rt_stack_guard_back(void) { kr_stack_guard_back(); }
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
 
     use crate::limit::InTime;
     use crate::placement::generated_names;
