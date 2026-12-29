@@ -108,6 +108,8 @@ pub struct IrFunction {
     pub declared_at: Option<usize>,
     /// Set if this runs another function in a way that only C code can.
     pub starts: Option<IrStart>,
+    /// The variables that clang has to keep in a normal register on ARM, see `divisors`.
+    pub in_registers: HashSet<LocalId>,
 }
 
 /// What a function does that runs the closure of `sync.spawn(|| ..)` or `sync.catch_panic(|| ..)`. In its body is only the
@@ -2528,6 +2530,7 @@ impl<'a> FnLowerer<'a> {
             declared_at: self.declared_at,
             closure: self.closure,
             starts: None,
+            in_registers: HashSet::new(),
         };
         reassociate_loop_carried_minmax(&mut f);
         f

@@ -167,6 +167,81 @@ fn main() {
 //> false 3
 //> false 3
 
+=== kept_what_it_divides_by
+fn both(n: int) -> int {
+    let by = [2, 5, 10]
+    let mut sum = 0
+    for d in by { sum += n / d }
+    for d in by { if d < n { sum += d } }
+    return sum
+}
+
+fn left(n: int) -> int {
+    let mut n = n
+    for d in [2, 3, 5] { n /= d }
+    return n
+}
+
+fn count(n: int) -> int {
+    let mut found = 0
+    for d in [2, 3, 5] { if n % d == 0 { found += 1 } }
+    return found
+}
+
+fn small(n: u8) -> u8 {
+    let by: [u8] = [2, 3, 5]
+    let mut sum: u8 = 0
+    for d in by { sum = sum ^ (n / d) }
+    return sum
+}
+
+fn wide(n: i128) -> i128 {
+    let by: [i128] = [2, 3, 5]
+    let mut sum: i128 = 0
+    for d in by { sum += n / d }
+    return sum
+}
+
+struct Rule { by: int, text: &str }
+
+fn fizz(n: int) -> &str {
+    for one in [Rule(by: 15, text: "FizzBuzz"), Rule(by: 3, text: "Fizz"), Rule(by: 5, text: "Buzz")] {
+        if n % one.by == 0 { return one.text }
+    }
+    return "-"
+}
+
+fn single(n: int, i: usize) -> int { return n / [2, 3, 5][i] - n % [7, 11, 13][i] }
+
+fn halves(n: float) -> float {
+    let mut sum = 0.0
+    for d in [2.0, 4.0] { sum += n / d }
+    return sum
+}
+
+fn main() {
+    print(both(1000), both(-7), left(1000), left(-1000), count(30), count(7), small(200), wide(1000))
+    print(fizz(30), fizz(9), fizz(10), fizz(7), single(100, 0), single(-100, 2), halves(10.0))
+}
+//> 817 -4 33 -33 3 0 14 1033
+//> FizzBuzz Fizz Buzz - 48 -11 7.5
+
+=== kept_a_division_by_zero_is_found
+import "std/sync"
+
+fn parts(n: int, count: usize) -> int {
+    let by = [2, 1, 0]
+    let mut sum = 0
+    for i in 0..count { sum += n / by[i] }
+    return sum
+}
+
+fn main() {
+    let is_fine = sync.catch_panic(|| { print(parts(10, 3)) })
+    print(is_fine, parts(10, 2))
+}
+//> false 15
+
 === own_what_is_changed
 struct Rule { name: &str, limit: int }
 
@@ -261,3 +336,33 @@ fn chosen(a: int) -> int { let xs = [a > 1 ? 1 : 2, 3]; return xs[0] }
 
 fn main() { print(mixed(1), mixed(2), one_row(5), one_row(6), text(10), text(100), chosen(1), chosen(2)) }
 //> 3 4 7 8 2 3 2 1
+
+=== own_what_another_function_divides_by
+fn part(n: int, d: int) -> int { return n / d }
+fn part_plus_one(n: int, d: int) -> int { return part(n, d) + 1 }
+
+fn rests(n: int, by: &[int]) -> int {
+    let mut sum = 0
+    for d in by { sum += n % d }
+    return sum
+}
+
+fn item(n: int) -> int {
+    let mut sum = 0
+    for d in [2, 3, 5] { sum += part_plus_one(n, d) }
+    return sum
+}
+
+fn whole(n: int) -> int {
+    let by = [3, 7, 11]
+    return rests(n, &by)
+}
+
+fn in_closure(n: int) -> int {
+    let by = [3, 7, 13]
+    let f = |i: usize| n / by[i]
+    return f(0) + f(1) + f(2)
+}
+
+fn main() { print(item(100), whole(100), in_closure(100)) }
+//> 106 4 54

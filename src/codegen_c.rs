@@ -9117,6 +9117,13 @@ impl<'a> CGenerator<'a> {
             } else {
                 self.emit_inst(f, inst);
             }
+            if let IrInst::Binary { dst: id, .. } = inst
+                && f.in_registers.contains(id)
+            {
+                // This has no instruction. clang only can't have the value in a vector register here.
+                let line = format!("__asm__(\"\" : \"+r\"(v{id}));");
+                writeln!(self.out, "#if defined(__aarch64__)\n    {line}\n#endif").unwrap();
+            }
             if self.func.comes_back.contains(&(bb.id, idx)) {
                 self.out.push_str("    KR_COMES_BACK;\n");
             }
@@ -18181,6 +18188,8 @@ fn analyze_fn_folding(
                 continue;
             }
             let candidate: Option<(LocalId, Vec<LocalId>)> = match inst {
+                // It has to stay in a variable of its own.
+                IrInst::Binary { dst, .. } if f.in_registers.contains(dst) => None,
                 IrInst::Const { dst, value }
                     if !matches!(value, IrConst::StrView(_) | IrConst::StrViewPlace(_))
                         && is_foldable_scalar(&f.locals[*dst].ty) =>

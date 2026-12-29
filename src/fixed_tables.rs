@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::c_reach::place_of;
 use crate::codegen_c::{visit_inst_defs, visit_inst_reads, visit_term_reads};
+use crate::divisors::{Divisors, in_registers};
 use crate::ir::{IrCallee, IrConst, IrFunction, IrGlobalConst, IrInst, IrPlace, LocalId};
 use crate::types::{ConstVal, IntType, Type, TypeRegistry};
 
@@ -30,12 +31,13 @@ pub struct FixedTables<'a> {
     consts: HashMap<String, ConstVal>,
     /// The functions that call C, also through other functions.
     calls_c: HashSet<String>,
+    divisors: Divisors,
 }
 
 impl<'a> FixedTables<'a> {
     pub fn new(registry: &'a TypeRegistry, consts: &[IrGlobalConst], functions: &[IrFunction]) -> Self {
         let consts = consts.iter().map(|c| (c.name.clone(), c.value.clone())).collect();
-        Self { registry, consts, calls_c: calling_c(registry, functions) }
+        Self { registry, consts, calls_c: calling_c(registry, functions), divisors: Divisors::new(functions) }
     }
 
     /// Puts the tables of `f` into the program.
@@ -50,6 +52,7 @@ impl<'a> FixedTables<'a> {
             return;
         }
         let (used, values) = (found.used, found.values);
+        f.in_registers = in_registers(f, &tables);
         for block in &mut f.blocks {
             for inst in &mut block.insts {
                 if let IrInst::ListInit { dst, elem_ty, .. } | IrInst::ListConst { dst, elem_ty, .. } = inst
@@ -152,6 +155,7 @@ impl<'a> Found<'a> {
             visit_term_reads(&block.term, &mut |id| self.needs_own(id));
         }
         self.give_to_c();
+        self.give_to_division();
         let lists: Vec<LocalId> = self.values.keys().copied().collect();
         let with_table: HashSet<LocalId> = lists.into_iter().map(|id| self.group_of(id)).collect();
         let mut tables = HashSet::new();
@@ -353,6 +357,19 @@ impl<'a> Found<'a> {
         };
         used.insert(id);
         Some(value)
+    }
+
+    /// Finds the lists that another function divides by. It would take longer there if clang knows the numbers, see
+    /// `divisors`, and nothing in that function shows that they can come from a table.
+    fn give_to_division(&mut self) {
+        if self.values.is_empty() {
+            return;
+        }
+        for id in self.all.divisors.given_away(self.f) {
+            if self.owns(id) {
+                self.needs_own(id);
+            }
+        }
     }
 
     /// Finds the lists that C can get a pointer to. It may write there.

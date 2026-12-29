@@ -10,9 +10,9 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Faster
 
-- **A fixed list in a function is no longer built again at each call.** In `let lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]`, all values are written out. If the function only reads such a list, it is now a part of the program, as a `const` outside of the function is, and takes no memory while the program runs. That goes for numbers, `bool`, characters and texts in quotes, and for lists, arrays and structs of these. On a Mac with an M1 Pro, checking a board of tic-tac-toe with a table of its lines takes about 75% less time, finding a word in a list of 35 words about 60% less, and reading one of 128 numbers in a list about 95% less. A program with tables of 10,000 numbers is about 55% smaller.
+- **A fixed list in a function is no longer built again at each call.** In `let lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]`, all values are written out. If the function only reads such a list, it is now a part of the program, as a `const` outside of the function is, and takes no memory while the program runs. That goes for numbers, `bool`, characters and texts in quotes, and for lists, arrays and structs of these. On a Mac with an M1 Pro, checking a board of tic-tac-toe with a table of its lines takes about 75% less time, finding a word in a list of 35 words about 60% less, and reading one of 128 numbers in a list about 95% less. A program with 10,000 numbers in lists of lists is about 55% smaller. With one plain list it has the same size as before.
   - A list that the function changes, gives back, gives away or hands to a C function is built at each call, as before. So are lists with `str`, `none` or the cases of an enum in them.
-  - One case takes longer on that Mac: a short loop that divides a number by each item of a fixed list, if each result is needed for the next division. It takes about 30% more time there. If the results aren't needed for each other, the same loop takes about 80% less.
+  - A function with very many such lists is also built much faster: with 3,333 of them, in about 98% less time.
 
 ## 0.7.0
 

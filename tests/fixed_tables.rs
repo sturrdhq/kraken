@@ -70,6 +70,31 @@ fn main() { print(sum(|x| x + 1), sum(|x| x * 2)) }
 }
 
 /// The source has a name for the values and writes them once. A table has them once for each place of the name.
+/// clang knows the numbers of a table and does several divisions by them at once. On ARM, a loop that needs each result for
+/// the next division would take longer that way. In `sum /= d`, it can't do several at once.
+#[test]
+fn the_result_of_a_division_by_a_table_is_in_a_register() {
+    let program = |list: &str, body: &str| {
+        format!("fn go(n: int, m: int) -> int {{\n    let by = {list}\n    let mut sum = n\n    {body}\n    return sum\n}}\n\nfn main() {{ print(go(90, 7)) }}\n")
+    };
+    for (list, body, want, kept) in [
+        ("[2, 3, 5]", "for d in by { sum += n / d }", "183\n", 1),
+        ("[2, 3, 5]", "for d in by { sum /= d }", "3\n", 0),
+        ("[2, 3, 5]", "for d in by { if n % d == 0 { sum += 1 } }", "93\n", 1),
+        ("[2, 3, 5]", "for d in by { let r = n % d; sum += r + r * m }", "90\n", 1),
+        ("[[2, 3], [5]]", "for row in by { for d in row { sum += n / (d + 1) } }", "157\n", 1),
+        ("[2, 3, 5]", "for d in by { sum += n * d }", "990\n", 0),
+        ("[2, 3, 5]", "for d in by { sum += d / m }", "90\n", 0),
+        ("[2, 3, 5]", "for d in by { sum += d + n / 7 }", "136\n", 0),
+        ("[2, 3, m]", "for d in by { sum += n / d }", "177\n", 0),
+    ] {
+        let code = program(list, body);
+        let out = Source::new("divided", &code).kraken(&["run", "--release"]);
+        assert_eq!(text(&out.stdout), want, "{code}{}", text(&out.stderr));
+        assert_eq!(c_code(&code).matches("__asm__(\"\" : \"+r\"(v").count(), kept, "{code}");
+    }
+}
+
 #[test]
 fn a_table_does_not_repeat_many_values() {
     let numbers: Vec<String> = (0..600).map(|n| n.to_string()).collect();
