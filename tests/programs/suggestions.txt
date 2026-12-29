@@ -5374,7 +5374,7 @@ fn main() {
     }
     print(half(4))
 }
-//> error: this closure has to give a value
+//> error: this closure has to give a `int`
 //>  --> main.kr:4:9
 //>   |
 //> 4 |         print("odd")
