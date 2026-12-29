@@ -132,8 +132,10 @@ impl Ways {
     }
 
     fn expr(&self, expr: &Expr) -> Way {
-        let place = if let ExprKind::Field { field, .. } = &expr.kind { field.span } else { expr.span };
-        self.inside(expr).then(|| if self.ends.contains(&place) { Way::Leaves } else { Way::GoesOn })
+        // A method is remembered by its name, and a function in a field by all of `a.run`.
+        let name = if let ExprKind::Field { field, .. } = &expr.kind { field.span } else { expr.span };
+        let may_end = |place| self.ends.contains(place);
+        self.inside(expr).then(|| if may_end(&name) || may_end(&expr.span) { Way::Leaves } else { Way::GoesOn })
     }
 
     /// The same, but without what `expr` does itself.
@@ -281,6 +283,15 @@ mod tests {
             ("extern \"C\" from \"stdlib.h\" { fn exit(code: i32) }\n", "if n == 0 { exit(0) }; menu(n - 1)"),
         ] {
             check(&format!("{quit}{more}fn menu(n: int) {{ {body} }}\nfn main() {{ menu(3) }}\n"));
+        }
+        // Here nothing says which function it is.
+        for (ty, call, given) in
+            [("&Plan", "plan.run()", "&Plan(run: quit)"), ("&[fn()]", "plan[0]()", "&[quit]"), ("fn()", "plan()", "quit")]
+        {
+            check(&format!(
+                "import \"std/os\"\nfn quit() {{ os.exit(0) }}\nstruct Plan {{ run: fn() }}\n\
+                 fn menu(plan: {ty}, n: int) {{ if n == 0 {{ {call} }}; menu(plan, n - 1) }}\nfn main() {{ menu({given}, 3) }}\n"
+            ));
         }
         // These always come back.
         let calm = "fn show(n: int) { print(n) }\nfn twice(n: int) { show(n); show(n) }\n";
