@@ -557,14 +557,16 @@ impl FnChecker<'_> {
         let is_result = after.is_empty() && around.is_some_and(|scope| scope.is_closure);
         let in_loop = self.remaining_scopes.iter().rev().find(|scope| scope.loop_depth.is_some());
         let waits = !matches!(self.call_in(value).0, Some(("try_recv", _)));
+        // With a value that can be `none` itself, a plain `else` could mean both.
+        let otherwise = if matches!(ok, Type::Optional(_)) { "else _" } else { "else" };
         // A loop with `try_recv` often has a pause at the end of its round, and that has to stay.
         let leave = match in_loop {
             Some(scope) if waits && !scope.is_closure => Some((
-                "else err { when err { NoSender { break } _ { continue } } }",
+                "else err { when err { NoSender { break } _ { continue } } }".to_string(),
                 "the rest of this round doesn't run, and the loop ends after the last value",
             )),
             None if self.return_type == Type::Void => {
-                Some(("else { return }", "the rest of the function doesn't run"))
+                Some((format!("{otherwise} {{ return }}"), "the rest of the function doesn't run"))
             }
             _ => None,
         };
@@ -586,11 +588,11 @@ impl FnChecker<'_> {
             }
             StmtKind::Return(Some(found)) if whole(found) && self.return_type == as_optional => {
                 let help = "say what happens if no value comes. To give back `none` then, write";
-                Some(Fit::new(help, behind_it(value, "else { return none }")))
+                Some(Fit::new(help, behind_it(value, &format!("{otherwise} {{ return none }}"))))
             }
             StmtKind::Let { value: found, .. } if whole(found) => {
                 let (leave, why) = leave?;
-                Some(Fit::new(format!("say what happens if no value comes. With this, {why}"), behind_it(value, leave)))
+                Some(Fit::new(format!("say what happens if no value comes. With this, {why}"), behind_it(value, &leave)))
             }
             StmtKind::Expr { expr: Expr { kind: ExprKind::If { cond, else_branch, .. }, .. }, .. } => {
                 let ExprKind::Let { mutable, name, value: found, .. } = &cond.kind else { return None };
@@ -608,7 +610,7 @@ impl FnChecker<'_> {
                     }
                     None => {
                         let help = "take the value before the `if`, and say there what happens if none comes";
-                        Fit::new(format!("{help}: `{start} ... else {{ ... }}`"), Vec::new())
+                        Fit::new(format!("{help}: `{start} ... {otherwise} {{ ... }}`"), Vec::new())
                     }
                 })
             }
@@ -628,7 +630,7 @@ impl FnChecker<'_> {
             return Some(Fit::new(help, if is_alone { around(value, "try ", "") } else { around(value, "(try ", ")") }));
         }
         if self.is_not_received(err) {
-            let words = "say behind the call what happens if no value comes, such as `else { return }` or `else err { ... }`";
+            let words = "say behind the call what happens if no value comes, such as `else _ { return }` or `else err { ... }`";
             return self.if_nothing_comes(ok, value).or_else(|| Some(Fit::new(words, Vec::new())));
         }
         let can_declare = self.error_type.is_none() && self.fn_name != "main" && !self.is_test() && !self.in_closure();
