@@ -842,10 +842,11 @@ fn main() {
     })
     print(first.wait(), own.done)
     let rest = three_texts()
-    print([1, 2].map(|_| {
+    let found = [1, 2].map(|_| {
         for job in rest { return job }
         return str("")
-    }), length(&rest))
+    })
+    print(found, length(&rest))
 
     let k = sync.channel[Entry](1)
     k.sender.send(Entry(key: str("k"), value: 7))
