@@ -7254,6 +7254,7 @@ impl Walker {
         if args.len() < symbol.params.len() && (0..symbol.params.len()).all(|at| given.contains(&at) || has_default(at)) {
             return;
         }
+        let params = params.to_vec();
         self.error(
             "wrong-arguments",
             format!(
@@ -7264,11 +7265,10 @@ impl Walker {
             ),
             span,
         );
-        self.help(format!(
-            "it is declared as `{}({})`",
-            symbol.name,
-            params_text(&symbol.params)
-        ));
+        let default = |at: usize| params.get(at).map_or(String::new(), |&param| self.symbols[param].with_default());
+        let params = symbol.params.iter().enumerate();
+        let params: Vec<String> = params.map(|(at, param)| params_text(std::slice::from_ref(param)) + &default(at)).collect();
+        self.help(format!("it is declared as `{}({})`", symbol.name, params.join(", ")));
     }
 
     /// The type of each argument, and whether that is only a guess because of a literal.
