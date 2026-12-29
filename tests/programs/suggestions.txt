@@ -2223,12 +2223,8 @@ fn main() {
 //>   |
 //> 3 |     print(names.back())
 //>   |                 ^^^^
-//>   = help: did you mean `last`?
-//=
-fn main() {
-    let names = [str("Ada"), str("Grace")]
-    print(names.last())
-}
+//>   = help: this is `.last()` in Kraken:
+//>               print(names.last())
 
 === a number for the last item of an empty list
 fn main() {
