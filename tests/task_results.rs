@@ -54,7 +54,11 @@ fn an_unhandled_error_in_a_closure_has_one_message() {
         );
         let found = text(&Source::new("unhandled", &code).kraken(&["check"]).stderr);
         let said: Vec<&str> = found.lines().map(str::trim).filter(|l| l.starts_with("error: ") || l.starts_with("= ")).collect();
-        assert_eq!(said, ["error: unhandled error from `check`", "= help: handle the error with `else err { ... }`"], "{one}: {found}");
+        assert_eq!(said, ["error: unhandled error from `check`", "= help: say what happens if it fails:"], "{one}: {found}");
+        // The line below the help is the whole line to copy, and the program compiles with it.
+        let line = found.lines().skip_while(|l| !l.contains("= help")).nth(1).unwrap_or_default().trim();
+        let repaired = Source::new("handled", &code.replace(one, line)).kraken(&["check"]);
+        assert!(line.contains(" else false") && repaired.status.success(), "{one}: {line}\n{}", text(&repaired.stderr));
     }
 }
 
