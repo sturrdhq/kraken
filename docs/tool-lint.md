@@ -13,6 +13,8 @@ kraken lint --fix    # repair what is safe to repair
 
 It also repairs programs from before Kraken 0.6.1: it adds each [missing `.copy()`](ref-compiler-errors.md#missing-copy), so the program does what it did before. Because the program can't be built without them, they come first, and the other repairs come when none is missing any more.
 
+In the same way, it writes the [`return` in a closure](ref-compiler-errors.md#closure-return) where an older program left it out.
+
 ## Turn a warning off
 
 Write its name in a comment on the same line, or on the line above:
