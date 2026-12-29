@@ -672,23 +672,38 @@ struct User { name: str, age: int, share: f32 }
 fn oldest[T](xs: &[T], age: &mut fn(&T) -> int) -> int { return xs.map(|x| age(x)).max() else -1 }
 
 fn main() {
-    let users = [User(name: "mo", age: 41, share: 0.5), User(name: "ada", age: 36, share: 0.25), User(name: "kai", age: 7, share: 4.0)]
+    let users = [
+        User(name: "mo", age: 41, share: 0.5),
+        User(name: "ada", age: 36, share: 0.25),
+        User(name: "kai", age: 7, share: 4.0),
+    ]
     print(users.map(|u| u.age).sum(), users.map(|u| u.age).min(), users.map(|u| u.age).max())
     print(users.map(|u| u.share).sum(), users.map(|u| u.share).min(), users.map(|u| u.share).max())
     print(users.map(|u| u.name[..]).min(), users.map(|u| u.name[..]).max())
     if let last = users.map(|u| u.name[..]).max() { print(last.len()) }
     print(users.map(|u| u.name.copy()).max())
-    print(users.filter(|u| u.age > 50).map(|u| u.age).max(), users.filter(|u| u.age > 50).map(|u| u.age).sum())
+    print(
+        users.filter(|u| u.age > 50).map(|u| u.age).max(),
+        users.filter(|u| u.age > 50).map(|u| u.age).sum(),
+    )
     let xs = [4, -9, 5, 12]
     print(xs.filter(|x| x % 2 == 0).sum(), xs.filter(|x| x < 0).max(), xs.filter(|x| x > 100).min())
     print("one three five".split(" ").map(|w| w.len()).max(), "b,a".split(",").min())
     print(xs.map(|x| x as u8).max(), xs.map(|x| x as i8).min(), xs.map(|x| x as i128).max())
-    print(xs.map(|x| x as f64 / 0.0).max(), [0.0, 0.0].map(|x| x / 0.0).max(), [1.5, 0.0].map(|x| x / x).min())
+    print(
+        xs.map(|x| x as f64 / 0.0).max(),
+        [0.0, 0.0].map(|x| x / 0.0).max(),
+        [1.5, 0.0].map(|x| x / x).min(),
+    )
     print(["ab", "xyz"].map(|w| w.byte(0) else 0).map(|b| b as char).max())
     print(oldest(&users, |u| u.age), oldest(users[..0], |u| u.age))
     let mut seen = 0
-    let total = xs.map(|x| { seen += 1
-        return x * 2 }).sum()
+    let total = xs
+        .map(|x| {
+            seen += 1
+            return x * 2
+        })
+        .sum()
     print(total, seen)
     print([i64.min].map(|x| x).max(), [i64.max].map(|x| x).min(), [u64.max].map(|x| x).min())
 }
