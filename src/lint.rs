@@ -2172,7 +2172,7 @@ fn all() -> int fails str {
             assert_eq!(all[0].rule, "not-mutable", "{change}");
             assert_eq!(
                 all[0].help.as_deref(),
-                Some("write `let mut l`"),
+                Some("write `let mut`"),
                 "{change}"
             );
             assert!(all[0].fix.is_some(), "{change}");

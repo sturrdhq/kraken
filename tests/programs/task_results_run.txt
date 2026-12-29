@@ -956,3 +956,60 @@ fn main() {
 //> 1 1
 //> 2 1
 //> 2 2
+=== a_value_from_a_channel_or_none
+import "std/sync"
+
+fn main() {
+    let mut c = sync.channel[int](4)
+    let mut got = 0
+    if let x = c.receiver.try_recv() { print(x) } else err { print(err) }
+    c.sender.send(0)
+    c.sender.send(7)
+    for _ in 0..4 {
+        if let x = c.receiver.try_recv() { got += x + 100 } else _ {}
+    }
+    print(got)
+    if let x = c.receiver.recv_timeout(1) {
+        print(x)
+    } else err {
+        when err {
+            Empty { print("empty") }
+            TimedOut { print("too late") }
+            NoSender { print("no sender") }
+        }
+    }
+    c.sender.close()
+    if let x = c.receiver.recv_timeout(1000) { print(x) } else err { print(err) }
+}
+//> Empty
+//> 207
+//> too late
+//> NoSender
+=== a_value_or_an_error_in_tasks
+import "std/sync"
+import "std/clock"
+
+fn slow(n: int) -> str fails str {
+    clock.sleep_ms(1)
+    if n % 3 == 0 { fail f"task {n} could not do it, sorry" }
+    return f"task {n} is done, and this is long"
+}
+
+fn both(n: int) -> int {
+    if let text = slow(n) {
+        clock.sleep_ms(1)
+        return text.len() as int
+    } else err {
+        clock.sleep_ms(1)
+        return -(err.len() as int)
+    }
+}
+
+fn main() {
+    let mut tasks: [sync.Task[int]] = []
+    for n in 0..30 { tasks.push(sync.spawn(|| both(n))) }
+    let mut sum = 0
+    for n in sync.wait_each(tasks) { sum += n }
+    print(sum)
+}
+//> 358

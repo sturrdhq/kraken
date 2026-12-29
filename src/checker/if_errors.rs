@@ -172,7 +172,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn only_fails(&mut self, value: &Expr) {
         let found = self.gives_nothing(value);
         let call = value.text_with(None).unwrap_or_else(|| "...".to_string());
-        self.report(found.with_help(format!("to do something if it fails, write `{call} else err {{ ... }}` without the `if`")));
+        self.report(found.with_help(format!("to do something if it fails, write `{call} else err {{ ... }}` instead")));
     }
 
     /// Reports `if let x = f()` if `f` gives a `T?` and can also fail with `err`.
