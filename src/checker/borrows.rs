@@ -1339,6 +1339,9 @@ impl<'a> FnChecker<'a> {
         if self.registry.result_of_task(ty).is_some() {
             return found.with_help("a task gives its result once: keep it in a variable");
         }
+        if self.findings.given_keys.contains_key(&moved_at) {
+            return self.unless_copied(found, moved_at);
+        }
         if let Some(help) = self.help_after_closure(name, ty, moved_at, span) {
             return found.with_help(help);
         }
@@ -1474,7 +1477,7 @@ impl<'a> FnChecker<'a> {
             .with_label(moved_at, format!("`{moved}` {label}"));
         let help = self.help_after_closure(&moved, &ty, moved_at, span);
         let found = found.with_help(help.unwrap_or_else(|| format!("borrow `{moved}` with `&`{copy}")));
-        self.report(found);
+        self.report(self.unless_copied(found, moved_at));
     }
 
     /// Checks that a value can be stored at `path` in the variable `root`. The value there may be gone, but

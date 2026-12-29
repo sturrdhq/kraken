@@ -366,6 +366,67 @@ fn main() {
 }
 //> 150 true true
 
+=== after_a_crash_in_a_key_a_map_is_as_it_was
+import "std/sync"
+
+struct Bad { n: int, name: str, stops: bool }
+
+impl Hashable for Bad {
+    fn key(&self) -> str {
+        let few = [1]
+        return if self.stops { f"{few[9 + self.n as usize]}" } else { f"{self.name} {self.n}" }
+    }
+}
+
+fn bad(n: int, stops: bool) -> Bad {
+    return Bad(n: n, name: "a name that is long enough", stops: stops)
+}
+
+struct Kept {
+    all: [Bad: str]
+    size: int
+    right: &sync.Mutex[int]
+
+    /// Also runs after a crash, and sees the map as it was before.
+    auto fn close(self) {
+        let mut found = 0
+        for i in 0..self.size {
+            if let v = self.all.get(bad(i, false)) {
+                if *v == f"a value that is long enough {i}" { found += 1 }
+            }
+        }
+        let mut seen = 0
+        for k, v in self.all { if v.ends_with(f" {k.n}") { seen += 1 } }
+        if self.all.len() as int == self.size && found == self.size && seen == self.size {
+            self.right.update(|n| { *n += 1 })
+        } else {
+            print("WRONG", self.size, self.all.len(), found, seen)
+        }
+    }
+}
+
+fn main() {
+    let right = sync.Mutex.new(0)
+    for size in 0..20 {
+        for way in 0..3 {
+            let done = sync.catch_panic(|| {
+                let mut kept = Kept(all: [:], size: size, right: &right)
+                for i in 0..size { kept.all[bad(i, false)] = f"a value that is long enough {i}" }
+                if way == 0 { kept.all[bad(size, true)] = str("never") }
+                if way == 1 {
+                    *kept.all.get_or_insert(bad(size, true), str("never")) = str("never")
+                }
+                if way == 2 { let _ = kept.all.remove(bad(size, true)) }
+                1
+            }) else 0
+            // An empty map has no key to compare with.
+            if done != 0 && size > 0 { print("NO CRASH", size, way) }
+        }
+    }
+    right.update(|n| { print(*n) })
+}
+//> 60
+
 === a_set_keeps_the_value_that_was_there_first
 import { Set } from "std/collections"
 import { Equatable, Hashable } from "std/traits"
@@ -383,7 +444,7 @@ impl Equatable for User {
     fn equals(&self, other: &User) -> bool { return self.id == other.id }
 }
 
-fn user(id: int, name: &str) -> User { return User(id: id, name: name) }
+fn user(id: int, name: &str) -> User { return User(id: id, name: name.copy()) }
 
 /// The names, in the order of the ids.
 fn names(set: &Set[User]) -> str {
@@ -623,13 +684,13 @@ fn main() {
 
     // Read later: in the value, in the next statement, through a pointer.
     let a = f"{"a"} text that is long enough for the heap"
-    m.get_or_insert(a, a.len())
+    m.get_or_insert(a.copy(), a.len())
     let b = f"{"b"} text that is long enough for the heap"
-    m.get_or_insert(b, 1)
+    m.get_or_insert(b.copy(), 1)
     print(b)
     let c = f"{"c"} text that is long enough for the heap"
     let view: &str = &c
-    m.get_or_insert(c, 2)
+    m.get_or_insert(c.copy(), 2)
     print(view)
 
     // A variable from outside the loop, which gets a new text each time, and one that doesn't.
@@ -638,7 +699,7 @@ fn main() {
     for i in 0..3 {
         m.get_or_insert(d, i as usize)
         d = f"{i} is a text that is long enough for the heap"
-        *m.get_or_insert(e, 0) += i as usize
+        *m.get_or_insert(e.copy(), 0) += i as usize
     }
 
     // Only on one way.
@@ -647,12 +708,12 @@ fn main() {
         if i > 0 { m.get_or_insert(f, i as usize) } else { print(f) }
     }
     let row = Row(name: f"{"r"} text that is long enough for the heap", n: 3)
-    m.get_or_insert(row.name, 7)
+    m.get_or_insert(row.name.copy(), 7)
     print(row.name, row.n)
 
     // In a closure, which can run again.
     let g = f"{"g"} text that is long enough for the heap"
-    let add = |m: &mut [str: usize]| { *m.get_or_insert(g, 0) += 1 }
+    let add = |m: &mut [str: usize]| { *m.get_or_insert(g.copy(), 0) += 1 }
     add(&mut m)
     add(&mut m)
 
