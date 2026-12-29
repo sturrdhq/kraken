@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use crate::cache::{self, Needed};
 use crate::clang::{self, clang};
@@ -530,10 +530,6 @@ fn all_at_once(work: &[Box<dyn Fn() -> Result<(), String> + Sync + '_>]) -> Resu
     first_err.into_inner().map_or(Ok(()), Err)
 }
 
-/// The time of every shared header. Clang refuses a compiled header if its source has another time than before. With
-/// this one, a header that somebody deleted can be written again.
-const HEADER_TIME: Duration = Duration::from_secs(1_000_000_000);
-
 /// Atomically writes `contents` to `dest` only if `dest` does not already exist.
 fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), String> {
     if dest.is_file() {
@@ -544,7 +540,8 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
     let seq = ONCE_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!("tmp_{label}_{pid}_{seq}"));
-    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(UNIX_EPOCH + HEADER_TIME));
+    let time = UNIX_EPOCH + cache::HEADER_TIME;
+    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(time));
     fs::File::create(&tmp).and_then(write).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         not_written(&tmp, &e)
@@ -955,10 +952,11 @@ fn compile_sharded_once(
     // If one of them can't be read, there is no list at all, because it would look complete.
     let pieces: Option<Vec<Pieces>> =
         shard_obj_paths.iter().zip(&shard_sources).map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    let mut no_list = pieces.is_none().then(|| calls::NOT_READ.to_string());
     let pieces = pieces.unwrap_or_default();
     let known = Known { callers: &sharded.callers, sources };
     let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let calls = Table::new(&pieces, known).link(&table, &mut link);
+    let calls = Table::new(&pieces, known).link(&table, &mut link).map_err(|problem| no_list = Some(problem)).ok();
     link.arg(cached_calls_object(&cache_root, sharded.cleans_up, needed)?);
     if release {
         link.args(release_link_flags(c_parts));
@@ -995,8 +993,11 @@ fn compile_sharded_once(
     let done = clang::run(&mut link);
     let _ = fs::remove_file(&table);
     done?;
-    if let Some(calls) = calls {
-        calls.finish(out_bin);
+    if calls.is_some_and(|calls| calls.finish(out_bin).is_none()) {
+        no_list = Some(calls::NOT_FINISHED.to_string());
+    }
+    if let Some(why) = no_list {
+        calls::say_no_list(&why);
     }
 
     Ok(BuildStats {
@@ -1073,6 +1074,13 @@ typedef unsigned __int128 kr_u128;
 #endif
 #if !defined(KR_ITS_OWN)
 #define KR_ITS_OWN * restrict
+#endif
+#if !defined(KR_READABLE)
+#if defined(__x86_64__)
+#define KR_READABLE static 1
+#else
+#define KR_READABLE
+#endif
 #endif
 #if defined(__has_attribute)
 #if __has_attribute(not_tail_called)
@@ -1983,6 +1991,7 @@ void kr_rt_stack_guard_back(void) { kr_stack_guard_back(); }
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
 
     use crate::limit::InTime;
     use crate::placement::generated_names;

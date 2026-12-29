@@ -478,10 +478,16 @@ fn compile_c_once(
     let pieces;
     let mut table = None;
     // Without a cache folder, the program still works.
-    let calls_object = known.and_then(|_| cache::folder().ok());
-    let calls_object = match calls_object.map(|root| parallel_build::cached_calls_object(&root, c_source.contains(CLEANS_UP), needed)) {
+    let mut no_list = None;
+    let cleans_up = c_source.contains(CLEANS_UP);
+    let make_object = |root: PathBuf| parallel_build::cached_calls_object(&root, cleans_up, needed);
+    let calls_object = match known.map(|_| cache::folder().and_then(make_object)) {
         // Somebody has just emptied the folder, so the next run can make it.
         Some(Err(problem)) if needed.is_one_gone() => return Err(problem),
+        Some(Err(problem)) => {
+            no_list = Some(problem);
+            None
+        }
         made => made.and_then(Result::ok),
     };
     if let (Some(known), Some(calls_object)) = (known, &calls_object) {
@@ -497,7 +503,10 @@ fn compile_c_once(
         pieces = Pieces::read(&object, c_source);
         if let Some(pieces) = &pieces {
             let file = folder.0.join("calls");
-            table = Table::new(std::slice::from_ref(pieces), known).link(&file, &mut cmd);
+            let linked = Table::new(std::slice::from_ref(pieces), known).link(&file, &mut cmd);
+            table = linked.map_err(|problem| no_list = Some(problem)).ok();
+        } else {
+            no_list = Some(calls::NOT_READ.to_string());
         }
         cmd.arg(&object).arg(calls_object);
     } else {
@@ -535,8 +544,11 @@ fn compile_c_once(
     }
 
     clang::run(&mut cmd)?;
-    if let Some(table) = table {
-        table.finish(out_bin);
+    if table.is_some_and(|table| table.finish(out_bin).is_none()) {
+        no_list = Some(calls::NOT_FINISHED.to_string());
+    }
+    if let Some(why) = no_list {
+        calls::say_no_list(&why);
     }
     // clang does this itself if it makes the program from the C code in one step.
     if cfg!(target_os = "macos") && !release && calls_object.is_some() {
@@ -7244,9 +7256,11 @@ impl<'a> CGenerator<'a> {
     /// A parameter of `f` in C. If it is the address of a large value, nobody else has that value, and the function keeps no
     /// pointer to it.
     ///
-    /// `static 1` tells clang that everything a `&` points to can be read as long as the function runs, as rustc does with
-    /// `dereferenceable`. So it may read a neighbour in an array before it knows whether the program needs it, and an `if`
-    /// becomes a calculation without a guess: a search on a board of 7 x 6 takes 367 instead of 396 M cycles (Rust: 210).
+    /// `KR_READABLE` is `static 1` on x86-64. It tells clang that everything a `&` points to can be read as long as the
+    /// function runs, as rustc does with `dereferenceable`. So it may read a neighbour in an array before it knows whether the
+    /// program needs it, and an `if` becomes a calculation without a guess: a search on a board of 7 x 6 takes 93 instead of
+    /// 108 ms. On ARM it is empty, because there the calculation can take longer than the guess: a hash map written in Kraken
+    /// took 246 instead of 186 M cycles.
     ///
     /// This is true for every `&` of Kraken, because a borrow lasts until the call is over, and nothing else can free or
     /// change the value until then. A task can't have a `&` from outside, and what a `Mutex` or `Shared` holds isn't in the
@@ -7265,7 +7279,7 @@ impl<'a> CGenerator<'a> {
             return format!("{} v{id}", self.param_type(f, ty));
         }
         let to = self.c_type(inner);
-        if *mutable { format!("{to} v{id}[restrict static 1]") } else { format!("{to} const v{id}[static 1]") }
+        if *mutable { format!("{to} v{id}[restrict KR_READABLE]") } else { format!("{to} const v{id}[KR_READABLE]") }
     }
 
     /// In the code of `f`, which starts at `start`: makes `v3` stand for the value behind the address `p3`, and `v5` for the
