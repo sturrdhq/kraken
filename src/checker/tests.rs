@@ -59,7 +59,10 @@ fn methods_and_from_refuse_unsafe_programs() {
 
 fn refused(src: &str) -> Vec<Diagnostic> {
     let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("{e:?}"));
-    let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}"));
+    let prog = match parser::parse(&tokens) {
+        Ok(prog) => prog,
+        Err(errors) => return errors,
+    };
     let mut errors = check(&prog).expect_err(src);
     for error in &mut errors {
         crate::names::show_types_as_written(error, |_| (src, 0));

@@ -49,7 +49,7 @@ fn choices<'e>(value: &'e Expr, all: &mut Vec<&'e Expr>) {
         ExprKind::If { then_branch, else_branch, .. } => {
             of_block(then_branch);
             match else_branch.as_deref() {
-                Some(ElseBranch::Block(block)) => of_block(block),
+                Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => of_block(block),
                 Some(ElseBranch::If(next)) => choices(next, all),
                 None => {}
             }

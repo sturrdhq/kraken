@@ -664,7 +664,7 @@ impl<'a> FnChecker<'a> {
         self.next_read_after(id, &skip).is_none() && self.find_active_lock(id, &[], true, false).is_none()
     }
 
-    fn uses(&self) -> &Uses<'a> {
+    pub(super) fn uses(&self) -> &Uses<'a> {
         self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default())
     }
 

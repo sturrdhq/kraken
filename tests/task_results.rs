@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn a_task_gives_its_result() {
-    must_run(include_str!("programs/task_results_run.txt"), 14);
+    must_run(include_str!("programs/task_results_run.txt"), 16);
 }
 
 #[test]

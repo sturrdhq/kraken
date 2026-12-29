@@ -4613,21 +4613,46 @@
                     "value": "else"
                   },
                   {
-                    "type": "FIELD",
-                    "name": "otherwise",
-                    "content": {
-                      "type": "CHOICE",
-                      "members": [
-                        {
+                    "type": "CHOICE",
+                    "members": [
+                      {
+                        "type": "FIELD",
+                        "name": "otherwise",
+                        "content": {
                           "type": "SYMBOL",
                           "name": "if"
-                        },
-                        {
-                          "type": "SYMBOL",
-                          "name": "block"
                         }
-                      ]
-                    }
+                      },
+                      {
+                        "type": "SEQ",
+                        "members": [
+                          {
+                            "type": "CHOICE",
+                            "members": [
+                              {
+                                "type": "FIELD",
+                                "name": "error",
+                                "content": {
+                                  "type": "SYMBOL",
+                                  "name": "identifier"
+                                }
+                              },
+                              {
+                                "type": "BLANK"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "FIELD",
+                            "name": "otherwise",
+                            "content": {
+                              "type": "SYMBOL",
+                              "name": "block"
+                            }
+                          }
+                        ]
+                      }
+                    ]
                   }
                 ]
               },

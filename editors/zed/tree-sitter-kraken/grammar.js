@@ -579,6 +579,7 @@ module.exports = grammar({
     optional_argument: ($) =>
       prec(PREC.ternary, seq(choice($._expression, $.optional_argument), "?")),
 
+    // In `if let x = f() { ... } else err { ... }`, `err` is the error of `f`.
     if: ($) =>
       prec.right(
         seq(
@@ -588,7 +589,15 @@ module.exports = grammar({
             field("condition", $.let),
           ),
           field("then", $.block),
-          optional(seq("else", field("otherwise", choice($.if, $.block)))),
+          optional(
+            seq(
+              "else",
+              choice(
+                field("otherwise", $.if),
+                seq(optional(field("error", $.identifier)), field("otherwise", $.block)),
+              ),
+            ),
+          ),
         ),
       ),
 

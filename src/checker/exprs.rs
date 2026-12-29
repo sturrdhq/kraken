@@ -1263,9 +1263,12 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let open = self.temp_count;
-        let kept = self.if_let_variable(cond);
+        let mut kept = self.if_let_variable(cond, else_branch);
         // In `if let x = o { .. }`, `o` only moves if there is something in it.
         let empty = kept.as_ref().and_then(|kept| kept.empty.clone());
+        let is_let = kept.is_some();
+        let error = kept.as_mut().and_then(|kept| kept.error.take().map(|error| (kept.info.ty.clone(), error, kept.value)));
+        let has_error = error.is_some();
         if kept.is_none() {
             let mut c = self.check_expr(cond, Some(&Type::Bool));
             self.needs_value(&mut c, cond);
@@ -1297,10 +1300,19 @@ impl<'a> FnChecker<'a> {
             snap[id] = var;
         }
         self.restore_vars(snap);
-        self.close_temps(open);
+        let error = error.and_then(|(ty, error, value)| {
+            let then = Some(&then_info.ty).filter(|_| expect_value);
+            self.error_for_else((ty, error), value, then_branch, then, else_branch)
+        });
+        let has_error_left = error.is_some();
+        // The error can point into the new values made for `value`. Then they stay until the end of the block that has it.
+        let is_named = matches!(else_branch, Some(ElseBranch::Named(..)));
+        if !(is_named && error.is_some()) {
+            self.close_temps(open);
+        }
         let other = match else_branch {
             Some(ElseBranch::If(nested)) => Some(nested),
-            Some(ElseBranch::Block(block)) => value_of(block),
+            Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => value_of(block),
             None => None,
         };
         let branch_exp = if expect_value && !then_div {
@@ -1317,6 +1329,16 @@ impl<'a> FnChecker<'a> {
                 self.skip_spans.pop();
                 res
             }
+            Some(ElseBranch::Named(name, b)) => {
+                if !is_let && self.failed_condition != Some(span) {
+                    self.no_error_for_name("a condition", name, b);
+                }
+                self.skip_spans.push(span);
+                let res = self.check_block_with_error(Some((name, error)), b, branch_exp, expect_value);
+                self.skip_spans.pop();
+                self.close_temps(open);
+                res
+            }
             Some(ElseBranch::If(nested)) => {
                 // Skip the finished outer condition and `then_branch`, but keep `nested`'s own
                 // condition visible while checking `nested.cond`.
@@ -1330,13 +1352,18 @@ impl<'a> FnChecker<'a> {
             }
             None => {
                 if expect_value {
-                    self.needs_else(span);
+                    if !has_error {
+                        self.needs_else(span);
+                    }
                     self.merge_two_branches(base_len, after_then, then_div, self.snapshot_vars(), false);
                     return ExprInfo::error();
                 }
                 (ExprInfo::void(), false)
             }
         };
+        if let Some(other) = else_branch.filter(|_| has_error_left && !else_div) {
+            self.hides_error(other);
+        }
         let after_else = self.snapshot_vars();
 
         self.merge_two_branches(base_len, after_then, then_div, after_else, else_div);
@@ -1353,7 +1380,7 @@ impl<'a> FnChecker<'a> {
 
     /// The variable of `if let x = value { .. }`, if that is the condition. It gets what `x` gets in
     /// `let x = value else { .. }`.
-    fn if_let_variable(&mut self, cond: &'a Expr) -> Option<IfLet<'a>> {
+    fn if_let_variable(&mut self, cond: &'a Expr, other: Option<&'a ElseBranch>) -> Option<IfLet<'a>> {
         let ExprKind::Let { mutable, name, ty, value } = &cond.kind else {
             return None;
         };
@@ -1362,7 +1389,8 @@ impl<'a> FnChecker<'a> {
             self.with_type.insert(name.span, ty.span);
         }
         let empty = self.empty_variable(value);
-        let (mut info, _, is_right) = self.unwrap_else_scrutinee_with_err(value, Unwrap::If(name), annotated.as_ref(), cond.span);
+        let way = Unwrap::If { name, other };
+        let (mut info, error, is_right) = self.unwrap_else_scrutinee_with_err(value, way, annotated.as_ref(), cond.span);
         if let Some(wanted) = &annotated {
             self.read_unwrapped(wanted, &mut info);
         }
@@ -1378,7 +1406,7 @@ impl<'a> FnChecker<'a> {
             None => Type::Error,
         };
         self.consume_value(&info, value.span);
-        Some(IfLet { name, mutable: *mutable, ty, value, info, empty })
+        Some(IfLet { name, mutable: *mutable, ty, value, info, empty, error })
     }
 
     /// If `value` is a variable with a `T?`: that variable as it is after the `else` of `value else ..`. It is `none`
@@ -2929,12 +2957,7 @@ impl<'a> FnChecker<'a> {
             self.close_temps(first);
             open
         });
-        self.push_scope();
         self.skip_spans.push(span);
-        let first_var = self.vars.len();
-        if let (Some(b), Some(em)) = (binding, err_meta) {
-            self.define_var(b, em.ty, false, em.depth, self.block_depth, em.borrows);
-        }
         let wanted = Some(&unwrapped.ty).filter(|_| expect_value);
         // A last line with `;` in a block that has to give a value gets the error of the block, and not one that nobody
         // uses the line.
@@ -2943,19 +2966,10 @@ impl<'a> FnChecker<'a> {
             _ => None,
         };
         let outer = std::mem::replace(&mut self.else_value_end, last);
-        let (other, leaves) = self.check_block(block, wanted, expect_value);
+        let named = binding.zip(err_meta).map(|(name, error)| (name, Some(error)));
+        let (mut other, leaves) = self.check_block_with_error(named, block, wanted, expect_value);
         self.else_value_end = outer;
-        if !leaves {
-            // The value can't point into the error either, which ends here.
-            if expect_value && other.value_depth >= self.block_depth {
-                let source = self.short_lived_source(&other.borrowed_vars, self.block_depth - 1);
-                self.block_borrows_local(source, block.span);
-            }
-            self.leave(first_var, &other.borrowed_vars, Way::End, block.span);
-        }
         self.skip_spans.pop();
-        self.pop_scope();
-        let mut other = other.leave_block(first_var);
         let after = self.snapshot_vars();
         if let Some(open) = closed {
             self.open_temps = open;
@@ -2992,6 +3006,37 @@ impl<'a> FnChecker<'a> {
         let info = self.merge_branch_expr_infos(unwrapped, other, expected, span);
         self.findings.expr_types.insert(span, info.ty.clone());
         info
+    }
+
+    /// Checks a block after `else`, with the name of the error and the error. It is `None` if there should be one, but there
+    /// isn't, and that has already been reported.
+    fn check_block_with_error(
+        &mut self,
+        named: Option<(&Ident, Option<ErrMeta>)>,
+        block: &'a Block,
+        expected: Option<&Type>,
+        expect_value: bool,
+    ) -> (ExprInfo, bool) {
+        self.push_scope();
+        let first_var = self.vars.len();
+        match named {
+            Some((name, Some(error))) => {
+                self.define_var(name, error.ty, false, error.depth, self.block_depth, error.borrows);
+            }
+            Some((name, None)) => self.define_unknown(name),
+            None => {}
+        }
+        let (info, leaves) = self.check_block(block, expected, expect_value);
+        if !leaves {
+            // The value can't point into the error either, which ends here.
+            if expect_value && info.value_depth >= self.block_depth {
+                let source = self.short_lived_source(&info.borrowed_vars, self.block_depth - 1);
+                self.block_borrows_local(source, block.span);
+            }
+            self.leave(first_var, &info.borrowed_vars, Way::End, block.span);
+        }
+        self.pop_scope();
+        (info.leave_block(first_var), leaves)
     }
 
     /// The error for a block after `else` that goes on without a value, although a `ty` is needed.
@@ -3048,6 +3093,17 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Reports `else err` after a `T?`, with the name and the block if it comes after an `if let`.
+    fn no_error_of_optional(&mut self, after_if: Option<(&Ident, &Block)>, span: Span) {
+        if let Some((name, block)) = after_if {
+            return self.no_error_for_name("this can give `none`, but it", name, block);
+        }
+        let found = Diagnostic::error("optional `else` cannot bind an error variable", span)
+            .with_code("optional-has-no-error")
+            .with_help("use `else { ... }` without a name");
+        self.report(found);
+    }
+
     pub(super) fn unwrap_else_scrutinee_with_err(
         &mut self,
         inner: &'a Expr,
@@ -3055,7 +3111,9 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> (ExprInfo, Option<ErrMeta>, bool) {
-        let has_err_binding = matches!(way, Unwrap::Else { has_name: true });
+        let after_if = way.name_after_if();
+        let is_if = matches!(way, Unwrap::If { .. });
+        let has_err_binding = matches!(way, Unwrap::Else { has_name: true }) || after_if.is_some();
         self.unwraps = Some(inner.span);
         // Special form: `&mut n1.next else { ... }` borrows `&mut Node` when `n1.next: Node?` (or `&mut Node?`).
         if let ExprKind::Unary {
@@ -3066,10 +3124,7 @@ impl<'a> FnChecker<'a> {
             let pinfo = self.check_place_no_lock(place_expr);
             if let Type::Optional(opt_inner) = &pinfo.ty {
                 if has_err_binding {
-                    let found = Diagnostic::error("optional `else` cannot bind an error variable", span)
-                        .with_code("optional-has-no-error")
-                        .with_help("use `else { ... }` without a name");
-                    self.report(found);
+                    self.no_error_of_optional(after_if, span);
                 }
                 // `&mut T` keeps the whole `T`, even when `T` is a pointer.
                 self.copies_item(opt_inner, inner.span);
@@ -3137,7 +3192,7 @@ impl<'a> FnChecker<'a> {
         if matches!(&info.ty, Type::Optional(item) if **item == Type::Unknown) {
             let help = match way {
                 Unwrap::Else { .. } => "use only the part after `else`",
-                Unwrap::If(_) => "leave out this block, because it never runs",
+                Unwrap::If { .. } => "leave out this block, because it never runs",
             };
             self.report(
                 Diagnostic::error("this is always `none`", inner.span)
@@ -3147,8 +3202,13 @@ impl<'a> FnChecker<'a> {
             return (ExprInfo::error(), None, false);
         }
         match info.ty.clone() {
-            ty @ Type::Fallible { .. } if matches!(way, Unwrap::If(_)) => {
-                self.reject_unhandled_fallible(&ty, inner);
+            Type::Fallible { ok, err } if is_if && matches!(*ok, Type::Optional(_)) => {
+                let Unwrap::If { name, other } = way else { unreachable!("`is_if` says so") };
+                self.fails_or_none(name, inner, &err, other);
+                (ExprInfo::error(), None, false)
+            }
+            Type::Fallible { ok, .. } if is_if && *ok == Type::Void && !self.has_nothing => {
+                self.only_fails(inner);
                 (ExprInfo::error(), None, false)
             }
             Type::Fallible { ok, err } => {
@@ -3188,10 +3248,7 @@ impl<'a> FnChecker<'a> {
             }
             Type::Optional(opt_inner) => {
                 if has_err_binding {
-                    let found = Diagnostic::error("optional `else` cannot bind an error variable", span)
-                        .with_code("optional-has-no-error")
-                        .with_help("use `else { ... }` without a name");
-                    self.report(found);
+                    self.no_error_of_optional(after_if, span);
                 }
                 if let Some(place) = &info.place
                     && place.kind != PlaceKind::DirectVar
@@ -3261,11 +3318,11 @@ impl<'a> FnChecker<'a> {
                         let found = Diagnostic::error(message, span).with_code("wrong-else").with_some_help(help);
                         self.why_no_error(inner, found)
                     }
-                    Unwrap::If(_) if other == Type::Void => self.gives_nothing(inner),
-                    Unwrap::If(_) if other.is_never() => {
+                    Unwrap::If { .. } if other == Type::Void => self.gives_nothing(inner),
+                    Unwrap::If { .. } if other.is_never() => {
                         Diagnostic::error("this never gives a value", inner.span).with_code("condition-type")
                     }
-                    Unwrap::If(Ident { name, .. }) => {
+                    Unwrap::If { name: Ident { name, .. }, .. } => {
                         let message = format!("this `if` needs a condition, because `{other}` is never `none`");
                         let help = format!("write the condition after a `;`, as in `if let {name} = ...; {name} < 50 {{ ... }}`");
                         Diagnostic::error(message, inner.span).with_code("condition-type").with_help(help)
@@ -3292,8 +3349,18 @@ pub(super) enum After {
 pub(super) enum Unwrap<'e> {
     /// `value else ..`, or `value else name { .. }`.
     Else { has_name: bool },
-    /// `if let name = value { .. }`.
-    If(&'e Ident),
+    /// `if let name = value { .. }`, with what comes after the block.
+    If { name: &'e Ident, other: Option<&'e ElseBranch> },
+}
+
+impl<'e> Unwrap<'e> {
+    /// The name of the error in `if let x = value { .. } else err { .. }`, and the block with it.
+    fn name_after_if(&self) -> Option<(&'e Ident, &'e Block)> {
+        match self {
+            Unwrap::If { other: Some(ElseBranch::Named(name, block)), .. } => Some((name, block)),
+            _ => None,
+        }
+    }
 }
 
 /// The variable of `if let x = value { .. }`, before the block.
@@ -3305,6 +3372,8 @@ struct IfLet<'a> {
     info: ExprInfo,
     /// If `value` is a variable: that variable in the `else`.
     empty: Option<(VarId, SharedVar)>,
+    /// If `value` can fail: its error.
+    error: Option<ErrMeta>,
 }
 
 /// What an arm of a `when` leaves in the value that it is over.

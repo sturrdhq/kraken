@@ -3487,10 +3487,15 @@ impl<'a> Parser<'a> {
                     _ => ElseBranch::If(nested),
                 }))
             } else {
+                let is_named = matches!(self.peek_kind(), TokenKind::Ident(_)) && matches!(self.peek_at(1).kind, TokenKind::LBrace);
+                let name = is_named.then(|| self.expect_ident("the name of the error")).transpose()?;
                 let block = self.parse_block()?;
                 max_h = max_h.max(self.expr_height);
                 end = block.span;
-                Some(Box::new(ElseBranch::Block(block)))
+                Some(Box::new(match name {
+                    Some(name) => ElseBranch::Named(name, block),
+                    None => ElseBranch::Block(block),
+                }))
             }
         } else {
             None
