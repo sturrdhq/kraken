@@ -11,6 +11,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### New
 
 - **A pointer to a number is read where a number is needed**: with `r: &int`, you can write `r + 1`, `xs[r]`, `if r > 3` and `let n: int = r`, or give `r` to a function that takes an `int`. The same goes for all other numbers, `bool` and `char`. `*r + 1` still works, and the program is the same. Changing the number still needs the `*`, as in `*n += 1`, so everybody sees that it changes something outside. Two pointers beside each other, as in `a == b`, stay pointers.
+- **Formatted text in a branch is a `str` by itself**: `let made = if n == 0 { "none" } else { f"a{n}" }` was an error, because the text would have been gone after its block. The same goes for the arms of a `when`.
 
 ## 0.7.0
 
