@@ -111,7 +111,7 @@ kraken = "0.4"
 If the Kraken on a computer is older, the build stops:
 
 ```text
-error: the library `colors` needs Kraken 0.7, and this is Kraken 0.6.0
+error: the library `colors` needs Kraken 0.8, and this is Kraken 0.7.0
   = help: install a newer Kraken
 ```
 
