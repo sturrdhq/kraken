@@ -674,57 +674,84 @@ fn numbers(maps: int, entries: int) {
     }
 }
 
+/// `large` of 10 maps have 3 entries, the others 1.
+fn some(maps: int, large: int) {
+    for n in 0..maps { numbers(1, if n * 7 % 10 < large { 3 } else { 1 }) }
+}
+
+/// Copies that grow, next to maps with 1 entry.
+fn copies(maps: int) {
+    let first: [int: int] = [0: 0]
+    for n in 0..maps {
+        let mut m = first.copy()
+        for i in 1..3 { m[i] = i }
+        for i in 0..3 { assert(m[i] == i) }
+        numbers(1, 1)
+    }
+}
+
+/// Copies keep all entries, and one with 1 entry has 1 slot.
+fn small_copies(maps: int) {
+    for n in 0..maps {
+        let mut m: [int: int] = [:]
+        m[n] = 1
+        let mut one = m.copy()
+        assert(one.len() == 1 && one[n] == 1)
+        one[n + 1] = 2
+        let two = one.copy()
+        assert(two.len() == 2 && two[n] == 1 && two[n + 1] == 2 && m.len() == 1)
+    }
+}
+
 fn main() {
-    numbers(1000, 1)
-    numbers(1000, 2)
-    numbers(3000, 1)
-    numbers(1000, 3)
-    // 2 of 5 maps grow, so new ones begin with 1 slot again. Then 4 of 5.
-    for i in 0..3000 { numbers(1, if i % 5 < 2 { 3 } else { 1 }) }
-    for i in 0..1000 { numbers(1, if i % 5 < 4 { 3 } else { 1 }) }
+    numbers(2000, 1)
+    numbers(60000, 2)
+    numbers(60000, 1)
+    numbers(60000, 3)
+    some(60000, 5)
+    some(60000, 8)
+    numbers(60000, 1)
+    copies(60000)
+    numbers(60000, 3)
+    small_copies(3000)
 }
 "#;
 
-/// If nearly all maps with entries of one size grow, new ones begin with more slots. Every 16th still begins with 1 slot, so
-/// that this ends when the maps stay small again.
+/// If most maps with entries of one size grow, new ones begin with more slots. About every 128th still begins with 1 slot, so
+/// that this ends when the maps stay small again. Copies that grow don't count, as nobody counted when they began.
 #[test]
 fn new_maps_begin_with_as_many_slots_as_the_last_ones_needed() {
     let dir = TempDir::new("learns");
-    let old = "    uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));\n    uint64_t marks = ~0ULL;\n";
     let code = c_code(&dir.0, LEARNS);
-    assert_eq!(code.matches(old).count(), 1);
-    let code = code.replace(old, &format!("    printf(\"%zu \", cap);\n{old}"));
+    let first = "    uint8_t* entries = (uint8_t*)kr_xmalloc_on(st, kr_map_bytes(cap, entry));\n";
+    let copy = "    out.cap = kr_map_copy_cap(marks, v.cap, v.len, sizeof(KrMapEntry_i64__i64));\n";
+    assert_eq!((code.matches(first).count(), code.matches(copy).count()), (1, 1));
+    let code = code.replace(first, &format!("{first}    printf(\"%zu \", cap);\n"));
+    let code = code.replace(copy, &format!("{copy}    printf(\"c%zu \", out.cap);\n"));
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
     let out = run_checked(&build(&dir.0, "checked", &code, &checks));
-    let mut slots = out.split_whitespace().map(|n| n.parse::<usize>().expect("a number"));
-    // The slots of the first table of each map.
-    let mut first = |maps: usize, entries: usize| -> Vec<usize> {
-        let mut table = || slots.next().expect("one more table");
-        let of_one = |_| {
-            let first = table();
-            let mut last = first;
-            while last < entries { last = table() }
-            first
-        };
-        (0..maps).map(of_one).collect()
+    // Each map has one first table, so they tell which step is which. Copies have a `c` in front.
+    let (copies, first): (Vec<&str>, Vec<&str>) = out.split_whitespace().partition(|slots| slots.starts_with('c'));
+    let mut next = 0;
+    // How many of the last 20,000 maps of a step begin with so many slots.
+    let mut share = |maps: usize, slots: &str| {
+        next += maps;
+        first[next - maps.min(20_000)..next].iter().filter(|n| **n == slots).count()
     };
-    let count = |maps: &[usize], slots: usize| maps[maps.len() - 160..].iter().filter(|&&n| n == slots).count();
-
-    assert!(first(1000, 1).iter().all(|&n| n == 1));
-    let two = first(1000, 2);
-    assert!(two[..80].iter().all(|&n| n == 1), "{two:?}");
-    assert_eq!((count(&two, 1), count(&two, 2)), (10, 150));
-    let one = first(3000, 1);
-    assert_eq!(one[0], 2);
-    assert_eq!(count(&one, 1), 160);
-    let three = first(1000, 3);
-    assert_eq!((count(&three, 1), count(&three, 4)), (10, 150));
-    let mut some = |maps: usize, large: usize| -> Vec<usize> {
-        (0..maps).map(|i| first(1, if i % 5 < large { 3 } else { 1 })[0]).collect()
-    };
-    let few = some(3000, 2);
-    assert_eq!(count(&few, 1), 160);
-    let most = some(1000, 4);
-    assert_eq!((count(&most, 1), count(&most, 4)), (10, 150));
-    assert_eq!(slots.next(), None);
+    assert_eq!(share(2_000, "1"), 2_000);
+    let two = share(60_000, "2");
+    assert_eq!(share(60_000, "1"), 20_000);
+    let three = share(60_000, "4");
+    assert_eq!(share(60_000, "1"), 20_000);
+    let most = share(60_000, "4");
+    assert_eq!(share(60_000, "1"), 20_000);
+    assert_eq!(share(60_001, "1"), 20_000);
+    let last = share(60_000, "4");
+    for larger in [two, three, most, last] {
+        assert!((19_700..19_950).contains(&larger), "{two} {three} {most} {last}");
+    }
+    assert_eq!(first.len(), next + 3_000);
+    let small = &copies[60_000..];
+    let copies = |slots: &str| small.iter().filter(|n| **n == slots).count();
+    assert_eq!((copies("c1"), copies("c4"), copies("c2")), (3000, 3000, 0));
 }

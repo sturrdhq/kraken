@@ -4344,7 +4344,7 @@ impl<'a> CGenerator<'a> {
              \x20           uint64_t salt = kr_map_salt(NULL, cap);\n\
              \x20           hash = {hash};\n\
              \x20       }}\n\
-             \x20       uint8_t* marks = kr_map_widen(map, entry, cap, add);\n\
+             \x20       uint8_t* marks = cap == 0 ? kr_map_begin(map, entry) : kr_map_widen(map, entry, cap, add);\n\
              \x20       if (add) kr_map_mark(marks, cap, m.len, hash);\n\
              \x20       return m.len;\n\
              \x20   }}\n\
@@ -6115,11 +6115,13 @@ impl<'a> CGenerator<'a> {
                     "{indent}if ({src_ptr}->len == 0) {{\n\
                      {indent}    {dst_ptr}->entries = NULL; {dst_ptr}->len = 0; {dst_ptr}->cap = 0; {dst_ptr}->left = 0;\n\
                      {indent}}} else {{\n\
-                     {indent}    {dst_ptr}->entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes({src_ptr}->cap, sizeof({entry_ct})));\n\
-                     {indent}    memcpy({dst_ptr}->entries + {src_ptr}->cap, {src_ptr}->entries + {src_ptr}->cap, kr_map_marks({src_ptr}->cap));\n\
+                     {indent}    const uint8_t* _marks = (const uint8_t*)({src_ptr}->entries + {src_ptr}->cap);\n\
+                     {indent}    size_t _cap = kr_map_copy_cap(_marks, {src_ptr}->cap, {src_ptr}->len, sizeof({entry_ct}));\n\
+                     {indent}    {dst_ptr}->entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(_cap, sizeof({entry_ct})));\n\
+                     {indent}    kr_map_copy_marks((uint8_t*)({dst_ptr}->entries + _cap), _marks, _cap);\n\
                      {indent}    {dst_ptr}->len = {src_ptr}->len;\n\
-                     {indent}    {dst_ptr}->cap = {src_ptr}->cap;\n\
-                     {indent}    {dst_ptr}->left = {src_ptr}->left;\n\
+                     {indent}    {dst_ptr}->cap = _cap;\n\
+                     {indent}    {dst_ptr}->left = {src_ptr}->left + _cap - {src_ptr}->cap;\n\
                      {indent}    kr_cstk{scc_id}_push_map(stk, {tag}u, {src_ptr}->entries, {dst_ptr}->entries, 0, {src_ptr}->cap);\n\
                      {indent}}}"
                 )
@@ -7005,12 +7007,19 @@ impl<'a> CGenerator<'a> {
                     self.out,
                     "    if (v.len == 0) return kr_map_{km}__{vm}_new();\n\
                      \x20   {ct} out = v;\n\
-                     \x20   out.entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(v.cap, sizeof({entry_ct})));"
+                     \x20   const uint8_t* marks = (const uint8_t*)(v.entries + v.cap);\n\
+                     \x20   out.cap = kr_map_copy_cap(marks, v.cap, v.len, sizeof({entry_ct}));\n\
+                     \x20   out.left = v.left + out.cap - v.cap;\n\
+                     \x20   out.entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(out.cap, sizeof({entry_ct})));\n\
+                     \x20   kr_map_copy_marks((uint8_t*)(out.entries + out.cap), marks, out.cap);"
                 )
                 .unwrap();
                 if self.is_bits(k) && (self.is_bits(v) || self.has_nothing(v)) {
-                    writeln!(self.out, "    memcpy(out.entries, v.entries, kr_map_bytes(v.cap, sizeof({entry_ct})));")
-                        .unwrap();
+                    writeln!(
+                        self.out,
+                        "    memcpy(out.entries, v.entries, (out.cap < v.cap ? out.cap : v.cap) * sizeof({entry_ct}));"
+                    )
+                    .unwrap();
                 } else {
                     let ck = self.emit_clone_expr(k, "v.entries[i].key");
                     let set_val = if self.has_nothing(v) {
@@ -7020,8 +7029,7 @@ impl<'a> CGenerator<'a> {
                     };
                     writeln!(
                         self.out,
-                        "    memcpy(out.entries + v.cap, v.entries + v.cap, kr_map_marks(v.cap));\n\
-                         \x20   KrMapLoop loop = {{ 0, 0 }};\n\
+                        "    KrMapLoop loop = {{ 0, 0 }};\n\
                          \x20   while (kr_map_go(v.entries, sizeof({entry_ct}), v.cap, &loop)) {{\n\
                          \x20       size_t i = kr_map_at(loop);\n\
                          \x20       out.entries[i].key = {ck};\n\
