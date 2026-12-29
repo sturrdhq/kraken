@@ -21,6 +21,9 @@ enum Way {
     Captured(usize),
 }
 
+/// So many variables are looked at to find out whether a division needs its own last result. In a loop, that is near.
+const NEAR: usize = 100;
+
 /// Stands for all function values, because nobody knows here which function they are.
 const ANY: &str = "";
 
@@ -50,7 +53,9 @@ impl Divisors {
         let mut origins = HashMap::new();
         while let Some((at, by)) = open.pop() {
             let f = &functions[at];
-            for id in origins.entry(at).or_insert_with(|| Origins::of(f)).all(by) {
+            // What one division of a function comes from doesn't have to be looked at again for the next one.
+            let (ways, seen) = origins.entry(at).or_insert_with(|| (ways(f, false), HashSet::new()));
+            for id in follow(ways, [by], seen, usize::MAX) {
                 let param = f.params.iter().position(|(param, ..)| *param == id).map(Way::Param);
                 let captured = || f.captured().iter().position(|captured| *captured == id).map(Way::Captured);
                 let Some(way) = param.or_else(captured) else { continue };
@@ -69,12 +74,12 @@ impl Divisors {
     pub fn given_away(&self, f: &IrFunction) -> HashSet<LocalId> {
         let insts = || f.blocks.iter().flat_map(|block| &block.insts);
         let divides = |(name, way, _): &(&str, Way, LocalId)| self.0.get(*name).is_some_and(|ways| ways.contains(way));
-        let mut given = insts().flat_map(given).filter(divides).peekable();
-        if given.peek().is_none() {
-            return HashSet::new();
+        let given: Vec<_> = insts().flat_map(given).filter(divides).map(|(.., id)| id).collect();
+        let mut found = HashSet::new();
+        if !given.is_empty() {
+            follow(&ways(f, false), given, &mut found, usize::MAX);
         }
-        let origins = Origins::of(f);
-        given.flat_map(|(.., id)| origins.all(id)).collect()
+        found
     }
 }
 
@@ -84,19 +89,21 @@ pub fn in_registers(f: &IrFunction, tables: &HashSet<LocalId>) -> HashSet<LocalI
     if !insts().any(|inst| division(f, inst).is_some()) {
         return HashSet::new();
     }
-    let origins = Origins::of(f);
-    let mut found = HashSet::new();
+    let mut by_table = HashSet::new();
+    follow(&ways(f, true), tables.iter().copied(), &mut by_table, usize::MAX);
+    let mut divisions = HashSet::new();
+    let origins = ways(f, false);
     for inst in insts() {
         if let IrInst::Binary { left, .. } = inst
             && let Some((result, by)) = division(f, inst)
-            && !origins.all(by).is_disjoint(tables)
+            && by_table.contains(&by)
             // In `n /= by`, each division needs the last one. Then clang does one after the other anyway.
-            && !origins.all(*left).contains(&result)
+            && !follow(&origins, [*left], &mut HashSet::new(), NEAR).contains(&result)
         {
-            found.insert(compared(f, result).unwrap_or(result));
+            divisions.insert(result);
         }
     }
-    found
+    compared(f, divisions)
 }
 
 /// The result of a division of whole numbers, and what it divides by. clang never does it with 128 bits in a vector.
@@ -111,25 +118,30 @@ fn division(f: &IrFunction, inst: &IrInst) -> Option<(LocalId, LocalId)> {
     }
 }
 
-/// The result of the comparison that needs `id`, if that is the only use of it. For `n % 3 == 0`, clang needs no rest, so
-/// `id` shouldn't have to be in a register.
-fn compared(f: &IrFunction, id: LocalId) -> Option<LocalId> {
-    let mut uses = 0;
-    let mut result = None;
+/// Puts the result of a comparison in place of each one of `divisions` that only this comparison needs. For `n % 3 == 0`,
+/// clang needs no rest, so the rest shouldn't have to be in a register.
+fn compared(f: &IrFunction, divisions: HashSet<LocalId>) -> HashSet<LocalId> {
+    let mut uses: HashMap<LocalId, Vec<Option<LocalId>>> = HashMap::new();
+    let mut add = |id: LocalId, by| {
+        if divisions.contains(&id) {
+            uses.entry(id).or_default().push(by);
+        }
+    };
     for block in &f.blocks {
         for inst in &block.insts {
-            let before = uses;
-            visit_inst_reads(inst, &mut |read| uses += usize::from(read == id));
-            if let IrInst::Binary { dst, .. } = inst
-                && uses > before
-                && f.locals[*dst].ty == Type::Bool
-            {
-                result = Some(*dst);
-            }
+            let comparison = match inst {
+                IrInst::Binary { dst, .. } if f.locals[*dst].ty == Type::Bool => Some(*dst),
+                _ => None,
+            };
+            visit_inst_reads(inst, &mut |id| add(id, comparison));
         }
-        visit_term_reads(&block.term, &mut |read| uses += usize::from(read == id));
+        visit_term_reads(&block.term, &mut |id| add(id, None));
     }
-    result.filter(|_| uses == 1)
+    let result = |id: LocalId| match uses.get(&id).map(Vec::as_slice) {
+        Some([Some(comparison)]) => *comparison,
+        _ => id,
+    };
+    divisions.iter().map(|id| result(*id)).collect()
 }
 
 /// The values that `inst` gives to a function, or to a closure that it makes.
@@ -145,46 +157,46 @@ fn given(inst: &IrInst) -> Vec<(&str, Way, LocalId)> {
     ids.iter().enumerate().map(|(i, id)| (name, way(i), *id)).collect()
 }
 
-/// The instructions that give each variable of a function its value.
-struct Origins<'a>(HashMap<LocalId, Vec<&'a IrInst>>);
-
-impl<'a> Origins<'a> {
-    fn of(f: &'a IrFunction) -> Self {
-        let mut found: HashMap<LocalId, Vec<&IrInst>> = HashMap::new();
-        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
-            match inst {
-                IrInst::StorePlace { place, .. } => {
-                    if let Some(id) = start(place) {
-                        found.entry(id).or_default().push(inst);
-                    }
-                }
-                _ => visit_inst_defs(inst, &mut |id| found.entry(id).or_default().push(inst)),
+/// For each variable, the ones that its value comes from, or with `forward` the ones that it goes to. The place in a list
+/// isn't one of them.
+fn ways(f: &IrFunction, forward: bool) -> HashMap<LocalId, Vec<LocalId>> {
+    let mut found: HashMap<LocalId, Vec<LocalId>> = HashMap::new();
+    for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+        let (mut from, mut to) = (Vec::new(), Vec::new());
+        match (inst, place_of(inst)) {
+            (IrInst::StorePlace { place, val }, _) => {
+                from.push(*val);
+                to.extend(start(place));
             }
+            (IrInst::ListGet { list, .. }, _) => from.push(*list),
+            (_, Some(place)) => from.extend(start(place)),
+            (_, None) => visit_inst_reads(inst, &mut |id| from.push(id)),
         }
-        Self(found)
-    }
-
-    /// All variables that the value of `id` comes from, with `id`. The place in a list isn't one of them.
-    fn all(&self, id: LocalId) -> HashSet<LocalId> {
-        let mut found = HashSet::new();
-        let mut open = vec![id];
-        while let Some(id) = open.pop() {
-            if !found.insert(id) {
-                continue;
-            }
-            for inst in self.0.get(&id).into_iter().flatten() {
-                match inst {
-                    IrInst::StorePlace { val, .. } => open.push(*val),
-                    IrInst::ListGet { list, .. } => open.push(*list),
-                    _ => match place_of(inst) {
-                        Some(place) => open.extend(start(place)),
-                        None => visit_inst_reads(inst, &mut |id| open.push(id)),
-                    },
-                }
-            }
+        visit_inst_defs(inst, &mut |id| to.push(id));
+        let (from, to) = if forward { (from, to) } else { (to, from) };
+        for id in from {
+            found.entry(id).or_default().extend(&to);
         }
-        found
     }
+    found
+}
+
+/// Goes along the `ways` from the variables in `from`, and gives those that weren't `seen` before, the nearest ones first.
+/// It stops when it has found `most` of them.
+fn follow(
+    ways: &HashMap<LocalId, Vec<LocalId>>,
+    from: impl IntoIterator<Item = LocalId>,
+    seen: &mut HashSet<LocalId>,
+    most: usize,
+) -> Vec<LocalId> {
+    let mut found: Vec<LocalId> = from.into_iter().filter(|id| seen.insert(*id)).collect();
+    let mut at = 0;
+    while at < found.len() && found.len() < most {
+        let next = ways.get(&found[at]).into_iter().flatten();
+        found.extend(next.filter(|id| seen.insert(**id)));
+        at += 1;
+    }
+    found
 }
 
 /// The variable where the way to this place starts, also if that is a pointer.
