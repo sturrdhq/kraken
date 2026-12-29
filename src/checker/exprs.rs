@@ -182,7 +182,7 @@ impl<'a> FnChecker<'a> {
         self.skip_spans.pop();
         self.skip_spans.pop();
         self.reject_unhandled_fallible(&e.ty, else_expr);
-        self.follow_as_value(&mut t, &e.ty, || Values::of([then_expr]));
+        self.follow_as_value(&mut t, &e.ty, expected, || Values::of([then_expr]));
         self.consume_value(&e, else_expr.span);
         e.place = None;
         let after_else = self.snapshot_vars();
@@ -1343,7 +1343,7 @@ impl<'a> FnChecker<'a> {
         if !expect_value {
             return ExprInfo::void();
         }
-        self.follow_as_value(&mut then_info, &else_info.ty, || Values::of(value_of(then_branch)));
+        self.follow_as_value(&mut then_info, &else_info.ty, expected, || Values::of(value_of(then_branch)));
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
     }
 
@@ -1354,6 +1354,9 @@ impl<'a> FnChecker<'a> {
             return None;
         };
         let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
+        if let Some(ty) = ty {
+            self.with_type.insert(name.span, ty.span);
+        }
         let empty = self.empty_variable(value);
         let (mut info, _, is_right) = self.unwrap_else_scrutinee_with_err(value, Unwrap::If(name), annotated.as_ref(), cond.span);
         let ty = match &annotated {
@@ -1799,7 +1802,7 @@ impl<'a> FnChecker<'a> {
                     None => arm_info,
                     Some(mut prev) => {
                         let before = || Values::of(arms[..i].iter().filter_map(|arm| value_of(&arm.body)));
-                        self.follow_as_value(&mut prev, &arm_info.ty, before);
+                        self.follow_as_value(&mut prev, &arm_info.ty, expected, before);
                         self.merge_branch_expr_infos(prev, arm_info, expected, arm.span)
                     }
                 });
