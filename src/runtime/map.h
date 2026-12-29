@@ -124,7 +124,21 @@ KR_UNUSED static KrMapSizes kr_map_sizes;
  * counted as one that grew. A copy has no sign, because nobody counted its beginning. */
 #define KR_MAP_COUNTED 0xFEu
 
-KR_UNUSED KR_NOINLINE static void kr_map_count(KrAllocState* st, size_t entry) {
+/* What each thread counts. With the allocator of the runtime it is a part of that one's state, because finding the data of a
+ * thread takes time on macOS. The parts of a large program don't see that state, and with `malloc` there is none. */
+#if defined(KR_HAS_ALLOC_STATE)
+typedef KrAllocState KrMapThread;
+#define kr_map_thread() kr_tls_here()
+#else
+typedef struct KrMapThread {
+    uint32_t map_wait; /* new maps left before one is counted */
+    uint32_t map_random;
+} KrMapThread;
+static _Thread_local KrMapThread kr_map_counts;
+#define kr_map_thread() (&kr_map_counts)
+#endif
+
+KR_UNUSED KR_NOINLINE static void kr_map_count(KrMapThread* st, size_t entry) {
     /* Not always the same number, because the maps of a program can take turns. */
     st->map_random = st->map_random * 1103515245u + 12345u;
     st->map_wait = 64u + (st->map_random >> 16 & 127u);
@@ -347,7 +361,7 @@ KR_UNUSED static inline void kr_map_move(uint8_t* to, const uint8_t* from, size_
 KR_UNUSED KR_NOINLINE static uint8_t* kr_map_begin(void* map, size_t entry) {
     size_t cap = KR_MAP_GET(first, entry);
     uint64_t marks = ~0ULL;
-    KrAllocState* st = kr_tls_here();
+    KrMapThread* st = kr_map_thread();
     if (cap == 0) {
         cap = 1u;
     } else if (KR_UNLIKELY(st->map_wait-- == 0)) {

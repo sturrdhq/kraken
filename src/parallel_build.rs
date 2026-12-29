@@ -1305,6 +1305,8 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_xcalloc kr_rt_xcalloc
 #define kr_free kr_rt_free
 #define kr_xrealloc kr_rt_xrealloc
+/* The parts don't see what the allocator knows about a thread, see `KrMapThread`. */
+#define kr_xmalloc_on(st, size) kr_xmalloc(size)
 
 /* The same as `kr_xmalloc` and `kr_free`, for functions that run often. If the size is known and a list of this thread has
  * what they need, they don't call the runtime. It has the comments. Not for programs with tasks. */

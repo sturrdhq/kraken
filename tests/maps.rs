@@ -758,3 +758,59 @@ fn new_maps_begin_with_as_many_slots_as_the_last_ones_needed() {
     let copies = |slots: &str| small.iter().filter(|n| **n == slots).count();
     assert_eq!((copies("c1"), copies("c4"), copies("c2")), (3000, 3000, 0));
 }
+
+/// A program with 60 functions or more is built in parts, and those have a header of their own. It doesn't have the
+/// allocator, so `map.h` must not need more than it shows. The same goes for `malloc` and for the sanitizers.
+#[test]
+fn maps_work_however_the_program_is_built() {
+    let dir = TempDir::new("ways");
+    let more: String = (0..70).map(|i| format!("fn more{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    sum += more{i}(1)\n")).collect();
+    let end = "    small_copies(3000)\n}\n";
+    let done = "    small_copies(3000)\n    print(\"done\")\n}\n";
+    assert_eq!(LEARNS.matches(end).count(), 1);
+    let small = LEARNS.replace(end, done);
+    let large = small.replace(done, &format!("    let mut sum = 0\n{calls}    print(sum)\n{done}")) + &more;
+    let tasks = "    small_copies(3000)\n    for _ in 0..4 { waiting.push(sync.spawn(|| counted(20000))) }\n    \
+                 for _ in sync.wait_each(waiting) {}\n";
+    let first = "    let mut waiting: [sync.Task[int]] = []\n";
+    let counted = "fn counted(maps: int) -> int {\n    numbers(maps, 3)\n    return maps\n}\n";
+    let with_tasks = format!("import \"std/sync\"\n{large}{counted}")
+        .replace("fn main() {\n", &format!("fn main() {{\n{first}"))
+        .replacen("    small_copies(3000)\n", tasks, 1);
+    let code = &c_code(&dir.0, &small);
+
+    std::thread::scope(|s| {
+        for (name, program) in [("large", &large), ("tasks", &with_tasks)] {
+            for mode in ["--debug", "--release"] {
+                let dir = dir.0.join(format!("{name}{mode}"));
+                s.spawn(move || {
+                    fs::create_dir_all(&dir).expect("create the folder");
+                    let (file, bin, cache) = (dir.join("maps.kr"), dir.join("maps"), dir.join("cache"));
+                    fs::write(&file, program).expect("write the program");
+                    let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+                    let out = kraken.args(["build", mode]).arg(&file).arg("-o").arg(&bin).env("XDG_CACHE_HOME", &cache).output();
+                    let out = out.expect("run kraken");
+                    assert!(out.status.success(), "{name} {mode}: {}", String::from_utf8_lossy(&out.stderr));
+                    assert_eq!(run(&bin, &[]), "2485\ndone\n", "{name} {mode}");
+                    let parts = fs::read_dir(cache.join("kraken/shards")).expect("the parts").count();
+                    assert!(parts > 1, "{name} {mode} was built in one part");
+                });
+            }
+        }
+        for (name, flags) in [
+            ("plain", ["-O2", "-DKR_PLAIN_MALLOC"]),
+            ("sizes", ["-O1", "-DKR_CHECK_ALLOC_SIZE"]),
+            ("address", ["-O1", "-fsanitize=address,undefined"]),
+            ("threads", ["-O1", "-fsanitize=thread"]),
+            ("usual", ["-O2", "-DKR_FAST_ALLOC"]),
+        ] {
+            let dir = &dir.0;
+            s.spawn(move || {
+                // `build` has `-w`, and these come after it.
+                let flags = [&flags[..], &["-Wunused-variable", "-Werror"]].concat();
+                assert_eq!(run(&build(dir, name, code, &flags), &[]), "done\n", "{name}");
+            });
+        }
+    });
+}

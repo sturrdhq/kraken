@@ -1085,7 +1085,7 @@ KR_UNUSED static inline void kr_free_small(KrAllocState* st, void* ptr, size_t c
 }
 
 /* Returns the size of a list in bytes if its blocks lie side by side without a gap, or 0. `low` gets the lowest address. */
-KR_UNUSED static size_t kr_list_run(void* list, size_t c, uint8_t** low) {
+KR_UNUSED static size_t kr_blocks_run(void* list, size_t c, uint8_t** low) {
     size_t b = c << 4;
     uintptr_t first = (uintptr_t)list;
     uintptr_t at = first;
@@ -1127,7 +1127,7 @@ KR_UNUSED static bool kr_slab_from_lists(KrAllocState* st) {
             kr_lock(&p->lock);
             for (size_t tries = 0; size < KR_SLAB_MIN && p->oldest[c] != NULL;) {
                 uint8_t* low = NULL;
-                size_t more = kr_list_run(p->oldest[c], c, &low);
+                size_t more = kr_blocks_run(p->oldest[c], c, &low);
                 if (more < KR_SMALL_MAX) {
                     if (size > 0) break;
                     /* A list with a gap goes to the other end, so that it isn't in the way of the next ones. */
@@ -1694,22 +1694,7 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 #endif
 
 #if !defined(KR_HAS_ALLOC_STATE)
-/* Only what the maps need, see map.h. */
-typedef struct KrAllocState {
-    uint32_t map_wait;
-    uint32_t map_random;
-} KrAllocState;
-
-static _Thread_local KrAllocState kr_tls;
-#if defined(KR_TASKS)
-KR_THREAD_DATA(KrAllocState, kr_tls_here, &kr_tls)
-#else
-#define kr_tls_here() (&kr_tls)
-#endif
-KR_UNUSED static inline void* kr_xmalloc_on(KrAllocState* st, size_t size) {
-    (void)st;
-    return kr_xmalloc(size);
-}
+#define kr_xmalloc_on(st, size) kr_xmalloc(size)
 #endif
 
 /* ============================================================================
