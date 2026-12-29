@@ -29,6 +29,8 @@ named() {
     done
 }
 of_jobs() { of_users 20000 39999 | wc -l; }
+# Who still runs as a user of a job or of the website, with names.
+left() { local p; for p in $(of_users 10001 39999); do echo "$(stat -c %u "/proc/$p" 2>/dev/null) $(cat "/proc/$p/comm" 2>/dev/null);"; done | tr '\n' ' '; }
 folders() { find /run/jobs -mindepth 1 -maxdepth 1 | wc -l; }
 nothing_left() { [ "$(of_jobs) $(folders)" = "0 0" ]; }
 # A door that has a job: a child of the launcher that has a child itself. After a killed door, it can also be the process
@@ -159,11 +161,12 @@ check "after that, programs still run" "$(ask run <<<"$hello")" "0 hello 42| run
 same_files "after that, the launcher has as many open files as before"
 
 # ---- files that can't be closed in peace, while the website ends ----
-site "$top/attack" stuck >/dev/null 2>&1 & stuck=$!
+site "$top/attack" stuck >/dev/null 2>&1 &
 sleep 2
 kill -9 "$(named sleep "$launcher" | head -1)"; ending=$(date +%s%3N); wait "$launcher"; code=$?; launcher=
 check "the launcher ends with the website, also with files that can't be closed in peace" "$code $((($(date +%s%3N) - ending) / 1000))" "137 0"
-kill -9 $stuck 2>/dev/null; wait $stuck 2>/dev/null
+# The attacker isn't a child of the launcher, so it is still there.
+kill -9 $(of_users "$site_user" "$site_user") 2>/dev/null; soon 20 '[ -z "$(left)" ]'; check "nobody is left after that" "$(left)" ""
 
 # ---- a log that nobody reads, and that the website has filled ----
 mkfifo "$top/pipe"; exec 9<>"$top/pipe"
@@ -203,7 +206,7 @@ check "programs still run" "$(ask run <<<"$hello")" "0 hello 42| run"
 (ask run <<<"$spin" >/dev/null) & asking=$!
 soon 80 running
 kill -9 "$launcher"; wait "$launcher" 2>/dev/null; launcher=; wait $asking
-check "without the launcher, the website and the jobs end" "$(soon 20 '[ "$(of_jobs)" = 0 ] && [ -z "$(of_users 10001 19000)" ]' && echo yes)" yes
+soon 20 '[ -z "$(left)" ]'; check "without the launcher, the website and the jobs end" "$(left)" ""
 start /bin/sh -c 'trap "sleep 0.5; exit 7" TERM; sleep 600 & wait'
 check "the folder that was left is deleted at the next start" "$(folders)" 0
 stopping=$(date +%s%3N); kill "$launcher"; wait "$launcher"; code=$?; launcher=
