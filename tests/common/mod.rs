@@ -152,3 +152,47 @@ static inline void count_free(void* p) { if (p) blocks--; free(p); }
 #define realloc count_realloc
 #define free count_free
 "#;
+
+/// Some lines have the long form in a comment `//~` below. The program with those lines has to give the same C code.
+pub fn must_be_the_same(file: &str, at_least: usize) {
+    let all: Vec<_> = programs(file).into_iter().filter(|(_, code, _)| code.contains("//~ ")).collect();
+    assert!(all.len() > at_least);
+    let wrong = wrong_ones(&all, |name, code, _| {
+        let [short, long] = [code, &written_out(code)].map(|code| {
+            let made = Source::new(name, code).kraken(&["emit-c"]);
+            assert!(made.status.success(), "{name}: {}", text(&made.stderr));
+            without_columns(&text(&made.stdout))
+        });
+        let lines = short.lines().zip(long.lines());
+        let first = lines.clone().find(|(short, long)| short != long);
+        (short != long).then(|| format!("not the same C code: {first:?}"))
+    });
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The program with the lines from the comments.
+fn written_out(code: &str) -> String {
+    let mut lines: Vec<String> = code.lines().map(str::to_string).collect();
+    for at in 1..lines.len() {
+        if let Some(line) = lines[at].trim_start().strip_prefix("//~ ") {
+            lines[at - 1] = line.to_string();
+        }
+    }
+    lines.join("\n")
+}
+
+/// The same C code, where a place in the program such as `main.kr:4:12` has only its line: the long form moves what comes after it.
+fn without_columns(code: &str) -> String {
+    // The list of all places has them as `{"main.kr", 4, 12},`.
+    let place = |line: &str| Some(format!("line {}", line.trim_start().strip_prefix("{\"main.kr\", ")?.split_once(", ")?.0));
+    let code: Vec<_> = code.lines().map(|line| place(line).unwrap_or_else(|| line.to_string())).collect();
+    let code = code.join("\n");
+    let mut parts = code.split("main.kr:");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let line = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let rest = part[line..].strip_prefix(':').unwrap_or(&part[line..]);
+        out += &format!("main.kr:{}{}", &part[..line], rest.trim_start_matches(|c: char| c.is_ascii_digit()));
+    }
+    out
+}

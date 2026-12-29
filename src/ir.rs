@@ -4981,7 +4981,7 @@ impl<'a> FnLowerer<'a> {
                         | ConstVal::ArrayRepeat { .. } => {
                             self.emit(IrInst::LoadPlace {
                                 dst,
-                                place: IrPlace::Const(name.clone()),
+                                place: IrPlace::Const(cdef.name.clone()),
                             });
                         }
                     }
@@ -9456,7 +9456,7 @@ impl<'a> FnLowerer<'a> {
                     let ty = self.locals[id].ty.clone();
                     Some((IrPlace::Local(id), ty, false))
                 } else if let Some(cdef) = self.registry.consts.get(name) {
-                    Some((IrPlace::Const(name.clone()), cdef.ty.clone(), false))
+                    Some((IrPlace::Const(cdef.name.clone()), cdef.ty.clone(), false))
                 } else {
                     let id = self.lower_function(name)?;
                     let ty = self.locals[id].ty.clone();

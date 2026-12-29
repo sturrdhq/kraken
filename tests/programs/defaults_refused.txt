@@ -1,0 +1,212 @@
+=== a_call_is_no_value
+fn now() -> int { return 1 }
+
+fn wait(until: int = now()) {}
+
+fn main() { wait() }
+//> a default value can't call a function
+//> use an optional with `= none`, and call it in the function: `let now = now else time.now()`
+
+=== another_parameter
+fn read(size: int, limit: int = size * 2) {}
+
+fn main() { read(1) }
+//> a default value can't use another parameter, here `size`
+//> use an optional with `= none`, and give it its value in the function: `let limit = limit else size * 2`
+
+=== one_that_changes
+fn fill(out: &mut [int] = [1]) {}
+
+fn main() {}
+//> `out` can't have a default value, because the function changes it
+
+=== the_order_of_the_parameters
+fn connect(port: int = 80, host: &str) {}
+
+fn main() {}
+//> `host` has no default value, so it has to come before `port`
+
+=== a_wrong_type
+fn small(n: u8 = 300, name: str = 4) {}
+
+fn main() {}
+//> integer literal `300` does not fit in `u8`
+
+=== a_number_for_a_text
+fn small(name: str = 4) {}
+
+fn main() {}
+//> type mismatch: expected `str`, found `int`
+//> make a text of it:
+
+=== a_constant_number_for_a_text
+const SIZE: int = 4
+
+fn small(name: str = SIZE) {}
+
+fn main() {}
+//> type mismatch: expected `str`, found `int`
+
+=== a_constant_text_for_a_text_of_its_own
+const HOST: &str = "a.org"
+
+fn small(name: str = HOST) {}
+
+fn main() {}
+//> type mismatch: expected `str`, found `&str`
+//> copy the text:
+
+=== a_wrong_type_in_a_field
+struct Page { size: int = "a" }
+
+fn main() { print(Page().size) }
+//> type mismatch: expected `int`, found `&str`
+
+=== a_default_decides_no_type
+fn one[T](x: T = 1) -> T { return x }
+
+fn main() {}
+//> this default value doesn't fit every type that `x` can have
+//> `none`, `[]` and `[:]` fit, as in `first: T? = none`
+
+=== in_an_impl
+trait Shape { fn area(&self, scale: int = 1) -> int }
+
+struct Dot { x: int }
+
+impl Shape for Dot { fn area(&self, scale: int = 2) -> int { return scale } }
+
+fn main() {}
+//> the function of an `impl` can't have default values
+//> write it in the trait `Shape`, and leave it out here
+
+=== it_needs_itself
+struct Node { below: [Node] = [Node()] }
+
+fn main() {}
+//> the default value of `below` needs itself
+
+=== a_generic_one_needs_itself
+struct Tree[T] { below: Tree[T]? = Tree() }
+
+fn main() { let _: Tree[int] = Tree() }
+//> the default value of `below` needs itself
+
+=== two_need_each_other
+struct Door { room: [Room] = [Room()] }
+
+struct Room { door: Door? = Door() }
+
+fn main() { let _ = Room() }
+//> the default value of `room` needs itself
+
+=== a_pointer_that_would_be_gone
+struct Retry { times: int = 3 }
+
+struct Job { retry: &Retry = &Retry() }
+
+fn main() { let _ = Job() }
+//> this value is gone after this statement, but `retry` still needs it
+//> without the `&`, the field has a value of its own:
+
+=== nothing_for_one_without_a_value
+fn connect(host: &str, port: int = 8080) {}
+
+fn main() { connect() }
+//> `connect` needs `host`
+
+=== nothing_for_two_fields
+struct Options { port: int = 1, host: str, name: str }
+
+fn main() { print(Options(port: 2)) }
+//> `Options` needs `host` and `name`
+
+=== the_order_of_the_names
+fn connect(host: &str, port: int = 8080, tls: bool = false) {}
+
+fn main() { connect("a", tls: true, port: 1) }
+//> `port` comes before `tls`
+//> the arguments have the same order as the parameters: `connect(..., port: ..., tls: ...)`
+
+=== after_a_name_that_skips
+fn connect(host: &str = "a", port: int = 8080, tls: bool = false) {}
+
+fn main() { connect(port: 1, true); connect(tls: true, 1) }
+//> this argument needs its name
+
+=== a_name_that_is_not_there
+fn connect(host: &str, port: int = 8080) {}
+
+fn main() { connect("a", prot: 1) }
+//> `connect` has no parameter `prot`
+//> did you mean `port`?
+
+=== twice
+fn connect(host: &str, port: int = 8080) {}
+
+fn main() { connect("a", 1, port: 2) }
+//> `port` gets two values
+
+=== too_many
+fn connect(host: &str, port: int = 8080) {}
+
+fn main() { connect("a", 1, 2) }
+//> `connect` takes at most 2 arguments, found 3
+
+=== a_function_value_has_no_defaults
+fn connect(host: &str, port: int = 8080) {}
+
+fn main() {
+    let f = connect
+    f("a")
+}
+//> `f` takes 2 arguments, found 1
+
+=== a_function_where_one_with_fewer_parameters_is_needed
+fn connect(host: &str, port: int = 8080) {}
+
+fn each(names: &[str], run: fn(&str)) { for name in names { run(name) } }
+
+fn main() { each(&["a"], connect) }
+//> type mismatch: expected `fn(&str)`, found `fn(&str, int)`
+//> write a closure that calls it: `|host| connect(host)`
+
+=== a_name_was_forgotten
+fn connect(host: &str, port: int = 8080, tls: bool = false) {}
+
+fn main() { connect("a", true) }
+//> type mismatch: expected `int`, found `bool`
+//> to leave out `port`, write the name of the other one:
+
+=== a_variant_has_none
+enum Shape { Circle(size: float = 1.0) }
+
+fn main() {}
+//> a value of a variant can't have a default value
+//> only the parameters of a function and the fields of a struct can have one
+
+=== a_variable_with_the_name_of_the_type
+enum Color { Red, Blue }
+
+fn show(a: int, b: Color = Color.Red) {
+    print(a, b == Color.Red)
+}
+
+fn main() {
+    let Color = 5
+    show(Color)
+}
+//> a default value of this call needs the type `Color`, but `Color` is a variable here
+//> give the variable another name
+
+=== a_wrong_constant_is_reported_once
+const SIZE: int = "a"
+
+fn show(a: int = SIZE) {
+    print(a)
+}
+
+fn main() {
+    show()
+}
+//> type mismatch in constant `SIZE`: expected `int`, found `&str`

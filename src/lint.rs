@@ -1819,6 +1819,16 @@ fn all() -> int fails str {
         assert_eq!(not_used, [("unused-constant", "N".to_string())]);
     }
 
+    /// The same for a default value.
+    #[test]
+    fn a_default_value_uses_its_constants() {
+        for used in ["struct _S { a: int = N }\nfn main() {}", "fn show(a: [int] = [N * 2]) { print(a) }\nfn main() { show() }"] {
+            assert_eq!(found(&format!("const N: int = 2\n{used}")), [], "{used}");
+            let imported = format!("import \"sizes\"\n{}", used.replace('N', "sizes.N"));
+            assert_eq!(unused_imports(&imported).0, [""; 0], "{imported}");
+        }
+    }
+
     /// A call that needs the trait uses its import, even if the name of the trait is nowhere else.
     #[test]
     fn a_call_uses_the_import_of_its_trait() {
@@ -2942,6 +2952,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3143,6 +3154,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

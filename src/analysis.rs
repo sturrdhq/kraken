@@ -1768,6 +1768,8 @@ pub struct Symbol {
     pub type_params: Vec<String>,
     /// The `Json` in `parse[T = Json]`, by the name of the type parameter.
     type_defaults: Types,
+    /// `8080` for a field or a parameter `port: int = 8080`.
+    pub default: Option<String>,
     /// Field types of a variant, or parameter types of a function, with their names. The `self` of
     /// a method isn't one of them.
     pub params: Vec<(Option<String>, Ty)>,
@@ -1812,6 +1814,11 @@ pub struct Symbol {
 }
 
 impl Symbol {
+    /// ` = 8080` for `port: int = 8080`, and nothing without a default value.
+    pub fn with_default(&self) -> String {
+        self.default.as_ref().map_or(String::new(), |value| format!(" = {value}"))
+    }
+
     /// True for an imported name that is written after `as`.
     pub fn has_alias(&self) -> bool {
         let origin = self.origin.as_ref();
@@ -2477,13 +2484,13 @@ impl Analysis {
                     format!("{parent}.{}({fields})", s.name)
                 }
             }
-            Kind::Field => typed(public),
+            Kind::Field => typed(public) + &s.with_default(),
             Kind::Fn | Kind::Method => format!("{public}{}", s.header),
             Kind::Const => match s.ty {
                 Ty::Unknown => format!("{public}const {}", s.name),
                 _ => format!("{public}const {}: {}", s.name, s.ty),
             },
-            Kind::Param | Kind::Binding => typed(""),
+            Kind::Param | Kind::Binding => typed("") + &s.with_default(),
             Kind::Let { mutable: true } => typed("let mut "),
             Kind::Let { mutable: false } => typed("let "),
         }
@@ -3057,6 +3064,7 @@ impl Walker {
             value: Ty::Unknown,
             type_params: Vec::new(),
             type_defaults: Types::new(),
+            default: None,
             is_pub: false,
             is_auto: false,
             is_for_json: false,
@@ -3999,6 +4007,7 @@ impl Walker {
             let ty = self.ty(&param.ty);
             let param_id = self.add(&param.name, Kind::Param, param.span, ty);
             self.symbols[param_id].parent = Some(id);
+            self.symbols[param_id].default = param.default.as_deref().map(value_text);
             self.check_case(param_id, false);
             let place = (self.file, param.name.span.start);
             self.params_at.insert(place, param_id);
@@ -4044,6 +4053,7 @@ impl Walker {
                     let ty = self.ty(&field.ty);
                     let id = self.declare_member(&field.name, Kind::Field, field.span, ty, parent);
                     self.symbols[id].is_pub = field.is_pub || s.c.is_some();
+                    self.symbols[id].default = field.default.as_deref().map(value_text);
                 }
             }
             Item::Enum(e) => {
@@ -4147,7 +4157,12 @@ impl Walker {
 
     fn parts(&mut self, item: &Item) {
         match item {
-            Item::Struct(s) => s.fields.iter().for_each(|f| self.type_expr(&f.ty)),
+            Item::Struct(s) => {
+                for field in &s.fields {
+                    self.type_expr(&field.ty);
+                    self.default_value(field.default.as_deref(), &field.ty);
+                }
+            }
             Item::Enum(e) => {
                 for field in e.variants.iter().flat_map(|v| &v.fields) {
                     self.type_expr(&field.ty);
@@ -4258,8 +4273,19 @@ impl Walker {
         });
     }
 
+    /// The names in the default value of a parameter or a field with this type.
+    fn default_value(&mut self, value: Option<&Expr>, ty: &TypeExpr) {
+        if let Some(value) = value {
+            self.expr(value);
+            let ty = self.ty(ty);
+            self.expect(value, &ty);
+        }
+    }
+
     /// The names and types in the first line of a function. Its parameters go into the scope around.
     fn signature(&mut self, f: &FnDecl) {
+        // A default value can't use the parameters, so it comes before they are in the scope.
+        f.params.iter().for_each(|param| self.default_value(param.default.as_deref(), &param.ty));
         f.type_defaults.iter().for_each(|(_, ty)| self.type_expr(ty));
         for (i, param) in f.params.iter().enumerate() {
             // `&self` has the type it's written in, but doesn't spell its name. In a declaration for C, a type can name a
@@ -8546,7 +8572,8 @@ fn fn_header(
                 _ if f.is_c => format!("{}: {}", p.name.name, fmt_type(&p.ty)),
                 _ => format!("{}: {}", p.name.name, to_type(&p.ty)),
             };
-            format!("{what}{}", from_text(&p.from))
+            let default = p.default.as_deref().map(|value| format!(" = {}", value_text(value)));
+            format!("{what}{}{}", from_text(&p.from), default.unwrap_or_default())
         })
         .collect();
     let results = results(
@@ -9589,6 +9616,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9892,6 +9920,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10697,6 +10726,7 @@ fn main() {
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -11125,6 +11155,7 @@ fn main() {
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

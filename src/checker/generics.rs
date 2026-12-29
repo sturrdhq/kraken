@@ -10,6 +10,7 @@
 use super::*;
 use super::calls::results;
 use super::chains::{Chains, ListCall, Places, name_the_chains};
+use super::defaults::{self, Defaults, LeftOut};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
@@ -220,6 +221,8 @@ pub(super) struct Findings {
     pub(super) open_errors: HashSet<Span>,
     /// What a version does with nothing.
     pub(super) nothing: Nothing,
+    /// The calls that leave out something with a default value.
+    pub(super) defaults: HashMap<Span, Vec<LeftOut>>,
 }
 
 // =============================================================================
@@ -1624,6 +1627,7 @@ impl<'p> ProgramChecker<'p> {
         }
         let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
         let mut places = Places::new();
+        let mut next_copy = defaults::FIRST_PLACE;
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1633,6 +1637,12 @@ impl<'p> ProgramChecker<'p> {
             checker.answers = std::mem::take(&mut self.answers).for_types_in(&self.registry);
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             self.answers = std::mem::take(&mut checker.answers);
+            if !checker.findings.defaults.is_empty() {
+                let calls = std::mem::take(&mut checker.findings.defaults);
+                let mut found = Defaults { calls, values: &self.registry.defaults, next: &mut next_copy };
+                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut found);
+                continue;
+            }
             checker.findings.settled_sites.extend(settled_sites.drain());
             checker.findings.open_sites.extend(open_sites.drain());
             let mut found = checker.findings;
@@ -3041,8 +3051,17 @@ impl<'a> FnChecker<'a> {
         args: &'a [CallArg],
         expected: Option<&Type>,
         name: &Ident,
+        call: Span,
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
+        if !self.registry.defaults.is_empty() {
+            // Before the types: each argument has to stand at the place of its parameter for them.
+            let params = t.decl.params[usize::from(has_receiver)..].iter();
+            let params: Vec<(&str, Span)> = params.map(|p| (p.name.name.as_str(), p.span)).collect();
+            if self.leaves_out_params(&name.name, &params, args, call) {
+                return None;
+            }
+        }
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
         for (param, arg) in t.decl.params.iter().skip(usize::from(has_receiver)).zip(args) {
             let is_read = matches!(param.ty.kind, TypeKind::Ref { mutable: false, .. });
@@ -3573,6 +3592,10 @@ impl<'a> FnChecker<'a> {
         let mut wanted = expected;
         while let Some(Type::Optional(inner)) = wanted {
             wanted = Some(inner);
+        }
+        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, span)) {
+            self.report(found);
+            return ExprInfo::error();
         }
         let wanted = wanted.filter(|ty| matches!(ty, Type::Fn(_)) && is_assignable(self.registry, ty, &own));
         ExprInfo::primitive(wanted.cloned().unwrap_or(own))

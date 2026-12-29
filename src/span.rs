@@ -34,6 +34,14 @@ impl Span {
         self.end >= HIDDEN
     }
 
+    /// The `n` of a place from `hidden`.
+    pub const fn hidden_number(self) -> Option<usize> {
+        match self.is_hidden() {
+            true => Some((self.end - HIDDEN) >> LEN_BITS),
+            false => None,
+        }
+    }
+
     /// The place to show for this one.
     pub const fn shown(self) -> Self {
         match self.is_hidden() {

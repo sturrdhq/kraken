@@ -494,6 +494,36 @@ fn log(msg: &str) {
 }
 ```
 
+### Default Values (`port: int = 8080`)
+A parameter and a field of a struct can have a default value. Who leaves it out gets it, as if it had been written there:
+
+```kraken
+struct Options {
+    port: int = 8080
+    host: str
+    tags: [str] = []
+}
+
+fn connect(host: &str, port: int = 8080, tls: bool = false) -> str {
+    return f"{host}:{port} {tls}"
+}
+
+fn main() {
+    print(connect("a.org"), connect("a.org", 443), connect("a.org", tls: true))
+    print(Options(host: "a.org"), Options(1, "b.org"))
+}
+```
+
+- **It costs nothing.** The compiler writes the value into the call, so the program is the same as with all values written.
+- **What it can be:** a number, a text, a `bool`, a `char`, `none`, a named constant, `-` and sums of these; a list, a map, a variant of an enum and a struct made of them, also with a `&` in front for a parameter. The only call is `HOST.copy()`, for a constant text where a `str` is needed. Another one, such as `= now()`, would hide work and errors. Neither can another parameter: use `limit: int? = none`, and `let limit = limit else size * 2` in the function.
+- **A new one each time:** `tags: [str] = ["new"]` makes a list for every call and every struct. Changing one changes no other.
+- **The order:** in a function, the parameters with a default stand at the end, and in a struct they can stand anywhere. Names never change the order of the arguments, so who leaves one out names all after it: `connect("a.org", true)` stays an error.
+- **Names in a default value** belong to the module of the function or the struct, so a private constant works for every caller. A private field with a default can still only be set by its own module, so nobody else can make the struct.
+- **The value is checked where it is written,** also if nobody uses it. A default decides no type: `x: T = 1` is an error, and `other: T? = none` and `all: [T] = []` are right.
+- **None for** a `&mut` parameter, because nobody could see what changes, and for closures, `main`, functions and structs of C, and the values of a variant.
+- **A trait has the default,** and an `impl` can't write another one. Otherwise the meaning of a call would depend on the type.
+- **A function as a value has none:** `let f = connect` is a `fn(&str, int, bool) -> str`, and `f("a.org")` is an error.
+
 ### Methods
 Functions can be written inside a `struct` or `enum`, after its fields or variants. Only the functions of a trait can also go into an `impl`, outside of the type (see Traits below).
 

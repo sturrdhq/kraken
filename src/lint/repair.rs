@@ -238,7 +238,8 @@ impl<'a> Repair<'a> {
             .unwrap_or_default();
         let fields: Vec<(&str, Ty, bool)> = match made.kind {
             Kind::Struct => {
-                let fields = self.analysis.members(id);
+                // The ones after it are given by their place, or they have names. So none of them moves.
+                let fields = self.analysis.members(id).filter(|f| f.default.is_none() || !args.is_empty() && args[0].name.is_none());
                 let field =
                     |f: &'a Symbol| (&f.name[..], f.ty.fill(&types), self.analysis.is_visible(f));
                 fields.map(field).collect()
@@ -1309,7 +1310,7 @@ mod tests {
             .collect()
     }
 
-    const ALL: [&str; 21] = [
+    const ALL: [&str; 22] = [
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/values_run.txt"),
@@ -1321,6 +1322,7 @@ mod tests {
         include_str!("../../tests/programs/struct_keys_run.txt"),
         include_str!("../../tests/programs/pointer_equality_run.txt"),
         include_str!("../../tests/programs/numbers_read_run.txt"),
+        include_str!("../../tests/programs/defaults_run.txt"),
         include_str!("../../tests/programs/equality_run.txt"),
         include_str!("../../tests/programs/lists_run.txt"),
         include_str!("../../tests/programs/slices_run.txt"),
@@ -1524,7 +1526,7 @@ mod tests {
                 _ => Vec::new(),
             })
         };
-        let (repaired, failed) = repair_all(places, "missing field", "Add the ");
+        let (repaired, failed) = repair_all(places, "` needs `", "Add the ");
         assert!(repaired > 150, "{repaired}");
         // Where no value fits, the name of the field stands for one. A constructor of a `T` has no
         // fields that anyone knows.
