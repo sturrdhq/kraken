@@ -4420,6 +4420,17 @@ impl<'a> CGenerator<'a> {
         if self.has_nothing(v) { format!("{}_nothing", self.map_names(k, v).prefix) } else { format!("{entry}.val") }
     }
 
+    /// Whether a `Set` takes the new one of two equal values of type `k` and frees the old one. Nobody can tell them apart if
+    /// all of a value counts and there is no pointer in it, which `same_place` could ask for. The blocks that this frees are
+    /// the next ones to be used. The old values often lie in memory in the order in which the set was filled, and the new ones
+    /// at random, if their blocks come from a set that ended. So this keeps a program that fills large sets of texts again and
+    /// again from getting slower. Without anything to free, it would only be work.
+    fn set_takes_new(&self, k: &Type, v: &Type) -> bool {
+        let types = self.registry;
+        let own_rule = !types.by_key(k).is_empty() || types.compares_by_function(k);
+        self.has_nothing(v) && self.needs_drop(k) && !own_rule && !types.contains_borrow(k)
+    }
+
     /// `m.get_or_insert(key, value)`. A new key isn't hashed or searched again: one call does both, or the search in place
     /// also gives the hash. A `str` key comes as a `&str`, and `own` has it too if the map can keep it. Otherwise a new one is
     /// copied.
@@ -4452,14 +4463,19 @@ impl<'a> CGenerator<'a> {
             );
             (search, "is_new")
         };
+        // The key that isn't needed is in `own` afterwards.
+        let swap = match self.set_takes_new(k, v) {
+            true => format!("{} old = m->entries[slot].key; m->entries[slot].key = *own; *own = old; ", self.c_type(k)),
+            false => String::new(),
+        };
         let (own, store_key, drop_key) = match k {
             Type::Str => (
                 ", KrStr* own",
                 "own != NULL ? *own : kr_str_from_view(key)",
-                "        if (own != NULL) kr_str_drop(own);\n".to_string(),
+                format!("        if (own != NULL) {{ {swap}kr_str_drop(own); }}\n"),
             ),
             k if k.is_made_of_keys() => {
-                let drop = self.emit_drop_call(k, "own").map(|drop| format!("        {drop};\n"));
+                let drop = self.emit_drop_call(k, "own").map(|drop| format!("        {swap}{drop};\n"));
                 (", KEY* own", "*key", drop.unwrap_or_else(|| "        (void)own;\n".to_string()))
             }
             _ => ("", "key", String::new()),
