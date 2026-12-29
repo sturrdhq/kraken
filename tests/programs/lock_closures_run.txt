@@ -916,7 +916,7 @@ struct Db {
         self.changes += 1
         if name.len() == 0 { fail "no name" }
         if self.rows.contains(&name) { fail f"{name} is there already" }
-        self.rows.push(name)
+        self.rows.push(name.copy())
         return self.rows.len() as int
     }
 }

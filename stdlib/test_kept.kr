@@ -400,7 +400,7 @@ fn at_once(count: int, address: &str) -> int fails str {
         let end = text.find(",") else { fail "no number" }
         let number = text[11..end].parse_int() else { fail "no number" }
         if number > highest { highest = number }
-        seen.push(text)
+        seen.push(text.copy())
     }
     return highest
 }
@@ -437,7 +437,7 @@ fn with_few_files() fails str {
 fn starts_again() fails str {
     let args = os.args()
     let command = "ulimit -n 128 && exec \"$0\" few"
-    let out = try exec.run("/bin/sh", &["-c", command, &args[0]], 60000)
+    let out = try exec.run("/bin/sh", &["-c", command.copy(), args[0].copy()], 60000)
     if out.code != 0 || out.stderr != "" {
         // On one line, because the check only shows the first line that differs.
         fail f"with few files: {out.code} {out.stdout}{out.stderr}".replace("\n", " | ")

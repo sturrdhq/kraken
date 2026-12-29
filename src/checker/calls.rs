@@ -903,9 +903,10 @@ impl<'a> FnChecker<'a> {
                 self.or_take_the_value(sig, arg_infos.len(), &arg.value);
             }
             self.needs_value(&mut info, &arg.value);
-            // A map that owns its keys only reads this one, like in `m.get(key)`, so it can be a `str` too.
+            // The key of a map with `str` keys. If the map only reads it, like in `m.get(key)`, it can be a `str` too.
             let owns_keys = |map: &Type| matches!(map.behind_pointers(), Type::Map(key, _) if **key == Type::Str);
-            if sig.name == GET_OR_INSERT && pname == "key" && info.ty == Type::Str && owns_keys(&sig.params[0].1) {
+            let is_own_key = sig.name == GET_OR_INSERT && pname == "key" && owns_keys(&sig.params[0].1);
+            if is_own_key && *pty == Type::StrView && info.ty == Type::Str {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
@@ -983,7 +984,7 @@ impl<'a> FnChecker<'a> {
                 }
             } else if !(self.registry.is_c_value(&info.ty) && self.registry.c_functions.contains(&sig.name)) {
                 // C gets a copy of a struct, as in every call in C, so that one stays here.
-                self.consume_value(&info, arg.value.span);
+                if is_own_key { self.give_key_away(&info, &arg.value) } else { self.consume_value(&info, arg.value.span) }
             }
 
             // Lock all borrows held by this argument for the evaluation of all subsequent arguments!
@@ -2715,7 +2716,8 @@ impl<'a> FnChecker<'a> {
             self.copies_item(&recv.ty, object.span);
             let is_whole = self.findings.open_sites.contains(&object.span);
             let out_ty = if is_whole { recv.ty.clone() } else { recv.ty.copied() };
-            if !self.registry.can_explicit_copy(&out_ty) {
+            let gives_str = is_behind_mut(&recv.ty) && points_to_text(&recv.ty) && expected.is_some_and(|ty| *ty.in_sum() == Type::Str);
+            if !gives_str && !self.registry.can_explicit_copy(&out_ty) {
                 let found = self.cannot_copy(&out_ty, &recv.ty, span);
                 let behind = object.short_text().filter(|_| matches!(&recv.ty, Type::Ref { mutable: true, inner }
                     if self.registry.can_explicit_copy(inner)));
@@ -2727,6 +2729,10 @@ impl<'a> FnChecker<'a> {
 
             if let Some(p) = &recv.place {
                 self.check_place_not_locked(p, false, "copy", object.span);
+            }
+            if gives_str {
+                // `copy_text_if_needed` makes a `str` of it.
+                return ExprInfo::primitive(Type::StrView);
             }
 
             if out_ty != recv.ty || matches!(recv.ty, Type::Ref { .. }) && !is_whole {
@@ -3210,13 +3216,11 @@ impl<'a> FnChecker<'a> {
                 "get_or_insert" => {
                     self.check_key(&k_ty, args.first().map_or(span, |key| key.span));
                     let keeps = [&k_ty, &v_ty].map(|ty| self.contains_borrow(ty));
-                    let has_texts = *k_ty == Type::Str;
-                    let sig = FnSig::get_or_insert(*k_ty, *v_ty, keeps);
-                    let found = self.check_user_fn_call(&sig, Some((object, recv)), args, span);
-                    if has_texts && let Some(key) = args.first() {
-                        self.give_last_text(&key.value);
+                    let sig = FnSig::get_or_insert((*k_ty).clone(), *v_ty, keeps);
+                    match *k_ty {
+                        Type::Str => self.check_get_or_insert(&sig, (object, recv), args, span),
+                        _ => self.check_user_fn_call(&sig, Some((object, recv)), args, span),
                     }
-                    found
                 }
                 "len" => {
                     if !args.is_empty() {
@@ -3457,6 +3461,11 @@ impl<'a> FnChecker<'a> {
         }
         ExprInfo { ty, value_depth: found.0, borrowed_vars: found.1, ..ExprInfo::error() }
     }
+}
+
+/// Whether a `&mut` is on the way to what `ty` points to, as in `&mut str` and `&&mut str`.
+fn is_behind_mut(ty: &Type) -> bool {
+    matches!(ty, Type::Ref { mutable, inner } if *mutable || is_behind_mut(inner))
 }
 
 /// Where the arguments of a call are written.
