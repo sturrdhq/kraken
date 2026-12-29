@@ -14,7 +14,7 @@ This version changes one rule from 0.6.0 and repairs two mistakes. The rule brea
 
 ### Changes that break programs
 
-**Only text in quotes becomes a `str` by itself.** Any other `&str` needs a `.copy()` where a `str` is needed: a variable, a parameter, a field, a constant, a part such as `line[0..3]`, and the result of a call. So you can see in the code where text is copied. The error shows your line with the `.copy()` in it, and `kraken lint --fix` changes old programs.
+**Only text in quotes becomes a `str` by itself.** Any other `&str` needs a `.copy()` where a `str` is needed: a variable, a parameter, a field, a constant, a part such as `line[0..3]`, and the result of a call. So you can see in the code where text is copied. The error shows your line with the `.copy()` in it, and `kraken lint --fix` changes old programs. `m.get_or_insert(name, 0)` now takes a `str` of your own, as `m[name] = 0` does. If you still need `name`, write `m.get_or_insert(name.copy(), 0)`, which only makes a copy if the key is new.
 Before:
 ```kraken old
 struct User { name: str, tags: [str] }

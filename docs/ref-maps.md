@@ -117,7 +117,7 @@ A pointer to the value, or `none` if the key isn't there. For the value itself, 
 ### get_or_insert
 
 ```api
-fn get_or_insert(&mut self, key: &K, value: V) -> &mut V
+fn get_or_insert(&mut self, key: K, value: V) -> &mut V
 ```
 
 A `&mut` to the value of this key. If the key isn't there, it is added with `value` first. It searches only once.
@@ -131,7 +131,7 @@ print(groups["A"], groups["G"])
 //> ["Ada", "Alan"] ["Grace"]
 ```
 
-- With `str` keys, write `word.copy()` for a text from a variable. The copy is only made if the key is new.
+- It takes the key, as `m[key] = value` does. To go on using a key, or for a `&str`, write `m.get_or_insert(name.copy(), 0)`. For a text, the copy is only made if the key is new.
 - `value` is worked out every time, also if the key is there. If that is a lot of work, use [`get`](#get) first.
 - The map can't change while the result is in use, as with every [`&mut`](ref-borrowing.md).
 
