@@ -8,6 +8,11 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- **JSON with an enum called `parser`, `level` or `name`:** the compiler stopped with a bug message, because the code that the library makes for JSON uses these names too. Now every name works.
+
+
 ## 0.7.1
 
 A loop can read a channel to its end, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.
