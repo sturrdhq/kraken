@@ -512,3 +512,32 @@ fn main() {
 //> 2 2 true true
 //> true true false false Ada!
 //> Ada in a text Ada Ada ["Ada"] 2
+
+=== a key that the map keeps
+struct User { name: str }
+
+struct Seen {
+    all: [str: int]
+
+    fn add(&mut self, user: &User) { *self.all.get_or_insert(user.name, 0) += 1 }
+}
+
+fn main() {
+    let mut words: [str: int] = [:]
+    let owned = str("a word that is long enough for the heap")
+    let other = str("other")
+    let names = [str("Ada"), str("Bo")]
+    *words.get_or_insert(owned, 0) += 10
+    *words.get_or_insert(other, 0) += 1
+    for name in &names { *words.get_or_insert(name, 0) += 1 }
+    *words.get_or_insert(names[0], 0) += 5
+    let mut seen = Seen(all: [:])
+    seen.add(&User(name: "Cleo"))
+    print(owned, words[owned], words["other"], words["Ada"], words["Bo"], seen.all)
+}
+//! 6:62 cannot move `str` through a pointer
+//! 16:47 expected `str`, found `&str`
+//! 17:26 cannot move `str` out of a container
+//! 20:11 `owned` was already moved
+//! 20:24 `owned` was already moved
+//> a word that is long enough for the heap 10 1 6 1 {"Cleo": 1}

@@ -762,7 +762,7 @@ fn main() {
 
     // The variable is still there afterwards.
     let owned = str("the")
-    *words.get_or_insert(owned, 0) += 10
+    *words.get_or_insert(owned.copy(), 0) += 10
     print(owned, words[owned])
 
     let mut groups: [str: [int]] = [:]

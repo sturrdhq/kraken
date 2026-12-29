@@ -70,7 +70,7 @@ fn places(checked: &Output) -> Vec<String> {
 #[test]
 fn every_other_text_needs_a_copy_and_the_fix_writes_it() {
     let all = programs();
-    assert!(all.len() > 7);
+    assert!(all.len() > 8);
     for (number, program) in all.iter().enumerate() {
         let Program { name, source, places: wanted, prints } = program;
         let folder = Folder::with(program, number);
