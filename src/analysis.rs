@@ -7148,6 +7148,10 @@ impl Walker {
         given: &Option<Vec<Ty>>,
         args: &[CallArg],
     ) -> Vec<(Ty, bool)> {
+        // The compiler knows that this one runs its closure right away, although it takes a `fn`.
+        if self.is_from(id, "std/sync", "catch_panic") {
+            args.iter().take(1).for_each(|arg| self.lends(arg));
+        }
         let written = self.symbols[id]
             .params
             .iter()
