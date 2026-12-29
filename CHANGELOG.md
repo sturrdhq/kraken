@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **More lines that start with an operator get the message about the line before.** That is also the case after a line that starts with `-`, `*`, `&` or `||` itself. A line with `?` and the line with `:` after it give one message and not two, and so does a line that goes on in brackets over more lines. And `* b` after `let y = a` says that the line does nothing, and no longer that `b` isn't a pointer.
+
 ## 0.7.0
 
 Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.
