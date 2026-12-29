@@ -545,8 +545,9 @@ impl FnChecker<'_> {
         })
     }
 
-    /// What to write for a `try_recv` or a `recv_timeout` without an `else`, if there is a line that surely fits. Before
-    /// 0.7.0, they gave a `T?`, and that line does what the program did then. A `0` never fits: it could have been sent.
+    /// What to write for a `try_recv` or a `recv_timeout` without an `else`, if there is a line that surely fits.
+    /// Before 0.7.0, they gave a `T?`, and that line does what the program did then. A `0` never fits: it could have
+    /// been sent.
     fn if_nothing_comes(&self, ok: &Type, value: &Expr) -> Option<Fit> {
         let (stmt, after) = self.remaining_scopes.last()?.remaining.split_first()?;
         let whole = |found: &Expr| found.span == value.span;
