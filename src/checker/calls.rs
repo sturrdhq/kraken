@@ -878,14 +878,20 @@ impl<'a> FnChecker<'a> {
                 );
             }
             let errors = self.diagnostics.len();
-            let mut info = self.check_expr(&arg.value, Some(pty));
+            // The map makes this copy itself, and only for a new key.
+            let is_late = self.findings.late_copies.contains(&arg.value.span);
+            let value = copied_by(&arg.value).filter(|_| is_late).unwrap_or(&arg.value);
+            // A map that owns its keys only reads this one, like in `m.get(key)`, so it can be a `str` too. A new one is
+            // copied then, but a `&str` needs its `.copy()` in the program.
+            let owns_keys = |map: &Type| matches!(map.behind_pointers(), Type::Map(key, _) if **key == Type::Str);
+            let is_own_key = sig.name == GET_OR_INSERT && pname == "key" && owns_keys(&sig.params[0].1);
+            let wanted = if is_own_key && !is_late && !gives_only_quoted(value) { &Type::Str } else { pty };
+            let mut info = self.check_expr(value, Some(wanted));
             if can_edit && self.diagnostics.len() > errors {
                 self.or_take_the_value(sig, arg_infos.len(), &arg.value);
             }
-            self.needs_value(&mut info, &arg.value);
-            // A map that owns its keys only reads this one, like in `m.get(key)`, so it can be a `str` too.
-            let owns_keys = |map: &Type| matches!(map.behind_pointers(), Type::Map(key, _) if **key == Type::Str);
-            if sig.name == GET_OR_INSERT && pname == "key" && info.ty == Type::Str && owns_keys(&sig.params[0].1) {
+            self.needs_value(&mut info, value);
+            if is_own_key && info.ty == Type::Str {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
@@ -2676,6 +2682,10 @@ impl<'a> FnChecker<'a> {
             self.copies_item(&recv.ty, object.span);
             let is_whole = self.findings.open_sites.contains(&object.span);
             let out_ty = if is_whole { recv.ty.clone() } else { recv.ty.copied() };
+            // `copy_text_if_needed` makes a `str` of it.
+            if matches!(recv.ty, Type::Ref { mutable: true, .. }) && points_to_text(&recv.ty) && expected.is_some_and(|ty| *ty.in_sum() == Type::Str) {
+                return ExprInfo::primitive(Type::StrView);
+            }
             if !self.registry.can_explicit_copy(&out_ty) {
                 let found = self.cannot_copy(&out_ty, &recv.ty, span);
                 let behind = object.short_text().filter(|_| matches!(&recv.ty, Type::Ref { mutable: true, inner }
@@ -3177,7 +3187,10 @@ impl<'a> FnChecker<'a> {
                 "get_or_insert" => {
                     self.check_key_by_limit(&k_ty, args.first().map_or(span, |key| key.span));
                     let keeps = [&k_ty, &v_ty].map(|ty| self.registry.contains_borrow(ty));
-                    let sig = FnSig::get_or_insert(*k_ty, *v_ty, keeps);
+                    let sig = FnSig::get_or_insert((*k_ty).clone(), *v_ty, keeps);
+                    if *k_ty == Type::Str {
+                        self.find_late_copy(&sig, object, &recv, args, span);
+                    }
                     self.check_user_fn_call(&sig, Some((object, recv)), args, span)
                 }
                 "len" => {

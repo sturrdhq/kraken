@@ -201,7 +201,9 @@ fn change_of(error: &Diagnostic) -> Option<Fix> {
     let mut lines = error.help.as_ref()?.lines().skip(1).map(str::trim);
     let (line, more) = (lines.next(), lines.next());
     let title = line.filter(|_| more.is_none()).map_or("Change this as the help says".to_string(), |line| format!("Write `{line}`"));
-    (!edits.is_empty()).then_some(Fix { title, safe: false, edits })
+    // Until Kraken 0.6.1, the compiler made this copy by itself, so the program does the same as before.
+    let safe = error.code == Some("missing-copy");
+    (!edits.is_empty()).then_some(Fix { title, safe, edits })
 }
 
 fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
