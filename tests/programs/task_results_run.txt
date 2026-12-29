@@ -904,6 +904,10 @@ fn start(n: int) -> Channel[int] {
 
 fn work(n: int) -> Work { return Work(lines: start(n).receiver, name: f"work {n}") }
 
+struct Day { work: Work }
+
+fn day(n: int) -> Day { return Day(work: work(n)) }
+
 fn pool_of(pool: &Pool) -> &Pool { return pool }
 
 fn main() {
@@ -911,6 +915,7 @@ fn main() {
     for x in work(2).lines { print("line", x) }
     for i, x in work(2).lines { print(i, x) }
     for x in start(1).receiver { print("got", x) }
+    for x in day(1).work.lines { print("day", x) }
 
     let mut pool = Pool(jobs: start(3).receiver, done: 0)
     for x in pool_of(&pool).jobs { if x == 1 { break } }
@@ -928,6 +933,7 @@ fn main() {
 //> 0 1
 //> 1 2
 //> got 1
+//> day 1
 //> 5
 //> 3
 //> 10

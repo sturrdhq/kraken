@@ -3322,7 +3322,8 @@ impl<'a> FnChecker<'a> {
             // Nobody else has the value in `for x in work().lines`, so the loop keeps that part of it. Nothing can be
             // taken out of a list or a value that closes itself. There, the error for a pointer says what to write.
             let can_take = |place: &PlaceInfo| {
-                place.root.is_none() && !place.through_ref && !place.deep && place.closer.is_none()
+                let is_part = place.kind == PlaceKind::ThroughField && place.root.is_none();
+                is_part && !place.through_ref && place.closer.is_none()
             };
             let stays = iter.place.as_ref().is_some_and(|place| !can_take(place));
             let hold = match (stays, pointer.is_some()) {
