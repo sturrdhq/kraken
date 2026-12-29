@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- **A safe program is no longer refused.** With a `&mut &mut [int]` in a struct, a function that got a `&mut [int]` from it counted as one that could keep something in the pointer on the way there. It only gets to the numbers, so the struct can be used again after the call.
+
 ## 0.7.0
 
 Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.
