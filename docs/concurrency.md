@@ -95,6 +95,8 @@ The functions in the last two rows can [fail](ref-errors.md), and the error says
 | The time is over | `TimedOut` | `TimedOut` |
 | Never again | `NoReceiver`: all receivers are gone | `NoSender`: all senders are gone, and nothing is left |
 
+With a time limit of 0, `send_timeout` and `recv_timeout` try once and then fail with `TimedOut`. With a negative one, they wait as long as it takes.
+
 A loop that waits with a time limit should only end after `NoSender`. With `else { break }`, it would already end at the first pause, and miss what comes later:
 
 ```kraken
