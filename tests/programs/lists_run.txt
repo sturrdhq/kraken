@@ -1130,6 +1130,11 @@ fn by_hand(xs: &[f64], most: bool) -> f64? {
     return best
 }
 
+fn wide(x: f32?) -> f64? {
+    let x = x else { return none }
+    return x as f64
+}
+
 fn same(a: f64?, b: f64?) -> bool {
     let a = a else { return b.is_none() }
     let b = b else { return false }
@@ -1154,7 +1159,11 @@ fn main() {
                     else if kind == 9 && pick % 9 == 0 { special[0] } else { pick as f64 - 16000.0 })
             }
             tried += 1
-            if !same(xs.max(), by_hand(&xs, true)) || !same(xs.min(), by_hand(&xs, false)) { wrong += 1 }
+            let (most, least) = (by_hand(&xs, true), by_hand(&xs, false))
+            if !same(xs.max(), most) || !same(xs.min(), least) { wrong += 1 }
+            let mut small: [f32] = []
+            for x in xs { small.push(x as f32) }
+            if !same(wide(small.max()), most) || !same(wide(small.min()), least) { wrong += 1 }
         }
     }
     print(tried, wrong)

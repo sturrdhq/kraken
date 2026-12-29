@@ -2575,10 +2575,18 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
         memcpy(&a, &x, sizeof(a));                                            \
         return a;                                                             \
     }
+/* In front of the loop that looks for the smallest or largest number of 64 bits. x86-64 can't compare two of them side by
+ * side in one instruction, but clang does it with several, which takes 5 times as long as one number after the other. */
+#if defined(__x86_64__)
+#define KR_ONE_BY_ONE _Pragma("clang loop vectorize(disable)")
+#else
+#define KR_ONE_BY_ONE
+#endif
 /* `xs.min()` and `xs.max()` for floats, with at least one item: the same as `x.min(y)` for one item after the other.
- * ARM has that as one instruction, and clang makes a fast loop of it. x86-64 needs several, so `k` items go side by side
- * there: `x < m ? x : m` is one instruction, and keeps `m` if `x` is a nan. The last `k` items can be in it twice. It
- * can't tell -0.0 from 0.0, and `worst` is also what is left if all are nan, so these go the simple way again. */
+ * ARM has that as one instruction, and clang makes a fast loop of it. x86-64 needs several, so it uses `x < m ? x : m`
+ * there, which is one instruction and keeps `m` if `x` is a nan. In a long list, `k` items go side by side, and the last
+ * `k` items can be in it twice. It can't tell -0.0 from 0.0, and `worst` is also what is left if all are nan, so these go
+ * the simple way again. */
 #if defined(__aarch64__)
 #define KR_SIDE_BY_SIDE false
 #else
@@ -2586,14 +2594,19 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
 #endif
 #define KR_MIN_MAX_OF(name, type, k, sign, worst, one)                        \
     KR_UNUSED static type name(const type* xs, size_t n) {                    \
-        if (KR_SIDE_BY_SIDE && n >= 2 * k) {                                  \
+        if (KR_SIDE_BY_SIDE) {                                                \
             type m[k];                                                        \
-            for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
-            for (size_t i = k; i < n; i += k) {                               \
-                const type* x = xs + (n - i >= k ? i : n - k);                \
-                for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
+            if (n < 2 * k) {                                                  \
+                m[0] = worst;                                                 \
+                for (size_t i = 0; i < n; i++) m[0] = xs[i] sign m[0] ? xs[i] : m[0]; \
+            } else {                                                          \
+                for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
+                for (size_t i = k; i < n; i += k) {                           \
+                    const type* x = xs + (n - i >= k ? i : n - k);            \
+                    for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
+                }                                                             \
+                for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0]; \
             }                                                                 \
-            for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0]; \
             if (m[0] != 0 && m[0] != worst) return m[0];                      \
         }                                                                     \
         type best = xs[0];                                                    \

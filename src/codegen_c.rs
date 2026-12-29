@@ -3542,7 +3542,8 @@ impl<'a> CGenerator<'a> {
             (None, _) => {
                 let next = format!("_best = _xs[_i] {sign} _best ? _xs[_i] : _best;");
                 let some = self.put_some(&opt, &place, "_best");
-                (format!("{ct} _best = _xs[0]; for (size_t _i = 1; _i < _n; _i++) {next}"), some)
+                let one_by_one = if ct == "int64_t" || ct == "uint64_t" || ct == "size_t" { "KR_ONE_BY_ONE " } else { "" };
+                (format!("{ct} _best = _xs[0]; {one_by_one}for (size_t _i = 1; _i < _n; _i++) {next}"), some)
             }
         };
         let none = match &opt {
