@@ -1408,7 +1408,8 @@ fn page(app: &App, request: &mut Request) -> str {
     let visits = app.visits.with_lock(add)
     sync.sleep_ms(2)
     if request.path == "/news" {
-        return app.news.receiver.recv_timeout(2) == none ? str("nothing") : str("news")
+        app.news.receiver.recv_timeout(2) else err { return f"{err}" }
+        return str("news")
     }
     if request.path == "/inner" {
         return f"{sync.catch_panic(at, At(list: &app.limits, n: 99)) else -1} inside"
@@ -1497,7 +1498,7 @@ closed tag 7
 / 7: 500
 closed page 0
 closed tag 0
-/news 0: nothing, 0
+/news 0: TimedOut, 0
 closed page 0
 closed tag 0
 /inner 0: -1 inside, 0

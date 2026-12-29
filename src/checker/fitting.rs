@@ -561,10 +561,10 @@ impl FnChecker<'_> {
         let leave = match in_loop {
             Some(scope) if waits && !scope.is_closure => Some((
                 "else err { when err { NoSender { break } _ { continue } } }",
-                "the rest of this round doesn't run then, and the loop ends after the last value",
+                "the rest of this round doesn't run, and the loop ends after the last value",
             )),
             None if self.return_type == Type::Void => {
-                Some(("else { return }", "the rest of the function doesn't run then"))
+                Some(("else { return }", "the rest of the function doesn't run"))
             }
             _ => None,
         };
@@ -628,7 +628,8 @@ impl FnChecker<'_> {
             return Some(Fit::new(help, if is_alone { around(value, "try ", "") } else { around(value, "(try ", ")") }));
         }
         if self.is_not_received(err) {
-            return self.if_nothing_comes(ok, value);
+            let words = "say behind the call what happens if no value comes, such as `else { return }` or `else err { ... }`";
+            return self.if_nothing_comes(ok, value).or_else(|| Some(Fit::new(words, Vec::new())));
         }
         let can_declare = self.error_type.is_none() && self.fn_name != "main" && !self.is_test() && !self.in_closure();
         let or = if can_declare { format!(", or add `fails {err}` to {name} and write `try` here") } else { String::new() };

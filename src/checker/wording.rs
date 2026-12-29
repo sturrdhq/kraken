@@ -1090,7 +1090,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The name of the function that `expr` calls, and where its signature is.
-    fn call_in<'e>(&self, expr: &'e Expr) -> (Option<(&'e str, Span)>, SigPlaces) {
+    pub(super) fn call_in<'e>(&self, expr: &'e Expr) -> (Option<(&'e str, Span)>, SigPlaces) {
         let mut call = expr;
         while let ExprKind::Try(inner)
         | ExprKind::ElseValue { expr: inner, .. }

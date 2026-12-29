@@ -34,6 +34,58 @@ fn main() {
 //> true
 ```
 
+**`try_recv` and `recv_timeout` say why no value came.** Before, both gave `none` when nothing had come yet, and also when all senders were gone. So a loop with `recv_timeout(100) else { break }` ended at the first pause, and what came after it was lost without a message. Now both fail with `NotReceived`: `Empty` if there is nothing now (only `try_recv`), `TimedOut` if nothing came in time (only `recv_timeout`), and `NoSender` if all senders are gone and nothing is left. `recv` still gives `none` at the end. Lines with `else { break }`, `else { return }` or `else 0` build as before and do the same, so look at each loop that ends at a pause. `if let`, `== none` and `is_none()` need the value first, and the error says what to write. In a channel of optional values, such as `Channel[int?]`, write `else _ { .. }`.
+
+Before:
+```kraken old
+import "std/sync"
+
+fn count(out: sync.Sender[int]) {
+    for i in 1..4 {
+        sync.sleep_ms(30)
+        let _ = out.send(i)
+    }
+}
+
+fn main() {
+    let numbers = sync.channel[int](4)
+    sync.spawn1(count, numbers.sender)
+    while true {
+        let n = numbers.receiver.recv_timeout(10)
+        if n == none && numbers.receiver.has_ended() { break }
+        if let n = n { print(n) }
+    }
+}
+```
+Now:
+```kraken
+import "std/sync"
+
+fn count(out: sync.Sender[int]) {
+    for i in 1..4 {
+        sync.sleep_ms(30)
+        let _ = out.send(i)
+    }
+}
+
+fn main() {
+    let numbers = sync.channel[int](4)
+    sync.spawn1(count, numbers.sender)
+    while true {
+        let n = numbers.receiver.recv_timeout(10) else err {
+            when err {
+                NoSender { break }
+                _ { continue }
+            }
+        }
+        print(n)
+    }
+}
+//> 1
+//> 2
+//> 3
+```
+
 ### New
 
 - **`first()` and `last()` for lists**, parts of lists and fixed arrays: `if let newest = names.last() { print(newest) }`. Like `get`, they give a pointer to the item, or `none` if the list is empty. For a number, write `xs.last().copy() else 0`. `xs[-1]` now has a help that shows both ways to the last item, and so does `xs.last() else 0`.

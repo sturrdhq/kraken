@@ -99,7 +99,10 @@ TASKS = False               # make programs with tasks. The other fuzzers that u
 CL, CS, CM, CR = (('p', n) for n in ('CL', 'CS', 'CM', 'CR')); WITH = [L, L, I, P, LL, STR, E, K, own(P), opt(L)]
 CHANS = [L, I, P, LL, STR, E, K, own(P), opt(L), CY, chan(L)]   # what is sent
 SYNC = [*map(ends, [L] * 5 + CHANS), *map(chan, [L, L, *CHANS]), *map(recv, [L, L, *CHANS]), *map(shared, WITH), shared(mutex(L)), mutex(L), mutex(L), *map(mutex, WITH), own(chan(L)), own(recv(L)), opt(shared(P)), CL, CL, CR, CR, CS, CS, CM, CM, CY]
-IMPORTS = ['import "std/sync"', 'import { Channel, Mutex, Receiver, Sender, Shared } from "std/sync"']   # methodfuzz.py needs them too
+IMPORTS = ['import "std/sync"', 'import { Channel, Mutex, Receiver, Sender, Shared } from "std/sync"',   # methodfuzz.py needs them too
+    # In the proof, all three ways to receive give a `T?`.
+    'fn taken_now[T](from: &Receiver[T]) -> T? { return from.try_recv() else _ { return none } }',
+    'fn taken_soon[T](from: &Receiver[T]) -> T? { return from.recv_timeout(1) else _ { return none } }']
 LEAKY = [chan(RL), chan(R), recv(ML), recv(own(RL)), shared(RL), shared(R), shared(V), mutex(RL), mutex(ML), mutex(X), chan(opt(RL)), recv(M)]
 CHANS += [u for w, u in LEAKY if w in 'cn']
 CAN = [*'PQRSMTHWOUGDBFFF', 'PR', 'FQ', 'MO', 'FM', 'FM', 'FG']    # the structs that can get an `auto fn close(self)`. Closing an `F` can store its pointer in its list
@@ -1702,7 +1705,7 @@ class Kr:
         if k == 'inside': return kr_place(r[1], r[2], True) + '.get()'
         if k == 'send': return f'{kr_place(r[1], r[2], True)}.send({r[3]}) as int'
         if k == 'ended': return f'{kr_place(r[1], r[2], True)}.has_ended() as int'
-        if k == 'recv': return kr_place(r[2], r[3], True) + {'no': '.try_recv()', 'limit': '.recv_timeout(1)', 'long': '.recv()'}[r[1]]
+        if k == 'recv': return kr_place(r[2], r[3], True) + '.recv()' if r[1] == 'long' else f"taken_{'now' if r[1] == 'no' else 'soon'}(&{kr_place(r[2], r[3])})"
         if k == 'mswap': return f'{kr_place(r[1], r[2], True)}.swap({r[3]})'
         if k == 'waitall': return 'sync.wait_all(1) as int'
         if k == 'add': return f'{r[1]} + {r[2]}'

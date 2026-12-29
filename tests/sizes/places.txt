@@ -47,7 +47,10 @@ tasks
 try none
 try some 11
 close 11
+wait TimedOut
+closed 12
 wait none
+wait NoSender
 panic none
 panic some 0
 close 0
