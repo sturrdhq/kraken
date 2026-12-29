@@ -364,7 +364,7 @@ fn main() {
 }
 ```
 
-- **Where:** arguments, fields, enum values, `let x: int = r` and other assignments, `return`, the items of a list, the keys and values of a map; both sides of an operator, `-r` and `!r`; the condition of `if`, `while` and `? :`; an index, a range and `r as float`. An `int?` works too. A `&mut int` is only read there, and it stays usable.
+- **Where:** arguments, fields, enum values, `let x: int = r` and other assignments, `if let x: int = xs.get(0)`, `return`, the items of a list, the keys and values of a map; both sides of an operator, `-r` and `!r`; the condition of `if`, `while` and `? :`; an index, a range and `r as float`. An `int?` works too. A `&mut int` is only read there, and it stays usable.
 - **Next to a number, a pointer to one is a number:** `ages.get("ada") else 0`, `known ? r : 0`, `[r, 0]` and `first(r, 0)` with `fn first[T](a: T, b: T)`. Only a `&mut int` in front of the number needs its `*`, as in `[*n, 0]`: it could be meant to go into the list itself. `[0, n]` works.
 - **Where nothing needs a number, it stays a pointer:** `let a = r`, `[r, s]`, `known ? r : s` and `first(r, s)`.
 - **`a == b` compares the values** of two pointers anyway. For the place, there is `same_place(a, b)`.

@@ -1,5 +1,5 @@
 use super::generics::is_known;
-use super::numbers::{as_number, is_lent};
+use super::numbers::{as_number, is_changing_number, is_lent};
 use super::wording::same_place_instead;
 use super::written::{is_one_with_dot, name_of, with_sign};
 use super::*;
@@ -1302,7 +1302,9 @@ impl<'a> FnChecker<'a> {
             None => None,
         };
         let branch_exp = if expect_value && !then_div {
-            first_known(expected, &then_info.ty, other).filter(|ty| expected.is_some() || !is_gone_after_block(ty, other))
+            // Branches that come after another `if` can still say that a number is needed, not a `&mut int`.
+            let is_open = |ty: &Type| is_gone_after_block(ty, other) || matches!(else_branch, Some(ElseBranch::If(_))) && is_changing_number(ty);
+            first_known(expected, &then_info.ty, other).filter(|ty| expected.is_some() || !is_open(ty))
         } else {
             expected
         };
@@ -1359,6 +1361,9 @@ impl<'a> FnChecker<'a> {
         }
         let empty = self.empty_variable(value);
         let (mut info, _, is_right) = self.unwrap_else_scrutinee_with_err(value, Unwrap::If(name), annotated.as_ref(), cond.span);
+        if let Some(wanted) = &annotated {
+            self.read_unwrapped(wanted, &mut info);
+        }
         let ty = match &annotated {
             Some(wanted) if is_right => self.check_value_type(wanted, &mut info, value),
             Some(wanted) => wanted.clone(),
