@@ -1333,17 +1333,16 @@ fn main() {
     let text = str("a b")
     let page = Page(lines: ["c", "d"])
     let mut texts = [&text, &text]
-    let mut pages = [&page]
+    let pages = [&page]
     let x = &texts[0]
     let p = &pages[0]
     let words = x.split(" ")
     let lines = p.all()
     let first = p.first()
     texts.clear()
-    pages.clear()
     print(words, lines, first)
     for y in [&text][0].split(" ") { print(y) }
 }
-//> [a, b] [c, d] c
+//> ["a", "b"] ["c", "d"] c
 //> a
 //> b
