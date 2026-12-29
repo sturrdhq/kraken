@@ -82,3 +82,13 @@ fn the_line_in_the_help_is_right() {
     }).collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The message shows the condition as it is written, without the `*` that the checker puts in.
+#[test]
+fn a_failed_assert_shows_the_pointer_as_it_is_written() {
+    for (condition, message) in [("on", "assertion failed: on\n"), ("*on", "assertion failed: *on\n"), ("!on == on", "assertion failed: !on == on\n")] {
+        let code = format!("fn check(on: &bool) {{ assert({condition}) }}\n\nfn main() {{ check(&false) }}\n");
+        let out = Source::new("a_failed_assert", &code).kraken(&["run"]);
+        assert!(!out.status.success() && text(&out.stderr).contains(message), "{message}{}", text(&out.stderr));
+    }
+}
