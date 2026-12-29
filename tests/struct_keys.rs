@@ -32,7 +32,7 @@ fn the_error_says_what_is_wrong_with_a_key_function() {
 
 #[test]
 fn a_type_says_when_two_values_are_equal() {
-    must_run(include_str!("programs/equatable_run.txt"), 4);
+    must_run(include_str!("programs/equatable_run.txt"), 5);
     must_run(include_str!("programs/pointer_equality_run.txt"), 5);
 }
 
@@ -147,7 +147,7 @@ fn main() {
     print(is_it(&ada, &ben, \"ben\", &[1]), &ada == &ada)
 }
 ";
-    let now = code.replace("a == b || !(a != b)", "same_place(a, b) || !(!same_place(a, b))");
+    let now = code.replace("a == b || !(a != b)", "same_place(a, b) || !!same_place(a, b)");
     let now = now.replace("&ada == &ada", "same_place(&ada, &ada)");
     for (needed, want, prints) in [("0.6", &*now, "false true\n"), ("0.7", code, "true true\n"), ("", code, "true true\n")] {
         let source = Source::new("older", code);

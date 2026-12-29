@@ -4,6 +4,7 @@
 #define KR_TLS_SYSTEM
 #include "kraken_rt.h"
 #include "text.h"
+#include "looked.h"
 #include "sys.h"
 #include "clock.h"
 #include "sync.h"
@@ -22,7 +23,7 @@
 
 /* How often the runtime sends. */
 static atomic_int sends;
-#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), send(fd, data, len, flags))
+#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), looked(fd, send(fd, data, len, flags)))
 #include "tls.h"
 #undef send
 
@@ -533,16 +534,16 @@ static void limits(void) {
     IS(kr_tls_write(t, lit("x"), 20000), 0, "write");
     struct pollfd p = {t->fd, POLLIN, 0};
     CHECK(poll(&p, 1, 20000) == 1, "the answer");
-    KrTlsTry now = {.seen = kr_net_seen(t->fd, false), .asked = true, .what = KR_SSL_ERROR_WANT_READ};
+    KrTlsTry now = {.seen = kr_net_seen(t->fd, false), .what = KR_SSL_ERROR_WANT_READ};
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), 0, "it looks once more");
+    CHECK(now.must_ask, "and asks the system");
     IS(kr_tls_wait(t, &now, kr_time_limit(0)), ETIMEDOUT, "too late");
-    now.asked = false;
-    IS(kr_tls_wait(t, &now, kr_time_limit(0)), 0, "but it looks at least once");
-    now.asked = now.again = true;
-    IS(kr_tls_wait(t, &now, kr_time_limit(0)), ETIMEDOUT, "also too late");
     now.again = true;
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), ETIMEDOUT, "also too late");
     from = kr_time_timer_ns();
     IS(kr_tls_wait(t, &now, kr_time_limit(20000)), 0, "it tries again");
     CHECK(!now.again && ms_since(from) < 15000, "without waiting");
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), 0, "that wasn't after the limit");
     kr_tls_finish(&t, 20000);
     ended(&s);
 
@@ -1889,11 +1890,9 @@ static void* hand_connects(void* arg) {
     return NULL;
 }
 
-/* Returns the end of our server. */
-static KrTls* hand_start(Hand* h, int version) {
-    int fd;
+/* Returns the end of our server, which is `fd`. The other one is in `h`. */
+static KrTls* hand_start_with(Hand* h, int version, int fd) {
     KrTls* t;
-    pair(&fd, &h->fd);
     h->settings = SSL_CTX_new(TLS_client_method());
     CHECK(SSL_CTX_set_max_proto_version(h->settings, (uint16_t)version) == 1, "version");
     h->ssl = SSL_new(h->settings);
@@ -1904,6 +1903,21 @@ static KrTls* hand_start(Hand* h, int version) {
     /* From now on it does not send anything itself. */
     SSL_set0_wbio(h->ssl, BIO_new(BIO_s_mem()));
     return t;
+}
+
+static KrTls* hand_start(Hand* h, int version) {
+    int fd;
+    pair(&fd, &h->fd);
+    return hand_start_with(h, version, fd);
+}
+
+/* For a test that needs a connection without any more room, see `gap_closes`. */
+static KrTls* hand_start_local(Hand* h) {
+    int fd;
+    CHECK(gap_ends(&fd, &h->fd) && kr_net_prepare(fd, AF_UNIX) == 0, "a connection inside of this computer");
+    /* The visitor waits in its system calls, as over TCP. */
+    CHECK(fcntl(h->fd, F_SETFL, fcntl(h->fd, F_GETFL) & ~O_NONBLOCK) == 0, "the visitor waits");
+    return hand_start_with(h, TLS1_3_VERSION, fd);
 }
 
 /* The message that AWS-LC would send. */
@@ -2053,6 +2067,186 @@ static void waits_outside(void) {
 static void sleeps(const char* what) {
     kr_time_sleep_ms(20);
     CHECK(atomic_load(&woken.count) == 0, what);
+}
+
+/* For `late_reports`: bytes that arrive while somebody waits. */
+static struct {
+    int fd;
+    int to; /* where they arrive */
+    KrStr bytes;
+    int64_t limit;
+    _Atomic int64_t came; /* when, or 0 */
+} later;
+
+static void sends_later(void* args) {
+    (void)args;
+    kr_task_sleep_ms(20);
+    CHECK(write(later.fd, later.bytes.ptr, later.bytes.len) == (ssize_t)later.bytes.len, "send");
+    atomic_store(&later.came, is_there_by(later.to, later.limit));
+}
+
+/* The system reports what arrives later than the limit: here it never does. What was there in time counts all the same. */
+static void late_reports_in_task(void* args) {
+    (void)args;
+    Hand h;
+    size_t n;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+    /* It has to have been asked for reports before. On a busy computer, a short wait can end without that. */
+    for (bool asked = false; !asked;) {
+        IS(kr_tls_wait_to_read(t, 1), ETIMEDOUT, "nothing yet");
+        KrPollFile* f = kr_poll_known(t->fd);
+        if (f == NULL) continue;
+        kr_sys_lock(&f->lock);
+        asked = (f->asked & KR_POLL_IN) != 0;
+        kr_sys_unlock(&f->lock);
+    }
+#if defined(__linux__)
+    struct epoll_event e = {0, {0}};
+    CHECK(epoll_ctl(atomic_load(&kr_poll_all.fd), EPOLL_CTL_DEL, t->fd, &e) == 0, "no reports");
+#else
+    struct kevent e;
+    EV_SET(&e, t->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    CHECK(kr_poll_tell(atomic_load(&kr_poll_all.fd), &e, 1) == 0, "no reports");
+#endif
+    for (int how = 0; how < 3;) {
+        later.fd = h.fd;
+        later.to = t->fd;
+        later.bytes = hand_message(&h, lit("late"));
+        atomic_store(&later.came, 0);
+        later.limit = kr_time_timer_ns() + 100000000;
+        kr_poll_event(t->fd, KR_POLL_IN, 5, NULL); /* so that it looks before it waits */
+        kr_spawn(sends_later, NULL, 0);
+        woken.got.len = 0;
+        int err;
+        if (how == 0) {
+            err = kr_tls_wait_to_read(t, 100);
+        } else if (how == 1) {
+            err = kr_tls_read(t, &woken.got, 100, 100, &n);
+        } else {
+            parks(t, 100);
+            while (atomic_load(&woken.count) == 0) kr_task_sleep_ms(1);
+            err = woken.why != 0 ? woken.why : woken.err;
+        }
+        while (atomic_load(&later.came) == 0) kr_task_sleep_ms(1);
+        /* On a busy computer it can really come too late. Then this tries again. */
+        CHECK(err == 0 || (err == ETIMEDOUT && atomic_load(&later.came) > later.limit), "it was in time");
+        if (err != 0 || how == 0) {
+            woken.got.len = 0;
+            IS(kr_tls_wait_to_read(t, 100), 0, "it is there");
+            IS(kr_tls_read(t, &woken.got, 100, 100, &n), 0, "read");
+        }
+        CHECK(kr_strview_eq(view(&woken.got), lit("late")), "all of it");
+        kr_str_drop(&later.bytes);
+        if (err == 0) how++;
+    }
+
+    /* A long message is more than the runtime reads at once, and events.h knows of nothing. */
+    static uint8_t much[KR_NET_PART];
+    KrStr all = hand_message(&h, (KrStrView){much, sizeof(much)});
+    CHECK(all.len > KR_NET_PART, "in two steps");
+    for (int how = 0; how < 3; how++) {
+        KrStr long_one = how == 0 ? all : hand_message(&h, (KrStrView){much, sizeof(much)});
+        IS(kr_tls_read(t, &woken.got, 100, 0, &n), ETIMEDOUT, "nothing yet");
+        hand_sends(&h, long_one.ptr, long_one.len);
+        for (int there = 0; there < (int)long_one.len;) {
+            CHECK(ioctl(t->fd, FIONREAD, &there) == 0, "how much is there");
+            kr_task_sleep_ms(1);
+        }
+        woken.got.len = 0;
+        if (how == 0) IS(kr_tls_wait_to_read(t, 0), 0, "a long message is there");
+        IS(kr_tls_read(t, &woken.got, sizeof(much), how == 2 ? 10 : 0, &n), 0, "read a long message");
+        CHECK(n == sizeof(much), "the whole message");
+        kr_str_drop(&long_one);
+    }
+    kr_tls_close(&t);
+    hand_end(&h);
+}
+
+/* Room that came before the limit counts, for one part and for everything, and also for a text that goes out in several
+ * steps. */
+static void gap_in_task(void* args) {
+    (void)args;
+    static const uint8_t data[1 << 20];
+    static const size_t lens[] = {1000, 100000, sizeof(data)};
+    for (int how = 0; how < 9;) {
+        Hand h;
+        gap.reads = how < 6;
+        KrTls* t = gap.reads ? hand_start(&h, TLS1_3_VERSION) : hand_start_local(&h);
+        /* There has to be room for everything. */
+        int most = 4 * (int)sizeof(data);
+        CHECK(setsockopt(t->fd, SOL_SOCKET, SO_SNDBUF, &most, sizeof(most)) == 0, "room");
+        gap_closes(t->fd);
+        size_t len = lens[how % 3];
+        if (len > gap.full / 2) len = gap.full / 2;
+        gap.from = h.fd;
+        size_t part = how / 3 == 1 ? 65536 : SIZE_MAX;
+        gap_starts(t->fd, 100);
+        int err = kr_tls_write_parts(t, (KrStrView){data, len}, (KrStrView){NULL, 0}, part, 100);
+        bool again;
+        if (!gap_ended(err, &again)) {
+            fprintf(stderr, "%zu bytes, %zu kept, limit for %s\n", len, gap.full, part == SIZE_MAX ? "everything" : "a part");
+            IS(err, gap.reads ? 0 : ETIMEDOUT, "there was room in time");
+        }
+        if (!again) how++;
+        kr_tls_close(&t);
+        hand_end(&h);
+    }
+}
+
+/* With a limit of 0, everything asks the system only once, also when a program closes a connection. */
+static void now_in_task(void* args) {
+    (void)args;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    for (int full = 0; full < 2; full++) {
+        Hand h;
+        KrTls* t = hand_start(&h, TLS1_3_VERSION);
+        for (int again = 0; again < 3; again++) {
+            now_starts();
+            IS(kr_tls_read(t, &got, 100, 0, &n), ETIMEDOUT, "nothing to read");
+            now_ends("read", 1);
+            now_starts();
+            IS(kr_tls_wait_to_read(t, 0), ETIMEDOUT, "nothing to read");
+            now_ends("wait", 1);
+            if (again == 0) IS(kr_tls_wait_to_read(t, 1), ETIMEDOUT, "nothing yet");
+            if (again == 1) kr_poll_event(t->fd, KR_POLL_IN, 5, NULL); /* as if something had come */
+        }
+        if (full == 1) {
+            kr_tls_close(&t);
+            hand_end(&h);
+            t = hand_start_local(&h);
+            gap_closes(t->fd);
+            now_starts();
+            IS(kr_tls_write(t, lit("no room"), 0), ETIMEDOUT, "no room");
+            now_ends("write", 1);
+            kr_tls_close(&t);
+            hand_end(&h);
+            t = hand_start_local(&h);
+            gap_closes(t->fd);
+        }
+        now_starts();
+        kr_tls_finish(&t, 0);
+        now_ends("close", 2); /* the goodbye, and what was still there */
+        hand_end(&h);
+    }
+}
+
+static void asks_now(void) {
+    meet_start();
+    kr_spawn(now_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    meet_end();
+}
+
+static void late_reports(void) {
+    kr_text_reserve(&woken.got, 1000);
+    meet_start();
+    kr_spawn(late_reports_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    kr_spawn(gap_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    meet_end();
+    kr_str_drop(&woken.got);
 }
 
 static void park_starts(void) {
@@ -3758,6 +3952,8 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "limits") == 0) both(limits);
     else if (strcmp(mode, "pieces") == 0) pieces();
     else if (strcmp(mode, "waits_outside") == 0) waits_outside();
+    else if (strcmp(mode, "late") == 0) late_reports();
+    else if (strcmp(mode, "now") == 0) asks_now();
     else if (strcmp(mode, "task_pieces") == 0) {
         void (*run)(void) = pieces;
         kr_spawn(in_task, &run, sizeof(run));

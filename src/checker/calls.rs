@@ -2567,6 +2567,12 @@ impl<'a> FnChecker<'a> {
             return self.check_value_call(callee, &value, args, span);
         }
         self.check_parts_available(&recv, object.span);
+        // Before the functions of the type: with `T` as a `&User`, this compares two pointers, and not two users.
+        if types.is_none()
+            && let Some(result) = self.check_equals_by_limit(object, &recv, args, span, method)
+        {
+            return result;
+        }
         let by_trait = match self.method_by_trait(&recv.ty, method) {
             Ok(found) => found,
             Err(problem) => {
@@ -2581,12 +2587,6 @@ impl<'a> FnChecker<'a> {
             && let Some(text) = self.check_string(object, &recv, args, span, method)
         {
             return text;
-        }
-        if by_trait.is_none()
-            && types.is_none()
-            && let Some(result) = self.check_equals_by_limit(object, &recv, args, span, method)
-        {
-            return result;
         }
         if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
             self.use_function(owner, method, &by_trait);

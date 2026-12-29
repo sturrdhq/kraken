@@ -230,7 +230,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`decode_base64`](std-encoding.md#decode_base64) | `std/encoding` · Returns the bytes that a text from `encode_base64` stands for. |
 | [`decode_base64_url`](std-encoding.md#decode_base64_url) | `std/encoding` · Returns the bytes that a text from `encode_base64_url` stands for. |
 | [`decode_hex`](std-encoding.md#decode_hex) | `std/encoding` · Returns the bytes that these hexadecimal digits stand for. |
-| [`DEFAULT_LEVEL`](std-compress.md#default_level) | `std/compress` · Default compression level (6), balancing speed and compressed size (about 7 ms per MB). |
+| [`DEFAULT_LEVEL`](std-compress.md#default_level) | `std/compress` · Default compression level (6), balancing speed and compressed size. |
 | [`deflate`](std-compress.md#deflate) | `std/compress` · Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files) at the default level (`DEFAULT_LEVEL`, 6). |
 | [`deflate_level`](std-compress.md#deflate_level) | `std/compress` · Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files) at `level` (from `1` fastest to `12` smallest). |
 | [`Delimiter`](std-csv.md#delimiter) | `std/csv` · What is between two values in a row. |
@@ -761,7 +761,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Set.remove`](std-collections.md#setremove) | `std/collections` · Removes a value. |
 | [`Set.same_as`](std-collections.md#setsame_as) | `std/collections` · The same as `==`. |
 | [`Set.union`](std-collections.md#setunion) | `std/collections` · The values that are in either set. |
-| [`set_task_limit`](std-sync.md#set_task_limit) | `std/sync` · Sets the maximum number of concurrently live M:N tasks (`limit >= 1`). |
+| [`set_task_limit`](std-sync.md#set_task_limit) | `std/sync` · Sets how many tasks can be open at the same time, at least 1. |
 | [`Sha256`](std-hash.md#sha256-1) | `std/hash` · Works out the SHA-256 hash of bytes that come in pieces, such as a long file. |
 | [`sha256`](std-hash.md#sha256) | `std/hash` · Returns the SHA-256 hash of the bytes. |
 | [`Sha256.finish`](std-hash.md#sha256finish) | `std/hash` · Returns the hash of all bytes until now. |

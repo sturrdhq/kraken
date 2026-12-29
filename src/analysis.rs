@@ -10196,14 +10196,15 @@ fn up() -> Up { return Up(n: 1) }
                 "up1 == up2 -> equals, up1 != up2 -> equals",
             ),
             ("print(*(&up1) == up2)", "*(&up1) == up2 -> equals"),
-            ("print(&up1 == &up2, up1.n == up2.n)", ""),
+            ("print(&up1 == &up2, up1.n == up2.n)", "&up1 == &up2 -> equals"),
+            ("print(same_place(&up1, &up2))", ""),
             (
                 "let xs = [up1]\nprint(xs[..1] != xs[1..], &xs == &xs, xs == xs)",
                 "xs[..1] != xs[1..] -> equals, &xs == &xs -> equals, xs == xs -> equals",
             ),
             (
                 "let xs = [[up1]]\nprint(xs.contains(&xs[0]), xs[0].contains(up2), [&up1].contains(&up2))",
-                "contains -> equals, contains -> equals",
+                "contains -> equals, contains -> equals, contains -> equals",
             ),
             (
                 "let a: Up? = up1\nlet b: [Up]? = none\nprint(a == none, none != a, b == none, (none) == b)",
@@ -10215,7 +10216,7 @@ fn up() -> Up { return Up(n: 1) }
             ),
             (
                 "let xs = [&up1]\nlet a = [1]\nprint(xs == xs, a[..] == a[1..])",
-                "",
+                "xs == xs -> equals",
             ),
         ] {
             assert_eq!(of(body), want, "{body}");

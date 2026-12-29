@@ -203,7 +203,7 @@ Everything in `std/sync`:
 | [`sleep_ms`](#sleep_ms) | Sleeps the current task for at least `ms` milliseconds without blocking a worker OS thread. |
 | [`wait_all`](#wait_all) | Waits up to `timeout_ms` (negative for no limit) until all spawned tasks and OS threads finish. |
 | [`wait_each`](#wait_each) | Waits for all these tasks, and returns their results in the same order. |
-| [`set_task_limit`](#set_task_limit) | Sets the maximum number of concurrently live M:N tasks (`limit >= 1`). |
+| [`set_task_limit`](#set_task_limit) | Sets how many tasks can be open at the same time, at least 1. |
 | [`channel`](#channel) | Creates a channel with room for `room` values that nobody has taken yet (`room >= 1`). |
 | [`mutex`](#mutex) | Creates a new mutex guarding `val` (inferring `T` from `val`). |
 | [`shared`](#shared) | Creates a new shared immutable value (inferring `T` from `val`). |
@@ -356,7 +356,11 @@ all, and then fails with the first error in the list. If one had a panic, this i
 fn set_task_limit(limit: usize)
 ```
 
-Sets the maximum number of concurrently live M:N tasks (`limit >= 1`).
+Sets how many tasks can be open at the same time, at least 1. One more `spawn` waits until one of them has ended.
+If each of them waits for another one to end, that `spawn` is a panic.
+
+Without this, it is 65,536 on macOS. On Linux it is a quarter of `vm.max_map_count`, but at least 16,384 and at
+most 65,536.
 
 ### channel
 
