@@ -25,7 +25,7 @@ fn main() {
 
 ## fail
 
-`fail value` ends the function with an error, as `return` ends it with a result.
+`fail value` ends the function with an error, as `return` ends it with a result. With `fails str`, a text from a variable needs a `.copy()`, as [everywhere else](ref-text.md#where-a-str-is-needed): `fail reason.copy()`.
 
 ## try
 
@@ -104,7 +104,7 @@ error: unhandled error from `save`
 
 `try` changes the type of an error by itself in two cases.
 
-**To a text:** a function with `fails str` takes a `&str` and every error with an [`impl Debug`](ref-traits.md#debug). All errors of the library have one. The error becomes the text that `print` shows for it:
+**To a text:** a function with `fails str` takes an error that is a `&str`, and every error with an [`impl Debug`](ref-traits.md#debug). All errors of the library have one. The error becomes the text that `print` shows for it, and a `&str` is copied:
 
 ```kraken
 import "std/json"

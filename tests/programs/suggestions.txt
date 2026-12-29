@@ -3571,6 +3571,204 @@ fn main() {
 //>   = help: `find(4)` can be `none`, so say what to use then:
 //>               print(find(3) + 1, 2 * find(3), (find(4) else 0) == 4, n)
 
+=== a comparison of something that can be none with a value
+fn main() {
+    let a: int? = none
+    let small: u8? = none
+    let half: float? = none
+    let on: bool? = none
+    let name: &str? = none
+    print(a == 3, 3 == a, a != 3, a == -1, small == 7)
+    print(half == 1.5, on == true, name == "x")
+}
+//> error: cannot compare `int?` and `int` with `==`
+//>  --> main.kr:7:11
+//>   |
+//> 7 |     print(a == 3, 3 == a, a != 3, a == -1, small == 7)
+//>   |           ^^^^^^
+//>   = help: `a` can be `none`, so say what to use then:
+//>               print((a else 0) == 3, 3 == a, a != 3, a == -1, small == 7)
+//>
+//> error: cannot compare `int` and `int?` with `==`
+//>  --> main.kr:7:19
+//>   |
+//> 7 |     print(a == 3, 3 == a, a != 3, a == -1, small == 7)
+//>   |                   ^^^^^^
+//>   = help: `a` can be `none`, so say what to use then:
+//>               print(a == 3, 3 == (a else 0), a != 3, a == -1, small == 7)
+//>
+//> error: cannot compare `int?` and `int` with `!=`
+//>  --> main.kr:7:27
+//>   |
+//> 7 |     print(a == 3, 3 == a, a != 3, a == -1, small == 7)
+//>   |                           ^^^^^^
+//>   = help: `a` can be `none`, so say what to use then:
+//>               print(a == 3, 3 == a, (a else 0) != 3, a == -1, small == 7)
+//>
+//> error: cannot compare `int?` and `int` with `==`
+//>  --> main.kr:7:35
+//>   |
+//> 7 |     print(a == 3, 3 == a, a != 3, a == -1, small == 7)
+//>   |                                   ^^^^^^^
+//>   = help: `a` can be `none`, so say what to use then:
+//>               print(a == 3, 3 == a, a != 3, (a else 0) == -1, small == 7)
+//>
+//> error: cannot compare `u8?` and `u8` with `==`
+//>  --> main.kr:7:44
+//>   |
+//> 7 |     print(a == 3, 3 == a, a != 3, a == -1, small == 7)
+//>   |                                            ^^^^^^^^^^
+//>   = help: `small` can be `none`, so say what to use then:
+//>               print(a == 3, 3 == a, a != 3, a == -1, (small else 0) == 7)
+//>
+//> error: cannot compare `float?` and `float` with `==`
+//>  --> main.kr:8:11
+//>   |
+//> 8 |     print(half == 1.5, on == true, name == "x")
+//>   |           ^^^^^^^^^^^
+//>   = help: `half` can be `none`, so say what to use then:
+//>               print((half else 0.0) == 1.5, on == true, name == "x")
+//>
+//> error: cannot compare `bool?` and `bool` with `==`
+//>  --> main.kr:8:24
+//>   |
+//> 8 |     print(half == 1.5, on == true, name == "x")
+//>   |                        ^^^^^^^^^^
+//>   = help: `on` can be `none`, so say what to use then:
+//>               print(half == 1.5, (on else false) == true, name == "x")
+//>
+//> error: cannot compare `&str?` and `&str` with `==`
+//>  --> main.kr:8:36
+//>   |
+//> 8 |     print(half == 1.5, on == true, name == "x")
+//>   |                                    ^^^^^^^^^^^
+//>   = help: `name` can be `none`, so say what to use then:
+//>               print(half == 1.5, on == true, (name else "") == "x")
+
+=== a comparison of something that can be none, where a line could be wrong
+struct Row { age: int? }
+
+fn main() {
+    let a: int? = none
+    let row = Row(age: none)
+    let on: bool? = none
+    let name: &str? = none
+    let half: float? = none
+    let letter: char? = none
+    let limit = 0
+    print(a == 0, 0 == a, a != 0x0, a == -0, a == 1 - 1, a == limit)
+    print(a < 18, 18 >= a, row.age == 0)
+    print(on == false, name == "", half == 0.0, letter == 'x')
+}
+//=
+struct Row { age: int? }
+
+fn main() {
+    let a: int? = none
+    let row = Row(age: none)
+    let on: bool? = none
+    let name: &str? = none
+    let half: float? = none
+    let letter: char? = none
+    let limit = 0
+    if let value = a { print(value == 0, value == limit, value < 18) }
+    if let value = row.age { print(value == 0) }
+    if let value = on { print(value == false) }
+    if let value = name { print(value == "") }
+    if let value = half { print(value == 0.0) }
+    if let value = letter { print(value == 'x') }
+}
+//> error: cannot compare `int?` and `int` with `==`
+//>   --> main.kr:11:11
+//>    |
+//> 11 |     print(a == 0, 0 == a, a != 0x0, a == -0, a == 1 - 1, a == limit)
+//>    |           ^^^^^^
+//>    = help: `a` can be `none`. To compare its value, write `if let value = a { ... }`
+//>
+//> error: cannot compare `int` and `int?` with `==`
+//>   --> main.kr:11:19
+//>    |
+//> 11 |     print(a == 0, 0 == a, a != 0x0, a == -0, a == 1 - 1, a == limit)
+//>    |                   ^^^^^^
+//>    = help: `a` can be `none`. To compare its value, write `if let value = a { ... }`
+//>
+//> error: cannot compare `int?` and `int` with `!=`
+//>   --> main.kr:11:27
+//>    |
+//> 11 |     print(a == 0, 0 == a, a != 0x0, a == -0, a == 1 - 1, a == limit)
+//>    |                           ^^^^^^^^
+//>    = help: `a` can be `none`. To compare its value, write `if let value = a { ... }`
+//>
+//> error: cannot compare `int?` and `int` with `==`
+//>   --> main.kr:11:37
+//>    |
+//> 11 |     print(a == 0, 0 == a, a != 0x0, a == -0, a == 1 - 1, a == limit)
+//>    |                                     ^^^^^^^
+//>    = help: `a` can be `none`. To compare its value, write `if let value = a { ... }`
+//>
+//> error: cannot compare `int?` and `int` with `==`
+//>   --> main.kr:11:46
+//>    |
+//> 11 |     print(a == 0, 0 == a, a != 0x0, a == -0, a == 1 - 1, a == limit)
+//>    |                                              ^^^^^^^^^^
+//>    = help: `a` can be `none`. To compare its value, write `if let value = a { ... }`
+//>
+//> error: cannot compare `int?` and `int` with `==`
+//>   --> main.kr:11:58
+//>    |
+//> 11 |     print(a == 0, 0 == a, a != 0x0, a == -0, a == 1 - 1, a == limit)
+//>    |                                                          ^^^^^^^^^^
+//>    = help: `a` can be `none`. To compare its value, write `if let value = a { ... }`
+//>
+//> error: cannot compare `int?` and `int` with `<`
+//>   --> main.kr:12:11
+//>    |
+//> 12 |     print(a < 18, 18 >= a, row.age == 0)
+//>    |           ^^^^^^
+//>    = help: `a` can be `none`. To compare its value, write `if let value = a { ... }`
+//>
+//> error: cannot compare `int` and `int?` with `>=`
+//>   --> main.kr:12:19
+//>    |
+//> 12 |     print(a < 18, 18 >= a, row.age == 0)
+//>    |                   ^^^^^^^
+//>    = help: `a` can be `none`. To compare its value, write `if let value = a { ... }`
+//>
+//> error: cannot compare `int?` and `int` with `==`
+//>   --> main.kr:12:28
+//>    |
+//> 12 |     print(a < 18, 18 >= a, row.age == 0)
+//>    |                            ^^^^^^^^^^^^
+//>    = help: `row.age` can be `none`. To compare its value, write `if let value = row.age { ... }`
+//>
+//> error: cannot compare `bool?` and `bool` with `==`
+//>   --> main.kr:13:11
+//>    |
+//> 13 |     print(on == false, name == "", half == 0.0, letter == 'x')
+//>    |           ^^^^^^^^^^^
+//>    = help: `on` can be `none`. To compare its value, write `if let value = on { ... }`
+//>
+//> error: cannot compare `&str?` and `&str` with `==`
+//>   --> main.kr:13:24
+//>    |
+//> 13 |     print(on == false, name == "", half == 0.0, letter == 'x')
+//>    |                        ^^^^^^^^^^
+//>    = help: `name` can be `none`. To compare its value, write `if let value = name { ... }`
+//>
+//> error: cannot compare `float?` and `float` with `==`
+//>   --> main.kr:13:36
+//>    |
+//> 13 |     print(on == false, name == "", half == 0.0, letter == 'x')
+//>    |                                    ^^^^^^^^^^^
+//>    = help: `half` can be `none`. To compare its value, write `if let value = half { ... }`
+//>
+//> error: cannot compare `char?` and `char` with `==`
+//>   --> main.kr:13:49
+//>    |
+//> 13 |     print(on == false, name == "", half == 0.0, letter == 'x')
+//>    |                                                 ^^^^^^^^^^^^^
+//>    = help: `letter` can be `none`. To compare its value, write `if let value = letter { ... }`
+
 === a function without a return
 fn next(n: int) -> int { n + 1 }
 

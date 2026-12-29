@@ -1036,8 +1036,8 @@ impl FnSig {
         Self::built_in("map.next_key", [("self", map), ("at", at)], result)
     }
 
-    /// `fn get_or_insert(&mut self from key, value, key: K, value: V) -> &mut V` of a map. With `str` keys, `key` is a
-    /// `&str`: the map only copies the text if it doesn't have the key yet.
+    /// `fn get_or_insert(&mut self from key, value, key: K, value: V) -> &mut V` of a map. With `str` keys, this is the one for
+    /// a key that the map only reads: `key` is a `&str`, and the map copies the text if it doesn't have the key yet.
     pub fn get_or_insert(key: Type, value: Type, keeps: [bool; 2]) -> Self {
         let map = Type::make_ref(true, Type::Map(Box::new(key.clone()), Box::new(value.clone())));
         let is_copied = key == Type::Str;
@@ -1672,12 +1672,13 @@ pub struct TypeRegistry {
     /// called, by function and place. Only the checker works out how the types of branches fit
     /// together, and what is called.
     pub expr_types: HashMap<String, HashMap<Span, Type>>,
-    /// Every expression with a `&str` that is copied, because a `str` is needed there, by function and place.
+    /// Every `word.copy()` that gives a `str` although `word` is a pointer to a `&str` or a `&mut str`, because a `str` is
+    /// needed there, by function and place.
     pub text_copies: HashMap<String, HashSet<Span>>,
+    /// Every `word.copy()` as a key for `get_or_insert` that the map only makes if the key is new, by function and place.
+    pub late_copies: HashMap<String, HashSet<Span>>,
     /// Every `p.a` that moves the field out of `p`, by function and place.
     pub moved_fields: HashMap<String, HashSet<Span>>,
-    /// Every `word` in `m.get_or_insert(word, 0)` that nothing reads after that, by function and place.
-    pub last_texts: HashMap<String, HashSet<Span>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.

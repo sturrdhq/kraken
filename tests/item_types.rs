@@ -133,7 +133,7 @@ fn all_NAME() {
     sync.spawn1(send_both_NAME, jobs.sender.share())
     let a = jobs.receiver.recv() else { return }
     look_NAME("recv", &a)
-    let b = jobs.receiver.recv_timeout(60000) else { return }
+    let b = jobs.receiver.recv_timeout(60000) else _ { return }
     look_NAME("recv_timeout", &b)
     sync.spawn2(send_NAME, second_NAME(), jobs.sender.share())
     let c = jobs.receiver.recv() else { return }
@@ -143,7 +143,7 @@ fn all_NAME() {
     look_NAME("spawn3", &d)
     jobs.sender.try_send(first_NAME()) else { return }
     jobs.sender.send_timeout(second_NAME(), 5) else { return }
-    let e = jobs.receiver.try_recv() else { return }
+    let e = jobs.receiver.try_recv() else _ { return }
     look_NAME("try_recv", &e)
 }
 "#;

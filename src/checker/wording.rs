@@ -1090,7 +1090,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The name of the function that `expr` calls, and where its signature is.
-    fn call_in<'e>(&self, expr: &'e Expr) -> (Option<(&'e str, Span)>, SigPlaces) {
+    pub(super) fn call_in<'e>(&self, expr: &'e Expr) -> (Option<(&'e str, Span)>, SigPlaces) {
         let mut call = expr;
         while let ExprKind::Try(inner)
         | ExprKind::ElseValue { expr: inner, .. }
@@ -1167,12 +1167,28 @@ impl<'a> FnChecker<'a> {
             Some(fit) => fit.on(found),
             None => found.with_help(help),
         };
+        let found = match name {
+            Some((name, _)) if self.is_not_received(err) => {
+                let now = match name {
+                    "try_recv" => "there is nothing now (`Empty`)",
+                    _ => "nothing came in time (`TimedOut`)",
+                };
+                let why = format!("{now}, or all senders are gone (`NoSender`)");
+                found.with_note(format!("`{name}` gives no `none`. Its error says why there is no value: {why}"))
+            }
+            _ => found,
+        };
         if places.error == Span::default() {
             return found;
         }
         found
             .with_label(places.error, format!("can fail with `{err}`"))
             .with_primary_label("error is not handled here")
+    }
+
+    /// True for the error of `try_recv` and `recv_timeout`.
+    pub(super) fn is_not_received(&self, err: &Type) -> bool {
+        matches!(err, Type::Enum(name) if self.registry.declared_name(name) == "std/sync::NotReceived")
     }
 
     /// True for a number, and for a variable that has one.
@@ -1252,14 +1268,6 @@ impl<'a> FnChecker<'a> {
         let Some(id) = self.lookup_var(name).filter(|_| !self.in_closure()) else { return false };
         let is_pointer = matches!(self.vars[id].ty, Type::Ref { .. } | Type::StrView);
         !is_pointer && self.is_last_used_at(id, value.span)
-    }
-
-    /// Notes that the map in `m.get_or_insert(word, 0)` can have the text of `word` itself, because nothing reads it after that.
-    pub(super) fn give_last_text(&mut self, key: &Expr) {
-        let ExprKind::Ident(name) = &key.kind else { return };
-        if self.lookup_var(name).is_some_and(|id| self.vars[id].ty == Type::Str) && self.is_last_use(key) {
-            self.findings.last_texts.insert(key.span);
-        }
     }
 
     /// What to do with a `&x` or `&mut x` where an `x` of the type `expected` itself is needed.
@@ -1446,7 +1454,7 @@ impl<'a> FnChecker<'a> {
             && (&**wanted, &**text) == (&Type::Str, &Type::StrView)
         {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
-            return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
+            return Some(format!("copy the text, if there is one: `{text}.copy()`"));
         }
         if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here | Wanted::Else(_))) {
             return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());

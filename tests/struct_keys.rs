@@ -12,7 +12,7 @@ const HASHABLE: &str = include_str!("programs/hashable_run.txt");
 
 #[test]
 fn keys_made_of_others_are_found_again() {
-    must_run(RUN, 19);
+    must_run(RUN, 22);
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn the_error_says_which_field_is_no_key() {
 
 #[test]
 fn the_key_function_says_what_counts() {
-    must_run(HASHABLE, 8);
+    must_run(HASHABLE, 14);
 }
 
 #[test]

@@ -224,7 +224,7 @@ impl Expr {
 
     /// How a short expression is written, with the `(place, name)` replaced by that name, and with `..` for what is
     /// in a block or in long formatted text. `None` for one that is too long to repeat it.
-    fn text_with(&self, new: Option<(Span, &str)>) -> Option<String> {
+    pub(super) fn text_with(&self, new: Option<(Span, &str)>) -> Option<String> {
         if let Some((_, name)) = new.filter(|(span, _)| *span == self.span) {
             return Some(name.to_string());
         }

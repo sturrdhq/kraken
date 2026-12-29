@@ -939,7 +939,7 @@ fn main() {
     a.push_back(1)
     print(a.first())
 }
-//> `Deque[int]` has no method `first`
+//> `collections.Deque[int]` has no method `first`
 
 === deque_has_back_and_not_last
 import Deque from "collections"
@@ -949,4 +949,4 @@ fn main() {
     a.push_back(1)
     print(a.last())
 }
-//> `Deque[int]` has no method `last`
+//> `collections.Deque[int]` has no method `last`
