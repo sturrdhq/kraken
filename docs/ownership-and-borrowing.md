@@ -40,7 +40,9 @@ error: `ada` was already moved
 
 There are two ways out. Most often, `save` should only borrow the user, as in the next part. If it really needs one of its own, give it a copy with `save(ada.copy())`.
 
-Small values, such as numbers, `bool`, `char` and `&str`, are copied by themselves. They never move.
+Small values, such as numbers, `bool`, `char` and `&str`, are copied by themselves. They never move. Values that own memory, such as texts, lists and maps, are only copied where you write `.copy()`.
+
+Text in quotes needs no `.copy()`: `User(name: "Ada", age: 36)` just works. Text from a variable does: `User(name: word.copy(), age: 36)`. See [Text](ref-text.md#where-a-str-is-needed).
 
 All details: [Ownership](ref-ownership.md)
 

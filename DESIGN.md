@@ -293,10 +293,10 @@ struct Tree {
   - `map.get(key) -> &V?` (or `&str?` when `V` is `str`) returns an optional reference, matching Rust's `HashMap::get`. `print` prints the pointed-to value when given `&T` or `&mut T`.
   - `map.get_or_insert(key, value) -> &mut V` borrows the value of a key, and puts `value` in first if the map doesn't have the key. It searches only once:
     ```kraken
-    *counts.get_or_insert(word, 0) += 1
-    groups.get_or_insert(name, []).push(user)
+    *counts.get_or_insert(word.copy(), 0) += 1
+    groups.get_or_insert(name.copy(), []).push(user)
     ```
-    With `str` keys, it takes a `&str` or a `str` that you keep, and the text is only copied if the key is new. `value` is always worked out, and it is dropped if the map has the key already. As with every `&mut`, the map can't change while the result is in use.
+    With `str` keys, the copy in `word.copy()` is only made if the key is new. That needs `word` to stay the same until then: in `m.get_or_insert(word.copy(), grow(&mut word))`, the copy comes first, also for a key that is there. So it does in a key with branches, unless every branch only points to a text: `known ? name.copy() : "none"` with `name: str`. A `str` is given away, as in every call: `m.get_or_insert(name, 0)` with `name: str` copies nothing, and `name` is gone afterwards. `value` is always worked out, and it is dropped if the map has the key already. As with every `&mut`, the map can't change while the result is in use.
   - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply.
   - **Structs, enums, optionals and fixed arrays** are keys by themselves if all of their parts can be one, and compare like `==`. There is nothing to write for it. A `float` can't be a part (NaN isn't equal to itself, and `0.0` and `-0.0` are equal but have different bits), nor can a list, a map, a pointer, a closure, a type that contains itself, or a type with its own `equals`: the map can't know which fields that one looks at, and two equal keys with different hashes would both be in the map. The error names the field.
     - Looking for such a key (`m[key]`, `get`, `contains`, `remove`) gives the map a pointer to it, so nothing is copied or moved, and a `&Point` is enough. The key stays borrowed for the whole statement. `m[key] = value` and `get_or_insert` take the key. If the map already has an equal one, `m[key] = value` keeps the new one and `get_or_insert` the old one, which can only be seen in how much memory a text has reserved.
@@ -315,22 +315,22 @@ struct Tree {
 - **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[0..=4]`, `s[5..]` and `s[..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
-### A `&str` Where a `str` Is Needed
-A `&str` works wherever a `str` is needed, and so does a text in quotes. There, `word` means `str(word)`: a copy, a text of its own.
+### A Text in Quotes Where a `str` Is Needed
+A text in quotes works wherever a `str` is needed. There, `"Ada"` means `str("Ada")`, a text of its own. Every other `&str` needs a `.copy()`, so the program shows where it copies and where it gives something away.
 
 ```kraken
 struct User { name: str, nick: str?, tags: [str] }
 
 fn title(user: &User) -> str {
     if user.tags.is_empty() { return "guest" }
-    return &user.tags[0]
+    return user.tags[0].copy()
 }
 
 fn main() {
     let line = str("Ada admin editor")
     let mut user = User(name: "Ada", nick: "A", tags: [])
-    for word in line.split(" ") { user.tags.push(word) }
-    user.name = user.name[1..]
+    for word in line.split(" ") { user.tags.push(word.copy()) }
+    user.name = user.name[1..].copy()
     let shown = user.nick else "no nickname"
     let ages: [str: int] = ["Ada": 36]
     print(user.name, user.tags, shown, ages) // da ["Ada", "admin", "editor"] A {"Ada": 36}
@@ -339,12 +339,12 @@ fn main() {
 ```
 
 - **Where:** arguments, fields, enum values, `let x: str = ..` and other assignments, `return`, `fail`, `push`, the items of a list, the keys and values of a map, the value after `else`, and every branch of `? :`, `if` and `when`. A `str?` and a `T!E` work too, and so does text over several lines (`"""`).
-- **Only a `&str`,** also behind another pointer, and a `&mut str`. Lists, maps and structs still need `.copy()`, because those copies can be large. So does a `&str?` for a `str?`, because the text can be missing.
-- **A `str` is never copied.** `greet(name)` with a `str` still gives it away, so using `name` later is an error. `greet(&name)` makes a copy.
-- **It costs the same as `str(word)`:** one copy, made at the same place. `str(word)` still works everywhere, and gives the same program. `kraken lint` says where a copy isn't needed.
+- **Any other `&str` is an error there:** a variable, a parameter, a field, a constant, a part such as `line[1..]`, the result of a call, and `&name`. The error shows the line with `.copy()`, and `kraken lint --fix` writes it. Until 0.6.0, the compiler made this copy without saying so.
+- **`.copy()` gives a `str` there** however many pointers lead to the text: `word` can be a `&str`, a `&&str` or a `&mut str`. Where no `str` is needed, a copy of a `&&str` is a `&str`.
+- **A `str` is never copied.** `greet(name)` with a `str` gives it away, so using `name` later is an error. `greet(name.copy())` keeps it. `kraken lint` says where a copy isn't needed.
 - **Without a type, it stays a `&str`:** `let x = "a"`, `["a", "b"]`, and `id("a")` in `fn id[T](x: T)`. So to change a text later, write `let mut out = str("")` or `let mut out: str = ""`.
 - **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`.
-- **Where the text is only read, nothing is copied:** `name == "Ada"`, `ages["Ada"]`, `names.contains("Ada")` and `when &name { "Ada" { .. } }` use the text where it is. Only `names == ["Ada"]` makes the list first.
+- **Where the text is only read, it needs no copy:** `name == "Ada"`, `ages[word]`, `ages[word] += 1`, `names.contains(word)` and `when &name { "Ada" { .. } }` use the text where it is. Only `names == ["Ada"]` makes the list first. `ages[word.copy()] = 1` needs one, because the key can be new.
 - **A text in quotes works as a `&&str` too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
 
 ### Text Over Several Lines (`"""`)

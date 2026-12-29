@@ -59,7 +59,7 @@ print('a' as u32, 97u8 as char, true as int)
 | A `u32` to a `char` | [`char.from`](ref-bool-and-char.md#charfrom) |
 | Bytes to text | [`data.text()`](ref-bytes.md#text-1) looks at them without a copy. [`str.from_utf8`](ref-text.md#strfrom_utf8) copies them, or takes over a list that you own |
 | Text to bytes | [`bytes`](ref-text.md#bytes) |
-| `&str` to `str` | [`str(text)`](ref-built-in-functions.md#str) or `text.copy()`. [Where a `str` is needed](ref-text.md#where-a-str-is-needed), nothing |
+| `&str` to `str` | `text.copy()` or [`str(text)`](ref-built-in-functions.md#str). Only text in quotes [needs nothing](ref-text.md#where-a-str-is-needed) |
 
 ## Literals
 

@@ -42,16 +42,20 @@ fn found(src: &str, analysis: &Analysis, line: Span, target: &Expr, value: &Expr
     // With only names and numbers, nothing else happens in between, and each of them gives the same twice.
     let is_plain = [map, looked_up, right].into_iter().all(is_path) && matches!(fallback.kind, ExprKind::Literal(_));
     // `words[w.copy()]` and `words[str(w)]` have the same key as `words.get(w)` and `words.get(&w)`.
-    let own_key = method(key, "copy", 0).map(|(key, _)| key).or_else(|| made_by_str(key)).unwrap_or(key);
+    let copied = method(key, "copy", 0).map(|(key, _)| key).or_else(|| made_by_str(key));
+    let own_key = copied.unwrap_or(key);
     let is_same = text(map) == text(get) && text(own_key) == text(looked_up);
     let (span, ty) = analysis.value_around(map.span)?;
     let Ty::Map(key_type, _) = ty.target() else { return None };
     if !is_plain || !is_same || *span != map.span {
         return None;
     }
-    // A `&str` is enough for a `str`. Other keys are given away, so a copy stays one.
-    let given = if **key_type == Ty::named("str") { looked_up } else { key };
-    let new = format!("*{}.get_or_insert({}, {}) {op} {}", text(map), text(given), text(fallback), text(right));
+    // `get_or_insert` only makes the copy in `word.copy()` for a new key. The one in `str(word)` is always made.
+    let given = match copied {
+        Some(word) if **key_type == Ty::named("str") => format!("{}.copy()", text(word)),
+        _ => text(key).to_string(),
+    };
+    let new = format!("*{}.get_or_insert({given}, {}) {op} {}", text(map), text(fallback), text(right));
     Some(Lint {
         rule: "two-lookups",
         severity: Severity::Warning,
@@ -134,14 +138,13 @@ pub fn go(m: &mut [str: int], xs: &mut [int], c: &mut Counter, word: &str, n: in
     #[test]
     fn counting_with_two_lookups() {
         for (code, want) in [
-            ("m[word.copy()] = (m.get(word).copy() else 0) + 1", "*m.get_or_insert(word, 0) += 1"),
-            ("m[str(word)] = (m.get(word).copy() else 5) * n", "*m.get_or_insert(word, 5) *= n"),
+            ("m[word.copy()] = (m.get(word).copy() else 0) + 1", "*m.get_or_insert(word.copy(), 0) += 1"),
+            ("m[str(word)] = (m.get(word).copy() else 5) * n", "*m.get_or_insert(word.copy(), 5) *= n"),
             ("ages[n] = (ages.get(n).copy() else 0.5) - 1.5", "*ages.get_or_insert(n, 0.5) -= 1.5"),
-            ("m[own.copy()] = (m.get(&own).copy() else 0) + 1", "*m.get_or_insert(own, 0) += 1"),
-            ("m[own.copy()] = (m.get(own).copy() else 0) + 1", "*m.get_or_insert(own, 0) += 1"),
+            ("m[own.copy()] = (m.get(&own).copy() else 0) + 1", "*m.get_or_insert(own.copy(), 0) += 1"),
+            ("m[own.copy()] = (m.get(own).copy() else 0) + 1", "*m.get_or_insert(own.copy(), 0) += 1"),
             ("ages[c.n] = (ages.get(c.n).copy() else 0.0) + 1.0", "*ages.get_or_insert(c.n, 0.0) += 1.0"),
-            ("c.seen[word.copy()] = (c.seen.get(word).copy() else 0) + c.n", "*c.seen.get_or_insert(word, 0) += c.n"),
-            // Without the copy, the key would be gone.
+            ("c.seen[word.copy()] = (c.seen.get(word).copy() else 0) + c.n", "*c.seen.get_or_insert(word.copy(), 0) += c.n"),
             ("taken[seat.copy()] = (taken.get(seat).copy() else 0) + 1", "*taken.get_or_insert(seat.copy(), 0) += 1"),
             ("taken[mine.copy()] = (taken.get(&mine).copy() else 0) + 1", "*taken.get_or_insert(mine.copy(), 0) += 1"),
         ] {
@@ -161,7 +164,7 @@ pub fn go(m: &mut [str: int], xs: &mut [int], c: &mut Counter, word: &str, n: in
             "m[word.copy()] = (m.get(word).copy() else 0) + (m.len() as int)",
             "m[word.copy()] = 1 + (m.get(word).copy() else 0)",
             "m[word.copy()] = (m.get(word).copy() else 0)",
-            "*m.get_or_insert(word, 0) += 1",
+            "*m.get_or_insert(word.copy(), 0) += 1",
         ] {
             assert_eq!(fixed(code), None, "{code}");
         }
