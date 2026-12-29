@@ -3401,7 +3401,8 @@ impl<'a> FnChecker<'a> {
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
         let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
-        let (problem, code) = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
+        let is_built_in = is_builtin_function(&name.name) || [BUILTIN_ASSERT, REPLACE, SAME_PLACE].contains(&&*name.name);
+        let (problem, code) = if is_built_in {
             (built_in(&name.name), "not-a-value")
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
@@ -3411,7 +3412,7 @@ impl<'a> FnChecker<'a> {
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
-        } else if matches!(name.name.as_str(), "assert" | "replace") {
+        } else if matches!(name.name.as_str(), "assert" | "replace" | "same_place") {
             (built_in(&name.name), "not-a-value")
         } else {
             return None;

@@ -3354,3 +3354,170 @@ fn main() {}
 //> 3 |     print(line.starts_with(name), line == name)
 //>   |                                   ^^^^^^^^^^^^
 //>   = help: the bytes of a text are `name.bytes()`
+
+=== a line that starts with an operator
+fn small(x: int) -> bool { return x < 10 }
+fn is_seven(x: int) -> bool { return x == 77 }
+fn main() {
+    let found = small(77)
+        || is_seven(77)
+    print(found)
+}
+//> error: this line does nothing
+//>  --> main.kr:5:9
+//>   |
+//> 4 |     let found = small(77)
+//>   |                         - the line ends here
+//> 5 |         || is_seven(77)
+//>   |         ^^^^^^^^^^^^^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `||` at its end:
+//>               let found = small(77) ||
+//>                   is_seven(77)
+
+=== a line after return that starts with an operator
+fn twice(x: int) -> int {
+    return x * 2
+        - 1
+}
+fn main() { print(twice(2)) }
+//> error: this line does nothing
+//>  --> main.kr:3:9
+//>   |
+//> 2 |     return x * 2
+//>   |                - the line ends here
+//> 3 |         - 1
+//>   |         ^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `-` at its end:
+//>               return x * 2 -
+//>                   1
+
+=== a line that starts with an operator after a semicolon
+fn main() {
+    let a = 1
+    let y = a;
+        - a
+    print(y)
+}
+//> error: this line does nothing
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let y = a;
+//>   |             - the line ends here
+//> 4 |         - a
+//>   |         ^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `-` at its end
+
+=== a function of a module alone
+import "std/sync"
+fn main() {
+    sync.yield_now
+}
+//> error: nothing uses this name
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     sync.yield_now
+//>   |     ^^^^^^^^^^^^^^
+//>   = help: to call it, write `()` after `yield_now`
+
+=== a comparison of a call alone
+fn g() -> int { return 1 }
+fn main() {
+    g() == 1
+}
+//> error: nothing uses this comparison
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     g() == 1
+//>   |     ^^^^^^^^
+//>   = help: leave it out, or use it
+
+=== a function name alone
+fn go() { print(1) }
+fn main() {
+    go
+}
+//> error: nothing uses this name
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     go
+//>   |     ^^
+//>   = help: to call it, write `go()`
+
+=== a comparison for a new value
+fn main() {
+    let mut count = 0
+    count == 1
+    print(count)
+}
+//> error: nothing uses this comparison
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     count == 1
+//>   |     ^^^^^^^^^^
+//>   = help: to give `count` a new value, write `=` instead of `==`
+
+=== a last line without return
+fn twice(x: int) -> int {
+    let y = x * 2
+    when y {
+        0 { 1 }
+        _ { y }
+    }
+}
+fn main() { print(twice(2)) }
+//> error: `twice` can finish without returning a value
+//>  --> main.kr:4:13
+//>   |
+//> 1 | fn twice(x: int) -> int {
+//>   |                     --- must return `int`
+//> ...
+//> 4 |         0 { 1 }
+//>   |             ^ this value isn't returned
+//>   = help: a function only gives back a value with `return`, so write it before the value:
+//>               0 { return 1 }
+
+=== a line that starts with an operator that can't begin a value
+fn small(x: int) -> bool { return x < 10 }
+fn main() {
+    let found = small(77)
+        && small(5)
+    print(found)
+}
+//> error: a line can't start with `&&`
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let found = small(77)
+//>   |                         - the line ends here
+//> 4 |         && small(5)
+//>   |         ^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `&&` at its end:
+//>               let found = small(77) &&
+//>                   small(5)
+
+=== a line that starts with an operator that can't begin a value after a semicolon
+fn main() {
+    let a = 1
+    let y = a;
+        + a
+    print(y)
+}
+//> error: a line can't start with `+`
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let y = a;
+//>   |              - the line ends here
+//> 4 |         + a
+//>   |         ^ so this is a line of its own
+//>   = help: to go on with the line before, put the `+` at its end
+
+=== an operator that can't begin a value after a line without one
+fn main() {
+    let a = 1
+    print(a)
+        == 2
+}
+//> error: expected expression, found `==`
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         == 2
+//>   |         ^^

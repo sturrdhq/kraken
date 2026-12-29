@@ -99,13 +99,13 @@ Now a wrong type is an error at the call of `total`, and not inside of it.
 
 ## Read a value
 
-In generic code, a loop gives you a borrow of each item, also if `T` is a number. Write `*item` to compare or calculate with it. To keep one, use `item.copy()`:
+In generic code, a loop gives you a borrow of each item, also if `T` is a number. `==` compares two of them. Write `*item` to calculate with it, and `item.copy()` to keep one:
 
 ```kraken
 fn count[T](items: &[T], wanted: &T) -> int {
     let mut n = 0
     for item in items {
-        if *item == *wanted { n += 1 }
+        if item == wanted { n += 1 }
     }
     return n
 }

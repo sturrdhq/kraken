@@ -964,9 +964,11 @@ struct Parser {
             }
         }
         self.at = i
-        // A float holds both of these exactly, so the division gives the nearest float.
-        if !has_exp && digits <= 19 && acc <= 9007199254740992u64 && frac_digits <= 15 {
-            let v = (acc as float) / pow10(frac_digits)
+        // With up to 19 digits, `acc` is right. If a float holds both parts of the division exactly, it gives the nearest float.
+        if !has_exp && digits <= 19 {
+            let v = acc <= 9007199254740992u64 && frac_digits <= 15 ?
+                (acc as float) / pow10(frac_digits) :
+                nearest_float(acc, frac_digits)
             return (text.byte(start) else 0u8) == 45u8 ? -v : v
         }
         let v = text[start..i].parse_float() else {
