@@ -2366,7 +2366,7 @@ impl TypeRegistry {
     }
 
     /// The types of everything that the struct or enum `name` holds directly.
-    fn parts_of<'r>(&'r self, name: &str) -> impl Iterator<Item = &'r Type> + use<'r> {
+    pub fn parts_of<'r>(&'r self, name: &str) -> impl Iterator<Item = &'r Type> + use<'r> {
         let fields = self.structs.get(name).into_iter().flat_map(|s| &s.fields);
         let variants = self.enums.get(name).into_iter().flat_map(|e| &e.variants);
         let held = variants.flat_map(|v| &v.fields);
