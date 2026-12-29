@@ -8,6 +8,12 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Faster
+
+- **A fixed list in a function is no longer built again at each call.** In `let lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]`, all values are written out. If the function only reads such a list, it is now a part of the program, as a `const` outside of the function is, and takes no memory while the program runs. That goes for numbers, `bool`, characters and texts in quotes, and for lists, arrays and structs of these. On a Mac with an M1 Pro, checking a board of tic-tac-toe with a table of its lines takes about 75% less time, finding a word in a list of 35 words about 60% less, and reading one of 128 numbers in a list about 95% less. A program with tables of 10,000 numbers is about 55% smaller.
+  - A list that the function changes, gives back, gives away or hands to a C function is built at each call, as before. So are lists with `str`, `none` or the cases of an enum in them.
+  - One case takes longer on that Mac: a short loop that divides a number by each item of a fixed list, if each result is needed for the next division. It takes about 30% more time there. If the results aren't needed for each other, the same loop takes about 80% less.
+
 ## 0.7.0
 
 Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.
