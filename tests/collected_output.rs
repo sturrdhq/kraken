@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, PipeWriter, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -537,14 +537,28 @@ fn a_full_disk_is_not_silent() {
     });
 }
 
+/// The writing end of a pipe that nobody can read. On macOS, a program that another test starts just when the pipe is made
+/// has the reading end too, until it ends. A pipe that has lost its last reader never gets another one.
+fn without_reader() -> PipeWriter {
+    for _ in 0..100 {
+        let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        match writer.write(b"x") {
+            Ok(_) => {} // somebody has it, so this needs another pipe
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => return writer,
+            Err(err) => panic!("{err}"),
+        }
+    }
+    panic!("each of 100 pipes still had a reader");
+}
+
 /// Nobody reads the pipe any more, as with `| head -1`. As for `print`, the signal ends the program without a message. If
 /// whoever started it has switched that off, the program goes on, and only `flush` tells it.
 #[test]
 fn a_closed_pipe_is_quiet() {
     both(|program| {
         let run = |before: &str, how: &str| {
-            let (reader, writer) = std::io::pipe().expect("a pipe");
-            drop(reader);
+            let writer = without_reader();
             let script = format!("{before}exec {} {how}", program.display());
             let out = Command::new("sh").args(["-c", &script]).stdout(writer).output().expect("run a shell");
             (out.status.signal(), out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
