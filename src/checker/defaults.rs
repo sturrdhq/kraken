@@ -214,15 +214,16 @@ fn left_out(
 }
 
 impl<'a> FnChecker<'a> {
+    /// Whether one of these parameters has a default value. Nearly every function has none, so this comes first in every call.
+    pub(super) fn has_default(&self, params: &[(String, Type, Span)]) -> bool {
+        let defaults = &self.registry.defaults;
+        !defaults.is_empty() && params.iter().any(|(.., place)| defaults.contains_key(place))
+    }
+
     /// Looks for the parameters that a call leaves out. True if the call can't be checked as it is: the default values
     /// have to be put in first, or there is a mistake, which is reported here. The arguments are checked then.
     pub(super) fn leaves_out_params(&mut self, function: &str, params: &[(&str, Span)], args: &'a [CallArg], call: Span) -> bool {
-        let defaults = &self.registry.defaults;
-        // Nearly every program has none, and nearly every call is complete.
-        if defaults.is_empty() || !params.iter().any(|(_, place)| defaults.contains_key(place)) {
-            return false;
-        }
-        match left_out(function, params, args, call, defaults) {
+        match left_out(function, params, args, call, &self.registry.defaults) {
             Ok(all) if all.is_empty() => return false,
             Ok(all) => self.complete(call, all),
             Err(found) => self.report(*found),

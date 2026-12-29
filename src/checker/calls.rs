@@ -872,7 +872,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let self_count = usize::from(receiver.is_some());
-        if !self.registry.defaults.is_empty() {
+        if self.has_default(&sig.params[self_count..]) {
             let params: Vec<(&str, Span)> = sig.params[self_count..].iter().map(|(name, _, place)| (name.as_str(), *place)).collect();
             let start = receiver.as_ref().map_or(span.start, |(object, _)| object.span.end);
             let name = self.as_called(sig, start..args.first().map_or(span.end, |arg| arg.span.start));
