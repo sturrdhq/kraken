@@ -19,6 +19,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `*m.entry(key).or_insert(0) += 1` | [`*m.get_or_insert(key, 0) += 1`](ref-maps.md#get_or_insert) |
 | `x.unwrap_or(0)`, `let Some(x) = y else {}` | `x else 0`, `let x = y else {}` |
 | `x.unwrap_or_else(\|e\| { log(e); 0 })` | [`x else e { log(e); 0 }`](optionals-and-errors.md#go-on-after-an-error) |
+| `if let Ok(x) = f() {} else {}`, `match` with `Ok` and `Err` | [`if let x = f() {} else err {}`](ref-if.md#if-let-with-a-call-that-can-fail) |
 | `b'a'`, `b"GET"` | [`'a'`](ref-bool-and-char.md#a-letter-as-a-byte) and [`"GET"`](ref-bytes.md#text-in-quotes), where bytes are needed |
 | `str::from_utf8(&data)` | [`data.text()`](ref-bytes.md#text-1) |
 | `match` | `when` |
@@ -75,6 +76,7 @@ fn main() {
 | :--- | :--- |
 | `x := 1` | `let x = 1`, and `let mut x = 1` to change it |
 | `(T, error)` and `if err != nil` | `-> T fails E` and `try` |
+| `if x, err := f(); err == nil {} else {}` | [`if let x = f() {} else err {}`](ref-if.md#if-let-with-a-call-that-can-fail) |
 | `nil` | `none`, only for types with a `?` |
 | A struct with options, or `WithPort(443)` | [Default values](ref-functions.md#default-values): `fn serve(host: &str, port: int = 8080)` |
 | `[]T`, `map[K]V` | `[T]`, `[K: V]` |

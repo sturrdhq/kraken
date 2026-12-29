@@ -174,7 +174,7 @@ fn main() {
 //> 20
 ```
 
-`load(2) else 0` is an error, because it would hide a real error behind a value for `none`.
+`load(2) else 0` is an error, because it would hide a real error behind a value for `none`. So is `if let x = load(2)`: [handle the error first](ref-if.md#if-let-with-a-call-that-can-fail).
 
 ## Size
 

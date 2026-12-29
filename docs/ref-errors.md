@@ -60,6 +60,7 @@ fn main() {
 | `f() else err { ... 0 }` | Runs the block, and its last line is the value |
 | `f() else { return }` | Leaves without looking at the error |
 | `f() else _ { ... }` | Goes on without looking at the error |
+| [`if let x = f() { ... } else err { ... }`](ref-if.md#if-let-with-a-call-that-can-fail) | Runs one block for the result, and the other one for the error |
 
 A block leaves with `return`, `fail`, `break`, `continue` or [`os.exit`](std-os.md#exit). If it doesn't leave, it goes on after the call. Then it has to give a value of the right type, and to name the error, or to say with `_` that it doesn't matter:
 
