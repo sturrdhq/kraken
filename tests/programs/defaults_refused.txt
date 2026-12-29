@@ -56,6 +56,12 @@ fn main() {}
 //> type mismatch: expected `str`, found `&str`
 //> copy the text:
 
+=== a_wrong_type_in_a_field
+struct Page { size: int = "a" }
+
+fn main() { print(Page().size) }
+//> type mismatch: expected `int`, found `&str`
+
 === a_default_decides_no_type
 fn one[T](x: T = 1) -> T { return x }
 
@@ -74,11 +80,46 @@ fn main() {}
 //> the function of an `impl` can't have default values
 //> write it in the trait `Shape`, and leave it out here
 
+=== it_needs_itself
+struct Node { below: [Node] = [Node()] }
+
+fn main() {}
+//> the default value of `below` needs itself
+
+=== a_generic_one_needs_itself
+struct Tree[T] { below: Tree[T]? = Tree() }
+
+fn main() { let _: Tree[int] = Tree() }
+//> the default value of `below` needs itself
+
+=== two_need_each_other
+struct Door { room: [Room] = [Room()] }
+
+struct Room { door: Door? = Door() }
+
+fn main() { let _ = Room() }
+//> the default value of `room` needs itself
+
+=== a_pointer_that_would_be_gone
+struct Retry { times: int = 3 }
+
+struct Job { retry: &Retry = &Retry() }
+
+fn main() { let _ = Job() }
+//> this value is gone after this statement, but `retry` still needs it
+//> without the `&`, the field has a value of its own:
+
 === nothing_for_one_without_a_value
 fn connect(host: &str, port: int = 8080) {}
 
 fn main() { connect() }
 //> `connect` needs `host`
+
+=== nothing_for_two_fields
+struct Options { port: int = 1, host: str, name: str }
+
+fn main() { print(Options(port: 2)) }
+//> `Options` needs `host` and `name`
 
 === the_order_of_the_names
 fn connect(host: &str, port: int = 8080, tls: bool = false) {}
@@ -136,6 +177,13 @@ fn connect(host: &str, port: int = 8080, tls: bool = false) {}
 fn main() { connect("a", true) }
 //> type mismatch: expected `int`, found `bool`
 //> to leave out `port`, write the name of the other one:
+
+=== a_variant_has_none
+enum Shape { Circle(size: float = 1.0) }
+
+fn main() {}
+//> a value of a variant can't have a default value
+//> only the parameters of a function and the fields of a struct can have one
 
 === a_variable_with_the_name_of_the_type
 enum Color { Red, Blue }

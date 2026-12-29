@@ -96,6 +96,28 @@ fn main() {
 //> 7 6 2
 //> [3, 4, 5] [2, 3]
 
+=== methods
+struct Door {
+    open: bool
+    fn new(open: bool = false) -> Door { return Door(open: open) }
+    fn push(&mut self, times: int = 1) -> &mut Door {
+        for _ in 0..times { self.open = !self.open }
+        return self
+    }
+    fn shown(&self, yes: &str = "open", no: &str = "closed") -> str { return (self.open ? yes : no).copy() }
+}
+
+fn main() {
+    let mut door = Door.new()
+    //~ let mut door = Door.new(false)
+    print(door.shown())
+    //~ print(door.shown("open", "closed"))
+    print(door.push().push(2).shown(no: "shut"))
+    //~ print(door.push(1).push(2).shown("open", no: "shut"))
+}
+//> closed
+//> open
+
 === generic_functions
 fn pick[T](first: T, other: T? = none, more: [T] = []) -> int {
     return (other == none ? 1 : 2) + more.len() as int
@@ -165,6 +187,65 @@ fn main() {
 }
 //> 6 5 [2, 3]
 
+=== the_fields_of_a_struct
+struct Options {
+    port: int = 8080
+    host: str
+    tls: bool = false
+    tags: [str] = []
+}
+
+fn main() {
+    let a = Options(host: "a.org")
+    //~ let a = Options(host: "a.org", port: 8080, tls: false, tags: [])
+    let b = Options(host: "b.org", tls: true)
+    //~ let b = Options(host: "b.org", tls: true, port: 8080, tags: [])
+    let c = Options(1, "c.org")
+    //~ let c = Options(1, "c.org", false, [])
+    print(a)
+    print(b)
+    print(c, a == Options(host: "a.org"))
+}
+//> Options(port: 8080, host: "a.org", tls: false, tags: [])
+//> Options(port: 8080, host: "b.org", tls: true, tags: [])
+//> Options(port: 1, host: "c.org", tls: false, tags: []) true
+
+=== all_fields_have_a_value
+struct Retry { times: int = 3, wait: float = 0.5 }
+
+struct Job { name: str = "job", retry: Retry = Retry(), then: Retry = Retry(times: 1) }
+
+fn run(job: &Job = &Job(name: "usual")) -> int { return job.retry.times + job.then.times }
+
+fn main() {
+    print(Retry(), Job())
+    print(run(), run(&Job(retry: Retry(times: 10))))
+}
+//> Retry(times: 3, wait: 0.5) Job(name: "job", retry: Retry(times: 3, wait: 0.5), then: Retry(times: 1, wait: 0.5))
+//> 4 11
+
+=== a_generic_struct
+struct Stack[T] { items: [T] = [], top: T? = none, size: int = 0 }
+
+fn main() {
+    let a: Stack[int] = Stack()
+    let b = Stack[str]()
+    let c = Stack(items: [1.5])
+    print(a, b, c)
+}
+//> Stack(items: [], top: none, size: 0) Stack(items: [], top: none, size: 0) Stack(items: [1.5], top: none, size: 0)
+
+=== each_struct_has_its_own_list
+struct Post { title: str, tags: [str] = ["new"] }
+
+fn main() {
+    let mut a = Post(title: "a")
+    let b = Post(title: "b")
+    a.tags.push("hot")
+    print(a.tags, b.tags, Post(title: "c").tags)
+}
+//> ["new", "hot"] ["new"] ["new"]
+
 === a_variable_with_the_name_of_the_constant
 const usual: int = 3
 const NAMES: [int; 2] = [1, 2]
@@ -173,6 +254,8 @@ const HOST: &str = "a.org"
 fn connect(host: &str = HOST, first: str = HOST.copy()) -> str {
     return f"{host} {first}"
 }
+
+struct Options { size: int = usual, all: [int] = [usual, usual + 1] }
 
 fn show(a: int = usual, b: int = -usual, c: [int; 2] = NAMES) -> str {
     return f"{a} {b} {c}"
@@ -188,7 +271,7 @@ fn main() {
     let HOST = "b.org"
     print(show(), usual, NAMES)
     print(connect(), connect(HOST))
-    print(inside(7))
+    print(Options(), inside(7))
     for usual in 8..9 {
         print(show(c: [usual, usual]))
     }
@@ -197,6 +280,6 @@ fn main() {
 }
 //> 3 -3 [1, 2] 50 x
 //> a.org a.org b.org a.org
-//> 7 -3 [1, 2]
+//> Options(size: 3, all: [3, 4]) 7 -3 [1, 2]
 //> 3 -3 [8, 8]
 //> 3 9 [1, 2]

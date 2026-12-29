@@ -8,28 +8,30 @@ const RUN: &str = include_str!("programs/defaults_run.txt");
 
 #[test]
 fn what_is_left_out_gets_its_default_value() {
-    must_run(RUN, 8);
+    must_run(RUN, 13);
 }
 
 #[test]
 fn the_program_is_the_same_as_with_the_values_written_out() {
-    must_be_the_same(RUN, 5);
+    must_be_the_same(RUN, 7);
 }
 
 #[test]
 fn mistakes_with_default_values_say_what_to_write() {
-    must_be_refused(include_str!("programs/defaults_refused.txt"), 20);
+    must_be_refused(include_str!("programs/defaults_refused.txt"), 27);
 }
 
 /// The line below the help has to be a program that works.
 #[test]
 fn the_help_shows_the_right_line() {
     let connect = "fn connect(host: &str, port: int = 8080, tls: bool = false) { print(host, port, tls) }\n\n";
+    let retry = "struct Retry { times: int = 3 }\n\n";
     let host = "const HOST: &str = \"a.org\"\n\n";
     for (before, wrong, right, after, printed) in [
         (connect, "fn main() { connect(\"a\", true) }", "fn main() { connect(\"a\", tls: true) }", "", "a 8080 true\n"),
         ("", "fn show(name: str = 4) { print(name) }", "fn show(name: str = \"4\") { print(name) }", "fn main() { show() }", "4\n"),
         (host, "fn show(name: str = HOST) { print(name) }", "fn show(name: str = HOST.copy()) { print(name) }", "fn main() { show() }", "a.org\n"),
+        (retry, "struct Job { retry: &Retry = &Retry() }", "struct Job { retry: Retry = Retry() }", "fn main() { print(Job().retry.times) }", "3\n"),
     ] {
         let program = |line: &str| Source::new("the_help_shows_the_right_line", &format!("{before}{line}\n\n{after}\n"));
         let found = text(&program(wrong).kraken(&["check"]).stderr);

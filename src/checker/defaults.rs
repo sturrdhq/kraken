@@ -1,4 +1,4 @@
-//! Default values: `fn connect(host: &str, port: int = 8080)`.
+//! Default values: `fn connect(host: &str, port: int = 8080)`, and the same for the fields of a struct.
 //!
 //! A call that leaves something out gets the default value written into it, and then its function is checked again. So every
 //! later step sees a call that somebody could have written, and the C code is the same as for that one.
@@ -36,7 +36,9 @@ const OF_DEFAULT: &str = "#::";
 pub(super) struct LeftOut {
     /// Where it belongs among the arguments.
     at: usize,
-    /// Where the parameter is, see `TypeRegistry::defaults`.
+    /// The name of the field, if the call has names.
+    field: Option<String>,
+    /// Where the parameter or the field is, see `TypeRegistry::defaults`.
     of: Span,
 }
 
@@ -105,8 +107,9 @@ impl Rewrite for Defaults<'_> {
             let mut value = value.clone();
             let mut copies = Copies { next: self.next };
             copies.move_to(&mut value, call);
+            let name = left_out.field.map(|field| Ident::new(field, copies.place(call)));
             let span = value.span;
-            args.insert(left_out.at, CallArg { name: None, value, span });
+            args.insert(left_out.at, CallArg { name, value, span });
         }
     }
 }
@@ -189,7 +192,7 @@ fn left_out(
     if !missing.is_empty() {
         return Err(Box::new(needs(function, &missing, span).with_code("argument-count")));
     }
-    Ok(absent().map(|at| LeftOut { at, of: params[at].1 }).collect())
+    Ok(absent().map(|at| LeftOut { at, field: None, of: params[at].1 }).collect())
 }
 
 impl<'a> FnChecker<'a> {
@@ -206,6 +209,36 @@ impl<'a> FnChecker<'a> {
             Ok(all) => self.complete(call, all),
             Err(found) => self.report(*found),
         }
+        self.check_args(args);
+        true
+    }
+
+    /// The same for the fields of the struct `name`. Missing ones without a default are reported later, all together.
+    pub(super) fn leaves_out_fields(&mut self, name: &str, args: &'a [CallArg], call: Span) -> bool {
+        let defaults = &self.registry.defaults;
+        let fields = &self.registry.structs[name].fields;
+        if defaults.is_empty() || !fields.iter().any(|(.., place)| defaults.contains_key(place)) {
+            return false;
+        }
+        let has_names = args.first().is_none_or(|arg| arg.name.is_some());
+        if args.iter().any(|arg| arg.name.is_some() != has_names) {
+            return false;
+        }
+        let is_given = |(i, (field, ..)): &(usize, &(String, Type, Span))| match has_names {
+            true => args.iter().any(|arg| arg.name.as_ref().is_some_and(|name| name.name == *field)),
+            false => *i < args.len(),
+        };
+        let absent = fields.iter().enumerate().filter(|field| !is_given(field));
+        let absent: Vec<&(String, Type, Span)> = absent.map(|(_, field)| field).collect();
+        if absent.is_empty() || absent.iter().any(|(.., place)| !defaults.contains_key(place)) {
+            return false;
+        }
+        let left_out = |(i, (field, _, place)): (usize, &&(String, Type, Span))| LeftOut {
+            at: args.len() + i,
+            field: has_names.then(|| field.clone()),
+            of: *place,
+        };
+        self.complete(call, absent.iter().enumerate().map(left_out).collect());
         self.check_args(args);
         true
     }
@@ -281,6 +314,7 @@ pub(super) struct Written<'p> {
     value: &'p Expr,
     /// The key in `TypeRegistry::defaults`.
     place: Span,
+    is_field: bool,
     /// The type has a type parameter in it. The value fits all of them then, see `fits_any`.
     depends: bool,
     /// The module that it is written in.
@@ -324,15 +358,26 @@ fn advice_for(one: &Written, found: &mut Diagnostic) {
             }
             _ => found.help = None,
         }
+    } else if one.is_field && matches!(one.value.kind, ExprKind::Unary { op: UnaryOp::Ref, .. }) && found.code == Some("borrowed-temporary") {
+        let and = |at: usize| (Span::new(at, at + 1), String::new());
+        found.help = Some("without the `&`, the field has a value of its own".to_string());
+        found.change = vec![and(one.ty.span.start), and(value.start)];
     }
 }
 
 impl<'p> ProgramChecker<'p> {
-    /// Notes the default values of all parameters. The names and the constants of the program are known by now.
+    /// Notes the default values of all parameters and fields. The names and the constants of the program are known by now.
     pub(super) fn collect_defaults(&mut self, program: &'p Program) -> Vec<Written<'p>> {
         let mut all = Vec::new();
         for item in &program.items {
             let of_type = type_params_of(item);
+            if let Item::Struct(s) = item {
+                for f in &s.fields {
+                    let Some(value) = f.default.as_deref() else { continue };
+                    let one = Written { name: &f.name, ty: &f.ty, value, place: f.name.span, is_field: true, depends: false, module: module_of(&s.name.name) };
+                    self.note_default(one, &[of_type], &[], &mut all);
+                }
+            }
             if let Item::Trait(t) = item {
                 t.functions.iter().for_each(|f| self.note_defaults_of(f, module_of(&t.name.name), of_type, true, &mut all));
             }
@@ -367,6 +412,7 @@ impl<'p> ProgramChecker<'p> {
                 }
             }
         }
+        self.find_endless_defaults(program, &all);
         all
     }
 
@@ -384,7 +430,7 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             };
             first = first.or(Some(p));
-            let one = Written { name: &p.name, ty: &p.ty, value, place: p.span, depends: false, module };
+            let one = Written { name: &p.name, ty: &p.ty, value, place: p.span, is_field: false, depends: false, module };
             self.note_default(one, &type_params, &f.params, all);
         }
     }
@@ -395,7 +441,7 @@ impl<'p> ProgramChecker<'p> {
         let depends = mentions(one.ty, &is_open);
         let wrong = |message: String, at: Span| Diagnostic::error(message, at).with_code("default-value");
         let name = &one.name.name;
-        let problem = if matches!(one.ty.kind, TypeKind::Ref { mutable: true, .. }) {
+        let problem = if !one.is_field && matches!(one.ty.kind, TypeKind::Ref { mutable: true, .. }) {
             let found = wrong(format!("`{name}` can't have a default value, because the function changes it"), one.value.span);
             Some(found.with_note("in a call without it, nobody could see what is changed"))
         } else if let Some(found) = self.problem_in(one.value, params) {
@@ -509,7 +555,50 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// Checks each default value once, as if somebody wrote it where the parameter is. Otherwise a mistake would
+    /// Reports each field whose default value makes a struct that needs the same default value again.
+    fn find_endless_defaults(&mut self, program: &'p Program, all: &[Written<'p>]) {
+        let structs = program.items.iter().filter_map(|item| match item {
+            Item::Struct(s) => Some((s.name.name.as_str(), s)),
+            _ => None,
+        });
+        let structs: HashMap<&str, &StructDecl> = structs.collect();
+        for one in all.iter().filter(|one| one.is_field) {
+            let mut seen = vec![one.place];
+            let mut open = vec![one.place];
+            let mut is_endless = false;
+            while let Some(place) = open.pop() {
+                let Some(Some(value)) = self.registry.defaults.get(&place) else { continue };
+                in_expr(value, &mut |node| {
+                    let Node::Expr(Expr { kind: ExprKind::Call { callee, args }, .. }) = node else { return };
+                    let Some(made) = name_of_struct(callee).and_then(|name| structs.get(name)) else { return };
+                    let has_names = args.first().is_none_or(|arg| arg.name.is_some());
+                    for (i, f) in made.fields.iter().enumerate() {
+                        let is_given = match has_names {
+                            true => args.iter().any(|arg| arg.name.as_ref().is_some_and(|name| name.name == f.name.name)),
+                            false => i < args.len(),
+                        };
+                        if is_given || f.default.is_none() {
+                            continue;
+                        }
+                        is_endless |= f.name.span == one.place;
+                        if !seen.contains(&f.name.span) {
+                            seen.push(f.name.span);
+                            open.push(f.name.span);
+                        }
+                    }
+                });
+            }
+            if is_endless {
+                let found = Diagnostic::error(format!("the default value of `{}` needs itself", one.name.name), one.value.span)
+                    .with_code("default-value")
+                    .with_note("it makes a struct that leaves this field out again, and that would never end");
+                self.report(found);
+                self.registry.defaults.insert(one.place, None);
+            }
+        }
+    }
+
+    /// Checks each default value once, as if somebody wrote it where the parameter or the field is. Otherwise a mistake would
     /// only show up in a call, maybe in another module.
     pub(super) fn check_defaults(&mut self, all: Vec<Written<'p>>) {
         for (i, one) in all.into_iter().enumerate() {
@@ -521,25 +610,29 @@ impl<'p> ProgramChecker<'p> {
             let key = format!("default#{i}");
             let value = one.value.clone();
             // Without a reference to the program: a mistake in the type is reported where the type is.
-            let ty = self.resolve_value_type(one.ty);
-            let sig = FnSig {
-                name: key.clone(),
-                has_self: false,
-                params: vec![(one.name.name.clone(), ty, one.ty.span)],
-                param_from: vec![Vec::new()],
-                return_type: Type::Void,
-                return_from: None,
-                error_type: None,
-                error_from: None,
-                gives_held: Vec::new(),
-                is_closure: false,
-                span,
-                places: SigPlaces::default(),
+            let kind = if one.is_field {
+                StmtKind::Let { mutable: false, name: one.name.clone(), ty: Some(one.ty.clone()), value }
+            } else {
+                let ty = self.resolve_value_type(one.ty);
+                let sig = FnSig {
+                    name: key.clone(),
+                    has_self: false,
+                    params: vec![(one.name.name.clone(), ty, one.ty.span)],
+                    param_from: vec![Vec::new()],
+                    return_type: Type::Void,
+                    return_from: None,
+                    error_type: None,
+                    error_from: None,
+                    gives_held: Vec::new(),
+                    is_closure: false,
+                    span,
+                    places: SigPlaces::default(),
+                };
+                self.registry.functions.insert(key.clone(), sig);
+                let callee = Box::new(Expr { kind: ExprKind::Ident(key.clone()), span: span.hidden(0) });
+                let args = vec![CallArg { name: None, value, span }];
+                StmtKind::Expr { expr: Expr { kind: ExprKind::Call { callee, args }, span: span.hidden(1) }, has_semi: false }
             };
-            self.registry.functions.insert(key.clone(), sig);
-            let callee = Box::new(Expr { kind: ExprKind::Ident(key.clone()), span: span.hidden(0) });
-            let args = vec![CallArg { name: None, value, span }];
-            let kind = StmtKind::Expr { expr: Expr { kind: ExprKind::Call { callee, args }, span: span.hidden(1) }, has_semi: false };
             let test = TestDecl {
                 name: Ident::new(key.clone(), span),
                 body: Block { stmts: vec![Stmt { kind, span }], span },

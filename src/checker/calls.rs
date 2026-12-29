@@ -1,7 +1,7 @@
 use super::answers::{DataAt, Leaf};
 use super::borrows::View;
 use super::c_structs::ZERO_REST;
-use super::defaults::is_put_in;
+use super::defaults::{is_put_in, needs};
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
 use super::*;
@@ -2176,6 +2176,9 @@ impl<'a> FnChecker<'a> {
                 .with_some_help(maker.map(|maker| format!("use `{name}.{maker}(...)` instead")));
             self.report(found);
         }
+        if self.leaves_out_fields(name, args, span) {
+            return ExprInfo::error();
+        }
         let (rest, args) = match args.split_last() {
             Some((last, before)) if last.is_rest() => (Some(last.span), before),
             _ => (None, args),
@@ -2252,15 +2255,14 @@ impl<'a> FnChecker<'a> {
                     let _ = self.check_expr(&arg.value, None);
                 }
             }
-            for (fname, _, place) in &def.fields {
-                if !provided.contains_key(fname.as_str()) && rest.is_none() && !is_union {
-                    let help = self.registry.c_layouts.contains_key(name).then_some(ZERO_REST);
-                    let found = Diagnostic::error(format!("missing field `{fname}` in `{name}` constructor"), span)
-                        .with_code("missing-field")
-                        .with_label(*place, "defined here")
-                        .with_some_help(help);
-                    self.report(found);
-                }
+            let is_missing = |(field, _, place): &&(String, Type, Span)| {
+                !provided.contains_key(field.as_str()) && !self.registry.defaults.contains_key(place)
+            };
+            let missing: Vec<(&str, Span)> =
+                def.fields.iter().filter(is_missing).map(|(field, _, place)| (field.as_str(), *place)).collect();
+            if !missing.is_empty() && rest.is_none() && !is_union {
+                let help = self.registry.c_layouts.contains_key(name).then_some(ZERO_REST);
+                self.report(needs(name, &missing, span).with_code("missing-field").with_some_help(help));
             }
         }
 

@@ -1675,8 +1675,8 @@ pub struct TypeRegistry {
     pub late_copies: HashMap<String, HashSet<Span>>,
     /// Every `p.a` that moves the field out of `p`, by function and place.
     pub moved_fields: HashMap<String, HashSet<Span>>,
-    /// The default value of each parameter that has one, by its place in the `params` of a function. None if it is wrong,
-    /// which is reported there.
+    /// The default value of each parameter and field that has one, by its place: the one in the `params` of a function or in
+    /// the `fields` of a struct. None if it is wrong, which is reported there.
     pub defaults: HashMap<Span, Option<Expr>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,

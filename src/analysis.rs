@@ -1768,7 +1768,7 @@ pub struct Symbol {
     pub type_params: Vec<String>,
     /// The `Json` in `parse[T = Json]`, by the name of the type parameter.
     type_defaults: Types,
-    /// `8080` for a parameter `port: int = 8080`.
+    /// `8080` for a field or a parameter `port: int = 8080`.
     pub default: Option<String>,
     /// Field types of a variant, or parameter types of a function, with their names. The `self` of
     /// a method isn't one of them.
@@ -2484,7 +2484,7 @@ impl Analysis {
                     format!("{parent}.{}({fields})", s.name)
                 }
             }
-            Kind::Field => typed(public),
+            Kind::Field => typed(public) + &s.with_default(),
             Kind::Fn | Kind::Method => format!("{public}{}", s.header),
             Kind::Const => match s.ty {
                 Ty::Unknown => format!("{public}const {}", s.name),
@@ -4053,6 +4053,7 @@ impl Walker {
                     let ty = self.ty(&field.ty);
                     let id = self.declare_member(&field.name, Kind::Field, field.span, ty, parent);
                     self.symbols[id].is_pub = field.is_pub || s.c.is_some();
+                    self.symbols[id].default = field.default.as_deref().map(value_text);
                 }
             }
             Item::Enum(e) => {
@@ -4156,7 +4157,12 @@ impl Walker {
 
     fn parts(&mut self, item: &Item) {
         match item {
-            Item::Struct(s) => s.fields.iter().for_each(|f| self.type_expr(&f.ty)),
+            Item::Struct(s) => {
+                for field in &s.fields {
+                    self.type_expr(&field.ty);
+                    self.default_value(field.default.as_deref(), &field.ty);
+                }
+            }
             Item::Enum(e) => {
                 for field in e.variants.iter().flat_map(|v| &v.fields) {
                     self.type_expr(&field.ty);
@@ -4267,7 +4273,7 @@ impl Walker {
         });
     }
 
-    /// The names in the default value of a parameter with this type.
+    /// The names in the default value of a parameter or a field with this type.
     fn default_value(&mut self, value: Option<&Expr>, ty: &TypeExpr) {
         if let Some(value) = value {
             self.expr(value);

@@ -5374,7 +5374,7 @@ impl Doc {
         }
         types.retain(|_, ty| *ty != Ty::Unknown);
         let default = |name: &str| {
-            let is_it = |p: &&Symbol| p.parent == Some(id) && p.kind == Kind::Param && p.name == name;
+            let is_it = |p: &&Symbol| p.parent == Some(id) && matches!(p.kind, Kind::Field | Kind::Param) && p.name == name;
             self.analysis.symbols.iter().find(is_it).map(Symbol::with_default).unwrap_or_default()
         };
         let label = |(name, ty): (Option<String>, Ty)| {
@@ -6809,7 +6809,7 @@ fn return_it() {}
 
     #[test]
     fn rename_changes_default_values() {
-        let src = "const SI|ZE: int = 1\nfn show(size: int = SIZE * 2) { print(size) }\nfn main() { show(size: SIZE) }";
+        let src = "const SI|ZE: int = 1\nstruct Page { size: int = SIZE }\nfn show(size: int = SIZE * 2) { print(size) }\nfn main() { show(size: SIZE) }";
         let reply = ask(src, "rename", vec![("newName", "WIDE".into())]);
         let changes = reply.get("result").get("changes").get(URI).clone();
         assert_eq!(edited(src, &changes), src.replace("SI|ZE", "WIDE").replace("SIZE", "WIDE"));
@@ -7357,15 +7357,18 @@ fn main() {
     #[test]
     fn default_values_are_shown() {
         let src = |body: &str| {
+            let types = "struct Options { port: int = 8080, host: str, tags: [str] = [\"new\"] }\n";
             let connect = "fn connect(host: &str, port: int = 8080) -> int { return port }\n";
-            format!("{connect}fn main() {{\n    {body}\n}}\n")
+            format!("{types}{connect}fn main() {{\n    {body}\n}}\n")
         };
         let label = |body: &str| {
             let reply = ask(&src(body), "signatureHelp", Vec::new());
             let signature = reply.get("result").get("signatures").as_arr().first().cloned();
             signature.and_then(|s| s.get("label").as_str().map(String::from)).unwrap_or_default()
         };
+        assert_eq!(label("let o = Options(|"), "Options(port: int = 8080, host: str, tags: [str] = [\"new\"])");
         assert_eq!(label("connect(\"a\", |)"), "connect(host: &str, port: int = 8080) -> int");
+        assert_eq!(hover(&src("let o = Options(host: \"a\")\n    print(o.po|rt)")), "```kraken\nport: int = 8080\n```");
         assert_eq!(hover(&src("print(conn|ect(\"a\"))")), "```kraken\nfn connect(host: &str, port: int = 8080) -> int\n```");
         assert_eq!(hover(&src("print(1)").replace("return port", "return po|rt")), "```kraken\nport: int = 8080\n```");
     }
