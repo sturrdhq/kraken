@@ -35,7 +35,7 @@ pub fn run(args: &[String]) {
     let mut unreadable = 0usize;
     let mut compile_errors = 0usize;
 
-    for (path, is_explicit) in &candidates {
+    'files: for (path, is_explicit) in &candidates {
         let test_names = match find_test_names(path) {
             Ok(names) => names,
             Err(err) => {
@@ -91,30 +91,36 @@ pub fn run(args: &[String]) {
             compile_errors += 1;
             continue;
         }
-        let (program, mut registry, check_errors) = project.check();
-        if !check_errors.is_empty() {
-            for error in &check_errors {
-                eprintln!("{}\n", project.render_with(error, &err_style));
+        let mut needs_all = false;
+        let (mut module, registry) = loop {
+            let (program, mut registry, check_errors) = if needs_all { project.check_all() } else { project.check() };
+            if !check_errors.is_empty() {
+                for error in &check_errors {
+                    eprintln!("{}\n", project.render_with(error, &err_style));
+                }
+                compile_errors += 1;
+                continue 'files;
             }
-            compile_errors += 1;
-            continue;
-        }
 
-        if let Err(problem) = c_code::ask(&project, &mut registry, opts.release) {
-            eprint!("{}", problem.render(&project, &err_style));
-            compile_errors += 1;
-            continue;
-        }
-        let mut module = ir::lower_tests(&program, &registry);
-        module.sources = project.shown_sources();
-        if let Err(errs) = ir::verify(&module) {
-            for e in errs {
-                eprintln!("error: internal IR error in `{path}`: {e}");
+            if let Err(problem) = c_code::ask(&project, &mut registry, opts.release) {
+                eprint!("{}", problem.render(&project, &err_style));
+                compile_errors += 1;
+                continue 'files;
             }
-            compile_errors += 1;
-            continue;
-        }
-        unused::remove_unused_std(&mut module, &registry);
+            let mut module = ir::lower_tests(&program, &registry);
+            module.sources = project.shown_sources();
+            if let Err(errs) = ir::verify(&module) {
+                for e in errs {
+                    eprintln!("error: internal IR error in `{path}`: {e}");
+                }
+                compile_errors += 1;
+                continue 'files;
+            }
+            if unused::remove_unused_std(&mut module, &registry) {
+                break (module, registry);
+            }
+            needs_all = true;
+        };
         crate::closures_here::keep_here(&mut module, &registry);
         crate::closure_versions::write_out(&mut module);
 

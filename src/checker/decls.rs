@@ -52,6 +52,8 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) versions: HashMap<String, usize>,
     /// How much code all versions together are.
     pub(super) written: usize,
+    /// See `Program::left_out`.
+    pub(super) left_out: Option<&'p HashSet<Span>>,
     /// How many versions of types are being written out now, each for a field of the one before.
     pub(super) types_inside: usize,
     /// The error for the version that went over a limit, after every mistake that was found before it. No
@@ -109,7 +111,13 @@ impl<'p> ProgramChecker<'p> {
         self.diagnostics.push(diagnostic);
     }
 
+    /// True for a function of the standard library that the program can't call. Its body isn't checked.
+    pub(super) fn is_left_out(&self, f: &FnDecl) -> bool {
+        self.left_out.is_some_and(|all| all.contains(&f.span))
+    }
+
     pub(super) fn check_program(&mut self, program: &'p Program) {
+        self.left_out = Some(&program.left_out);
         self.registry.file_starts.clone_from(&program.file_starts);
         self.registry.renamed.clone_from(&program.renamed);
         self.collect_type_names(program);
@@ -162,7 +170,9 @@ impl<'p> ProgramChecker<'p> {
             {
                 continue;
             }
-            if !self.is_generic(f) && !f.is_c {
+            if self.is_left_out(f) {
+                self.registry.left_out.insert(f.key());
+            } else if !self.is_generic(f) && !f.is_c {
                 let mut decl = self.check_function(f, &HashMap::new());
                 if let Some(same) = decl.as_mut().filter(|decl| **decl == *f) {
                     // `let m: [int: Hold[str]] = [:]` stays as it is, but the later stages need `Hold[str]`.

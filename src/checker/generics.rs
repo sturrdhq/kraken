@@ -472,6 +472,17 @@ impl Rewrite for ReplaceSelf<'_> {
     }
 }
 
+/// The functions of the library that the compiler can call for `function`, or in place of it, without a word about them in
+/// the program.
+pub(crate) fn also_calls(function: &str) -> Vec<String> {
+    let forms: &[&str] = match function {
+        "std/sync::catch_panic" | "std/sync::spawn" | "std/sync::spawn_os" => &["_only"],
+        WAIT_EACH => &["_only", "_or_fail", "_only_or_fail"],
+        _ => &[],
+    };
+    forms.iter().map(|form| format!("{function}{form}")).chain(json::calls_in_made(function)).collect()
+}
+
 /// Gives the functions of the library their full names in the code that the compiler makes.
 struct OfLibrary;
 
@@ -1837,6 +1848,9 @@ impl<'p> ProgramChecker<'p> {
                 }
                 self.in_versions.append(&mut v.found);
                 let key = v.decl.key();
+                if self.is_left_out(&v.decl) {
+                    self.registry.missed.get_or_insert(key.clone());
+                }
                 if self.two_names {
                     let env = v.env.clone();
                     let version = KnownVersion { declared: v.decl.name.span, env, origin: v.origin };
@@ -1849,6 +1863,9 @@ impl<'p> ProgramChecker<'p> {
             let closing = used_types.iter().filter(|name| self.registry.closes_itself(name));
             let closes: Vec<Version> =
                 closing.filter_map(|name| self.waiting.remove(&format!("{name}.close"))).collect();
+            // One that is left out belongs to a type that only stands in a type that nobody uses, as its field.
+            let (unused, closes): (Vec<_>, Vec<_>) = closes.into_iter().partition(|v| self.is_left_out(&v.decl));
+            self.registry.left_out.extend(unused.iter().map(|version| version.decl.key()));
             if closes.is_empty() {
                 break used_types;
             }
@@ -1917,6 +1934,7 @@ impl<'p> ProgramChecker<'p> {
             lengths: Vec::new(),
             file_starts: Vec::new(),
             renamed: HashSet::new(),
+            left_out: HashSet::new(),
         });
     }
 
@@ -2005,6 +2023,7 @@ impl<'p> ProgramChecker<'p> {
             templates: self.templates.clone(),
             traits: self.traits.clone(),
             written: self.written,
+            left_out: self.left_out,
             alone: true,
             impls_known: true,
             two_names: self.two_names,
@@ -2095,6 +2114,9 @@ impl<'p> ProgramChecker<'p> {
         let mut checked = Vec::new();
         for mut v in own {
             alone.in_versions.append(&mut v.found);
+            if alone.is_left_out(&v.decl) {
+                continue;
+            }
             let before = alone.diagnostics.len();
             let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
             alone.limit_as_in(&template);

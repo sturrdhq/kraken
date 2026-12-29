@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{IrConst, IrFormatPart, IrFunction, IrInst, IrModule, SHOW};
-use crate::names::{is_std, outermost};
+use crate::names::{is_std, note_missed, outermost};
 use crate::types::{Type, TypeRegistry};
 
 /// Finds what is used, beginning with the code of the program itself.
@@ -20,10 +20,15 @@ struct Search<'a> {
     used: HashSet<&'a str>,
     /// The functions that are used, but not searched yet.
     open: Vec<&'a IrFunction>,
+    /// One that is used, but wasn't checked.
+    missed: Option<String>,
 }
 
 impl<'a> Search<'a> {
     fn function(&mut self, name: &str) {
+        if self.registry.left_out.contains(name) {
+            self.missed.get_or_insert(name.to_string());
+        }
         if let Some(&function) = self.functions.get(name)
             && self.used.insert(&function.name)
         {
@@ -131,8 +136,10 @@ fn is_for_json(name: &str, registry: &TypeRegistry) -> bool {
     })
 }
 
-/// Removes every function and type of the standard library that the program can't reach.
-pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
+/// Removes every function and type of the standard library that the program can't reach. False if it reaches a function
+/// that wasn't checked (see `names::left_out`). Then the program has to be lowered again, after `Project::check_all`.
+#[must_use]
+pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) -> bool {
     let structs = module.structs.iter().map(|s| (&s.name[..], s.fields.iter().map(|(_, ty)| ty).collect()));
     let enums = module.enums.iter().map(|e| {
         let fields = e.variants.iter().flat_map(|variant| &variant.fields);
@@ -144,6 +151,7 @@ pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
         fields: structs.chain(enums).collect(),
         used: HashSet::new(),
         open: Vec::new(),
+        missed: None,
     };
     // A closure belongs to whoever has written it. What is in one of the library is only used if its function is.
     let is_own = |name: &&String| !is_std(outermost(name)) && !is_for_json(name, registry);
@@ -161,8 +169,13 @@ pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
         search.body(function);
     }
 
+    if let Some(missed) = &search.missed {
+        note_missed(missed);
+        return false;
+    }
     let used: HashSet<String> = search.used.into_iter().map(String::from).collect();
     module.functions.retain(|f| used.contains(&f.name));
     module.structs.retain(|s| used.contains(&s.name));
     module.enums.retain(|e| used.contains(&e.name));
+    true
 }

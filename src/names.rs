@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::ast::*;
-use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
+use crate::checker::{BUILTIN_ASSERT, also_calls, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Module, Project};
 use crate::reach;
@@ -40,6 +40,8 @@ pub struct Named {
     pub has_code: bool,
     /// Full names, each with the place where it is written.
     pub names: Vec<(String, Span)>,
+    /// Where its functions are.
+    pub functions: Vec<Span>,
 }
 
 /// Puts all files together. After a mistake, the program is still there for further checks.
@@ -58,9 +60,49 @@ pub fn join_with_names(project: &Project, with_tests: bool) -> (Program, Vec<Nam
         let imports = file.program.imports.iter().zip(&file.imports);
         let names = imports.filter_map(|(import, module)| Some((impls_in(project, (*module)?), import.path.span)));
         let item = Some(impls_in(project, file.module));
-        noted.push(Named { file: at, item, is_test: false, has_code: false, names: names.collect() });
+        noted.push(Named { file: at, item, is_test: false, has_code: false, names: names.collect(), functions: Vec::new() });
     }
     (program, noted, errors)
+}
+
+/// The functions of the standard library that the program can't call. To call one, some code has to name it, or the type
+/// that it belongs to, or something else that leads there. An `impl` away from its type runs for whoever has such a value,
+/// so its functions always count. So does the module with the traits of the language, which the compiler uses by itself.
+pub fn left_out(project: &Project, items: &[Named]) -> HashSet<Span> {
+    let in_std: Vec<bool> = project.files.iter().map(|file| file.path.starts_with("<std>")).collect();
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, item) in items.iter().enumerate() {
+        by_name.entry(item.item.as_deref().unwrap_or_default()).or_default().push(at);
+    }
+    let always = |name: &String| name.ends_with("::impl") || module_of(name) == LANGUAGE_MODULE;
+    let is_start = |item: &Named| !in_std[item.file] || item.item.as_ref().is_none_or(always);
+    let mut open: Vec<usize> = (0..items.len()).filter(|&at| is_start(&items[at])).collect();
+    let mut is_reached = vec![false; items.len()];
+    open.iter().for_each(|&at| is_reached[at] = true);
+    while let Some(at) = open.pop() {
+        let others = also_calls(items[at].item.as_deref().unwrap_or_default());
+        for name in items[at].names.iter().map(|(name, _)| name).chain(&others) {
+            for &next in by_name.get(&name[..]).into_iter().flatten() {
+                if !std::mem::replace(&mut is_reached[next], true) {
+                    open.push(next);
+                }
+            }
+        }
+    }
+    let others = items.iter().zip(is_reached).filter(|(_, is_reached)| !is_reached);
+    others.flat_map(|(item, _)| &item.functions).copied().collect()
+}
+
+/// Says that the program needs `function` after all, although `left_out` has it. Then it is checked again with all
+/// functions, so nothing but time is lost. But that should never happen: a debug build stops here, and the scripts with many
+/// programs give a file in `KRAKEN_MISSED`, which gets the name.
+pub fn note_missed(function: &str) {
+    if let Some(path) = std::env::var_os("KRAKEN_MISSED") {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        // Without the file, the script finds out by itself.
+        let _ = file.and_then(|mut file| std::io::Write::write_all(&mut file, format!("{function}\n").as_bytes()));
+    }
+    debug_assert!(false, "the program needs `{function}`, but `names::left_out` has it");
 }
 
 /// Stands for every `impl` in a module that isn't next to its type. No item can have this name.
@@ -76,6 +118,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
         lengths: Vec::new(),
         file_starts: project.files.iter().map(|file| file.start).collect(),
         renamed: HashSet::new(),
+        left_out: HashSet::new(),
     };
     let mut errors = Vec::new();
     let mut opened = BTreeMap::new();
@@ -128,7 +171,8 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
                         _ => item_name(&part).map(|name| name.name.clone()),
                     };
                     let has_code = matches!(part, Item::Fn(_)) || !part.functions().is_empty();
-                    noted.push(Named { file: file_idx, item, is_test, has_code, names: std::mem::take(own) });
+                    let functions = part.functions().iter().map(|f| f.span).collect();
+                    noted.push(Named { file: file_idx, item, is_test, has_code, names: std::mem::take(own), functions });
                 }
                 if !is_left_out && !is_reported(&part) {
                     program.items.push(part);

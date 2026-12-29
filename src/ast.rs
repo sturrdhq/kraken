@@ -17,6 +17,8 @@ pub struct Program {
     /// Where a name ends that is another one because of an `as`: `Settings` with `import { Opts as Settings }`, and
     /// `web.Opts` with `import "net" as web`.
     pub renamed: HashSet<usize>,
+    /// The functions of the standard library that nothing in the program leads to (see `names::left_out`).
+    pub left_out: HashSet<Span>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or

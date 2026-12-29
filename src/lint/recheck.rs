@@ -705,6 +705,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                 lengths: Vec::new(),
                 file_starts: Vec::new(),
                 renamed: HashSet::new(),
+                left_out: HashSet::new(),
             },
             imports: file.imports.clone(),
             errors: Vec::new(),

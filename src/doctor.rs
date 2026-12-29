@@ -202,7 +202,8 @@ fn translate(path: &Path) -> Result<String, String> {
     fs::write(path, PROGRAM).map_err(|err| cannot_write(path, &err))?;
     let project = modules::load(path, &Unsaved::new())
         .map_err(|err| format!("could not read `{}`: {err}", path.display()))?;
-    let (program, registry, errors) = project.check();
+    // Nothing takes the unused functions of the library out here.
+    let (program, registry, errors) = project.check_all();
     if let Some(error) = project.errors().chain(&errors).next() {
         return Err(error.message.clone());
     }

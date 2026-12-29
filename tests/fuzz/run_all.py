@@ -608,6 +608,8 @@ def main():
     print(f"kraken: {kraken}")
     print(f"workdir: {tmp}")
     print(f"seed: {seed}", flush=True)
+    # The compiler adds the name of a library function that it left out, but needed after all (names::note_missed).
+    missed = os.environ["KRAKEN_MISSED"] = os.path.join(tmp, "missed.txt")
 
     def cnt(normal, quick):
         if args.count is not None:
@@ -1011,6 +1013,12 @@ def main():
             print(f"[{status}] {name:12s} ({dt1 + dt2:5.1f}s)  {summary[:100]}", flush=True)
             if probs:
                 failed.append((name, probs, out2, err2))
+
+        if os.path.exists(missed):
+            names = sorted(set(open(missed).read().split("\n")) - {""})
+            failed.append(("left out", [f"the compiler left out `{name}`, but needed it" for name in names], "", ""))
+        else:
+            print("the compiler never had to check a program again")
 
         if failed:
             print(f"\n=== FAILURES === (repeat with --seed {seed})")

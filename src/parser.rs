@@ -641,6 +641,7 @@ impl<'a> Parser<'a> {
             lengths: std::mem::take(&mut self.lengths),
             file_starts: vec![0],
             renamed: Default::default(),
+            left_out: Default::default(),
         }
     }
 

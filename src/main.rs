@@ -757,9 +757,27 @@ fn compile_to_ir(
     release: bool,
     format: ErrorFormat,
 ) -> (ir::IrModule, types::TypeRegistry, modules::Project) {
-    let (program, mut registry, project) = check_program(path, manifest, format);
-    c_code::ask(&project, &mut registry, release).unwrap_or_else(|problem| stop_at_c(&problem, &project, format));
-    let mut module = ir::lower(&program, &registry);
+    let (program, registry, project) = check_program(path, manifest, format);
+    let (module, registry) = lower_checked(path, &program, registry, &project, release, format).unwrap_or_else(|| {
+        let (program, registry, _) = project.check_all();
+        let lowered = lower_checked(path, &program, registry, &project, release, format);
+        lowered.expect("all functions were checked")
+    });
+    (module, registry, project)
+}
+
+/// What a program does, without the parts of the standard library that it never uses. `None` if it uses a function that
+/// wasn't checked.
+fn lower_checked(
+    path: &str,
+    program: &ast::Program,
+    mut registry: types::TypeRegistry,
+    project: &modules::Project,
+    release: bool,
+    format: ErrorFormat,
+) -> Option<(ir::IrModule, types::TypeRegistry)> {
+    c_code::ask(project, &mut registry, release).unwrap_or_else(|problem| stop_at_c(&problem, project, format));
+    let mut module = ir::lower(program, &registry);
     module.sources = project.shown_sources();
     if let Err(errs) = ir::verify(&module) {
         let failure = |e| Failure::new("internal-error", format!("internal IR error: {e}")).in_file(path);
@@ -770,10 +788,12 @@ fn compile_to_ir(
         }
         process::exit(1);
     }
-    unused::remove_unused_std(&mut module, &registry);
+    if !unused::remove_unused_std(&mut module, &registry) {
+        return None;
+    }
     closures_here::keep_here(&mut module, &registry);
     closure_versions::write_out(&mut module);
-    (module, registry, project)
+    Some((module, registry))
 }
 
 /// Builds the C code that a program uses. Prints the mistakes and stops if there are any.

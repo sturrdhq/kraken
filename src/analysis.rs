@@ -9166,7 +9166,7 @@ pub(crate) mod tests {
     fn compare_with_library(src: &str) -> Option<Vec<(String, Ty, String)>> {
         let main = Path::new("/nowhere/main.kr");
         let project = modules::load(main, &[(main.to_path_buf(), src.to_string())].into()).ok()?;
-        let (program, registry, errors) = project.check();
+        let (program, registry, errors) = project.check_all();
         if project.errors().next().is_some() || !errors.is_empty() {
             return None;
         }
