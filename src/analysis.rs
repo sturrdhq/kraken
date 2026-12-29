@@ -10945,15 +10945,15 @@ fn main() {
                 }
             }
         }
-        // 6 of them are like `when n { 0 { view() } 1 { f"a{n}" } _ { own() } }`. 0.6.0 refused them without saying what to
-        // write, and now the compiler asks for the `.copy()` that makes them right.
-        assert_eq!(checked, 1552);
+        // Also 24 like `when n { 0 { view() } 1 { f"a{n}" } _ { own() } }`: formatted text at the end of a block is a `str`, so the
+        // compiler asks for the `.copy()` of the others that makes them right.
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
             wrong.len(),
             wrong.join("\n")
         );
+        assert_eq!(checked, 1570);
     }
 
     /// Functions as values: every way to get one, and to call one.
