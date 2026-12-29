@@ -1507,8 +1507,10 @@ mod tests {
         };
         let (repaired, failed) = repair_all(places, "unhandled error", "Handle the error");
         assert!(repaired > 15, "{repaired}");
-        // An `else` without a name that comes after it is for the `none` then, and the message says so.
-        let failed: Vec<String> = failed.into_iter().filter(|text| !text.contains("ambiguous `else`")).collect();
+        // An `else` without a name that comes after it is for the `none` then, and the message says so. And where the call is
+        // the last line of a closure, the next message asks whether the closure gives its value back.
+        let is_next = |text: &String| text.contains("ambiguous `else`") || text.contains("this closure doesn't say whether");
+        let failed: Vec<String> = failed.into_iter().filter(|text| !is_next(text)).collect();
         assert_eq!(failed, [""; 0]);
     }
 

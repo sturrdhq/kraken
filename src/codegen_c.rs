@@ -18304,7 +18304,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
         let c_src = emit_c(&module, reg);
         let mut clang = Command::new("clang")
-            .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", "-"])
+            .args(["-std=c11", "-fwrapv", "-fexceptions", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", "-"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
