@@ -762,7 +762,7 @@ fn main() {
     let last = xs.last() else { return }
     *last = 2
 }
-//> cannot assign through a read-only `&` borrow
+//> cannot change what `last` points at, because `last` is a `&`
 
 === last_of_a_map
 fn main() { let ages = ["Ada": 36]
