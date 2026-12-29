@@ -12,7 +12,7 @@ const HASHABLE: &str = include_str!("programs/hashable_run.txt");
 
 #[test]
 fn keys_made_of_others_are_found_again() {
-    must_run(RUN, 21);
+    must_run(RUN, 22);
 }
 
 #[test]

@@ -646,3 +646,23 @@ fn main() {
 //> false
 //> false 1 1 1
 //> false 1 1
+
+=== rooms_with_an_optional_as_key
+// The same with an optional as the key, also `none`.
+struct Room {
+    rooms: [int?: Room]
+}
+
+fn main() {
+    let mut a = Room(rooms: [:])
+    a.rooms[none] = Room(rooms: [:])
+    a.rooms[3] = Room(rooms: [:])
+    let mut b = Room(rooms: [:])
+    b.rooms[3] = Room(rooms: [:])
+    b.rooms[none] = Room(rooms: [:])
+    print(a == b)
+    b.rooms[none].rooms[1] = Room(rooms: [:])
+    print(a == b)
+}
+//> true
+//> false
