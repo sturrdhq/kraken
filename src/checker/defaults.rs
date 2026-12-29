@@ -10,8 +10,11 @@ use crate::names::{module_of, without_impl};
 use crate::span::{Diagnostic, Span};
 use crate::types::{FnSig, SigPlaces, Type};
 
+use super::c_structs::ZERO_REST;
 use super::decls::ProgramChecker;
 use super::generics::{Rewrite, mentions, type_params_of};
+use super::numbers::becomes_number;
+use super::quoted::gives_only_quoted;
 use super::stmts::is_assignable;
 use super::traits::is_name_of;
 use super::wording::{count, or_similar, short};
@@ -114,6 +117,24 @@ impl Rewrite for Defaults<'_> {
     }
 }
 
+/// How the value of `arg` is written, or `...` if that is too long.
+fn text_of(arg: &CallArg) -> String {
+    arg.value.text_with(None).unwrap_or("...".to_string())
+}
+
+/// How `ty` is written where it is known without its module.
+fn text_of_type(ty: &TypeExpr) -> String {
+    let text = fmt_type(ty);
+    let mut pieces = text.split("::").peekable();
+    let mut short = String::new();
+    while let Some(piece) = pieces.next() {
+        let is_module = pieces.peek().is_some();
+        let name = piece.rfind([' ', '[', '(', '&', '*']).map_or(0, |at| at + 1);
+        short.push_str(if is_module { &piece[..name] } else { piece });
+    }
+    short
+}
+
 /// `host`, or `host` and `port`.
 fn names_of(all: &[(&str, Span)]) -> String {
     let quoted: Vec<String> = all.iter().map(|(name, _)| format!("`{name}`")).collect();
@@ -125,7 +146,7 @@ fn names_of(all: &[(&str, Span)]) -> String {
 }
 
 /// Each of these is needed, but `what` leaves it out.
-pub(super) fn needs(what: &str, missing: &[(&str, Span)], span: Span) -> Diagnostic {
+fn needs(what: &str, missing: &[(&str, Span)], span: Span) -> Diagnostic {
     let found = Diagnostic::error(format!("`{what}` needs {}", names_of(missing)), span);
     missing.iter().fold(found, |found, (_, place)| found.with_label(*place, "defined here"))
 }
@@ -159,8 +180,9 @@ fn left_out(
                     let mut in_order: Vec<&str> = args.iter().filter_map(|arg| Some(arg.name.as_ref()?.name.as_str())).collect();
                     let place = |name: &str| params.iter().position(|(param, _)| is_name_of(name, param));
                     in_order.sort_by_key(|name| place(name));
-                    let named: Vec<String> = in_order.iter().map(|name| format!("{name}: ...")).collect();
-                    let before = args.iter().take_while(|arg| arg.name.is_none()).map(|_| "...".to_string());
+                    let value_of = |name: &str| args.iter().find(|arg| arg.name.as_ref().is_some_and(|own| own.name == name)).map_or("...".to_string(), text_of);
+                    let named: Vec<String> = in_order.iter().map(|name| format!("{name}: {}", value_of(name))).collect();
+                    let before = args.iter().take_while(|arg| arg.name.is_none()).map(text_of);
                     let call: Vec<String> = before.chain(named).collect();
                     let found = wrong(format!("`{}` comes before `{later}`", name.name), name.span);
                     return Err(Box::new(found.with_help(format!("the arguments have the same order as the parameters: `{function}({})`", call.join(", ")))));
@@ -243,16 +265,51 @@ impl<'a> FnChecker<'a> {
         true
     }
 
-    /// The message for a struct that gets only its first `given` fields. Without default values, their number says enough.
-    pub(super) fn needs_fields(&self, name: &str, given: usize, call: Span) -> Option<Diagnostic> {
+    /// Whether a field of the struct `name` has a default value.
+    pub(super) fn has_defaults(&self, name: &str) -> bool {
+        self.registry.structs[name].fields.iter().any(|(.., place)| self.registry.defaults.contains_key(place))
+    }
+
+    /// The message for the struct `name`, where `args` leave out fields without a default value. None if there are no such
+    /// fields.
+    pub(super) fn needs_fields(&self, name: &str, args: &[CallArg], call: Span) -> Option<Diagnostic> {
         let fields = &self.registry.structs[name].fields;
-        let has_default = |place: &Span| self.registry.defaults.contains_key(place);
-        if !fields.iter().any(|(.., place)| has_default(place)) {
+        let name_at = |(i, arg): (usize, &CallArg)| match &arg.name {
+            Some(name) => name.name.clone(),
+            None => fields[i].0.clone(),
+        };
+        let given: Vec<String> = args.iter().enumerate().map(name_at).collect();
+        let is_missing = |(field, _, place): &&(String, Type, Span)| !given.contains(field) && !self.registry.defaults.contains_key(place);
+        let missing: Vec<(&str, Span)> = fields.iter().filter(is_missing).map(|(field, _, place)| (field.as_str(), *place)).collect();
+        if missing.is_empty() {
             return None;
         }
-        let missing = fields.get(given..)?.iter().filter(|(.., place)| !has_default(place));
-        let missing: Vec<(&str, Span)> = missing.map(|(field, _, place)| (field.as_str(), *place)).collect();
-        (!missing.is_empty()).then(|| needs(name, &missing, call))
+        let found = needs(name, &missing, call);
+        if self.registry.c_layouts.contains_key(name) {
+            return Some(found.with_help(ZERO_REST));
+        }
+        let given = given.iter().zip(args).filter(|(_, arg)| !is_put_in(arg.value.span)).map(|(field, arg)| format!("{field}: {}", text_of(arg)));
+        let all: Vec<String> = given.chain(missing.iter().map(|(field, _)| format!("{field}: ..."))).collect();
+        let line = format!("{name}({})", all.join(", "));
+        let them = if missing.len() == 1 { "it" } else { "them" };
+        // The types of `Stack[int]` belong to the version, and may not be written there.
+        let is_short = line.len() < 100 && !name.contains('[');
+        Some(found.with_some_help(is_short.then(|| format!("write {them} too: `{line}`"))))
+    }
+
+    /// The value at `at` has the wrong type for the field in this place, because nothing says which field it is for. If it
+    /// fits a later one, the help is to write the names: `Options(host: "a")` for `Options("a")`.
+    pub(super) fn or_with_fields(&mut self, fields: &[(String, Type, Span)], args: &[CallArg], at: usize, given: &Type) {
+        let (first, value) = (&fields[at].0, &args[at].value);
+        let mut fitting = fields[at + 1..].iter().filter(|(_, ty, _)| self.can_be(value, given, ty));
+        let Some((meant, ..)) = fitting.next() else { return };
+        let is_last = args.get(at + 1).is_none_or(|next| is_put_in(next.value.span));
+        let is_clear = is_last && fitting.next().is_none();
+        let Some(found) = self.diagnostics.last_mut() else { return };
+        found.help = Some(format!("without names, this value is for `{first}`, so write the names of the fields"));
+        let names = fields[..at].iter().map(|(field, ..)| field).chain([meant]);
+        let named = names.zip(args).map(|(field, arg)| (Span::new(arg.value.span.start, arg.value.span.start), format!("{field}: ")));
+        found.change = if is_clear { named.collect() } else { Vec::new() };
     }
 
     /// The message for a function that is used as a value, where the type `wanted` has only the parameters without default
@@ -272,6 +329,18 @@ impl<'a> FnChecker<'a> {
         Some(found)
     }
 
+    /// Adds the closure to write if a method gives one item to `function`, and all other parameters have default values.
+    pub(super) fn or_in_closure(&self, found: Diagnostic, function: &str) -> Diagnostic {
+        let Some([(first, ..), others @ ..]) = self.registry.functions.get(function).map(|sig| &sig.params[..]) else { return found };
+        if others.is_empty() || !others.iter().all(|(.., place)| self.registry.defaults.contains_key(place)) {
+            return found;
+        }
+        let (first, function) = (first.trim_start_matches('_'), short(function));
+        found
+            .with_note("a function that is used as a value has no default values")
+            .with_help(format!("write a closure that calls it: `|{first}| {function}({first})`"))
+    }
+
     /// The first of `args` has the wrong type. If it fits a later parameter that has its default value, the name was
     /// forgotten: `connect("a", true)` for `connect("a", tls: true)`.
     pub(super) fn or_with_name(&mut self, params: &[(String, Type, Span)], args: &[CallArg], given: &Type) {
@@ -280,7 +349,7 @@ impl<'a> FnChecker<'a> {
         if arg.name.is_some() || is_put_in(arg.value.span) {
             return;
         }
-        let Some(((meant, ..), _)) = both.find(|((_, ty, _), arg)| is_put_in(arg.value.span) && is_assignable(self.registry, ty, given)) else {
+        let Some(((meant, ..), _)) = both.find(|((_, ty, _), later)| is_put_in(later.value.span) && self.can_be(&arg.value, given, ty)) else {
             return;
         };
         if let Some(found) = self.diagnostics.last_mut() {
@@ -289,6 +358,16 @@ impl<'a> FnChecker<'a> {
             found.help = Some(format!("to leave out `{skipped}`, write the name of the other one"));
             found.change = vec![(Span::new(start, start), format!("{meant}: "))];
         }
+    }
+
+    /// Whether `value` fits where a `ty` is needed. It has the type `given` where nothing says which one is needed.
+    fn can_be(&self, value: &Expr, given: &Type, ty: &Type) -> bool {
+        let wanted = ty.in_sum();
+        let is_right_literal = match &value.kind {
+            ExprKind::Literal(Literal::Int { suffix: None, .. }) => matches!(wanted, Type::Int(_)),
+            _ => *wanted == Type::Str && gives_only_quoted(value),
+        };
+        !given.is_error() && (is_right_literal || is_assignable(self.registry, ty, given) || becomes_number(ty, given))
     }
 
     fn complete(&mut self, call: Span, left_out: Vec<LeftOut>) {
@@ -384,10 +463,11 @@ impl<'p> ProgramChecker<'p> {
         for item in &program.items {
             let of_type = type_params_of(item);
             if let Item::Struct(s) = item {
+                let fields: Vec<&Ident> = s.fields.iter().map(|f| &f.name).collect();
                 for f in &s.fields {
                     let Some(value) = f.default.as_deref() else { continue };
                     let one = Written { name: &f.name, ty: &f.ty, value, place: f.name.span, is_field: true, depends: false, module: module_of(&s.name.name) };
-                    self.note_default(one, &[of_type], &[], &mut all);
+                    self.note_default(one, &[of_type], &fields, &mut all);
                 }
             }
             if let Item::Trait(t) = item {
@@ -443,12 +523,13 @@ impl<'p> ProgramChecker<'p> {
             };
             first = first.or(Some(p));
             let one = Written { name: &p.name, ty: &p.ty, value, place: p.span, is_field: false, depends: false, module };
-            self.note_default(one, &type_params, &f.params, all);
+            let params: Vec<&Ident> = f.params.iter().map(|p| &p.name).collect();
+            self.note_default(one, &type_params, &params, all);
         }
     }
 
-    /// `params` are the parameters of the function.
-    fn note_default(&mut self, one: Written<'p>, type_params: &[&[Ident]], params: &[Param], all: &mut Vec<Written<'p>>) {
+    /// `params` are the parameters of the function, or the fields of the struct.
+    fn note_default(&mut self, one: Written<'p>, type_params: &[&[Ident]], params: &[&Ident], all: &mut Vec<Written<'p>>) {
         let is_open = |name: &str| type_params.iter().any(|own| own.iter().any(|p| p.name == name));
         let depends = mentions(one.ty, &is_open);
         let wrong = |message: String, at: Span| Diagnostic::error(message, at).with_code("default-value");
@@ -456,7 +537,7 @@ impl<'p> ProgramChecker<'p> {
         let problem = if !one.is_field && matches!(one.ty.kind, TypeKind::Ref { mutable: true, .. }) {
             let found = wrong(format!("`{name}` can't have a default value, because the function changes it"), one.value.span);
             Some(found.with_note("in a call without it, nobody could see what is changed"))
-        } else if let Some(found) = self.problem_in(one.value, params) {
+        } else if let Some(found) = self.problem_in(one.value, &one, params) {
             Some(found)
         } else if depends && !fits_any(one.ty, one.value) {
             let found = wrong(format!("this default value doesn't fit every type that `{name}` can have"), one.value.span);
@@ -505,19 +586,37 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// Why this can't be a default value. It has to be the same in every call, without any work.
-    fn problem_in(&self, value: &Expr, params: &[Param]) -> Option<Diagnostic> {
+    /// The help for a value that can only be worked out in the function.
+    fn in_function(one: &Written, does: &str) -> String {
+        let name = &one.name.name;
+        if one.is_field {
+            return format!("leave out the default value, and {does} in a function that makes the struct, such as `new`");
+        }
+        let ty = match one.ty.kind {
+            TypeKind::Optional(_) => text_of_type(one.ty),
+            _ => text_of_type(&TypeExpr { kind: TypeKind::Optional(Box::new(one.ty.clone())), span: one.ty.span }),
+        };
+        let value = one.value.text_with(None).unwrap_or("...".to_string());
+        format!("use an optional, `{name}: {ty} = none`, and {does} in the function: `let {name} = {name} else {value}`")
+    }
+
+    /// Why `value`, a part of the default value `one`, can't be there. It has to be the same in every call, without any work.
+    fn problem_in(&self, value: &Expr, one: &Written, params: &[&Ident]) -> Option<Diagnostic> {
         let wrong = |message: String, at: Span| Some(Diagnostic::error(message, at).with_code("default-value"));
-        let inside = |value: &Expr| self.problem_in(value, params);
+        let inside = |value: &Expr| self.problem_in(value, one, params);
         match &value.kind {
             ExprKind::Literal(_) => None,
             ExprKind::Format(parts) if parts.iter().all(|part| matches!(part, FormatPart::Text(_))) => None,
-            ExprKind::Ident(name) if params.iter().any(|p| p.name.name == *name) => {
+            ExprKind::Ident(name) if !one.is_field && params.iter().any(|p| p.name == *name) => {
                 let found = wrong(format!("a default value can't use another parameter, here `{name}`"), value.span)?;
-                Some(found.with_help("use an optional with `= none`, and give it its value in the function: `let limit = limit else size * 2`"))
+                Some(found.with_help(Self::in_function(one, "work out the value")))
             }
             // A mistake in a constant is reported where the constant is.
             ExprKind::Ident(name) if self.registry.consts.contains_key(name) || self.registry.wrong_consts.contains(name) => None,
+            ExprKind::Ident(name) if one.is_field && params.iter().any(|field| field.name == *name) => {
+                let found = wrong(format!("a default value can't use another field, here `{name}`"), value.span)?;
+                Some(found.with_help(Self::in_function(one, "work out the value")))
+            }
             // `int.max`, or a variant without values.
             ExprKind::Field { object, .. } if matches!(&object.kind, ExprKind::Ident(name) if is_builtin_type(name) || self.is_enum(name)) => None,
             ExprKind::Unary { op: UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot | UnaryOp::Ref, expr } => inside(expr),
@@ -530,9 +629,8 @@ impl<'p> ProgramChecker<'p> {
             ExprKind::Call { callee, args } if args.is_empty() && self.is_copy_of_constant(callee) => None,
             ExprKind::Call { .. } => {
                 let found = wrong("a default value can't call a function".to_string(), value.span)?;
-                Some(found.with_note("the call would run each time the value is left out, and nobody would see it there").with_help(
-                    "use an optional with `= none`, and call it in the function: `let now = now else time.now()`",
-                ))
+                let why = "the call would run each time the value is left out, and nobody would see it there";
+                Some(found.with_note(why).with_help(Self::in_function(one, "call it")))
             }
             _ => {
                 let found = wrong("this can't be a default value".to_string(), value.span)?;

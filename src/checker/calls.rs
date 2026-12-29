@@ -1,7 +1,6 @@
 use super::answers::{DataAt, Leaf};
 use super::borrows::View;
-use super::c_structs::ZERO_REST;
-use super::defaults::{is_put_in, needs};
+use super::defaults::is_put_in;
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
 use super::*;
@@ -921,6 +920,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let can_edit = !sig.name.contains('[') && module_of(&sig.name) == module_of(&self.fn_name);
+        let leaves_out = args.iter().any(|arg| is_put_in(arg.value.span));
         for (arg, (pname, pty, pspan)) in args.iter().zip(&sig.params[self_count..]) {
             if let Some(n) = &arg.name
                 && !is_name_of(&n.name, pname)
@@ -945,9 +945,11 @@ impl<'a> FnChecker<'a> {
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
             let errors = self.diagnostics.len();
+            // After a mistake, `info` has no type any more.
+            let given = leaves_out.then(|| info.ty.clone());
             self.check_type_for(pty, &mut info, &arg.value, Wanted::Param(*pspan));
-            if self.diagnostics.len() > errors {
-                self.or_with_name(&sig.params[arg_infos.len()..], &args[arg_infos.len() - self_count..], &info.ty);
+            if let Some(given) = given.filter(|_| self.diagnostics.len() > errors) {
+                self.or_with_name(&sig.params[arg_infos.len()..], &args[arg_infos.len() - self_count..], &given);
             }
 
             // Reborrow `&mut T` arguments when passed to a `&mut T` or `&T` (or `&str`) parameter,
@@ -2208,24 +2210,35 @@ impl<'a> FnChecker<'a> {
         let lock_start = self.held();
 
         if all_positional {
-            if args.len() != def.fields.len() {
-                if let Some(found) = self.needs_fields(name, args.len(), span) {
-                    self.report(found.with_code("field-count"));
-                    return ExprInfo::error();
-                }
+            let is_short = args.len() < def.fields.len() && self.has_defaults(name);
+            if args.len() != def.fields.len() && !is_short {
                 let message = format!("`{name}` has {}, found {}", count(def.fields.len(), "field"), args.len());
                 self.report(Diagnostic::error(message, span).with_code("field-count"));
                 return ExprInfo::error();
             }
-            for (arg, (fname, fty, _)) in args.iter().zip(&def.fields) {
+            let leaves_out = is_short || args.iter().any(|arg| is_put_in(arg.value.span));
+            let before = self.diagnostics.len();
+            for (at, (arg, (fname, fty, _))) in args.iter().zip(&def.fields).enumerate() {
                 let mut info = self.check_expr(&arg.value, Some(fty));
                 self.needs_value(&mut info, &arg.value);
+                let errors = self.diagnostics.len();
+                // After a mistake, `info` has no type any more.
+                let given = leaves_out.then(|| info.ty.clone());
                 self.check_value_type(fty, &mut info, &arg.value);
+                if let Some(given) = given.filter(|_| self.diagnostics.len() > errors) {
+                    self.or_with_fields(&def.fields, args, at, &given);
+                }
                 self.consume_value(&info, arg.value.span);
                 self.hold_argument(&info);
                 max_depth = max_depth.max(info.value_depth);
                 min_write_depth = min_write_depth.min(info.write_depth);
                 combine_borrows(&mut borrows, self.pointers_of_field(info, &made, fname));
+            }
+            if is_short {
+                if let Some(found) = self.needs_fields(name, args, span).filter(|_| self.diagnostics.len() == before) {
+                    self.report(found.with_code("field-count"));
+                }
+                return ExprInfo::error();
             }
         } else {
             let mut provided: HashMap<&str, Span> = HashMap::new();
@@ -2259,14 +2272,11 @@ impl<'a> FnChecker<'a> {
                     let _ = self.check_expr(&arg.value, None);
                 }
             }
-            let is_missing = |(field, _, place): &&(String, Type, Span)| {
-                !provided.contains_key(field.as_str()) && !self.registry.defaults.contains_key(place)
-            };
-            let missing: Vec<(&str, Span)> =
-                def.fields.iter().filter(is_missing).map(|(field, _, place)| (field.as_str(), *place)).collect();
-            if !missing.is_empty() && rest.is_none() && !is_union {
-                let help = self.registry.c_layouts.contains_key(name).then_some(ZERO_REST);
-                self.report(needs(name, &missing, span).with_code("missing-field").with_some_help(help));
+            if rest.is_none()
+                && !is_union
+                && let Some(found) = self.needs_fields(name, args, span)
+            {
+                self.report(found.with_code("missing-field"));
             }
         }
 
