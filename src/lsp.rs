@@ -6083,7 +6083,7 @@ impl Around<'_> {
                 self.block(then_branch);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => self.expr(nested),
-                    Some(ElseBranch::Block(block)) => self.block(block),
+                    Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => self.block(block),
                     None => {}
                 }
             }

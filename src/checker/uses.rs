@@ -157,7 +157,7 @@ impl<'a> Uses<'a> {
                 self.add_block(then_branch, Some(number));
                 match else_branch.as_deref() {
                     None => {}
-                    Some(ElseBranch::Block(block)) => self.add_block(block, Some(number)),
+                    Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => self.add_block(block, Some(number)),
                     Some(ElseBranch::If(e)) => self.add_expr(e, number),
                 }
             }
@@ -214,7 +214,7 @@ fn has_no_end(expr: &Expr) -> bool {
             leaves(then_branch)
                 && match else_branch.as_deref() {
                     None => false,
-                    Some(ElseBranch::Block(block)) => leaves(block),
+                    Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => leaves(block),
                     Some(ElseBranch::If(expr)) => has_no_end(expr),
                 }
         }
@@ -354,6 +354,7 @@ impl<'s> Search<'s> {
                     && match else_branch.as_deref() {
                         None => false,
                         Some(ElseBranch::Block(block)) => gone(block),
+                        Some(ElseBranch::Named(name, block)) => name.name != self.name && gone(block),
                         Some(ElseBranch::If(expr)) => self.is_gone_after(expr),
                     }
             }
@@ -420,6 +421,10 @@ impl<'s> Search<'s> {
                 };
                 read(cond).or_else(in_then).or_else(|| match else_branch.as_deref()? {
                     ElseBranch::Block(b) => block_reads(b),
+                    ElseBranch::Named(b, block) => {
+                        let until = self.until.filter(|until| *until != b.name);
+                        Search { until, ..*self }.in_block(block).filter(|_| b.name != name)
+                    }
                     ElseBranch::If(e) => read(e),
                 })
             }
@@ -474,7 +479,7 @@ mod tests {
             StmtKind::While { body, .. } | StmtKind::For { body, .. } => vec![body],
             StmtKind::Expr { expr, .. } | StmtKind::Let { value: expr, .. } => match &expr.kind {
                 ExprKind::If { then_branch, else_branch, .. } => match else_branch.as_deref() {
-                    Some(ElseBranch::Block(other)) => vec![then_branch, other],
+                    Some(ElseBranch::Block(other) | ElseBranch::Named(_, other)) => vec![then_branch, other],
                     _ => vec![then_branch],
                 },
                 ExprKind::When { arms, .. } => arms.iter().map(|arm| &arm.body).collect(),

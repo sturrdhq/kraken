@@ -2155,6 +2155,17 @@ enum BeforeElse {
     Value(LocalId),
 }
 
+/// When the new values made for `f(..)` in `f(..) else ..` close, if the part after `else` runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Closes {
+    /// Nothing in the part can point into them.
+    BeforeElse,
+    /// The error can point into them, and nothing after the part does.
+    AfterElse,
+    /// With everything else in the statement.
+    Later,
+}
+
 /// A field of an enum's variant, and the variable that a `when` arm has for it.
 struct BoundField {
     variant: usize,
@@ -6210,7 +6221,7 @@ impl<'a> FnLowerer<'a> {
         self.push_scope();
         let other = |me: &mut Self| {
             let value = match else_branch {
-                Some(ElseBranch::Block(b)) => me.lower_block_stmts(b, expected, in_value_pos),
+                Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => me.lower_block_stmts(b, expected, in_value_pos),
                 Some(ElseBranch::If(nested)) => me.lower_expr_with_mode(nested, expected, in_value_pos),
                 None => None,
             };
@@ -6219,7 +6230,11 @@ impl<'a> FnLowerer<'a> {
         let (then, other, merge_bb) = if let ExprKind::Let { name, ty, value, .. } = &cond.kind {
             let mut of_else = None;
             let empty = self.flag_of_variable(value, |_| true);
-            let found = self.lower_or_else(value, None, true, |me| {
+            let (error, closes) = match else_branch {
+                Some(ElseBranch::Named(name, _)) => (Some(name), Closes::AfterElse),
+                _ => (None, Closes::BeforeElse),
+            };
+            let found = self.lower_or_else(value, error, closes, |me| {
                 if let Some(flag) = empty {
                     me.emit(IrInst::SetFlag { flag, active: true });
                 }
@@ -6232,20 +6247,25 @@ impl<'a> FnLowerer<'a> {
                 me.pop_scope();
                 of_else = Some((value, is_over, end));
             });
-            let (Some(found), Some(of_else)) = (found, of_else) else {
+            // In this version of a generic function, `value` can fail but gives nothing, or it can't fail.
+            let gives_nothing = found.is_none() && of_else.is_some();
+            if found.is_none() && !gives_nothing {
                 self.pop_scope();
                 return None;
-            };
-            let mut dummy_diag = Vec::new();
-            let annotated = ty.as_ref().map(|t| resolve_type_for_ir(self.registry, t, &mut dummy_diag));
-            let ty = annotated.unwrap_or_else(|| self.locals[found].ty.clone());
+            }
             self.push_scope();
-            let variable = self.keep_value(name, ty, found);
-            self.add_variable(name, variable);
+            if let Some(found) = found {
+                let mut dummy_diag = Vec::new();
+                let annotated = ty.as_ref().map(|t| resolve_type_for_ir(self.registry, t, &mut dummy_diag));
+                let ty = annotated.unwrap_or_else(|| self.locals[found].ty.clone());
+                let variable = self.keep_value(name, ty, found);
+                self.add_variable(name, variable);
+            }
             let value = self.lower_block_stmts(then_branch, expected, in_value_pos);
             self.pop_scope();
             self.pop_scope();
-            ((value, self.terminated, self.cur_bb), of_else, self.new_block())
+            let never = (None, true, self.cur_bb);
+            ((value, self.terminated, self.cur_bb), of_else.unwrap_or(never), self.new_block())
         } else {
             self.needs_branch = else_branch.is_none() && self.counts_bytes(cond, &then_branch.stmts);
             let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
@@ -9925,19 +9945,20 @@ impl<'a> FnLowerer<'a> {
         Some(dst)
     }
 
-    /// Closes the new values made for `let x = value else { .. }`, because the block can't use them any more. They are
-    /// still there when the block is left out, so they have to go back into the scope after it.
-    fn close_before_else(&mut self, closes: bool) -> Vec<(LocalId, Option<LocalId>)> {
-        if !closes {
-            return Vec::new();
-        }
+    /// Lowers the part after `else` with `other`. The new values made for the value before it close as `closes` says. They
+    /// are still there when the part is left out, so they stay in the scope.
+    fn in_else(&mut self, closes: Closes, other: impl FnOnce(&mut Self)) {
         let scope = self.scopes.len() - 1;
-        self.emit_scope_cleanup(scope);
-        std::mem::take(&mut self.scopes[scope].drops)
-    }
-
-    fn reopen_after_else(&mut self, closed: Vec<(LocalId, Option<LocalId>)>) {
-        self.scopes.last_mut().unwrap().drops.extend(closed);
+        let mut closed = Vec::new();
+        if closes == Closes::BeforeElse {
+            self.emit_scope_cleanup(scope);
+            closed = std::mem::take(&mut self.scopes[scope].drops);
+        }
+        other(self);
+        if closes == Closes::AfterElse && !self.terminated {
+            self.emit_scope_cleanup(scope);
+        }
+        self.scopes[scope].drops.extend(closed);
     }
 
     /// The flag that says if `value` has to be freed, if it is a variable and `is_used` is true for its name.
@@ -9992,7 +10013,7 @@ impl<'a> FnLowerer<'a> {
         block: &Block,
         going_on: Option<Type>,
     ) -> Option<LocalId> {
-        let closes = self.let_else == Some(block.span);
+        let closes = if self.let_else == Some(block.span) { Closes::BeforeElse } else { Closes::Later };
         let empty = self.flag_of_variable(inner, |name| block_reads(block, name));
         let ty = going_on.clone().filter(|ty| *ty != Type::Void);
         let mut of_else = None;
@@ -10034,19 +10055,17 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// The value in `inner`, which can be `none` or an error. Then `other` comes in its place, with the error in
-    /// `binding`. New values made for `inner` go away before `other` if `closes` is true.
+    /// `binding`. `closes` says when the new values made for `inner` go away.
     fn lower_or_else(
         &mut self,
         inner: &Expr,
         binding: Option<&Ident>,
-        closes: bool,
+        closes: Closes,
         other: impl FnOnce(&mut Self),
     ) -> Option<LocalId> {
         if let Some(found) = self.lower_mut_optional(inner) {
             self.switch_to(found.none_bb);
-            let closed = self.close_before_else(closes);
-            other(self);
-            self.reopen_after_else(closed);
+            self.in_else(closes, other);
             self.switch_to(found.some_bb);
             return Some(found.pointer);
         }
@@ -10077,9 +10096,7 @@ impl<'a> FnLowerer<'a> {
                 else_bb: err_bb,
             });
             self.switch_to(err_bb);
-            let closed = self.close_before_else(closes);
-            other(self);
-            self.reopen_after_else(closed);
+            self.in_else(closes, other);
             self.switch_to(ok_bb);
             let whole = self.registry.pointer_sites.contains(&inner.span);
             match opt_inner.as_ref() {
@@ -10164,43 +10181,43 @@ impl<'a> FnLowerer<'a> {
         });
 
         self.switch_to(err_bb);
-        let closed = self.close_before_else(closes);
-        self.push_scope();
-        if let (Some(b), Some(ety)) = (binding, err_ty) {
-            self.consume_temp(scr_id);
-            let err_local = self.new_local(&b.name, ety.clone());
-            self.emit(IrInst::UnwrapErr {
-                dst: err_local,
-                res: scr_id,
-                res_ty: scr_ty.clone(),
-            });
-            let drop_flag = if self.needs_drop(&ety) {
-                let fl = self.new_local(format!("_drop_{}", b.name), Type::Bool);
-                self.emit(IrInst::SetFlag {
-                    flag: fl,
-                    active: true,
+        self.in_else(closes, |me| {
+            me.push_scope();
+            if let (Some(b), Some(ety)) = (binding, err_ty) {
+                me.consume_temp(scr_id);
+                let err_local = me.new_local(&b.name, ety.clone());
+                me.emit(IrInst::UnwrapErr {
+                    dst: err_local,
+                    res: scr_id,
+                    res_ty: scr_ty.clone(),
                 });
-                self.scopes
+                let drop_flag = if me.needs_drop(&ety) {
+                    let fl = me.new_local(format!("_drop_{}", b.name), Type::Bool);
+                    me.emit(IrInst::SetFlag {
+                        flag: fl,
+                        active: true,
+                    });
+                    me.scopes
+                        .last_mut()
+                        .unwrap()
+                        .drops
+                        .push((err_local, Some(fl)));
+                    Some(fl)
+                } else {
+                    None
+                };
+                me.scopes
                     .last_mut()
                     .unwrap()
-                    .drops
-                    .push((err_local, Some(fl)));
-                Some(fl)
+                    .vars
+                    .insert(b.name.clone(), (err_local, drop_flag));
             } else {
-                None
-            };
-            self.scopes
-                .last_mut()
-                .unwrap()
-                .vars
-                .insert(b.name.clone(), (err_local, drop_flag));
-        } else {
-            // Unbound error payload: free immediately before entering the handler block.
-            self.drop_temp_now(scr_id);
-        }
-        other(self);
-        self.pop_scope();
-        self.reopen_after_else(closed);
+                // Unbound error payload: free immediately before entering the handler block.
+                me.drop_temp_now(scr_id);
+            }
+            other(me);
+            me.pop_scope();
+        });
 
         self.switch_to(ok_bb);
         self.consume_temp(scr_id);
@@ -10553,7 +10570,7 @@ fn gives_back(kind: &mut ExprKind) -> bool {
         ExprKind::If { then_branch, else_branch: Some(other), .. } => {
             of_block(then_branch)
                 && match &mut **other {
-                    ElseBranch::Block(block) => of_block(block),
+                    ElseBranch::Block(block) | ElseBranch::Named(_, block) => of_block(block),
                     ElseBranch::If(expr) => gives_back(&mut expr.kind),
                 }
         }
@@ -10632,7 +10649,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             expr_may_mutate_var(cond, var_name)
                 || block_may_mutate_var(then_branch, var_name)
                 || match else_branch.as_deref() {
-                    Some(ElseBranch::Block(b)) => block_may_mutate_var(b, var_name),
+                    Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => block_may_mutate_var(b, var_name),
                     Some(ElseBranch::If(e)) => expr_may_mutate_var(e, var_name),
                     None => false,
                 }
@@ -10779,7 +10796,7 @@ fn expr_has_loops(expr: &Expr) -> bool {
             expr_has_loops(cond)
                 || block_has_loops(then_branch)
                 || match else_branch.as_deref() {
-                    Some(ElseBranch::Block(b)) => block_has_loops(b),
+                    Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => block_has_loops(b),
                     Some(ElseBranch::If(e)) => expr_has_loops(e),
                     None => false,
                 }
@@ -10825,7 +10842,7 @@ fn expr_nested_stmt_count(expr: &Expr) -> usize {
             expr_nested_stmt_count(cond)
                 + block_stmt_count(then_branch)
                 + match else_branch.as_deref() {
-                    Some(ElseBranch::Block(b)) => block_stmt_count(b),
+                    Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => block_stmt_count(b),
                     Some(ElseBranch::If(e)) => 1 + expr_nested_stmt_count(e),
                     None => 0,
                 }
@@ -10922,6 +10939,7 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
                 || block_shadows_var(then_branch, var_name)
                 || match else_branch.as_deref() {
                     Some(ElseBranch::Block(b)) => block_shadows_var(b, var_name),
+                    Some(ElseBranch::Named(name, b)) => name.name == var_name || block_shadows_var(b, var_name),
                     Some(ElseBranch::If(e)) => expr_shadows_var(e, var_name),
                     None => false,
                 }
@@ -11116,7 +11134,7 @@ fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<Ra
             collect_expr_index_accesses(cond, binding_name, out);
             collect_loop_index_accesses(then_branch, binding_name, out);
             match else_branch.as_deref() {
-                Some(ElseBranch::Block(b)) => collect_loop_index_accesses(b, binding_name, out),
+                Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => collect_loop_index_accesses(b, binding_name, out),
                 Some(ElseBranch::If(e)) => collect_expr_index_accesses(e, binding_name, out),
                 None => {}
             }

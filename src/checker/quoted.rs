@@ -57,7 +57,7 @@ impl<'e> Values<'e> {
                 self.add_block(then_branch);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => self.add(nested),
-                    Some(ElseBranch::Block(block)) => self.add_block(block),
+                    Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => self.add_block(block),
                     None => {}
                 }
             }

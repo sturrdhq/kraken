@@ -436,7 +436,10 @@ fn with_errors(
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
-            lint.help = found.help.or(lint.help);
+            // A help with a line to copy is better.
+            if change.is_none() {
+                lint.help = found.help.or(lint.help);
+            }
             lint.fix = found.fix;
         }
         if let ("missing-arm", Some(fix)) = (lint.rule, &mut lint.fix) {

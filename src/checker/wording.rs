@@ -1,7 +1,7 @@
 //! What the errors say that are found in more than one place, and what somebody probably meant with a
 //! name that doesn't exist.
 
-use super::fitting::plain_text;
+use super::fitting::{Fit, plain_text};
 use super::json::{self, Way, is_json};
 use super::lending::pointed_at;
 use super::stmts::is_assignable;
@@ -1135,7 +1135,17 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The error for leaving out what happens if `expr` fails.
-    pub(super) fn unhandled_error(&self, ty: &Type, err: &Type, expr: &Expr) -> Diagnostic {
+    pub(super) fn unhandled_error(&self, ty: &Type, expr: &Expr) -> Diagnostic {
+        let fit = match ty {
+            Type::Fallible { ok, err } if !takes_bytes(expr) => self.if_it_fails(ok, err, expr),
+            _ => None,
+        };
+        self.unhandled_error_with(ty, expr, fit)
+    }
+
+    /// The same, with what to write.
+    pub(super) fn unhandled_error_with(&self, ty: &Type, expr: &Expr, fit: Option<Fit>) -> Diagnostic {
+        let Type::Fallible { err, .. } = ty else { unreachable!("only a call that can fail has an error") };
         let (name, places) = self.call_in(expr);
         let message = match (name, &expr.kind) {
             (Some((name, _)), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
@@ -1146,7 +1156,7 @@ impl<'a> FnChecker<'a> {
         let ignore = if gives_nothing { ", or write `else _ {}` if it doesn't matter" } else { "" };
         let handle = format!("handle the error with `else err {{ ... }}`{ignore}");
         let help = match &self.error_type {
-            Some(own) if own == err => {
+            Some(own) if own == &**err => {
                 format!("use `try ...` to pass the error to the caller, or `else err {{ ... }}` to handle it here{ignore}")
             }
             _ if takes_bytes(expr) => format!("{handle}, or borrow the list with `&` to get a `str?`"),
@@ -1159,10 +1169,6 @@ impl<'a> FnChecker<'a> {
         let is_open = self.is_open(ty);
         let found = Diagnostic::error(message, expr.span)
             .with_code(if is_open { "unhandled-error-of-version" } else { "unhandled-error" });
-        let fit = match ty {
-            Type::Fallible { ok, .. } if !takes_bytes(expr) => self.if_it_fails(ok, err, expr),
-            _ => None,
-        };
         let found = match fit {
             Some(fit) => fit.on(found),
             None => found.with_help(help),

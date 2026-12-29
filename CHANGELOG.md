@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **`if let` works with functions that can fail.** `if let job = jobs.try_recv() { run(job) } else _ {}` runs the block if there is a value and does nothing if not, and `else err { print(err) }` gets the error. Without a name after `else`, the block has to leave, as after `let x = f() else { return }`. Before, the value had to be taken out in a line of its own.
+
 ## 0.7.1
 
 A loop can read a channel to its end, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.

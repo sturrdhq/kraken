@@ -5,7 +5,7 @@ use super::Fix;
 use crate::analysis::{Analysis, Kind, Len, Symbol, SymbolId, Ty, methods_on};
 use crate::ast::{
     BinaryOp, Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, Import, ImportKind,
-    Item, Node, Program, StmtKind, TypeExpr, TypeKind, UnaryOp, in_block, in_expr,
+    Item, Node, Program, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp, in_block, in_expr,
 };
 use crate::names::without_modules;
 use crate::span::{Diagnostic, Span};
@@ -325,6 +325,20 @@ impl<'a> Repair<'a> {
 
     /// `risky()`, where nothing says what happens if it fails.
     fn handle_error(&self, error: &Diagnostic) -> Vec<Fix> {
+        // After `if let x = `, the `else` comes behind the block, and the compiler shows what to write.
+        let mut is_in_if = false;
+        self.each_around(error.span, &mut |node| {
+            is_in_if |= match node {
+                Node::Expr(Expr { kind: ExprKind::Let { value, .. }, .. }) => value.span == error.span,
+                Node::Stmt(Stmt { kind: StmtKind::Let { value, .. }, span }) => {
+                    value.span == error.span && self.tokens_before(span.start).next() == Some(&TokenKind::If)
+                }
+                _ => false,
+            };
+        });
+        if is_in_if {
+            return Vec::new();
+        }
         // `n` after `let n = risky()` is wrong too, but the call is the one to change.
         let call = self.expr_at(error.span, |e| matches!(e.kind, ExprKind::Call { .. }));
         // The compiler says this only if the function fails with the same type.
@@ -1255,7 +1269,7 @@ fn drops_in(expr: &Expr, at: Span) -> bool {
             drops(then_branch, at)
                 || other.is_some_and(|other| match other {
                     ElseBranch::If(other) => drops_in(other, at),
-                    ElseBranch::Block(block) => drops(block, at),
+                    ElseBranch::Block(block) | ElseBranch::Named(_, block) => drops(block, at),
                 })
         }
         ExprKind::When { arms, .. } => arms.iter().any(|arm| drops(&arm.body, at)),

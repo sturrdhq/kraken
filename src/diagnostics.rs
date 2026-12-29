@@ -295,6 +295,8 @@ pub fn show_change(diagnostic: &mut Diagnostic, files: &[(&SourceFile, usize)]) 
     let from = src[..first].rfind('\n').map_or(0, |at| at + 1);
     let to = src[last..].find('\n').map_or(src.len(), |at| last + at);
     let (mut text, mut at) = (String::new(), from);
+    // The first and the last line of each place that gets more than other spaces.
+    let mut places = Vec::new();
     for (span, new) in &mut diagnostic.change {
         let line = src[..span.start - start].rfind('\n').map_or(0, |at| at + 1);
         let spaces: String = src[line..].chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
@@ -310,13 +312,18 @@ pub fn show_change(diagnostic: &mut Diagnostic, files: &[(&SourceFile, usize)]) 
         if new.is_empty() && !old.is_empty() && !old.contains('"') && text.ends_with(is_word) && src[span.end - start..].starts_with(is_word) {
             new.push(' ');
         }
+        let begins = text.matches('\n').count();
         text.push_str(new);
+        if !new.trim().is_empty() || !old.trim().is_empty() {
+            places.push((begins, text.matches('\n').count()));
+        }
         at = span.end - start;
     }
     text.push_str(&src[at..to]);
     let lines: Vec<String> = text.lines().map(|line| line.trim_end().chars().map(shown).collect()).collect();
     let width = |line: &String| line.len() - line.trim_start().len();
     let outer = lines.iter().filter(|line| !line.is_empty()).map(width).min().unwrap_or(0);
+    let lines = if lines.len() > MOST_CHANGED { without_the_rest(lines, &places) } else { lines };
     let Some(help) = diagnostic.help.as_mut().filter(|_| lines.len() <= MOST_CHANGED) else { return };
     help.push(':');
     for line in &lines {
@@ -326,6 +333,22 @@ pub fn show_change(diagnostic: &mut Diagnostic, files: &[(&SourceFile, usize)]) 
 
 /// A change of more lines than this is not shown.
 const MOST_CHANGED: usize = 6;
+
+/// Writes `...` for each group of lines that only move, or stay as they are. `places` has the others.
+fn without_the_rest(lines: Vec<String>, places: &[(usize, usize)]) -> Vec<String> {
+    let mut short: Vec<String> = Vec::new();
+    let mut is_in_rest = false;
+    for (i, line) in lines.into_iter().enumerate() {
+        let is_new = places.iter().any(|(first, last)| (*first..=*last).contains(&i));
+        if is_new {
+            short.push(line);
+        } else if !is_in_rest {
+            short.push(format!("{}...", &line[..line.len() - line.trim_start().len()]));
+        }
+        is_in_rest = !is_new;
+    }
+    short
+}
 
 fn remark(word: &str, text: &str, pad: &str, style: &Style) -> String {
     let indent = " ".repeat(pad.len() + " = : ".len() + word.len());

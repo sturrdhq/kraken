@@ -287,3 +287,116 @@ fn main() {
     print(x.text, o.is_none())
 }
 //> `o` may have already been moved
+=== an_error_that_nobody_mentions
+fn load(n: int) -> int fails str { return n }
+fn main() {
+    if let size = load(1) { print(size) } else { print("none") }
+}
+//> this block goes on, but doesn't say that there was an error
+=== a_value_for_an_error_that_nobody_mentions
+fn load(n: int) -> int fails str { return n }
+fn main() {
+    print(if let size = load(1) { size } else { 0 })
+}
+//> this block goes on, but doesn't say that there was an error
+=== a_chain_after_an_error
+fn load(n: int) -> int fails str { return n }
+fn main() {
+    let other = 3
+    if let size = load(1) { print(size) } else if other > 2 { print(other) }
+}
+//> this `else if` goes on, but doesn't say that there was an error
+=== a_condition_and_an_error
+fn file_size(n: &str) -> int fails str { return n.len() as int }
+fn main() {
+    if let size = file_size("a.txt"); size > 1000 { print(size) } else { print("small") }
+}
+//> unhandled error from `file_size`
+=== a_condition_and_an_error_with_a_name
+fn file_size(n: &str) -> int fails str { return n.len() as int }
+fn main() {
+    if let size = file_size("a.txt"); size > 1000 { print(size) } else err { print(err) }
+}
+//> unhandled error from `file_size`
+=== no_value_but_an_error
+fn save(n: int) fails str { print(n) }
+fn main() {
+    if let x = save(3) { print("done") } else err { print(err) }
+}
+//> `save` does not return a value
+=== none_and_an_error
+fn find(n: int) -> int? fails str { return n }
+fn main() {
+    print(if let x = find(3) { x } else { 0 })
+}
+//> this can give `none` and can also fail, so one `if let` isn't enough
+=== a_value_and_an_error_of_two_types
+fn load(n: int) -> int fails str { return n }
+fn main() {
+    let t: str = if let x = load(1) { x } else err { err }
+    print(t)
+}
+//> branch types do not match: `int` vs `str`
+=== the_value_in_the_block_for_the_error
+fn load(n: int) -> int fails str { return n }
+fn main() {
+    if let x = load(1) { print(x) } else err { print(err, x) }
+}
+//> cannot find variable `x`
+=== the_error_in_the_block_for_the_value
+fn load(n: int) -> int fails str { return n }
+fn main() {
+    if let x = load(1) { print(x, err) } else err { print(err) }
+}
+//> cannot find variable `err`
+=== an_error_that_points_into_something_gone
+struct Word { text: str }
+fn check(w: &Word) -> int fails &str from w { fail &w.text }
+fn main() {
+    let mut last: &str = ""
+    if let x = check(&Word(text: "abc")) { print(x) } else err { last = err }
+    print(last)
+}
+//> cannot assign a shorter-lived borrow into `last`
+=== a_value_or_an_error_that_points_into_something_gone
+struct Word { text: str }
+fn check(w: &Word) -> &str from w fails &str from w { fail &w.text }
+fn main() {
+    let t = if let x = check(&Word(text: "abc")) { x } else err { err }
+    print(t)
+}
+//> block result borrows data that is dropped at the end of this block
+=== moved_in_the_block_for_the_value
+fn load(n: int) -> int fails str { return n }
+fn eat(s: str) { print(s) }
+fn main() {
+    let s = "abc".copy()
+    if let x = load(1) { eat(s) } else _ { print(1) }
+    print(s)
+}
+//> `s` may have already been moved
+=== no_block_after_the_name
+fn load(n: int) -> int fails str { return n }
+fn main() {
+    if let x = load(1) { print(x) } else err
+    { print(err) }
+}
+//> expected `{`, found `err`
+=== two_names_for_the_error
+fn load(n: int) -> int fails str { return n }
+fn main() {
+    if let x = load(1) { print(x) } else a, b { print(a) }
+}
+//> expected `{`, found `a`
+=== an_error_of_a_condition
+fn main() {
+    let x = 3
+    if x > 5 { print(x) } else err { print(err) }
+}
+//> a condition can't fail, so this `else` gets no error
+=== an_error_of_an_optional
+fn find(n: int) -> int? { return n }
+fn main() {
+    if let x = find(3) { print(x) } else e { print(e) }
+}
+//> this can give `none`, but it can't fail, so this `else` gets no error

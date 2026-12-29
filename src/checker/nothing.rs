@@ -182,8 +182,28 @@ impl Nothing {
     }
 }
 
+/// `{ let x = f(); { .. } }` for `if let x = f() { .. } else err { .. }`, if `f` can't fail.
+fn without_else(cond: Expr, block: Block, span: Span) -> Option<Block> {
+    let ExprKind::Let { mutable, name, ty, value } = cond.kind else { return None };
+    let first = StmtKind::Let { mutable, name, ty: ty.map(|ty| *ty), value: *value };
+    let block = Expr { span: block.span, kind: ExprKind::Block(block) };
+    let second = Stmt { span: block.span, kind: StmtKind::Expr { expr: block, has_semi: false } };
+    Some(Block { stmts: vec![Stmt { kind: first, span: cond.span }, second], span })
+}
+
 impl Rewrite for Nothing {
     fn expr(&mut self, expr: &mut Expr) {
+        if let ExprKind::If { cond, then_branch, .. } = &mut expr.kind
+            && self.handled.contains(&cond.span)
+        {
+            let empty = Block { stmts: Vec::new(), span: then_branch.span };
+            let nothing = Expr { kind: ExprKind::Literal(Literal::None), span: cond.span };
+            let cond = std::mem::replace(&mut **cond, nothing);
+            if let Some(block) = without_else(cond, std::mem::replace(then_branch, empty), expr.span) {
+                expr.kind = ExprKind::Block(block);
+            }
+            return;
+        }
         if !self.handled.contains(&expr.span) {
             return;
         }

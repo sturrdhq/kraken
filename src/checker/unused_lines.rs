@@ -150,7 +150,7 @@ fn last_lines(block: &Block, out: &mut Vec<Span>) {
             let mut next = else_branch.as_deref();
             while let Some(branch) = next {
                 next = match branch {
-                    ElseBranch::Block(block) => {
+                    ElseBranch::Block(block) | ElseBranch::Named(_, block) => {
                         last_lines(block, out);
                         None
                     }
