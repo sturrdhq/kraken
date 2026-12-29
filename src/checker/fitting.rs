@@ -40,6 +40,11 @@ fn other_quotes(value: &Expr, before: &str, after: &str) -> Edits {
     vec![(Span::new(start, start + 1), before.to_string()), (Span::new(end - 1, end), after.to_string())]
 }
 
+/// Writes an `else` behind the value of a whole statement.
+fn behind_it(value: &Expr, text: &str) -> Edits {
+    around(value, "", &format!(" {text}"))
+}
+
 /// Whether formatted text can show it.
 fn can_be_shown(ty: &Type) -> bool {
     ty.is_numeric() || ty.is_text() || matches!(ty, Type::Bool | Type::Char)
@@ -540,53 +545,75 @@ impl FnChecker<'_> {
         })
     }
 
-    /// What to write for a `try_recv` or a `recv_timeout` without an `else`. Until 0.6, they gave a `T?`. A round that
-    /// goes on after `NoSender` would never end, so what is shown for a loop leaves it then.
-    fn if_nothing_comes(&self, value: &Expr) -> Option<Fit> {
+    /// What to write for a `try_recv` or a `recv_timeout` without an `else`, if there is a line that surely fits.
+    /// Before 0.7.0, they gave a `T?`, and that line does what the program did then. A `0` never fits: it could have
+    /// been sent.
+    fn if_nothing_comes(&self, ok: &Type, value: &Expr) -> Option<Fit> {
         let (stmt, after) = self.remaining_scopes.last()?.remaining.split_first()?;
         let whole = |found: &Expr| found.span == value.span;
+        // Whether this statement is in the outermost block of a loop, of a closure or of the function.
+        let around = self.remaining_scopes.iter().rev().nth(1);
+        let is_outermost = around.is_none_or(|scope| scope.loop_depth.is_some());
+        let is_result = after.is_empty() && around.is_some_and(|scope| scope.is_closure);
         let in_loop = self.remaining_scopes.iter().rev().find(|scope| scope.loop_depth.is_some());
+        let waits = !matches!(self.call_in(value).0, Some(("try_recv", _)));
+        // A loop with `try_recv` often has a pause at the end of its round, and that has to stay.
         let leave = match in_loop {
-            Some(scope) if !scope.is_closure => Some("else err { when err { NoSender { break } _ { continue } } }"),
-            None if self.return_type == Type::Void => Some("else { return }"),
+            Some(scope) if waits && !scope.is_closure => Some((
+                "else err { when err { NoSender { break } _ { continue } } }",
+                "the rest of this round doesn't run, and the loop ends after the last value",
+            )),
+            None if self.return_type == Type::Void => {
+                Some(("else { return }", "the rest of the function doesn't run"))
+            }
             _ => None,
         };
+        let as_optional = Type::Optional(Box::new(ok.clone()));
+        let no_matter = "if it doesn't matter whether a value came, say so";
         match &stmt.kind {
-            // Without a name, nobody needs the value.
             StmtKind::Let { name, value: found, .. } if name.name == "_" && whole(found) => {
                 let start = Span::new(stmt.span.start, value.span.start);
                 let change = vec![(start, String::new()), (at(value.span.end), " else _ {}".to_string())];
-                Some(Fit::new("if it doesn't matter whether a value came, say so", change))
+                Some(Fit::new(no_matter, change))
             }
-            StmtKind::Expr { expr: found, .. } if whole(found) => {
-                Some(Fit::new("if it doesn't matter whether a value came, say so", around(value, "", " else _ {}")))
+            StmtKind::Expr { expr: found, .. } if whole(found) && is_result => {
+                let help = "write `try` before it to give the error to whoever calls this closure";
+                Some(Fit::new(format!("{help}, or handle it with `else err {{ ... }}`"), Vec::new()))
+            }
+            // The last line of an inner block can be its value.
+            StmtKind::Expr { expr: found, .. } if whole(found) && (is_outermost || !after.is_empty()) => {
+                Some(Fit::new(no_matter, behind_it(value, "else _ {}")))
+            }
+            StmtKind::Return(Some(found)) if whole(found) && self.return_type == as_optional => {
+                let help = "say what happens if no value comes. To give back `none` then, write";
+                Some(Fit::new(help, behind_it(value, "else { return none }")))
             }
             StmtKind::Let { value: found, .. } if whole(found) => {
-                Some(Fit::new("say what happens if no value comes", around(value, "", &format!(" {}", leave?))))
+                let (leave, why) = leave?;
+                Some(Fit::new(format!("say what happens if no value comes. With this, {why}"), behind_it(value, leave)))
             }
             StmtKind::Expr { expr: Expr { kind: ExprKind::If { cond, else_branch, .. }, .. }, .. } => {
                 let ExprKind::Let { mutable, name, value: found, .. } = &cond.kind else { return None };
                 if !whole(found) {
                     return None;
                 }
+                let start = format!("{} {} =", if *mutable { "let mut" } else { "let" }, name.name);
                 // What stands after the `if` or in its `else` would not run any more.
-                let is_all = after.is_empty() && else_branch.is_none() && self.is_end_of_round();
-                let word = if *mutable { "let mut" } else { "let" };
-                let line = value.text_with(None).map(|call| {
-                    let leave = leave.filter(|_| is_all).unwrap_or("else { .. }");
-                    format!(":\n{word} {} = {call} {leave}", name.name)
-                });
-                let help = "take the value before the `if`, and say what happens if none comes";
-                Some(Fit::new(format!("{help}{}", line.unwrap_or_default()), Vec::new()))
+                let is_all = after.is_empty() && else_branch.is_none() && is_outermost;
+                let line = leave.filter(|_| is_all).zip(value.text_with(None));
+                Some(match line {
+                    Some(((leave, _), call)) => {
+                        let help = "take the value before the `if`, and leave here if none comes";
+                        Fit::new(format!("{help}:\n{start} {call} {leave}"), Vec::new())
+                    }
+                    None => {
+                        let help = "take the value before the `if`, and say there what happens if none comes";
+                        Fit::new(format!("{help}: `{start} ... else {{ ... }}`"), Vec::new())
+                    }
+                })
             }
             _ => None,
         }
-    }
-
-    /// Whether this statement is in the outermost block of a loop or of the function.
-    fn is_end_of_round(&self) -> bool {
-        let around = self.remaining_scopes.iter().rev().nth(1);
-        around.is_none_or(|scope| scope.loop_depth.is_some())
     }
 
     /// What to write for a call that gives an `ok` or fails with `err`.
@@ -594,16 +621,15 @@ impl FnChecker<'_> {
         if !self.env.is_empty() || self.is_open(ok) || self.is_open(err) {
             return None;
         }
-        if self.is_not_received(err)
-            && let Some(fit) = self.if_nothing_comes(value)
-        {
-            return Some(fit);
-        }
         let is_alone = self.stands_alone(value);
         let name = self.this_function();
         if self.error_type.as_ref() == Some(err) {
             let help = format!("handle it here with `else err {{ ... }}`, or give it to whoever calls {name} {TO_CALLER}");
             return Some(Fit::new(help, if is_alone { around(value, "try ", "") } else { around(value, "(try ", ")") }));
+        }
+        if self.is_not_received(err) {
+            let words = "say behind the call what happens if no value comes, such as `else { return }` or `else err { ... }`";
+            return self.if_nothing_comes(ok, value).or_else(|| Some(Fit::new(words, Vec::new())));
         }
         let can_declare = self.error_type.is_none() && self.fn_name != "main" && !self.is_test() && !self.in_closure();
         let or = if can_declare { format!(", or add `fails {err}` to {name} and write `try` here") } else { String::new() };

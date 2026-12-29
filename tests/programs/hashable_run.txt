@@ -745,3 +745,54 @@ fn main() {
 //> 0 2 3
 //> 1 2 3
 //> 2 0 0
+
+=== a_room_that_is_never_compared
+// A type that contains itself in a map with a key function. Its `==` is made, even if nothing uses it.
+struct Place {
+    name: str
+}
+
+impl Hashable for Place {
+    fn key(&self) -> &str { return &self.name }
+}
+
+struct Room {
+    doors: [Place: Room]
+}
+
+fn main() {
+    let room = Room(doors: [:])
+    print(room.doors.len())
+}
+//> 0
+
+=== rooms_compared_by_the_key_function
+// The same with `==`: the key of one map is found in the other one by its name.
+struct Place {
+    name: str
+    floor: int
+}
+
+impl Hashable for Place {
+    fn key(&self) -> &str { return &self.name }
+}
+
+impl Equatable for Place {
+    fn equals(&self, other: &Place) -> bool { return self.name == other.name }
+}
+
+struct Room {
+    doors: [Place: Room]
+}
+
+fn main() {
+    let mut a = Room(doors: [:])
+    a.doors[Place(name: "east", floor: 1)] = Room(doors: [:])
+    let mut b = Room(doors: [:])
+    b.doors[Place(name: "east", floor: 2)] = Room(doors: [:])
+    print(a == b, a.doors.contains(Place(name: "east", floor: 9)))
+    b.doors[Place(name: "east", floor: 3)].doors[Place(name: "up", floor: 4)] = Room(doors: [:])
+    print(a == b, b.doors.len())
+}
+//> true true
+//> false 1

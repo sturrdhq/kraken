@@ -6339,10 +6339,11 @@ impl<'a> CGenerator<'a> {
                 }
                 false => ("_got == NULL".to_string(), "_got".to_string()),
             };
-            let lookup_key = if *k == Type::Str {
-                "kr_str_as_view(&_ma->entries[_idx].key)"
-            } else {
-                "_ma->entries[_idx].key"
+            // As in the `==` of other maps: `_get` takes a text as a view, and a key that is made of others by its address.
+            let lookup_key = match k {
+                Type::Str => "kr_str_as_view(&_ma->entries[_idx].key)",
+                k if k.is_made_of_keys() => "&_ma->entries[_idx].key",
+                _ => "_ma->entries[_idx].key",
             };
             writeln!(
                 self.out,
@@ -13766,9 +13767,12 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     {ret_ct} _res;
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
     KrChannelResult _got = _ch == NULL ? KR_CHANNEL_CLOSED : kr_channel_take(_ch, &_res.u.ok, {timeout});
-    _res.is_ok = _got == KR_CHANNEL_OK;
-    if (_got == KR_CHANNEL_CLOSED) {{ {1} }}
-    else if (_got == KR_CHANNEL_TIMED_OUT) {{ {2} }}
+    if (_got == KR_CHANNEL_OK) {{
+        _res.is_ok = true;
+        return _res;
+    }}
+    _res.is_ok = false;
+    if (_got == KR_CHANNEL_CLOSED) {{ {1} }} else {{ {2} }}
     return _res;",
                     p(0),
                     self.put_tag(why, "_res.u.err", 2),

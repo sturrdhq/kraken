@@ -190,7 +190,17 @@ fn nothing_yet_or_nothing_any_more() {
     assert(!from.has_ended())
     print(now(from), from.has_ended())
     print(soon(from, 5), from.has_ended())
-    print(now(from), "|", soon(from, 5), "|", soon(from, 0), "|", soon(from, -1), "|", show(from.recv()))
+    print(
+        now(from),
+        "|",
+        soon(from, 5),
+        "|",
+        soon(from, 0),
+        "|",
+        soon(from, -1),
+        "|",
+        show(from.recv()),
+    )
 }
 
 fn sends_later(out: Sender[int], n: int) {

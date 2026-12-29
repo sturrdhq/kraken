@@ -34,6 +34,58 @@ fn main() {
 //> true
 ```
 
+**`try_recv` and `recv_timeout` say why no value came.** Before, both gave `none` when nothing had come yet, and also when all senders were gone. So a loop with `recv_timeout(100) else { break }` ended at the first pause, and what came after it was lost without a message. Now both fail with `NotReceived`: `Empty` if there is nothing now (only `try_recv`), `TimedOut` if nothing came in time (only `recv_timeout`), and `NoSender` if all senders are gone and nothing is left. `recv` still gives `none` at the end. Lines with `else { break }`, `else { return }` or `else 0` build as before and do the same, so look at each loop that ends at a pause. `if let`, `== none` and `is_none()` need the value first, and the error says what to write. In a channel of optional values, such as `Channel[int?]`, write `else _ { .. }`.
+
+Before:
+```kraken old
+import "std/sync"
+
+fn count(out: sync.Sender[int]) {
+    for i in 1..4 {
+        sync.sleep_ms(30)
+        let _ = out.send(i)
+    }
+}
+
+fn main() {
+    let numbers = sync.channel[int](4)
+    sync.spawn1(count, numbers.sender)
+    while true {
+        let n = numbers.receiver.recv_timeout(10)
+        if n == none && numbers.receiver.has_ended() { break }
+        if let n = n { print(n) }
+    }
+}
+```
+Now:
+```kraken
+import "std/sync"
+
+fn count(out: sync.Sender[int]) {
+    for i in 1..4 {
+        sync.sleep_ms(30)
+        let _ = out.send(i)
+    }
+}
+
+fn main() {
+    let numbers = sync.channel[int](4)
+    sync.spawn1(count, numbers.sender)
+    while true {
+        let n = numbers.receiver.recv_timeout(10) else err {
+            when err {
+                NoSender { break }
+                _ { continue }
+            }
+        }
+        print(n)
+    }
+}
+//> 1
+//> 2
+//> 3
+```
+
 ### New
 
 - **`first()` and `last()` for lists**, parts of lists and fixed arrays: `if let newest = names.last() { print(newest) }`. Like `get`, they give a pointer to the item, or `none` if the list is empty. For a number, write `xs.last().copy() else 0`. `xs[-1]` now has a help that shows both ways to the last item, and so does `xs.last() else 0`.
@@ -74,6 +126,7 @@ fn main() {
 - **A program whose tasks all wait for each other ends with a message.** At most 65,536 tasks can be open at the same time (16,384 on many Linux systems), or as many as `sync.set_task_limit` allows. If all of them waited for the end of another one, or to start one more, as in a recursion that starts a task at each level, the program stood still without a word. Now that is a panic with the line that wanted to start one more, and `sync.catch_panic` can catch it: `too many tasks: 65536 are open, and each of them waits for another one to end. Start fewer at the same time, or allow more with sync.set_task_limit`. As long as one of them can go on, because it calculates, sleeps, or waits for a channel, a lock or a connection, nothing changes: whoever wants to start one more waits until a place is free.
 - **With a new cache on a busy computer, a program could be built without the list of functions that a crash shows, and a large program could fail to build with `could not write`.** If the list can't be made for another reason, such as a full disk, the build now says so and why.
 - **A crash in a long chain of tasks keeps its message visible.** If each task waits for the next one and the last one crashes, all of them crash. Now only the first 8 of them say `the task that this waits for has crashed`, and the last of those says that the others do so without a message. Before, 1,000 tasks printed that line 1,000 times after the message that says why.
+- **A type that contains itself in a map with a struct, an enum, an optional or an array as its key**, such as `struct Room { doors: [Place: Room] }`, made C that `clang` refused, because `==` for it passed the key in the wrong way. 0.6.0 has this mistake.
 
 ### Changes that break programs
 

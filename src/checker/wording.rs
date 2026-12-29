@@ -1090,7 +1090,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The name of the function that `expr` calls, and where its signature is.
-    fn call_in<'e>(&self, expr: &'e Expr) -> (Option<(&'e str, Span)>, SigPlaces) {
+    pub(super) fn call_in<'e>(&self, expr: &'e Expr) -> (Option<(&'e str, Span)>, SigPlaces) {
         let mut call = expr;
         while let ExprKind::Try(inner)
         | ExprKind::ElseValue { expr: inner, .. }
@@ -1173,8 +1173,8 @@ impl<'a> FnChecker<'a> {
                     "try_recv" => "there is nothing now (`Empty`)",
                     _ => "nothing came in time (`TimedOut`)",
                 };
-                let gone = "all senders are gone (`NoSender`)";
-                found.with_note(format!("`{name}` never gives `none`. Its error says why there is no value: {now}, or {gone}"))
+                let why = format!("{now}, or all senders are gone (`NoSender`)");
+                found.with_note(format!("`{name}` gives no `none`. Its error says why there is no value: {why}"))
             }
             _ => found,
         };
