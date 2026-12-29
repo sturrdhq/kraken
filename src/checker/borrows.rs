@@ -220,8 +220,10 @@ impl<'a> FnChecker<'a> {
     /// It only sees what is missing if the variable itself says what is behind it, and if the entry can't be the data. Of 11
     /// programs in which a closure gave too little, it stopped at two.
     pub(super) fn has_data_behind_locks(&self, held: &Type, borrows: &[BorrowEntry]) -> bool {
-        let aims = self.registry.direct_pointees(held);
         let leads_on = |lock: &BorrowEntry| {
+            // In a struct with two pointers, only the one that has the lock counts.
+            let field = lock.held_in.as_ref().and_then(|at| self.known_type_at(&at.ty, &at.path));
+            let aims = self.registry.direct_pointees(field.as_ref().unwrap_or(held));
             let var = &self.vars[lock.target];
             // `line.words` goes through the pointer `line`. What that one points at isn't the data behind `words`.
             let on_the_way = |n| match n {

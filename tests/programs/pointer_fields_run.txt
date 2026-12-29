@@ -1297,3 +1297,25 @@ fn main() {
     print(hs.a.len(), **hs.b)
 }
 //> 0 new
+
+=== a list of pointers next to a pointer of the same type as its items
+struct Both { lists: &mut [&[int]], one: &[int] }
+
+fn keep(both: Both) { both.lists.push(both.one) }
+
+fn call(f: &mut fn()) { f() }
+
+fn main() {
+    let numbers = [11, 12]
+    let mut all = [&numbers]
+    let view = &all
+    let other = [13]
+    let mut kept: [&[int]] = []
+    call(|| {
+        let mut one: &[int] = &other
+        call(|| one = &*view[0])
+        keep(Both(lists: &mut kept, one: one))
+    })
+    print(kept[0])
+}
+//> [11, 12]
