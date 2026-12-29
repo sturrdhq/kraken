@@ -540,10 +540,64 @@ impl FnChecker<'_> {
         })
     }
 
+    /// What to write for a `try_recv` or a `recv_timeout` without an `else`. Until 0.6, they gave a `T?`. A round that
+    /// goes on after `NoSender` would never end, so what is shown for a loop leaves it then.
+    fn if_nothing_comes(&self, value: &Expr) -> Option<Fit> {
+        let (stmt, after) = self.remaining_scopes.last()?.remaining.split_first()?;
+        let whole = |found: &Expr| found.span == value.span;
+        let in_loop = self.remaining_scopes.iter().rev().find(|scope| scope.loop_depth.is_some());
+        let leave = match in_loop {
+            Some(scope) if !scope.is_closure => Some("else err { when err { NoSender { break } _ { continue } } }"),
+            None if self.return_type == Type::Void => Some("else { return }"),
+            _ => None,
+        };
+        match &stmt.kind {
+            // Without a name, nobody needs the value.
+            StmtKind::Let { name, value: found, .. } if name.name == "_" && whole(found) => {
+                let start = Span::new(stmt.span.start, value.span.start);
+                let change = vec![(start, String::new()), (at(value.span.end), " else _ {}".to_string())];
+                Some(Fit::new("if it doesn't matter whether a value came, say so", change))
+            }
+            StmtKind::Expr { expr: found, .. } if whole(found) => {
+                Some(Fit::new("if it doesn't matter whether a value came, say so", around(value, "", " else _ {}")))
+            }
+            StmtKind::Let { value: found, .. } if whole(found) => {
+                Some(Fit::new("say what happens if no value comes", around(value, "", &format!(" {}", leave?))))
+            }
+            StmtKind::Expr { expr: Expr { kind: ExprKind::If { cond, else_branch, .. }, .. }, .. } => {
+                let ExprKind::Let { mutable, name, value: found, .. } = &cond.kind else { return None };
+                if !whole(found) {
+                    return None;
+                }
+                // What stands after the `if` or in its `else` would not run any more.
+                let is_all = after.is_empty() && else_branch.is_none() && self.is_end_of_round();
+                let word = if *mutable { "let mut" } else { "let" };
+                let line = value.text_with(None).map(|call| {
+                    let leave = leave.filter(|_| is_all).unwrap_or("else { .. }");
+                    format!(":\n{word} {} = {call} {leave}", name.name)
+                });
+                let help = "take the value before the `if`, and say what happens if none comes";
+                Some(Fit::new(format!("{help}{}", line.unwrap_or_default()), Vec::new()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this statement is in the outermost block of a loop or of the function.
+    fn is_end_of_round(&self) -> bool {
+        let around = self.remaining_scopes.iter().rev().nth(1);
+        around.is_none_or(|scope| scope.loop_depth.is_some())
+    }
+
     /// What to write for a call that gives an `ok` or fails with `err`.
     pub(super) fn if_it_fails(&self, ok: &Type, err: &Type, value: &Expr) -> Option<Fit> {
         if !self.env.is_empty() || self.is_open(ok) || self.is_open(err) {
             return None;
+        }
+        if self.is_not_received(err)
+            && let Some(fit) = self.if_nothing_comes(value)
+        {
+            return Some(fit);
         }
         let is_alone = self.stands_alone(value);
         let name = self.this_function();
