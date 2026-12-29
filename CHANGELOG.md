@@ -34,6 +34,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Writing CSV with short values in quotes is faster**, such as `4"` or `a, b`. Values in quotes with 9 to 15 letters take slightly longer than before.
 - **Dropping a value that contains itself is faster**, such as a tree or a `Json`. So reading a JSON text of an unknown shape takes less time too, above all for short messages and for files with many numbers.
 - **`/` and `%` of `u128` and `i128` are faster if the divisor is written in the program**, as in `a * b % 1000000007`, with the same results: up to 35% less time on Linux with x86-64, and up to 75% less on ARM. On ARM, most divisions by other numbers take 20 to 50% less time too, but with a divisor that only the running program knows, an `i128` can take 15% more, and a `u128` about 5% more if both numbers are large. On x86-64, calculating a gcd can take 3% more. `checked_mul` takes 40 to 55% less time on x86-64. The first build of a program with many different calculations of this kind takes about 10% longer.
+- **Reading JSON with long decimal numbers is faster**: a list of numbers with 16 to 19 digits, such as `0.30000000000000004`, takes about 10% less time on Linux with x86-64 and on a Mac.
 
 ### Repaired
 
