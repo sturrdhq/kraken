@@ -617,3 +617,49 @@ fn loops_and_next_key_stay_inside_the_table() {
     assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), "right\n");
     assert_eq!(run(&build(&dir.0, "fast", &code, &["-O3"]), &[]), "right\n");
 }
+
+const FEW: &str = r#"
+fn numbers(maps: int, entries: int) {
+    for _ in 0..maps {
+        let mut m: [int: int] = [:]
+        for i in 0..entries { m[i] = i }
+        for i in 0..entries { assert(m[i] == i) }
+    }
+}
+
+fn texts(entries: int) {
+    let mut m: [str: int] = [:]
+    for i in 0..entries { m[f"{i}"] = i }
+    for i in 0..entries { assert(m[&f"{i}"] == i) }
+}
+
+fn small(entries: int) {
+    let mut m: [i32: i32] = [:]
+    for i in 0..entries { m[i as i32] = 1 }
+    assert(m.len() as int == entries)
+}
+
+fn main() {
+    numbers(2, 2)
+    numbers(2, 3)
+    numbers(1, 2)
+    texts(2)
+    texts(5)
+    texts(2)
+    small(5)
+}
+"#;
+
+/// Maps with two entries have a table with 2 slots, until one with entries of the same size gets a third one. Then the table
+/// after the first one has 4 slots at once, so that maps with more entries don't need one more table each.
+#[test]
+fn a_table_with_two_slots_is_only_for_maps_that_stay_small() {
+    let dir = TempDir::new("few");
+    let old = "    uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));\n    uint64_t marks = ~0ULL;\n";
+    let code = c_code(&dir.0, FEW);
+    assert_eq!(code.matches(old).count(), 1);
+    let code = code.replace(old, &format!("    printf(\"%zu \", cap);\n{old}"));
+    let slots = "1 2 1 2 1 2 4 1 4 1 4 1 2 1 2 4 8 1 4 4 8 ";
+    let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+    assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), slots);
+}

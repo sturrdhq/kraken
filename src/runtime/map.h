@@ -20,9 +20,10 @@
  * mark if the table is full. Then `left` is 0, and the table grows. A slot is never
  * "removed" there, because the group always has an empty mark.
  *
- * Most maps in a tree have one entry, so a table with large entries starts with 1 slot and
- * goes on with 4. Up to 8 slots, all tables have the same salt and one group. So when such
- * a table grows, every entry keeps its slot and its mark, and no key is hashed again.
+ * Most maps in a tree have one entry, so a table with large entries starts with 1 slot. The
+ * next one has 2, or 4 if a map with entries of this size has already got more than two. Up to
+ * 8 slots, all tables have the same salt and one group. So when such a table grows, every entry
+ * keeps its slot and its mark, and no key is hashed again.
  *
  * The keys of two tables must not lie in the same order. If they do, a loop that puts the
  * entries of a large map into a small one fills one end of the small one first, and takes
@@ -97,10 +98,26 @@ KR_UNUSED KR_NOINLINE static uint64_t kr_map_new_salt(void) {
 
 KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + kr_map_marks(cap); }
 
+/* Whether a map with entries of this size, in units of 8 bytes, has got more than two. Larger ones share the last place. */
+KR_UNUSED static _Atomic unsigned char kr_map_past_two[33];
+
+/* How many slots a table with 1 or 2 slots gets next. In a program where all maps of a kind have at most two entries, 2 slots
+ * need half the memory of 4. In others, a table with 2 slots would only be one more step for each map on the way to 4. */
+KR_UNUSED static inline size_t kr_map_after_few(size_t cap, size_t entry) {
+    _Atomic unsigned char* past = &kr_map_past_two[entry < 256u ? entry >> 3 : 32u];
+    if (atomic_load_explicit(past, memory_order_relaxed) != 0) return 4u;
+    if (cap == 1u) return 2u;
+    atomic_store_explicit(past, 1u, memory_order_relaxed);
+    return 4u;
+}
+
 /* How many slots the next table gets. If many slots are only removed and not full, the same number is enough. */
 KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len, size_t entry) {
-    /* With small entries, 4 slots need hardly more memory than 1. */
-    if (cap < 4u) return cap == 0 && entry >= 16u ? 1u : 4u;
+    if (cap < 4u) {
+        /* With small entries, 4 slots need hardly more memory than 1. */
+        if (entry < 16u) return 4u;
+        return cap == 0 ? 1u : kr_map_after_few(cap, entry);
+    }
     return len >= kr_map_room(cap) / 2u ? cap * 2u : cap;
 }
 
