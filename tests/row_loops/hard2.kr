@@ -1,0 +1,55 @@
+// Long rows with small loop variables, rows with fixed positions, generic types and fields in fields.
+import "std/sync"
+struct Grid[T] { cells: [[T]], w: int
+    fn line(&self, y: int, f: &mut fn(&T) -> int) -> int { let mut s = 0; for x in 0..self.w { s = (s * 31 + f(&self.cells[y][x])) % 1000003 }; return s }
+    fn put(&mut self from f, a: int, b: int, f: &mut fn(&T) -> T) { for x in 1..self.w { self.cells[a][x] = f(&self.cells[b][x - 1]) } }
+}
+struct Inner { rows: [[int]], add: [int] }
+struct Outer { a: Inner, b: Inner
+    fn mix(&mut self, i: int, k: int) -> int { let mut s = 0; for j in 0..3 { self.a.rows[i][j] += self.b.rows[k][j] * self.a.add[j]; self.b.rows[i][j] -= self.a.rows[i][j]; s = s * 3 + self.b.rows[k][j] }; return s }
+}
+struct Point { x: int, y: int
+    fn size(self) -> int { return self.x * self.x + self.y }
+    fn equals(&self, other: &Point) -> bool { return self.x == other.x }
+}
+fn long(n: int) -> [[int]] { let mut m: [[int]] = []; for i in 0..n { let mut r: [int] = []; for j in 0..400 { r.push(i * 1000 + j) }; m.push(r) }; return m }
+fn sum(m: &[[int]]) -> int { let mut s = 0; for r in m { for x in r { s = (s * 31 + x) % 1000003 } }; return s }
+fn all_u8(i: int) -> int { let m = long(3); let mut s = 0; for j in 0u8..=255 { s = (s * 31 + m[i][j + 1]) % 1000003 }; return s }
+fn most_u8(i: int, n: u8, y: u8) -> int { let m = long(3); let mut s = 0; for j in 0..n { s = (s * 31 + m[i][y + j]) % 1000003 }; return s }
+fn back_u8(i: int, a: u8, n: u8) -> int { let mut m = long(3); for j in a..n { m[i][j - 1] += m[i + 1][j + 2] }; return sum(&m) }
+fn all_i8(i: int, a: i8, n: i8) -> int { let mut m = long(3); for j in a..n { m[i][j + 30] += m[2][j + 20] }; return sum(&m) }
+fn all_u16(i: u16, y: u16) -> int { let m = long(3); let mut s = 0; for j in 0u16..200 { s = (s * 31 + m[i][y + j]) % 1000003 }; return s }
+fn fixed() -> int { let mut m = long(3); for j in 1..400 { m[0][j] = m[1][j - 1] + m[2][j] }; for j in 0..399 { m[2][j + 1] += m[2][j] % 7 }; return sum(&m) }
+fn fixed_too_far() -> int { let mut m = long(3); for j in 0..400 { m[0][j] = m[3][j] }; return sum(&m) }
+fn points(i: int, k: int) -> int { let mut p = [[Point(x: 1, y: 2), Point(x: 3, y: 4)], [Point(x: 5, y: 6), Point(x: 3, y: 8)]]; let mut s = 0; for j in 0..2 { if p[i][j] == p[k][j] { s += 1000 }; p[i][j].x += p[k][j].y; s = s * 3 + p[k][j].copy().size() }; return s }
+fn long_one(i: int, k: int) -> int { let mut m = long(3); for j in 0..399 { m[i][j + 1] = (m[k][j] + m[i][j]) % 1009 }; return sum(&m) }
+fn turns_i8(i: int, a: i8, n: i8) -> int { let m = long(3); let mut s = 0; for j in a..n { s = (s * 31 + m[i][j + 100]) % 1000003 }; return s }
+fn turns_i8_all(i: int, a: i8) -> int { let m = long(3); let mut s = 0; for j in a..=127 { let at = j as int + 128; s = (s * 31 + m[i][at] + m[1][at]) % 1000003 }; return s }
+fn turns_int(i: int, a: int, n: int) -> int { let m = long(3); let mut s = 0; for j in a..n { if j - a > 500 { break }; s = (s * 31 + m[i][j]) % 1000003 }; return s }
+fn turns_with_last(i: int, a: int, n: int) -> int { let mut m = long(3); let mut s = 0; for j in a..=n { if j - a > 500 { break }; m[i][j] += 1; s = (s * 31 + m[i][j]) % 1000003 }; return s }
+fn turns_sum(i: int, a: int, n: int) -> int { let m = long(3); let mut s = 0; for j in a..n { s += m[i][j] }; return s }
+fn turns_float(i: int, a: int, n: int) -> float { let m = [[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], [1.0, 2.0]]; let mut s = 0.0; for j in a..n { s += m[i][j] * m[0][j] }; return s }
+fn turns_u64(i: int, a: u64, n: u64) -> int { let m = long(3); let mut s = 0; for j in a..n { if j - a > 500 { break }; s = (s * 31 + m[i][j]) % 1000003 }; return s }
+fn length_of_row(i: int, k: int) -> int { let mut m = long(3); m[1].pop(); let mut s = 0; for j in 0..m[i].len() { m[k][j] += m[i].len() as int; s = (s * 31 + m[i][j] + m.len() as int) % 1000003 }; return s }
+fn main() {
+    for i in -1..4 {
+        print("all_u8", i, sync.catch_panic(|| all_u8(i)))
+        for n in [0u8, 1, 56, 200, 255] { for y in [0u8, 1, 55, 56, 200, 255] { print("most_u8", i, n, y, sync.catch_panic(|| most_u8(i, n, y))); print("back_u8", i, n, y, sync.catch_panic(|| back_u8(i, y, n))) } }
+        for a in [i8.min, -31i8, -30, -20, 0, 100] { for n in [0i8, 50, 97, 98, 99, 107, 108, 127] { print("all_i8", i, a, n, sync.catch_panic(|| all_i8(i, a, n))) } }
+        for y in [0u16, 200, 201, 65335, 65336, 65535] { print("all_u16", i, y, i < 0 ? none : sync.catch_panic(|| all_u16(i as u16, y))) }
+        for k in -1..4 {
+            print("points", i, k, sync.catch_panic(|| points(i, k))); print("long_one", i, k, sync.catch_panic(|| long_one(i, k))); print("length_of_row", i, k, sync.catch_panic(|| length_of_row(i, k)))
+            print("mix", i, k, sync.catch_panic(|| { let mut o = Outer(a: Inner(rows: long(3), add: [1, 2, 3]), b: Inner(rows: long(2), add: [])); return o.mix(i, k) + sum(&o.a.rows) + sum(&o.b.rows) }))
+            print("grid", i, k, sync.catch_panic(|| { let mut g = Grid(cells: long(3), w: 400); g.put(i, k, |x| *x + 1); return g.line(k, |x| *x * 3) + sum(&g.cells) }))
+        }
+    }
+    for i in [0, 2, 3] {
+        for a in [i8.min, -100i8, -1, 0, 27, 126, 127] { for n in [i8.min, -100i8, -99, -96, -95, -84, -83, 0, 27, 28, 127] { print("turns_i8", i, a, n, sync.catch_panic(|| turns_i8(i, a, n))) }; print("turns_i8_all", i, a, sync.catch_panic(|| turns_i8_all(i, a))) }
+        for a in [int.min, -1, 0, 1, 384, 399, 400, int.max - 1, int.max] { for n in [int.min, -5, 0, 1, 2, 4, 5, 6, 16, 17, 18, 384, 400, 401, int.max] {
+            print("turns", i, a, n, sync.catch_panic(|| turns_int(i, a, n)), sync.catch_panic(|| turns_with_last(i, a, n)))
+            if n < 1000 || a > 0 { print("turns_sum", i, a, n, sync.catch_panic(|| turns_sum(i, a, n)), sync.catch_panic(|| turns_float(i, a, n))) }
+        } }
+        for a in [0u64, 5, 399, u64.max - 1, u64.max] { for n in [0u64, 4, 5, 9, 10, 21, 22, 400, u64.max] { print("turns_u64", i, a, n, sync.catch_panic(|| turns_u64(i, a, n))) } }
+    }
+    print(fixed(), sync.catch_panic(|| fixed_too_far()))
+}
