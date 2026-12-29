@@ -122,9 +122,9 @@ If the closure can fail, so can the call:
 import "std/sync"
 
 fn take(left: &mut int) -> int fails str {
-    if *left == 0 { fail "none left" }
+    if left == 0 { fail "none left" }
     *left -= 1
-    return *left
+    return left
 }
 
 fn main() {

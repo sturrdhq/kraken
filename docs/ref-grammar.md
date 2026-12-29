@@ -35,7 +35,7 @@ A new value of a [struct or union of C](ref-c-structs.md#only-some-fields) can e
 
 ```api
 struct      = 'struct' NAME types? '{' field* method* '}'
-field       = 'pub'? NAME ':' type
+field       = 'pub'? NAME ':' type ('=' value)?
 enum        = 'enum' NAME types? '{' variant* method* '}'
 variant     = NAME ('(' list((NAME ':')? type) ')')?
 types       = '[' list(NAME limits? ('=' type)?) ']'
@@ -48,7 +48,7 @@ impl        = 'impl' trait_name 'for' type '{' function* '}'
 function    = signature block
 signature   = 'fn' NAME types? '(' list(param) ')' result?
 method      = 'pub'? 'auto'? function
-param       = NAME ':' type from?
+param       = NAME ':' type from? ('=' value)?
             | ('&' 'mut'?)? 'self' from?
 result      = ('->' type from?)? ('fails' type from?)?
 from        = 'from' list(NAME ('.' NAME)*)

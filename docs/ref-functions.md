@@ -19,7 +19,7 @@ fn main() {
 //> log: 3
 ```
 
-- Every parameter has a type. There are no default values, and no function takes any number of arguments, except for the built-in [`print`](ref-built-in-functions.md#print).
+- Every parameter has a type, and can have a [default value](#default-values). No function takes any number of arguments, except for the built-in [`print`](ref-built-in-functions.md#print).
 - The type of the result stands after `->`. Without it, the function gives nothing.
 - Arguments go in the order of the parameters. A call can also name them, as in `area(width: 2, height: 3)`. The compiler checks the names, but the order stays the same.
 - A `_` before a parameter says that the code doesn't use it, as in `_width: int`. A call still names it without the `_`.
@@ -56,6 +56,51 @@ fn main() {
 Numbers and other small values are simply copied. See [Ownership](ref-ownership.md) and [Borrowing](ref-borrowing.md).
 
 A parameter can't be changed itself. For a copy that can change, write `let mut n = n`.
+
+## Default values
+
+`= value` after the type says what the parameter is if a call leaves it out:
+
+```kraken
+fn address(host: &str, port: int = 8080, tls: bool = false) -> str {
+    return f"{tls ? "https" : "http"}://{host}:{port}"
+}
+
+fn main() {
+    print(address("a.org"))
+    print(address("a.org", 443))
+    print(address("a.org", tls: true))
+}
+//> http://a.org:8080
+//> http://a.org:443
+//> https://a.org:8080
+```
+
+- It costs nothing: the program is the same as with the value written in the call.
+- The parameters with a default value come last.
+- After one that is left out, the others need their names, as `tls: true` above.
+- Each call gets a new value. So a function can change the list from `tags: [str] = []`, and the next call still starts with an empty one.
+
+The value can be a number, a text, a `bool`, a `char`, `none` or a [constant](ref-variables.md#const), and a list, a map, a struct or a variant made of these. It can't use another parameter, and it can't call a function. The one exception is the copy of a constant text for a `str`: `host: str = HOST.copy()`. For everything else, use `none`, and calculate the value in the function:
+
+```kraken
+fn read(size: int, limit: int? = none) -> int {
+    let limit = limit else size * 2
+    return limit
+}
+
+fn main() {
+    print(read(10), read(10, limit: 5))
+}
+//> 20 5
+```
+
+Some places have no default values:
+
+- A parameter that the function changes, such as `out: &mut [int]`.
+- [Closures](ref-closures.md), and functions [of C](ref-c.md).
+- The functions of an `impl`. There, the value [stands in the trait](ref-traits.md#the-signature-has-to-fit).
+- A function that is used as a value: after `let f = address`, `f` needs all three arguments. For fewer, write a closure: `|host: &str| address(host)`.
 
 ## return
 

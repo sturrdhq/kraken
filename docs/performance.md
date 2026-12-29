@@ -20,7 +20,7 @@ fn count(names: &[str], allowed: &[str: int], limit: int) -> int {
     let mut n = 0
     for name in names {
         let value = allowed.get(name) else { continue }
-        if *value > limit { n += 1 }
+        if value > limit { n += 1 }
     }
     return n
 }

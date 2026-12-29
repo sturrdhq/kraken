@@ -29,6 +29,8 @@ print(medal)
 //> silver
 ```
 
+If one block gives text in quotes and another one [formatted text](ref-formatted-text.md), the value is a `str`: `if n == 0 { "none" } else { f"{n} left" }`. It's the same with [`when`](ref-when.md#as-a-value).
+
 For something short, there is `condition ? a : b`:
 
 ```kraken body
@@ -55,6 +57,7 @@ if let age = ages.get("Ada") {
 
 - `x` only exists in the first block.
 - A new value moves into `x`. A field such as `user.address` stays where it is, and `x` is a pointer to what is in it. For a pointer that can change it, write `if let x = &mut user.address { ... }`.
+- A pointer to a number stays a pointer. With a type, `x` is [a number of its own](ref-borrowing.md#a-pointer-to-a-number): `if let age: int = ages.get("Ada") { ... }`.
 - `if let x = o` moves the value out of the variable `o`, but only if there is one.
 - For a call that can [fail](ref-errors.md), handle the error first: `if let x = try load() { ... }`.
 

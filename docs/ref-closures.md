@@ -150,8 +150,8 @@ fn main() {
 //> Notes 1, saved by Ada
 ```
 
-- **It owns what it uses.** `title` moves into the closure and can't be used afterwards. If it only uses `user.name`, only that field moves, or the whole `user` if its type has a [`close`](ref-closing.md). Numbers, `bool`, functions and text in quotes are copied.
-- **It can't take a borrow along,** because it can live longer. Make a copy before: `let name = user.name.copy()`.
+- **It owns what it uses.** `title` moves into the closure and can't be used afterwards. If it only uses `user.name`, only that field moves, or the whole `user` if its type has a [`close`](ref-closing.md). Numbers, `bool`, functions and text in quotes are copied. That is also so for a [pointer to a number](ref-borrowing.md#a-pointer-to-a-number): with `n: &int`, `|x| x > n` keeps the number of now.
+- **It can't take another borrow along,** because it can live longer. Make a copy before: `let name = user.name.copy()`.
 - **It can only read what it owns,** because all copies of the closure share it. To change something, use a [`Mutex`](std-sync.md#mutex-1). It can't give away what it owns, and its result can't point into it.
 - **It closes what it owns** when the last copy is gone.
 - It can't call itself. Use a function with a name for that.

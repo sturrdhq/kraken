@@ -21,12 +21,37 @@ fn main() {
 ```
 
 - Fields stand on lines of their own, or on one line with commas: `struct Point { x: int, y: int }`.
-- `User(name: ..., age: ...)` makes a value. Every field needs one. With names, the order doesn't matter. Without names, the values stand in the order of the fields: `Point(1, 2)`.
+- `User(name: ..., age: ...)` makes a value. Every field needs one, unless it has a [default value](#default-values). With names, the order doesn't matter. Without names, the values stand in the order of the fields: `Point(1, 2)`.
 - A field can only change if the variable is [`let mut`](ref-variables.md#let-mut), or through a `&mut User`.
 - [Methods](ref-methods.md) stand after the fields.
 - A struct can have [type parameters](ref-generics.md): `struct Pair[A, B] { a: A, b: B }`.
 
-There are no default values for fields. A method such as `User.new(name)` is the usual way to have them.
+## Default values
+
+`= value` after the type says what the field is if nobody gives it a value:
+
+```kraken
+struct Options {
+    port: int = 8080
+    host: str
+    tags: [str] = []
+}
+
+fn main() {
+    print(Options(host: "a.org"))
+    print(Options(host: "b.org", tags: ["new"]))
+}
+//> Options(port: 8080, host: "a.org", tags: [])
+//> Options(port: 8080, host: "b.org", tags: ["new"])
+```
+
+- A field with a default value can stand anywhere, also before one without.
+- If all fields have one, `Options()` is enough.
+- What it can be is the same as [for a parameter](ref-functions.md#default-values). Each struct gets a new value, so two of them never share a list. For a value that has to be calculated, write a function such as `Options.new()`.
+- In [JSON](std-json.md#reading-is-strict), a field that is missing in the text gets its default value.
+- A new public field with a default value breaks no program that makes the struct with names.
+- A private field can still only be set in its own module, also if it has a default value. So other modules can't make such a struct, and need a function.
+- The values of a [variant](ref-enums.md) and the fields of a [struct of C](ref-c-structs.md) can't have one.
 
 ## Compare and copy
 
