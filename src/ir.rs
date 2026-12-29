@@ -17,8 +17,10 @@ use crate::types::{
 };
 
 mod byte_loops;
+mod rows;
 
 use byte_loops::ScaledReq;
+use rows::Row;
 
 pub type LocalId = usize;
 
@@ -602,6 +604,14 @@ pub enum IrInst {
         dst: LocalId,
         list: LocalId,
         index: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+    },
+    /// `list.first()`, or `list.last()` if `last` is true.
+    ListEnd {
+        dst: LocalId,
+        list: LocalId,
+        last: bool,
         elem_ty: Type,
         is_ref: bool,
     },
@@ -1322,6 +1332,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         ..
                     }
                     | IrInst::ListLen { dst, list: src, .. }
+                    | IrInst::ListEnd { dst, list: src, .. }
                     | IrInst::MapLen { dst, map: src, .. }
                     | IrInst::StrFromView { dst, view: src }
                     | IrInst::ViewAsStr { dst, view: src }
@@ -1847,6 +1858,10 @@ fn fmt_inst(inst: &IrInst) -> String {
         }
         IrInst::Reserve { object, more, .. } => format!("reserve({}, %{more})", fmt_place(object)),
         IrInst::ListLen { dst, list, .. } => format!("%{dst} = list_len(%{list})"),
+        IrInst::ListEnd { dst, list, last, .. } => {
+            let name = if *last { "last" } else { "first" };
+            format!("%{dst} = list_{name}(%{list})")
+        }
         IrInst::ListGet {
             dst, list, index, ..
         } => format!("%{dst} = list_get(%{list}, %{index})"),
@@ -2157,6 +2172,8 @@ struct LowerScope {
     len_aliases: HashMap<LocalId, (String, LocalId)>, // len_local -> (list_var_name, list_local)
     /// The variables that need no list, because a single loop goes over them. They aren't in `vars`.
     parts: HashMap<String, TextParts>,
+    /// The lists that were looked up before this loop.
+    rows: Vec<Row>,
 }
 
 /// The parts of a text that `split` or `lines` gives, before there is a list of them.
@@ -2369,6 +2386,7 @@ impl<'a> FnLowerer<'a> {
             safe_indices: Vec::new(),
             len_aliases: HashMap::new(),
             parts: HashMap::new(),
+            rows: Vec::new(),
         };
 
         lowerer.scopes.push(root_scope);
@@ -2664,6 +2682,7 @@ impl<'a> FnLowerer<'a> {
             safe_indices: Vec::new(),
             len_aliases: HashMap::new(),
             parts: HashMap::new(),
+            rows: Vec::new(),
         });
     }
 
@@ -2989,7 +3008,7 @@ impl<'a> FnLowerer<'a> {
                     _ => None,
                 };
                 let found = if let Some((object, index)) = item {
-                    let Some((base, base_ty, _)) = self.lower_place_with_ty(object) else {
+                    let Some((base, base_ty, _)) = self.lower_list_place(object) else {
                         self.pop_scope();
                         return;
                     };
@@ -3760,7 +3779,14 @@ impl<'a> FnLowerer<'a> {
 
     /// Lowers a loop that counts from `start_id` up to `end_id`.
     fn lower_counted_loop(&mut self, counted: Counted, body: &Block) {
-        let Counted { binding, idx_var, start_id, end_id, with_last, start, .. } = counted;
+        let is_small = !block_shadows_var(body, &counted.binding.name) && !block_has_loops(body) && block_stmt_count(body) <= 32;
+        let rows = if is_small { self.plan_rows(&counted, body) } else { Vec::new() };
+        self.lower_loop_with_rows(&counted, body, &rows);
+    }
+
+    /// The same, and the loop can look up `rows` before it starts. If it can't use them, it goes as if there were none.
+    fn lower_loop_with_rows(&mut self, counted: &Counted, body: &Block, rows: &[Row]) {
+        let &Counted { binding, idx_var, start_id, end_id, with_last, start, .. } = counted;
         let enters = if with_last { BinaryOp::LtEq } else { BinaryOp::Lt };
         let idx_ty = self.locals[idx_var].ty.clone();
         let int_t = match idx_ty {
@@ -3769,20 +3795,13 @@ impl<'a> FnLowerer<'a> {
         };
         let binding_shadowed = block_shadows_var(body, &binding.name);
         let is_innermost = !block_has_loops(body);
-        let version_plan = if is_innermost
-            && !binding_shadowed
-            && block_stmt_count(body) <= 32
-        {
-            self.plan_loop_versioning(&counted, int_t, body)
-        } else {
-            None
-        };
+        let is_small = is_innermost && !binding_shadowed && block_stmt_count(body) <= 32;
+        let version_plan = if is_small { self.plan_loop_versioning(counted, int_t, body, rows) } else { None };
 
         if let Some(plan) = version_plan {
             let exit_bb = self.new_block();
             let guard_bb = self.new_block();
             let slow_body_bb = self.new_block();
-            let slow_step_bb = self.new_block();
 
             let enter_cmp = self.new_local("_enter", Type::Bool);
             self.emit(IrInst::Binary {
@@ -3799,6 +3818,8 @@ impl<'a> FnLowerer<'a> {
 
             self.switch_to(guard_bb);
             let after_last = if with_last { self.after_last(end_id, int_t, slow_body_bb) } else { end_id };
+            self.check_turns(rows, body, counted, (after_last, int_t), slow_body_bb);
+            self.look_up_rows(rows, slow_body_bb);
             self.emit_loop_version_guards(
                 &plan,
                 start_id,
@@ -3821,7 +3842,7 @@ impl<'a> FnLowerer<'a> {
             self.switch_to(fast_body_bb);
             let mut fast_rules = counted.rules.clone();
             fast_rules.extend(plan.fast_rules.iter().copied());
-            self.lower_range_loop_body(&counted, &fast_rules, fast_step_bb, exit_bb, body);
+            self.lower_range_loop_body(counted, &fast_rules, rows, fast_step_bb, exit_bb, body);
 
             self.switch_to(fast_step_bb);
             self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, fast_body_bb, exit_bb);
@@ -3836,7 +3857,14 @@ impl<'a> FnLowerer<'a> {
             });
 
             self.switch_to(slow_body_bb);
-            self.lower_range_loop_body(&counted, &counted.rules, slow_step_bb, exit_bb, body);
+            if !rows.is_empty() {
+                self.lower_loop_with_rows(counted, body, &[]);
+                self.terminate(IrTerm::Jump(exit_bb));
+                self.switch_to(exit_bb);
+                return;
+            }
+            let slow_step_bb = self.new_block();
+            self.lower_range_loop_body(counted, &counted.rules, &[], slow_step_bb, exit_bb, body);
 
             self.switch_to(slow_step_bb);
             self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, slow_body_bb, exit_bb);
@@ -3857,7 +3885,7 @@ impl<'a> FnLowerer<'a> {
             self.switch_to(preheader);
             self.terminate(IrTerm::Jump(body_entry));
             self.switch_to(body_entry);
-            self.lower_range_loop_body(&counted, &counted.rules, step_bb, exit_bb, body);
+            self.lower_range_loop_body(counted, &counted.rules, &[], step_bb, exit_bb, body);
             self.switch_to(step_bb);
             self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, body_entry, exit_bb);
             if is_innermost {
@@ -3901,7 +3929,7 @@ impl<'a> FnLowerer<'a> {
         });
 
         self.switch_to(body_bb);
-        self.lower_range_loop_body(&counted, &counted.rules, step_bb, exit_bb, body);
+        self.lower_range_loop_body(counted, &counted.rules, &[], step_bb, exit_bb, body);
 
         self.switch_to(step_bb);
         let one = self.new_local("_one", idx_ty.clone());
@@ -3962,7 +3990,11 @@ impl<'a> FnLowerer<'a> {
     fn method_may_change(&self, object: &Expr, name: &str) -> bool {
         let Some(ty) = self.place_type(object) else { return true };
         match self.registry.method(&ty, name) {
-            Some(sig) => !sig.has_self || matches!(sig.params.first(), Some((_, Type::Ref { mutable: true, .. }, _))),
+            Some(sig) => match sig.params.first() {
+                Some((_, Type::Ref { mutable, .. }, _)) if sig.has_self => *mutable,
+                // `self` gets the value itself, and it is gone from the object if it can't be copied.
+                _ => !self.registry.is_auto_copy(&ty),
+            },
             None => !only_reads(&ty, name),
         }
     }
@@ -4014,7 +4046,13 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    fn plan_loop_versioning(&self, counted: &Counted, int_t: IntType, body: &Block) -> Option<LoopVersionPlan> {
+    fn plan_loop_versioning(
+        &self,
+        counted: &Counted,
+        int_t: IntType,
+        body: &Block,
+        rows: &[Row],
+    ) -> Option<LoopVersionPlan> {
         let Counted { idx_var, start: start_const_nonneg, rules: static_rules, .. } = counted;
         let (idx_var, start_const_nonneg) = (*idx_var, *start_const_nonneg);
         let item_name = counted.item.as_ref().map(|item| item.name.name.as_str());
@@ -4025,19 +4063,24 @@ impl<'a> FnLowerer<'a> {
         // In the body, this name is the item and not what it was before the loop.
         raw_accesses.retain(|access| item_name != Some(access.var_name.as_str()));
         let scaled = self.scaled_reqs(counted, int_t, body);
-        if raw_accesses.is_empty() && scaled.is_empty() {
+        if raw_accesses.is_empty() && scaled.is_empty() && rows.is_empty() {
             return None;
         }
+        let in_row = |(pat, row): (&RawLoopIdxPat, LocalId)| {
+            (RawLoopAccess { var_name: String::new(), is_str_byte: false, pat: pat.clone() }, Some(row))
+        };
+        let in_rows = rows.iter().flat_map(|row| row.patterns.iter().map(move |pat| (pat, row.local))).map(in_row);
+        let accesses = raw_accesses.into_iter().map(|access| (access, None)).chain(in_rows);
 
         let mut reqs: Vec<VersionReq> = Vec::new();
         let mut req_pos: HashMap<LocalId, usize> = HashMap::new();
         let mut extra_checks: usize = 0;
 
-        for access in raw_accesses {
-            let Some((list_local, _)) = self.lookup_var(&access.var_name) else {
+        for (access, row) in accesses {
+            let Some(list_local) = row.or_else(|| self.lookup_var(&access.var_name).map(|(id, _)| id)) else {
                 continue;
             };
-            if block_shadows_var(body, &access.var_name) {
+            if row.is_none() && block_shadows_var(body, &access.var_name) {
                 continue;
             }
             let local_ty = &self.locals[list_local].ty;
@@ -4058,7 +4101,7 @@ impl<'a> FnLowerer<'a> {
                     _ => continue,
                 }
             };
-            if arr_len.is_none() && block_may_mutate_var(body, &access.var_name) {
+            if row.is_none() && arr_len.is_none() && block_may_mutate_var(body, &access.var_name) {
                 continue;
             }
 
@@ -4442,6 +4485,7 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         counted: &Counted,
         rules: &[SafeIndexRule],
+        rows: &[Row],
         step_bb: BlockId,
         exit_bb: BlockId,
         body: &Block,
@@ -4451,6 +4495,7 @@ impl<'a> FnLowerer<'a> {
         let top = self.scopes.last_mut().unwrap();
         top.vars.insert(counted.binding.name.clone(), (counted.idx_var, None));
         top.safe_indices.extend(rules.iter().copied());
+        top.rows = rows.to_vec();
         if let Some(item) = &counted.item {
             self.bind_item(item, counted.idx_var);
         }
@@ -4759,6 +4804,22 @@ impl<'a> FnLowerer<'a> {
         in_value_pos: bool,
     ) -> Option<LocalId> {
         self.lower_expr_inner(expr, expected, in_value_pos, false)
+    }
+
+    fn lower_usize(&mut self, number: usize) -> LocalId {
+        let dst = self.new_local("_z", Type::Int(IntType::Usize));
+        self.emit(IrInst::Const { dst, value: IrConst::Int(number as u128, false, IntType::Usize) });
+        dst
+    }
+
+    /// The position that `get(i)`, `first()` or `last()` of an array with `len` items wants. In an empty one, there is none
+    /// at 0 either.
+    fn lower_position_in_array(&mut self, method: &Ident, args: &[CallArg], len: usize) -> Option<LocalId> {
+        match method.name.as_str() {
+            "first" => Some(self.lower_usize(0)),
+            "last" => Some(self.lower_usize(len.saturating_sub(1))),
+            _ => self.lower_index_value(&args[0].value),
+        }
     }
 
     /// Lowers the index in `xs[index]` or `xs.remove(index)`. It can have any integer type. In
@@ -8311,9 +8372,9 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        // Place-based read methods (`.get`, `.slice`, `.len`, `.is_empty`) on fixed arrays must borrow the
+        // Place-based read methods (`.get`, `.first`, `.last`, `.slice`, `.len`, `.is_empty`) on fixed arrays must borrow the
         // original storage directly (never copy a stack array by value before taking `&arr->data[i]`).
-        if matches!(method.name.as_str(), "get" | "slice" | "len" | "is_empty")
+        if matches!(method.name.as_str(), "get" | "first" | "last" | "slice" | "len" | "is_empty")
             && is_place_expr(object)
             && let Some((place, pty, _)) = self.lower_place_with_ty(object)
         {
@@ -8370,7 +8431,7 @@ impl<'a> FnLowerer<'a> {
                         return Some(dst);
                     }
                     "slice" => return self.lower_slice(place, pty, args),
-                    "get" => {
+                    "get" | "first" | "last" => {
                         let arr_ptr = if ref_depth == 0 {
                             let p = self.new_local(
                                 "_arr_ptr",
@@ -8402,7 +8463,7 @@ impl<'a> FnLowerer<'a> {
                             }
                             cur
                         };
-                        let idx = self.lower_index_value(&args[0].value)?;
+                        let idx = self.lower_position_in_array(method, args, len)?;
                         let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                         let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                         self.emit(IrInst::ArrayGet {
@@ -8795,8 +8856,11 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
-                "get" => {
-                    let idx = self.lower_index_value(&args[0].value)?;
+                "get" | "first" | "last" => {
+                    let index = match method.name.as_str() {
+                        "get" => Some(self.lower_index_value(&args[0].value)?),
+                        _ => None,
+                    };
                     let ref_ty = if *elem_ty == Type::Str {
                         Type::StrView
                     } else {
@@ -8806,12 +8870,10 @@ impl<'a> FnLowerer<'a> {
                         }
                     };
                     let dst = self.new_local("_get", Type::Optional(Box::new(ref_ty)));
-                    self.emit(IrInst::ListGet {
-                        dst,
-                        list: recv,
-                        index: idx,
-                        elem_ty: *elem_ty,
-                        is_ref,
+                    let (list, elem_ty) = (recv, *elem_ty);
+                    self.emit(match index {
+                        Some(index) => IrInst::ListGet { dst, list, index, elem_ty, is_ref },
+                        None => IrInst::ListEnd { dst, list, last: method.name == "last", elem_ty, is_ref },
                     });
                     Some(dst)
                 }
@@ -8866,7 +8928,7 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
-                "get" => {
+                "get" | "first" | "last" => {
                     let arr_ptr = if is_ref {
                         recv
                     } else {
@@ -8884,7 +8946,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         p
                     };
-                    let idx = self.lower_index_value(&args[0].value)?;
+                    let idx = self.lower_position_in_array(method, args, len)?;
                     let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                     let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                     self.emit(IrInst::ArrayGet {
@@ -9442,7 +9504,7 @@ impl<'a> FnLowerer<'a> {
                 Some((IrPlace::Local(slice), self.locals[slice].ty.clone(), false))
             }
             ExprKind::Index { object, index } => {
-                let (base, base_ty, _) = self.lower_place_with_ty(object)?;
+                let (base, base_ty, _) = self.lower_list_place(object)?;
                 self.lower_item_place(base, base_ty, index)
             }
             _ => {
@@ -10511,7 +10573,8 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             let keeps_length = |name: &str| {
                 matches!(
                     name,
-                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes" | "text"
+                    "len" | "is_empty" | "get" | "first" | "last" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
+                        | "text"
                 ) || NumberOp::method(name).is_some()
             };
             if let ExprKind::Field { object, field } = &callee.kind
@@ -10595,6 +10658,7 @@ struct LoopVersionPlan {
     fast_rules: Vec<SafeIndexRule>,
 }
 
+#[derive(Debug, Clone)]
 enum RawLoopIdxPat {
     Direct,
     SubConst(u128),
@@ -11794,7 +11858,7 @@ fn main() {{
         let src = "fn main() { let n = 1; let x = n > 1 ? none : [] }";
         let program = parser::parse(&lexer::lex(src).expect("lex ok")).expect("parse ok");
         let errors = checker::check(&program).expect_err("no type for the items");
-        assert!(errors[0].message.starts_with("cannot infer element type of `[]`"), "{errors:?}");
+        assert!(errors[0].message.starts_with("nothing says what this `[]` will hold"), "{errors:?}");
     }
 
     #[test]

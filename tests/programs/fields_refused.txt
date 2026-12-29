@@ -479,7 +479,7 @@ fn main() {
     let s = p.s
     p.s = str("b")
 }
-//> cannot assign to `p` because it is not mutable
+//> cannot change `p`, because it was made without `mut`
 
 === text_view_into_it
 struct V { v: &str

@@ -161,31 +161,31 @@ struct Stack[T] {
 }
 
 fn main() { let a = Stack.new() }
-//> cannot infer type parameter `T` for `Stack`
+//> nothing says what `T` is in this call of `Stack`
 
 === cannot_tell_empty_list
 struct Stack[T] { items: [T] }
 
 fn main() { let a = Stack(items: []) }
-//> cannot infer type parameter `T` for `Stack`
+//> nothing says what `T` is in this call of `Stack`
 
 === cannot_tell_variant
 enum Tree[T] { Leaf(T), Empty }
 
 fn main() { let a = Tree.Empty }
-//> cannot infer type parameter `T` for `Tree`
+//> nothing says what `T` is in this call of `Tree`
 
 === cannot_tell_function
 fn make[T]() -> [T] { return [] }
 
 fn main() { let a = make() }
-//> cannot infer type parameter `T` for `make`
+//> nothing says what `T` is in this call of `make`
 
 === cannot_tell_none
 fn wrap[T](x: T?) -> bool { return x != none }
 
 fn main() { print(wrap(none)) }
-//> cannot infer type parameter `T` for `wrap`
+//> nothing says what `T` is in this call of `wrap`
 
 === no_order_for_type
 struct User { name: str }
@@ -544,19 +544,19 @@ fn main() { print(f(&"x"), f(&1)) }
 fn two[T](x: T, y: T?) {}
 
 fn main() { two([[]], none) }
-//> cannot infer type parameter `T` for `two`
+//> nothing says what `T` is in this call of `two`
 
 === unknown_type_inside_an_argument_2
 fn id[T](x: T) -> T { return x }
 
 fn main() { print(id([[:]]).len) }
-//> cannot infer type parameter `T` for `id`
+//> nothing says what `T` is in this call of `id`
 
 === unknown_type_inside_a_variant
 enum E[T] { A(T), B }
 
 fn main() { let x = E.A([[]]) }
-//> cannot infer type parameter `T` for `E`
+//> nothing says what `T` is in this call of `E`
 
 === unknown_type_inside_a_method_argument
 struct S {
@@ -569,7 +569,7 @@ fn main() {
     let s = S(a: 1)
     s.f([[]])
 }
-//> cannot infer type parameter `T` for `f`
+//> nothing says what `T` is in this call of `f`
 
 === undefined_function_with_unknown_arguments
 fn main() { nope([1, none], [], none, [:]) }
@@ -655,7 +655,7 @@ fn main() {
     let xs = make(1) else { return }
     print(xs.len())
 }
-//> cannot infer type parameter `T` for `make`
+//> nothing says what `T` is in this call of `make`
 
 === arguments_against_the_type_before_else
 fn keep[T](x: T) -> T fails str { return x }

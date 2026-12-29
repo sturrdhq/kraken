@@ -1,6 +1,8 @@
 //! Bundled standard library modules (pure-Kraken and C-runtime-backed).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 mod pure {
     include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
@@ -2192,6 +2194,25 @@ pub fn files(module: &str) -> impl Iterator<Item = (&'static str, &'static str)>
         .chain(RUNTIME_FILES.iter())
         .filter(move |&&(m, _, _)| m == module)
         .map(|&(_, file, src)| (file, src))
+}
+
+/// The bundled modules with a function `name` that others can call as `module.name(...)`. The text of the modules is only
+/// read once, because a program can have many unknown names.
+pub fn modules_with(name: &str) -> &'static [&'static str] {
+    static ALL: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        let mut all: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        for module in module_names() {
+            for rest in files(module).flat_map(|(_, source)| source.lines()).filter_map(|line| line.strip_prefix("pub fn ")) {
+                let modules = all.entry(rest.split(['(', '[']).next().unwrap_or_default()).or_default();
+                if modules.last() != Some(&module) {
+                    modules.push(module);
+                }
+            }
+        }
+        all
+    });
+    all.get(name).map_or(&[], Vec::as_slice)
 }
 
 /// A file that is only part of a module in a program that also uses another module: `(module, file, other module)`.

@@ -1,0 +1,54 @@
+kraken panic: list index out of bounds: index 2, len 2
+  --> main.kr:93:51
+     in fills
+     called by closure 1 in panics_in_the_middle at main.kr:108:59
+     called by panics_in_the_middle at main.kr:108:39
+     called by main at main.kr:197:5
+kraken panic: list index out of bounds: index 3, len 3
+  --> main.kr:93:48
+     in fills
+     called by closure 1 in panics_in_the_middle at main.kr:108:59
+     called by panics_in_the_middle at main.kr:108:39
+     called by main at main.kr:197:5
+kraken panic: division by zero
+  --> main.kr:98:35
+     in divides
+     called by closure 2 in panics_in_the_middle at main.kr:109:74
+     called by panics_in_the_middle at main.kr:109:54
+     called by main at main.kr:197:5
+kraken panic: division by zero
+  --> main.kr:98:35
+     in divides
+     called by closure 2 in panics_in_the_middle at main.kr:109:74
+     called by panics_in_the_middle at main.kr:109:54
+     called by main at main.kr:197:5
+kraken panic: list index out of bounds: index 2, len 2
+  --> main.kr:103:39
+     in words
+     called by closure 3 in panics_in_the_middle at main.kr:111:56
+     called by panics_in_the_middle at main.kr:111:36
+     called by main at main.kr:197:5
+kraken panic: list index out of bounds: index 2, len 2
+  --> main.kr:103:36
+     in words
+     called by closure 3 in panics_in_the_middle at main.kr:111:56
+     called by panics_in_the_middle at main.kr:111:36
+     called by main at main.kr:197:5
+kraken panic: list index out of bounds: index 2, len 2
+  --> main.kr:103:36
+     in words
+     called by closure 4 in panics_in_the_middle at main.kr:111:100
+     called by panics_in_the_middle at main.kr:111:80
+     called by main at main.kr:197:5
+kraken panic: list index out of bounds: index 0, len 0
+  --> main.kr:115:92
+     in multiplies
+     called by closure 1 in unequal_rows at main.kr:120:47
+     called by unequal_rows at main.kr:120:27
+     called by main at main.kr:197:29
+kraken panic: list index out of bounds: index 2, len 2
+  --> main.kr:115:92
+     in multiplies
+     called by closure 2 in unequal_rows at main.kr:121:47
+     called by unequal_rows at main.kr:121:27
+     called by main at main.kr:197:29

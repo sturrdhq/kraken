@@ -24,6 +24,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
+const WIDE_TEST: &str = include_str!("../../scripts/runtime/wide_test.c");
 const FLOAT_TEST: &str = include_str!("../../scripts/runtime/float_test.c");
 const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
 const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
@@ -866,6 +867,16 @@ fn check_sha256(bin: &PathBuf) {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         ]
     );
+}
+
+#[test]
+fn numbers_of_128_bits_are_divided_and_multiplied_right() {
+    let dir = &TempDir::new("wide");
+    std::thread::scope(|s| {
+        for (name, flags) in [("wide_fast", &["-O3"][..]), ("wide_checked", SANITIZE)] {
+            s.spawn(move || println!("{name}: {}", run(&dir.build(name, WIDE_TEST, flags), &[])));
+        }
+    });
 }
 
 #[test]

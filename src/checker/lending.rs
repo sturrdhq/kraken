@@ -9,8 +9,6 @@ use crate::ast::{Node, in_block};
 /// Where a variable gets its value from, if that is a part of something else.
 pub(super) struct TakenFrom<'a> {
     pub(super) value: &'a Expr,
-    /// Whether there is a `&` after the variable at its front, as in `held.users` with `users: &[User]`.
-    pub(super) reads: bool,
     /// Everything that can use the variable.
     pub(super) body: &'a Block,
     pub(super) origin: Origin<'a>,
@@ -88,8 +86,15 @@ impl FnChecker<'_> {
         if only_reads {
             return self.needs_mut(expected, value, wanted);
         }
-        if let ExprKind::Unary { op: UnaryOp::Deref, expr: pointer } = &value.kind
+        if let Wanted::Else(end) = wanted
             && !mutable
+            && self.registry.is_auto_copy(inner)
+        {
+            let help = format!("before the `else` is a `{expected}`, which only points at the value, so add `.copy()` to get the `{inner}` itself");
+            return Some((help, vec![(at(end), ".copy()".to_string())]));
+        }
+        if let ExprKind::Unary { op: UnaryOp::Deref, expr: pointer } = &value.kind
+            && (!mutable || actual.place.as_ref().is_some_and(|place| place.mutable))
         {
             let help = "the `*` reads the value, and a pointer to it is needed here, so leave out the `*`";
             return Some((help.to_string(), with_sign(value.span, pointer, "")));
@@ -148,9 +153,12 @@ impl FnChecker<'_> {
     }
 
     /// Shows the assignment of `value` to `target` with a `*` in front, and with a copy if the value is needed again.
-    pub(super) fn with_star(&self, found: Diagnostic, target: &Expr, given: &Type, value: &Expr) -> Diagnostic {
+    pub(super) fn with_star(&self, found: Diagnostic, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Diagnostic {
         let copy = (", and give it a copy", copied(value));
+        let is_there = matches!(ty, Type::Ref { inner, .. } if matches!(**inner, Type::Ref { .. }) && **inner == *given);
         let (and, more) = match given {
+            // With `q: &mut &int`, the `&b` in `q = &b` is what is needed.
+            _ if is_there => ("", Vec::new()),
             Type::Ref { mutable: false, .. } if self.registry.is_auto_copy(given.behind_pointers()) => (" of both", in_front(value, "*")),
             Type::Ref { mutable: false, .. } => copy,
             // A text that is only read becomes a `str` of its own.
@@ -158,8 +166,11 @@ impl FnChecker<'_> {
             _ if is_place(value) && !self.registry.is_auto_copy(given) && !self.is_last_use(value) => copy,
             _ => ("", Vec::new()),
         };
+        let own = given.behind_pointers();
+        let is_gone = and.contains("copy") && !self.registry.can_explicit_copy(own);
+        let and = if is_gone { format!(". A `{own}` can't be copied, so it has to be given away there") } else { and.to_string() };
         let help = format!("to change what {} points at, write a `*` in front{and}", name_of(target));
-        let is_shown = self.env.is_empty() && !target.span.is_hidden();
+        let is_shown = self.env.is_empty() && !target.span.is_hidden() && !is_gone;
         let change = if is_shown { [in_front(target, "*"), more].concat() } else { Vec::new() };
         Diagnostic { help: Some(help), change, ..found }
     }
@@ -167,7 +178,74 @@ impl FnChecker<'_> {
     /// The error for `r = value` that was meant as `*r = value`.
     pub(super) fn changes_behind(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Diagnostic {
         let found = Diagnostic::error(format!("type mismatch: expected `{ty}`, found `{given}`"), value.span).with_code("type-mismatch");
-        self.with_star(found, target, given, value)
+        match self.points_elsewhere(target, ty, given, value) {
+            Some(help) => found.with_help(help),
+            None => self.with_star(found, target, ty, given, value),
+        }
+    }
+
+    /// What `p = &b` can mean if `p` is a `&mut`: that `p` has to point at `b`, or that a copy of `b` has to go where it points.
+    fn points_elsewhere(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Option<String> {
+        // With `q: &mut &int`, the `&b` in `q = &b` is what is needed.
+        if matches!(ty, Type::Ref { inner, .. } if **inner == *given) {
+            return None;
+        }
+        let mut all = Vec::new();
+        choices(value, &mut all);
+        let places: Vec<&Expr> = all.into_iter().filter_map(Expr::behind_ref).collect();
+        // Nothing can be changed through a pointer to a part of a list, and nobody keeps a new value.
+        if places.is_empty() || places.iter().any(|place| place.is_part() || !is_place(place)) {
+            return None;
+        }
+        let name = target.text_before_dot()?;
+        let var = match &target.kind {
+            ExprKind::Ident(name) => self.lookup_var(name).map(|id| &self.vars[id]).filter(|var| !var.is_mut),
+            _ => None,
+        };
+        let first = match var {
+            Some(var) if self.first_values.contains_key(&var.decl_span) => format!(", and make `{name}` with `let mut`"),
+            Some(_) => format!(", and `let mut {name} = {name}` before it"),
+            None => String::new(),
+        };
+        let own = given.behind_pointers();
+        let place = places[0].text_before_dot().filter(|_| places.len() == 1);
+        let (at, new) = match &place {
+            Some(place) => (format!("`{place}`, write `&mut {place}`"), place.clone()),
+            None => ("one of these, write `&mut` for each `&`".to_string(), "...".to_string()),
+        };
+        let change = match self.registry.is_auto_copy(own) {
+            true => format!("write `*{name} = {new}`"),
+            false if !self.registry.can_explicit_copy(own) => format!("write a `*` in front of `{name}`, and give a value away there"),
+            false if place.is_none() => format!("write `*{name} = {new}`, with a copy"),
+            false => format!("write `*{name} = {new}.copy()`"),
+        };
+        Some(format!("to let `{name}` point at {at}{first}. To change what `{name}` points at, {change}"))
+    }
+
+    /// What `a = b` can mean if both are a `&mut`, and what `r = 5` needs if `r` is a `&mut int?`.
+    pub(super) fn two_pointers(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Option<String> {
+        let ExprKind::Ident(name) = &target.kind else { return None };
+        let own = format!("To let `{name}` point at something else, write `let mut {name} = {name}` first");
+        match ty {
+            Type::Ref { mutable: true, inner } if ty == given => {
+                let there = value.text_before_dot()?;
+                let there = if self.registry.is_auto_copy(inner) { format!("*{there}") } else { format!("(*{there}).copy()") };
+                Some(format!("to change what `{name}` points at, write `*{name} = {there}`. {own}"))
+            }
+            Type::Optional(pointer) => {
+                let Type::Ref { mutable: true, inner } = &**pointer else { return None };
+                let whole = Type::Optional(inner.clone());
+                let is_none = matches!(value.kind, ExprKind::Literal(Literal::None));
+                if !is_none && !self.is_meant_behind(pointer, given, value) {
+                    return None;
+                }
+                let better = Type::make_ref(true, whole.clone());
+                let first = format!("a `{ty}` is a pointer that can be `none`. If the `{whole}` behind a pointer has to change, use the type `{better}`");
+                let new = if is_none { "none".to_string() } else { value.text_before_dot().unwrap_or("...".to_string()) };
+                Some(format!("{first}, and write `*{name} = {new}`{}", if is_none { format!(". {own}") } else { String::new() }))
+            }
+            _ => None,
+        }
     }
 
     /// The error for `m[key] = value` with a value where `m` has pointers. The key can be a new one.
@@ -186,7 +264,7 @@ impl FnChecker<'_> {
         match wanted {
             // The function has no pointer to it, so it can't change it.
             Wanted::Param(_) => false,
-            Wanted::Here => true,
+            Wanted::Here | Wanted::Else(_) => true,
             // What belongs to the function is gone after it.
             Wanted::Return(_) => root.is_some_and(|id| matches!(self.vars[id].ty, Type::Ref { .. })),
         }
@@ -211,12 +289,33 @@ impl FnChecker<'_> {
         }
     }
 
-    /// Whether there is a `&` between the variable at the front of `value` and the value. `ty` is the type of `value`.
-    pub(super) fn has_read_inside(&self, value: &Expr, ty: Option<&Type>, place: Option<&PlaceInfo>) -> bool {
-        let is_read = |ty: &Type| matches!(ty, Type::Ref { mutable: false, .. });
-        let is_last = ty.is_some_and(is_read) && value.behind_ref().is_none() && !matches!(value.kind, ExprKind::Ident(_));
-        let root = simple_root(value).and_then(|name| self.lookup_var(name));
-        is_last || (place.is_some_and(|place| place.through_immutable_ref) && !root.is_some_and(|id| is_read(&self.vars[id].ty)))
+    /// The type of a variable, a field or an item, without checking it again.
+    fn type_of_place(&self, value: &Expr) -> Option<Type> {
+        match &value.kind {
+            ExprKind::Ident(name) => Some(self.vars[self.lookup_var(name)?].ty.clone()),
+            ExprKind::Field { object, field } => match self.type_of_place(object)?.behind_pointers() {
+                Type::Struct(name) => {
+                    let fields = &self.registry.structs.get(name)?.fields;
+                    fields.iter().find(|(name, ..)| *name == field.name).map(|(_, ty, _)| ty.clone())
+                }
+                _ => None,
+            },
+            ExprKind::Index { object, .. } => match self.type_of_place(object)?.behind_pointers() {
+                Type::List(item) | Type::Array(item, _) | Type::Map(_, item) => Some((**item).clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether there is a `&` after the variable at the front of `value`, as in `held.users` with `users: &[User]`.
+    fn has_read_inside(&self, value: &Expr) -> bool {
+        match &value.kind {
+            ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => {
+                matches!(self.type_of_place(value), Some(Type::Ref { mutable: false, .. })) || self.has_read_inside(object)
+            }
+            _ => false,
+        }
     }
 
     /// Whether the variable `id` is a `&` that no `&mut` in a loop, an `if let` or a `when` can replace.
@@ -224,31 +323,52 @@ impl FnChecker<'_> {
         if !matches!(self.vars[id].ty, Type::Ref { mutable: false, .. }) {
             return false;
         }
-        let Some(TakenFrom { value, reads, .. }) = self.taken_from.get(&self.vars[id].decl_span) else { return true };
-        let root = simple_root(value.behind_ref().unwrap_or(value)).and_then(|name| self.lookup_var(name));
-        *reads || root.is_none_or(|root| root == id || self.is_from_read(root))
+        let Some(TakenFrom { value, .. }) = self.taken_from.get(&self.vars[id].decl_span) else { return true };
+        let value = value.behind_ref().unwrap_or(value);
+        let root = simple_root(value).and_then(|name| self.lookup_var(name));
+        self.has_read_inside(value) || root.is_none_or(|root| root == id || self.is_from_read(root))
     }
 
-    /// How to change what a loop, an `if let` or a `when` takes the variable `id` from, with `value` as a pointer into it, or
-    /// as the target of an assignment. A copy is only meant if something reads it afterwards, and then the help says both.
-    pub(super) fn needs_source(&self, id: VarId, value: &Expr, is_target: bool) -> Option<(String, Edits)> {
+    /// How to change what a loop, an `if let` or a `when` takes the variable `id` from. `value` is a pointer into it, or the
+    /// target of an assignment. Without a `value`, only a part of the variable changes. A copy is only meant if something
+    /// reads it afterwards, and then the help says both.
+    pub(super) fn needs_source(&self, id: VarId, value: Option<&Expr>, is_target: bool) -> Option<(String, Edits)> {
         let var = &self.vars[id];
         let name = &var.name;
-        let TakenFrom { value: whole, reads, body, origin } = self.taken_from.get(&var.decl_span)?;
+        let TakenFrom { value: whole, body, origin } = self.taken_from.get(&var.decl_span)?;
         let from = whole.behind_ref().unwrap_or(whole);
         let text = from.text_before_dot()?;
         let root = self.lookup_var(simple_root(from)?).filter(|root| *root != id)?;
         let source = &self.vars[root];
         let is_all = matches!(from.kind, ExprKind::Ident(_));
         let is_own = !matches!(var.ty, Type::Ref { .. });
-        let own = if is_own { format!(". To change only a copy, write `let mut {name} = {name}` first") } else { String::new() };
-        if *reads || self.is_from_read(root) {
+        let own = match origin {
+            _ if !is_own => String::new(),
+            Origin::IfLet => format!(". To change only `{name}`, write `if let mut {name} = {text}`"),
+            _ => format!(". To change only a copy, write `let mut {name} = {name}` first"),
+        };
+        if from.is_part() {
+            let help = format!("`{name}` comes from `{text}`, and a part of a list can only be read. To change the items, go over their numbers, and change them through the list itself{own}");
+            return Some((help, Vec::new()));
+        }
+        // The items can be pointers themselves, as in `[&ada, &ben]`.
+        let holds_reads = match self.type_of_place(from).as_ref().map(Type::behind_pointers) {
+            Some(Type::List(item) | Type::Array(item, _) | Type::Map(_, item) | Type::Optional(item)) => {
+                matches!(**item, Type::Ref { mutable: false, .. } | Type::StrView)
+            }
+            _ => false,
+        };
+        if holds_reads && !is_target {
+            let help = format!("`{name}` comes from `{text}`, and there is a `&` in it, which can only be read{own}");
+            return Some((help, Vec::new()));
+        }
+        if self.has_read_inside(from) || self.is_from_read(root) {
             let help = format!("`{name}` comes from `{text}`, and a `&` can only be read, so nothing in it can be changed{own}");
             return Some((help, Vec::new()));
         }
         // In a loop in a loop, the outer one has to change too.
         let outer = match source.ty {
-            Type::Ref { mutable: false, .. } => Some(self.needs_source(root, whole, false)?),
+            Type::Ref { mutable: false, .. } => Some(self.needs_source(root, Some(whole), false)?),
             _ => None,
         };
         // A loop or a `when` over a `&mut` needs no other sign.
@@ -287,15 +407,21 @@ impl FnChecker<'_> {
             change.push((at(source.decl_span.start), "mut ".to_string()));
             help = format!("{help}, and make `{}` with `let mut`", source.name);
         }
-        let (mut uses, mut others) = (0, 0);
-        in_block(body, &mut |node| {
-            if let Node::Expr(Expr { kind: ExprKind::Ident(used), .. }) = node {
-                uses += usize::from(used == name);
+        let (mut uses, mut parts, mut others) = (0, 0, 0);
+        let is_name = |value: &Expr| matches!(&value.kind, ExprKind::Ident(used) if used == name);
+        in_block(body, &mut |node| match node {
+            Node::Expr(value @ Expr { kind: ExprKind::Ident(used), .. }) => {
+                uses += usize::from(is_name(value));
                 others += usize::from(*used == source.name);
             }
+            Node::Expr(Expr { kind: ExprKind::Field { object, .. } | ExprKind::Index { object, .. }, .. }) => parts += usize::from(is_name(object)),
+            _ => {}
         });
-        let is_sure = is_outer_sure && uses == 1 && others == 0 && !matches!(origin, Origin::When) && self.env.is_empty();
-        if !is_sure || self.is_only_read_here(root) || whole.span.is_hidden() || value.span.is_hidden() {
+        // A pointer isn't a copy, and `user.name` reads the same through a `&mut`.
+        let is_itself = value.is_some_and(|value| is_name(value.behind_ref().unwrap_or(value)));
+        let is_clear = if is_own { uses == 1 } else { uses - parts == usize::from(is_itself) };
+        let is_sure = is_outer_sure && is_clear && others == 0 && !matches!(origin, Origin::When) && self.env.is_empty();
+        if !is_sure || self.is_only_read_here(root) || whole.span.is_hidden() || value.is_some_and(|value| value.span.is_hidden()) {
             let ty = Type::make_ref(true, var.ty.behind_pointers().clone());
             let is_plain = self.registry.is_auto_copy(var.ty.behind_pointers());
             let read = if is_plain { format!(", and `*{name}` is its value") } else { String::new() };
@@ -308,6 +434,7 @@ impl FnChecker<'_> {
                 None => in_front(whole, sign),
             });
         }
+        let Some(value) = value else { return Some((help, change)) };
         match (value.behind_ref(), &value.behind_ref().unwrap_or(value).kind) {
             _ if is_target => change.extend(in_front(value, "*")),
             (None, ExprKind::Ident(_)) => {}
@@ -326,7 +453,7 @@ impl FnChecker<'_> {
     /// Adds the `mut` that is missing where the variable is made.
     fn with_let_mut(&self, why: String, place: &PlaceInfo, value: &Expr, mut change: Edits) -> (String, Edits) {
         let Some((id, var)) = place.root.map(|id| (id, &self.vars[id])) else { return (why, Vec::new()) };
-        if let Some(help) = self.needs_source(id, value, false) {
+        if let Some(help) = self.needs_source(id, Some(value), false) {
             return help;
         }
         let name = &var.name;
@@ -370,7 +497,7 @@ impl FnChecker<'_> {
                 return Some((help, change));
             }
             if !matches!(wanted, Wanted::Return(_))
-                && let Some(help) = self.needs_source(id, value, false)
+                && let Some(help) = self.needs_source(id, Some(value), false)
             {
                 return Some(help);
             }
@@ -388,7 +515,7 @@ impl FnChecker<'_> {
         }
         let ExprKind::Ident(name) = &value.kind else { return None };
         let id = self.lookup_var(name)?;
-        if let Some(help) = self.needs_source(id, value, false) {
+        if let Some(help) = self.needs_source(id, Some(value), false) {
             return Some(help);
         }
         let var = &self.vars[id];

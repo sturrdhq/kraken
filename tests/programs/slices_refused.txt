@@ -157,7 +157,7 @@ fn main() {
     let p = xs[1..]
     p[0] = 3
 }
-//> cannot assign through a read-only `&` borrow
+//> cannot change what `p` points at, because `p` is a `&`
 
 === push_to_it
 fn main() {
@@ -165,7 +165,7 @@ fn main() {
     let mut p = xs[1..]
     p.push(3)
 }
-//> cannot call `.push()` through a read-only `&` borrow
+//> cannot change what `p` points at with `.push()`, because `p` is a `&`
 
 === assign_to_it
 fn main() {
@@ -297,7 +297,7 @@ fn main() {
     let xs = [1, 2]
     print(xs.slice(1))
 }
-//> `.slice(start, end)` expects 2 positional arguments
+//> `.slice(start, end)` takes 2 arguments, found 1
 
 === slice_text_arg
 fn main() {
@@ -1917,7 +1917,7 @@ fn f(p: &mut [int], v: &[int]) {
 }
 
 fn main() {}
-//> cannot call `.push()` through a read-only `&` borrow
+//> cannot change what `w` points at with `.push()`, because `w` is a `&`
 
 === choice_of_an_array_as_a_list
 fn yes() -> bool { return true }

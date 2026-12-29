@@ -27,7 +27,9 @@ error: `l` was already moved
    |                      - moved here
 19 |     print(two(l, 1))
    |               ^ used here after move
-   = help: borrow it with `&l`, or copy it with `l.copy()`
+   = note: each `large` has one owner at a time, and since then that isn't `l` any more
+   = help: write `&l` there if it only has to be read, or give a copy away:
+               let mut moved = [l.copy()]
 
 error: `k` may have already been moved
   --> main.kr:22:15
@@ -36,7 +38,9 @@ error: `k` may have already been moved
    |                                     - may be moved here
 22 |     print(two(k, 1))
    |               ^ used here
-   = help: borrow it with `&k`, or copy it with `k.copy()`
+   = note: each `large` has one owner at a time, and since then that isn't `k` any more
+   = help: write `&k` there if it only has to be read, or give a copy away:
+               if moved.len() > 1 { moved.push(k.copy()) }
 
 error: `x` was already moved
   --> main.kr:7:39
@@ -48,6 +52,8 @@ error: `x` was already moved
 ...
 23 |     print(twice(vec2(x: 1.0, y: 2.0)))
    |           ----- called here
+   = note: each `vec2` has one owner at a time, and since then that isn't `x` any more
    = note: in `twice[vec2]` (`T` is `vec2`)
-   = help: borrow it with `&x`, or copy it with `x.copy()`
+   = help: write `&x` there if it only has to be read, or give a copy away:
+               fn twice[T](x: T) -> [T] { return [x.copy(), x] }
 

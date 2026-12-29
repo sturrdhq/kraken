@@ -14,14 +14,17 @@
 //! 4. Only the linker knows which functions are in the program, and where. [`Table::finish`] writes the table again with
 //!    that.
 //!
-//! If something doesn't work, the program is still right. Then a crash shows no list, or a shorter one.
+//! If something doesn't work, the program is still right. Then a crash shows no list, or a shorter one, and the build
+//! says so with [`say_no_list`].
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Once;
 
+use crate::diagnostics::why;
 use crate::ir::SHOW;
 use crate::names::{with_shown_paths, without_impls};
 use crate::objects::{self, Binary};
@@ -31,6 +34,16 @@ use crate::span::{SourceFile, Span};
 /// clang's flags for a release build. They change nothing in the machine code. The order counts: `-gdwarf-4` alone
 /// asks for much more.
 pub const DESCRIBE: [&str; 2] = ["-gdwarf-4", "-gline-tables-only"];
+
+/// Two reasons for [`say_no_list`].
+pub const NOT_READ: &str = "the file that clang made can't be read";
+pub const NOT_FINISHED: &str = "the list of its functions can't be written into it";
+
+/// Says once that the program has no list. It works without, but whoever looks for a mistake later should know why.
+pub fn say_no_list(why: &str) {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| eprintln!("note: if this program crashes, it can't show which functions led to that: {why}"));
+}
 
 /// A function of the program.
 pub struct Caller {
@@ -519,20 +532,21 @@ impl<'a> Table<'a> {
         Some(out)
     }
 
-    /// Gives the table to the linker, which needs a file for that.
-    pub fn link(self, file: &Path, command: &mut Command) -> Option<Self> {
+    /// Gives the table to the linker, which needs a file for that. The error says why that file can't be written.
+    pub fn link(self, file: &Path, command: &mut Command) -> Result<Self, String> {
+        let failed = |err| format!("could not write `{}`: {}", file.display(), why(&err));
         if cfg!(target_os = "macos") {
-            fs::write(file, &self.bytes).ok()?;
+            fs::write(file, &self.bytes).map_err(failed)?;
             // `-Wl,` would split a path with a comma in it.
             for word in ["-sectcreate", "__TEXT", SECTION] {
                 command.args(["-Xlinker", word]);
             }
             command.arg("-Xlinker").arg(file);
         } else {
-            fs::write(file, elf_with(&self.bytes)).ok()?;
+            fs::write(file, elf_with(&self.bytes)).map_err(failed)?;
             command.arg(file);
         }
-        Some(self)
+        Ok(self)
     }
 
     /// Writes the table into the finished program again, now with only the functions that are in it, and where they start.

@@ -9020,8 +9020,8 @@ fn main() {
         const START: &str = "struct User {\n    name: str\n    tags: [str]\n}\n\nfn f(xs: &mut [int], fixed: [int; 3], us: &[User], s: &str, n: usize) {\n    let mut own = [1]\n    ";
         let main = |line: &str| format!("{START}{line}\n}}\n");
         let read = [
-            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "slice",
-            "copy", "string",
+            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first",
+            "last", "slice", "copy", "string",
         ];
         for value in [
             "xs[1..]",
@@ -9156,36 +9156,36 @@ fn main() {
             (
                 "[int]",
                 &[
-                    "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get",
+                    "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first", "last",
                     "slice",
                 ],
                 &[
                     "len", "is_empty", "filter", "map", "find", "any", "all", "count", "retain", "sort_by",
-                    "contains", "index_of", "push", "pop", "get", "slice", "swap", "insert", "remove", "append",
+                    "contains", "index_of", "push", "pop", "get", "first", "last", "slice", "swap", "insert", "remove", "append",
                     "extend", "truncate", "remove_range", "reserve", "clear", "reverse",
                 ],
             ),
             (
                 "[int; 2]",
                 &[
-                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get",
+                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get", "first", "last",
                     "slice",
                 ],
                 &[
                     "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
-                    "get", "slice", "swap",
+                    "get", "first", "last", "slice", "swap",
                 ],
             ),
             (
                 "[u8; 4]",
                 &[
-                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get",
+                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get", "first", "last",
                     "slice", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le",
                     "read_u64_be",
                 ],
                 &[
                     "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
-                    "get", "slice", "swap", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be",
+                    "get", "first", "last", "slice", "swap", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be",
                     "read_u64_le", "read_u64_be", "write_u16_le", "write_u16_be", "write_u32_le", "write_u32_be", "write_u64_le",
                     "write_u64_be",
                 ],
@@ -9303,7 +9303,8 @@ fn main() {
             );
         }
         let shared = [
-            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "slice",
+            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first",
+            "last", "slice",
         ];
         for (ty, value) in [
             ("&mut &[int]", "x"),
@@ -9754,6 +9755,8 @@ fn main() {
                             "already declared",
                             "already has",
                             "duplicate",
+                            "both variables",
+                            "there are two",
                             "redefine built-in",
                         ]
                         .iter()
@@ -13870,9 +13873,9 @@ fn main() {
             ),
             ("shapes/b.kr", "pub struct Part { pub name: str }\n"),
         ]);
-        let a = ["shapes/a.kr:1:6 duplicate type `Part`"];
+        let a = ["shapes/a.kr:1:6 there are two types called `Part`"];
         assert_eq!(errors_in(server, "shapes/a.kr"), a);
-        let b = ["shapes/b.kr:1:12 duplicate type `Part`"];
+        let b = ["shapes/b.kr:1:12 there are two types called `Part`"];
         assert_eq!(errors_in(server, "shapes/b.kr"), b);
         assert_eq!(errors_in(server, "main.kr"), [""; 0]);
         let problem = &server.docs[&uri("shapes/a.kr")].problems()[0];

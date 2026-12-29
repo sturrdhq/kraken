@@ -30,7 +30,7 @@ extern "C" from "x.h" {
 }
 
 fn main() {}
-//> duplicate parameter `f.free` in `a`
+//> `a` has two parameters called `f.free`
 
 === free_in_the_function
 extern "C" from "x.h" {

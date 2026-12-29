@@ -1,0 +1,208 @@
+// What can go wrong when a loop looks up a row like c[i] once before it starts. Each case prints what the plain loop gives.
+// 5: the position depends on what the loop writes. 6: the lookup is never reached. 7: what is behind a lock changes through `&`.
+// 8: what is seen after a caught panic. 9: rows that share memory in another way. 10: ways out of the loop.
+import "std/sync"
+
+struct Board {
+    rows: [[int]]
+    at: int
+    wide: [int]
+    best: int
+
+    fn step(&mut self) { self.at = (self.at + 1) % self.rows.len() as int }
+    fn grow(&mut self) { self.rows.push([7, 7, 7, 7]) }
+    fn peek(&self, j: int) -> int { return self.rows[self.at][j] }
+
+    // 5: a method in the body changes which row it is
+    fn walks(&mut self) -> int {
+        let mut sum = 0
+        for j in 0..4 { sum = sum * 10 + self.rows[self.at][j]; self.step() }
+        return sum
+    }
+    // 5: the field is changed without a call
+    fn moves(&mut self) -> int {
+        let mut sum = 0
+        for j in 0..4 { sum = sum * 10 + self.rows[self.at][j]; self.at = (self.at + 2) % 3 }
+        return sum
+    }
+    // 3: another field changes, the row stays. This one may be fast.
+    fn stays(&mut self) -> int {
+        for j in 0..4 { self.wide.push(self.rows[self.at][j]); self.best += self.rows[self.at][j] }
+        return self.best
+    }
+    // 3: the list of rows grows in the loop, so its place in memory changes
+    fn grows(&mut self) -> int {
+        let mut sum = 0
+        for j in 0..4 { sum = sum * 10 + self.rows[1][j]; self.grow(); self.rows[1][(j + 1) % 4] += 1 }
+        return sum
+    }
+}
+
+fn board() -> Board { return Board(rows: [[1, 2, 3, 4], [5, 6, 7, 8], [9, 1, 2, 3]], at: 0, wide: [], best: 0) }
+
+// 5: the position of the row is in the list that is written
+fn place_in_itself(start: [[int]]) {
+    let mut g = start
+    for j in 0..4 { g[g[0][0] as usize][j] = (j + 1) % 3 }
+    print("place in itself", g)
+}
+fn place_in_other(g: &mut [[int]], at: &mut [int]) {
+    for j in 0..4 { g[at[0] as usize][j] += 10; at[j % 2] = (j + 1) % 3 }
+    print("place in another list", g, at)
+}
+fn place_made_in_the_loop(g: &mut [[int]]) {
+    let mut y = 0
+    for j in 0..4 { g[y][j] = 90 + j; if j == 1 { y = 2 } }
+    print("place changes once", g)
+}
+
+// 6: the lookup would panic, but the loop never gets to it
+fn never_reached(g: &[[int]], turns: int, w: int, y: int) {
+    let mut sum = 0
+    for j in 0..turns { sum += g[(y / w) as usize][j as usize] }
+    for j in 0..4 { if w != 0 { sum += g[(y / w) as usize][j] } }
+    for j in 0..4 { if y >= 0 && y < g.len() as int { sum += g[y as usize][j] } else { sum += 1 } }
+    print("never reached", sum)
+}
+fn one_of(g: [[int]]?, some: bool) {
+    let mut sum = 0
+    for j in 0..4 { if some { if let rows = &g { sum += rows[1][j] } else { sum -= 1 } } else { sum += 2 } }
+    print("only if it is there", sum)
+}
+fn behind_and(g: &[[int]], y: usize) {
+    let mut j: usize = 0
+    while y < g.len() && j < g[y].len() && g[y][j] != 3 { j += 1 }
+    print("behind an and", j)
+}
+
+// 7: the rows are behind a lock, and a call in the body changes them although it only gets a `&`
+fn others(all: &sync.Mutex[[[int]]], j: int) { all.with_lock(|rows| { rows[1] = [j, j, j, j, j]; rows.push([j]) }) }
+fn behind_a_lock() {
+    let all = sync.mutex([[1, 2, 3, 4], [5, 6, 7, 8]])
+    let mut sum = 0
+    for j in 0..4 { sum = sum * 10 + all.with_lock(|rows| rows[1][j]); others(&all, j) }
+    print("behind a lock", sum, all.with_lock(|rows| rows.len()))
+}
+
+// 8: a panic in the middle. Nobody can see half-changed rows afterwards: a closure for catch_panic can't change what is outside,
+// and a panic with a locked Mutex ends the program. What is left: the message with its place, what was printed before it, and
+// that everything is given back once, also the rows that were half new.
+fn fills(start: [[int]], i: int) -> int {
+    let mut c = start
+    let mut sum = 0
+    for j in 0..4 { print("turn", j); sum += c[i][j]; c[i][j] = sum }
+    return sum + c.len() as int
+}
+fn divides(start: [[int]], by: int) -> int {
+    let mut c = start
+    for j in 0..4 { c[0][j] = 100 / (by - j); c[2][j] = c[0][j] }
+    return c[2][3]
+}
+fn words(start: [[str]], i: int, n: int) -> int {
+    let mut c = start
+    for j in 0..n { c[i][j] = f"{c[i][j]} and {c[0][j]}, a text with a block of its own" }
+    return c[i][0].len() as int
+}
+fn panics_in_the_middle() {
+    let c = [[1, 2, 3, 4], [5, 6], [7, 8, 9, 1]]
+    for i in 0..4 { print("panic", i, sync.catch_panic(|| fills(c.copy(), i))) }
+    for by in [2, 0, 9] { print("panic in the body", sync.catch_panic(|| divides(c.copy(), by))) }
+    let t = [[str("a"), str("b"), str("c")], [str("d"), str("e")]]
+    for i in 0..3 { print("texts", sync.catch_panic(|| words(t.copy(), i, 3)), sync.catch_panic(|| words(t.copy(), i, 2))) }
+}
+fn multiplies(a: &[[int]], b: &[[int]]) -> [[int]] {
+    let mut c = [[0, 0, 0], [0, 0, 0]]
+    for i in 0..2 { for j in 0..3 { let mut sum = 0; for k in 0..4 { sum += a[i][k] * b[k][j] }; c[i][j] = sum } }
+    return c
+}
+fn unequal_rows() {
+    let a = [[1, 1, 1, 1], [2, 2, 2, 2]]
+    print("unequal rows", sync.catch_panic(|| multiplies(&a, &[[1, 2], [3, 4, 5], [], [6, 7, 8]])))
+    print("unequal rows", sync.catch_panic(|| multiplies(&a, &[[1, 2, 3], [3, 4, 5], [1, 1, 1], [6, 7]])))
+    print("longer rows", sync.catch_panic(|| multiplies(&a, &[[1, 2, 3, 9], [3, 4, 5], [1, 1, 1], [6, 7, 8], [1]])))
+}
+
+// 1 and 9: the same row twice, under two names or as two ends of one row
+fn same_row(m: &mut [[int]], i: int, k: int) {
+    let y = i + k - k
+    for j in 0..4 { m[i][j] -= m[k][0] * m[y][3 - j] }
+    print("same row", m)
+}
+fn two_parts(row: &mut [int], shift: int) {
+    for j in 0..4 { row[j + shift] = row[j] + 1 }
+    print("two parts of a list", row)
+}
+fn views(rows: &[&[int]]) {
+    let mut out = [0, 0, 0, 0]
+    for j in 0..3 { out[j] += rows[0][j] * 10 + rows[1][j]; out[j + 1] += out[j] }
+    print("views of one list", out)
+}
+fn turned(m: &mut [[int]]) {
+    for i in 0..4 { for j in 0..4 { m[i][j] += m[j][i] * 2 } }
+    print("turned", m)
+}
+fn swaps(m: &mut [[int]]) {
+    for j in 0..4 { let t = m[0][j]; m[0][j] = m[2][j]; m[2][j] = t; if j == 1 { m.swap(0, 1) } }
+    print("rows change places", m)
+}
+fn new_row(m: &mut [[int]]) {
+    let mut sum = 0
+    for j in 0..4 { sum = sum * 10 + m[1][j]; if j == 1 { m[1] = [0, 0, 9, 8, 7] } }
+    print("a new row", sum, m)
+}
+
+// 10: other ways out, and edges
+fn gives_away(m: [[int]]) -> int {
+    let mut sum = 0
+    for j in 0..4 { sum += m[1][j]; if j == 2 { let gone = m; sum += gone.len() as int; break } }
+    return sum
+}
+fn returns(m: &[[int]], what: int) -> &int? {
+    for i in 0..m.len() { for j in 0..4 { if m[i][j] == what { return &m[i][j] } } }
+    return none
+}
+fn outer(m: &mut [[int]]) -> int {
+    let mut turns = 0
+    for i in 0..3 {
+        let mut j: usize = 0
+        while true { turns += 1; if m[i][j] % 4 == 0 { break }; m[i][j] += 1; j += 1; if j == 4 { return -turns } }
+        if m[i][3] == 0 { continue }
+        for k in 0..4 { if k == 2 { continue }; m[i][k] *= 2 }
+    }
+    return turns
+}
+fn neighbours(old: &[[int]], y: int) {
+    let mut sum = 0
+    let last = old.len() as int - 1
+    for x in 1..3 {
+        if y > 0 { sum += old[y - 1][x - 1] + old[y - 1][x + 1] }
+        if y < last { sum += old[y + 1][x] * 100 }
+    }
+    print("neighbours", y, sum)
+}
+
+fn main() {
+    let mut b = board(); print("a method changes the place", b.walks(), b.at)
+    b = board(); print("a field changes", b.moves(), b.at)
+    b = board(); print("another field changes", b.stays(), b.wide, b.peek(2))
+    b = board(); print("the list grows", b.grows(), b.rows)
+    place_in_itself([[2, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]); place_in_itself([[0, 5, 5, 5], [6, 6, 6, 6], [7, 7, 7, 7]])
+    let mut g = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 1, 2, 3]]
+    let mut at = [0, 1]
+    place_in_other(&mut g, &mut at); place_made_in_the_loop(&mut g)
+    never_reached(&g, 0, 0, 5); never_reached(&g, 3, 2, 4); never_reached(&g, 0, 0, -1)
+    one_of(none, false); one_of(g.copy(), true); one_of(none, true)
+    behind_and(&g, 1); behind_and(&g, 9); behind_and(&g, 2)
+    behind_a_lock()
+    panics_in_the_middle(); unequal_rows()
+    let square = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 1, 2, 3], [4, 5, 6, 7]]
+    for i in 0..3 { for k in 0..3 { let mut m = square.copy(); same_row(&mut m, i, k) } }
+    for shift in 0..4 { let mut row = [1, 2, 3, 4, 5, 6, 7]; two_parts(&mut row, shift) }
+    let one = [1, 2, 3, 4, 5]
+    views(&[one[..], one[1..]]); views(&[one[..], one[..]])
+    let mut m = square.copy(); turned(&mut m); m = square.copy(); swaps(&mut m); m = square.copy(); new_row(&mut m)
+    print("gives the list away", gives_away(square.copy()))
+    print("returns", returns(&square, 7), returns(&square, 70))
+    m = square.copy(); print("out of two loops", outer(&mut m), m)
+    for y in 0..4 { neighbours(&square, y) }
+}

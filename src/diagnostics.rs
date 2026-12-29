@@ -304,9 +304,10 @@ pub fn show_change(diagnostic: &mut Diagnostic, files: &[(&SourceFile, usize)]) 
         }
         *new = new.replace('\n', &format!("\n{spaces}"));
         text.push_str(&src[at..span.start - start]);
-        // `return(*x)` becomes `return x`.
+        // `return(*x)` becomes `return x`. Two texts that become one get nothing between them.
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        if new.is_empty() && span.start < span.end && text.ends_with(is_word) && src[span.end - start..].starts_with(is_word) {
+        let old = &src[span.start - start..span.end - start];
+        if new.is_empty() && !old.is_empty() && !old.contains('"') && text.ends_with(is_word) && src[span.end - start..].starts_with(is_word) {
             new.push(' ');
         }
         text.push_str(new);

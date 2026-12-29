@@ -10,30 +10,40 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Changes that break programs
 
-**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form. In a project whose `kraken.toml` names a Kraken before 0.7, `kraken lint` shows each place that means something else now, also where the pointers are inside other values: `a.next == b.next`, two lists of the type `[&User]`, or `all.contains(&user)`.
+**A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. That also goes for `&&`, `+`, `==` and the other operators that can't begin a value, where the message was "expected expression" before. In a test, the help says to write `assert`.
+
 Before:
-```kraken
-struct User {
-    id: int
-    fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
+```kraken old
+fn small(x: int) -> bool { return x < 10 }
+
+fn main() {
+    let found = small(77)
+        || 77 == 77
+    print(found)
 }
 ```
 Now:
 ```kraken
-struct User {
-    id: int
-    fn equals(&self, other: &User) -> bool { return same_place(self, other) || self.id == other.id }
+fn small(x: int) -> bool { return x < 10 }
+
+fn main() {
+    let found = small(77) ||
+        77 == 77
+    print(found)
 }
+//> true
 ```
 
 ### New
 
+- **`first()` and `last()` for lists**, parts of lists and fixed arrays: `if let newest = names.last() { print(newest) }`. Like `get`, they give a pointer to the item, or `none` if the list is empty. For a number, write `xs.last().copy() else 0`. `xs[-1]` now has a help that shows both ways to the last item, and so does `xs.last() else 0`.
 - **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
 - **A type can say when two of its values are equal**: `impl Equatable for User { fn equals(&self, other: &User) -> bool { return self.id == other.id } }`. `==`, `!=`, `contains` and `index_of` use it, also inside of lists and other structs. In generic code, `[T: Equatable]` takes every type that `==` can compare, and `a.equals(b)` compares two of them. A function `equals` that is written in the type itself works as before.
+- **Messages that say why, and show the line to write**: for a variable without `mut`, a type that doesn't fit, a `return` that is missing, a value that moved, a call that can fail and a value that can be `none`, the message has a reason and your own line with the change made. Words and signs from other languages are known too, such as `var x = 5`, `x++`, `elif`, `for (let i = 0; i < 3; i++)`, `len(xs)` and `text.toUpperCase()`: the message says what they are called in Kraken.
 
 ### Faster
 
-- Comparing two arrays of numbers with `==` is one step and no longer a loop, and two structs of more than 64 bytes are compared where they are, without a copy.
+- **Loops over tables of numbers take less time.** In `for j in 0..n { c[i][j] += x * b[k][j] }`, a program now looks up the rows `c[i]` and `b[k]` once before the loop and not again for each number. The same holds for lists in a struct, as in `self.weights[j]`. Short loops that only calculate gain the most: on an AMD EPYC, multiplying two tables with 512 rows takes about 75% less time that way, a step of a heat simulation that only calculates the new values about 70% less, and adding up a table about 55% less. Loops with more in them gain less or nothing: finding all shortest paths takes about 20% less, there and on a Mac with an M1 Pro. The results stay the same to the last digit, and so do the messages if a position is too large. A few very short loops take longer than before: on the AMD EPYC, one with four rounds took about 25% longer, and a sum with a single round about 90% longer.
 - `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be much faster.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. An example is a step of the game of life.
 - **Tasks that start other tasks and wait for them are much faster and need less memory.** A task that somebody waits for now goes before the other new ones, so a large tree of tasks no longer has thousands of them open at the same time. With 4 processors of an AMD EPYC, 20 trees of 8,191 tasks each need about 80% less processor time and 75% less memory. A sort of 3,000,000 numbers that splits its list in two, with a task for each half, needs about 25% less time and 35% less memory. 20,000 channels with a receiver that closes early need about 70% less time.
@@ -44,12 +54,16 @@ struct User {
 - **`BTreeMap` is faster to read**: on Linux, the lookup of a number takes about 50% less time in a map with 10 keys, and 20% less with 300,000. There, a range of 10 keys takes about 45% less time, and a loop 35% less.
 - **`Set` is faster in two places**: `Set.of` takes about 55% less time for a list of 300,000 numbers on a Mac. And `a.union(&b)` copies the larger one of both and adds the smaller one, whichever comes first: a set with 3,000 numbers and one with 300,000 take about 97% less time.
 - **`std/path` is faster**: on Linux, `path.clean` takes about 45% less time for a path that is clean already, and 15 to 45% less for all other kinds of paths that we measured. For a path with 54 letters, `path.extension` takes about 92% less time, and `path.basename` 70% less.
-- **Small loops with a fixed number of rounds are faster**, above all if they look at neighbours in an array. On Linux with x86-64, a search on a board of 7 x 6 takes about 60% less time, 5 bodies that attract each other 30% less, and tic-tac-toe 8% less. A loop with at most 16 rounds is written out as single steps more often, and a program may read what a `&` points to before an `if`, because a borrow is always valid.
+- **On x86-64, an `if` on what a `&` points to can be faster**, above all if a loop looks at neighbours in an array. A borrow is always valid, so the program may read the value before it knows whether it needs it. On Linux, a hash map written in Kraken takes about 20% less time, a search on a board of 7 x 6 13% less, the game of life 6% less, and tic-tac-toe 5% less.
 - **Base64 and hex** (`std/encoding`) are much faster: reading 1 MB of base64 takes about 98% less time on Linux with x86-64, and 83% less with ARM. On x86-64, writing it takes about 70% less, and writing 1 MB as hex 80% less. Short ones got faster as well, such as reading a key of 32 bytes, with about 65% less time. Only with fewer than 10 bytes it can take longer: with 3 bytes, base64 takes about 20% more time on x86-64, and 13% more on ARM. And the time no longer depends on what the bytes are, so it tells nobody anything about a key.
 - **`parse_int` is faster for long numbers**, because it reads up to 8 digits at once. On Linux with x86-64, a number with 13 digits takes about 45% less time, and one with 19 digits 60% less. On ARM, that is 50% and 80% less. A number with 3 digits takes about 8% more on x86-64.
 - **`join` is faster with short words**: on Linux, 1,000 words of up to 12 letters take about 65% less time with x86-64, and 35% less with ARM. Joining only two texts takes about 17% more time on ARM.
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about 65% less time, and `checked_add` 35% less.
 - **Writing CSV with short values in quotes is faster**, such as `4"` or `a, b`. Values in quotes with 9 to 15 letters take slightly longer than before.
+- **Dropping a value that contains itself is faster**, such as a tree or a `Json`. So reading a JSON text of an unknown shape takes less time too, above all for short messages and for files with many numbers.
+- **`/` and `%` of `u128` and `i128` are faster if the divisor is written in the program**, as in `a * b % 1000000007`, with the same results: up to 35% less time on Linux with x86-64, and up to 75% less on ARM. On ARM, most divisions by other numbers take 20 to 50% less time too, but with a divisor that only the running program knows, an `i128` can take 15% more, and a `u128` about 5% more if both numbers are large. On x86-64, calculating a gcd can take 3% more. `checked_mul` takes 40 to 55% less time on x86-64. The first build of a program with many different calculations of this kind takes about 10% longer.
+- **Reading JSON with long decimal numbers is faster**: a list of numbers with 16 to 19 digits, such as `0.30000000000000004`, takes about 10% less time on Linux with x86-64 and on a Mac.
+- Comparing two arrays of numbers with `==` is one step and no longer a loop, and two structs of more than 64 bytes are compared where they are, without a copy.
 
 ### Repaired
 
@@ -59,7 +73,12 @@ struct User {
 - **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
 - **A busy program could say "timed out" although everything had come in time**: bytes, a new connection or a message that came before the limit, while the program was held up for a moment. Now it looks once more after the limit before it gives up. This holds for `std/net`, for servers and calls of `std/http`, and for encrypted connections. An encrypted message of 16 KB or more could also be missed when a program only asked whether something is there, without waiting.
 - **A program whose tasks all wait for each other ends with a message.** At most 65,536 tasks can be open at the same time (16,384 on many Linux systems), or as many as `sync.set_task_limit` allows. If all of them waited for the end of another one, or to start one more, as in a recursion that starts a task at each level, the program stood still without a word. Now that is a panic with the line that wanted to start one more, and `sync.catch_panic` can catch it: `too many tasks: 65536 are open, and each of them waits for another one to end. Start fewer at the same time, or allow more with sync.set_task_limit`. As long as one of them can go on, because it calculates, sleeps, or waits for a channel, a lock or a connection, nothing changes: whoever wants to start one more waits until a place is free.
+- **With a new cache on a busy computer, a program could be built without the list of functions that a crash shows, and a large program could fail to build with `could not write`.** If the list can't be made for another reason, such as a full disk, the build now says so and why.
 - **A crash in a long chain of tasks keeps its message visible.** If each task waits for the next one and the last one crashes, all of them crash. Now only the first 8 of them say `the task that this waits for has crashed`, and the last of those says that the others do so without a message. Before, 1,000 tasks printed that line 1,000 times after the message that says why.
+
+### Changes that break programs
+
+- **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 24 levels deep still closes in the old order. Each value closes once, however deep it is.
 
 ## 0.6.0
 
