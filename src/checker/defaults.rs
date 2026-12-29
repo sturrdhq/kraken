@@ -359,15 +359,22 @@ impl<'a> FnChecker<'a> {
         if arg.name.is_some() || is_put_in(arg.value.span) {
             return;
         }
-        let Some(((meant, ..), _)) = both.find(|((_, ty, _), later)| is_put_in(later.value.span) && self.can_be(&arg.value, given, ty)) else {
-            return;
+        let fits = both.filter(|((_, ty, _), later)| is_put_in(later.value.span) && self.can_be(&arg.value, given, ty));
+        let fits: Vec<&str> = fits.map(|((name, ..), _)| name.trim_start_matches('_')).collect();
+        let Some(found) = self.diagnostics.last_mut().filter(|_| !fits.is_empty()) else { return };
+        let skipped = skipped.trim_start_matches('_');
+        let start = arg.value.span.start;
+        (found.help, found.change) = match &fits[..] {
+            [meant] => {
+                let help = format!("to leave out `{skipped}`, write the name of the other one");
+                (Some(help), vec![(Span::new(start, start), format!("{meant}: "))])
+            }
+            // Only the reader knows which one it is for.
+            _ => {
+                let names: Vec<String> = fits.iter().map(|name| format!("`{name}`")).collect();
+                (Some(format!("to leave out `{skipped}`, write the name of the one that it is for: {}", names.join(" or "))), Vec::new())
+            }
         };
-        if let Some(found) = self.diagnostics.last_mut() {
-            let [skipped, meant] = [skipped, meant].map(|name| name.trim_start_matches('_'));
-            let start = arg.value.span.start;
-            found.help = Some(format!("to leave out `{skipped}`, write the name of the other one"));
-            found.change = vec![(Span::new(start, start), format!("{meant}: "))];
-        }
     }
 
     /// Whether `value` fits where a `ty` is needed. It has the type `given` where nothing says which one is needed.
