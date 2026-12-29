@@ -75,6 +75,10 @@ A comparison of something with itself.
 
 `x = x`, which does nothing.
 
+### calls-itself
+
+A function that calls itself on every way through it, so it never returns: `fn len(&self) -> usize { return self.len() }`. It needs a case that returns without the call. Often another function was meant, such as `self.items.len()`.
+
 ### duplicate-arm
 
 An arm of a [`when`](ref-when.md) that never runs, because an earlier one covers it.
