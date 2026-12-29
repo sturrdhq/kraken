@@ -1,0 +1,19 @@
+reads none 147
+writes none
+in an array none
+from a u8 none
+only sometimes none
+in a generic one none
+in a closure none
+behind a pointer none
+while it is smaller none
+in a field none
+many reads none
+many writes none
+window moves none
+window moves and writes none
+window end none
+method of the trait none
+name of another method none
+named with the trait none
+only read 234

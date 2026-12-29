@@ -142,7 +142,7 @@ impl<'a> FnLowerer<'a> {
     /// The local `name` of the type `ty`, if nothing in `body` gives it another value.
     fn steady_number(&self, name: &str, ty: &Type, body: &Block) -> Option<LocalId> {
         let (id, _) = self.lookup_var(name)?;
-        let is_steady = !block_shadows_var(body, name) && !block_may_assign_var(body, name);
+        let is_steady = !block_shadows_var(body, name) && !self.may_change(&body.stmts, name);
         (self.locals[id].ty == *ty && is_steady).then_some(id)
     }
 
@@ -236,7 +236,7 @@ impl<'a> FnLowerer<'a> {
         let Type::Int(int) = self.locals[at].ty else { return None };
         let fits = moved == name && is_wide(int) && (1..=window).contains(step) && window < MOST;
         let is_small = !block_has_loops(body) && block_stmt_count(body) <= 32;
-        let only_moves_last = !before.iter().any(|stmt| stmt_may_assign_var(stmt, name)) && !block_shadows_var(body, name);
+        let only_moves_last = !self.may_change(before, name) && !block_shadows_var(body, name);
         if !fits || !is_small || !only_moves_last || !self.is_steady_end(end, name, body) {
             return None;
         }
@@ -265,7 +265,7 @@ impl<'a> FnLowerer<'a> {
     fn is_steady_end(&self, end: &Expr, at: &str, body: &Block) -> bool {
         match &end.kind {
             ExprKind::Literal(_) => true,
-            ExprKind::Ident(name) => name != at && !block_shadows_var(body, name) && !block_may_assign_var(body, name),
+            ExprKind::Ident(name) => name != at && !block_shadows_var(body, name) && !self.may_change(&body.stmts, name),
             ExprKind::Cast { expr, .. } => self.is_steady_end(expr, at, body),
             ExprKind::Call { callee, args } => {
                 let ExprKind::Field { object, field } = &callee.kind else { return false };
@@ -407,6 +407,8 @@ mod tests {
         let src = format!(
             "fn f(data: &mut [u8], other: &[u8], from: int, end: int) -> u64 {{\n    let mut sum = 0u64\n    let mut at = from\n    \
              {body}\n    return sum ^ at as u64\n}}\n\nfn g(n: u64) -> u64 {{ return n }}\n\nfn move_on(n: &mut int) {{ *n += 1 }}\n\n\
+             trait Step {{\n    fn step(&mut self)\n    fn look(&self) -> int\n}}\n\nimpl Step for int {{\n    fn step(&mut self) {{ *self += 1 }}\n    \
+             fn look(&self) -> int {{ return *self }}\n}}\n\n\
              fn main() {{\n    let mut data = [1u8, 2, 3]\n    print(f(&mut data, &[1u8, 2], 0, 0), g(1))\n    let mut n = 0\n    move_on(&mut n)\n}}\n"
         );
         let ir = lower_src(&src).format_ir();
@@ -430,6 +432,9 @@ mod tests {
             "for k in 0..end { sum ^= data.read_u64_le(k * 8) }",
             "for k in 0..end { sum ^= data.read_u64_le(from + k * 8) }",
             "for k in from..end { sum ^= data.read_u16_le(2 * k + from + 3) as u64 }",
+            // Methods that only read a number.
+            "while end - at >= 8 { sum ^= data.read_u64_le(at) + at.abs() as u64 + end.look() as u64; at += 8 }",
+            "for k in 0..end { sum ^= data.read_u64_le(from + k * 8) + from.look() as u64 + from.min(k) as u64 }",
         ] {
             assert_eq!(unchecked_and_checked(body), (1, 1), "{body}");
         }
@@ -454,6 +459,9 @@ mod tests {
             ("while end - at >= 8 { move_on(&mut at); sum ^= data.read_u64_le(at); at += 8 }", 1),
             ("let mut to = end; while to - at >= 8 { move_on(&mut to); sum ^= data.read_u64_le(at); at += 8 }", 1),
             ("for k in 0..end { move_on(&mut at); sum ^= data.read_u64_le(at + k * 8) }", 1),
+            ("while end - at >= 8 { at.step(); sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("let mut to = end; while to - at >= 8 { sum ^= data.read_u64_le(at); to.step(); at += 8 }", 1),
+            ("for k in 0..end { sum ^= data.read_u64_le(at + k * 8); at.step() }", 1),
             // The list gets another length, or the name is another list.
             ("while end - at >= 8 { data.push(1); sum ^= data.read_u64_le(at); at += 8 }", 1),
             ("while end - at >= 8 { let data = [1u8, 2]; sum ^= data.read_u64_le(at); at += 8 }", 1),
