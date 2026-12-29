@@ -1840,6 +1840,11 @@ fn all() -> int fails str {
             let found: Vec<&str> = all(call).iter().map(|l| l.rule).collect();
             assert_eq!(found, ["error"], "{call}");
         }
+        for call in ["Options(\"a\")", "Options(host: \"a\")", "Options(tls: true, host: \"a\")"] {
+            let options = "struct Options { host: str, port: int = 8080, tls: bool = false }";
+            let found = lints(&format!("{options}\nfn main() {{ let n: int = {call}; print(n) }}"));
+            assert_eq!(found.iter().map(|l| l.rule).collect::<Vec<_>>(), ["error"], "{call}");
+        }
         let help = all("connect()").iter().find_map(|l| l.help.clone());
         assert_eq!(help.as_deref(), Some("it is declared as `connect(host: &str, port: int = 8080, tls: bool = false)`"));
     }

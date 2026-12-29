@@ -121,6 +121,18 @@ struct Options { port: int = 1, host: str, name: str }
 fn main() { print(Options(port: 2)) }
 //> `Options` needs `host` and `name`
 
+=== a_struct_that_needs_a_field
+struct Options { port: int, host: str, tls: bool = false }
+
+fn main() { print(Options(1)) }
+//> `Options` needs `host`
+
+=== a_struct_without_any_value
+struct Options { host: str, port: int = 8080 }
+
+fn main() { print(Options()) }
+//> `Options` needs `host`
+
 === the_order_of_the_names
 fn connect(host: &str, port: int = 8080, tls: bool = false) {}
 
