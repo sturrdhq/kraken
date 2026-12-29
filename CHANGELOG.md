@@ -45,6 +45,11 @@ If the last line is a call such as `save(x)`, and something uses the call that t
 - **Formatted text in a branch is a `str` by itself**: `let made = if n == 0 { "none" } else { f"a{n}" }` was an error, because the text would have been gone after its block. The same goes for the arms of a `when`.
 - **A condition that goes on with an operator on the next line says that it ends on the line before.** That is the case for `if`, `while`, `when` and `for`, and the message shows both lines with the operator at the end of the first one. Before, it was "expected `{`". It still is if the next line can be the first line of the block, as `*m = 3` after `if a > 1`. And `|| name == "Ada"` after a line that can go on says that the line does nothing, and no longer that a closure can't take `name` along.
 
+### Faster
+
+- **Writing short values as JSON takes about half the time.** The compiler works out from the type how long the text usually gets, so it rarely has to grow. This goes for `json.stringify` and `json.pretty`. On Linux with x86-64, a struct with 30 to 90 characters of JSON takes about 35 to 65% less time, `{"id":5}` about 50% less, and a list of 3 to 10 numbers about 35 to 70% less. Long lists take the same time as before.
+  - A program that keeps many such texts needs about 10 to 35% less memory for most structs, and never more than before.
+
 ## 0.7.1
 
 A loop can read a channel to its end, a program that stops says more clearly why, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.

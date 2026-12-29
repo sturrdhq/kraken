@@ -463,6 +463,44 @@ KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
     }
 }
 
+/* A text with more than 32 KB gets the same size as one that has grown to it: `bytes` is only a guess for a list, and with a
+ * size that is a little too small, glibc can give the memory back to Linux after each text and has to fetch it again for the
+ * next one. */
+KR_UNUSED KR_NOINLINE static size_t kr_text_long_cap(size_t bytes) {
+    size_t cap = 65536u;
+    while (cap < bytes) cap *= 2u;
+    return cap;
+}
+
+/* An empty text with room for `bytes`. Small blocks of memory have a multiple of 16 bytes anyway. */
+KR_UNUSED static inline KrStr kr_text_with_room(size_t bytes) {
+    size_t cap = bytes > 16u ? (bytes + 15u) & ~(size_t)15u : 16u;
+    if (KR_UNLIKELY(bytes > 32768u)) cap = kr_text_long_cap(bytes);
+    return (KrStr){(uint8_t*)kr_xmalloc(cap), 0, cap};
+}
+
+/* For a text that began with a guess. If it has more memory than it would have after growing, which is the next power of two,
+ * it keeps only what it needs. `b->cap` is at least 16. */
+KR_UNUSED KR_NOINLINE static void kr_text_shrink(KrStr* b) {
+    size_t cap = b->len > 16u ? (b->len + 15u) & ~(size_t)15u : 16u;
+    if (b->cap > 512u) {
+        b->ptr = (uint8_t*)kr_xrealloc(b->ptr, b->cap, cap);
+    } else {
+        uint8_t* p = (uint8_t*)kr_xmalloc(cap);
+        for (size_t i = 0; i < cap; i += 16u) {
+            memcpy(p + i, b->ptr + i, 16);
+            /* So that this stays a loop. For so few bytes, a call of `memcpy` takes longer. */
+            __asm__("" : "+r"(p));
+        }
+        kr_free(b->ptr, b->cap);
+        b->ptr = p;
+    }
+    b->cap = cap;
+}
+KR_UNUSED static inline void kr_text_give_back(KrStr* b) {
+    if (b->cap > 16u && b->len <= (size_t)1 << (63 - __builtin_clzll(b->cap - 1u))) kr_text_shrink(b);
+}
+
 #if defined(__APPLE__)
 /* Copies `len` bytes, 1 to 16. The first and the last ones may overlap, so there is no loop, and nothing outside is read or
  * written. It is a function of its own, because it stands behind every `push_str`: in each of those places, it would make a
@@ -783,8 +821,9 @@ KR_UNUSED KR_NOINLINE static void kr_text_add_doubled(KrStr* b, KrStrView s) {
 /* ---- Values at the end of a text ----
  *
  * If there is room for the longest one, the value is written into its place at once. Otherwise the text would
- * have to grow for bytes that it probably doesn't need. */
-#define KR_TEXT_ADD(name, type)                                               \
+ * have to grow for bytes that it probably doesn't need. A whole number that `is_short` writes 8 bytes at most, see
+ * `kr_fmt_short`. */
+#define KR_TEXT_ADD(name, type, is_short)                                     \
     static void kr_text_add_grow_##name(KrStr* b, type v);                    \
     KR_UNUSED static void kr_text_add_##name(KrStr* b, type v) {              \
         if (KR_LIKELY(b->cap - b->len >= KR_FMT_MOST)) {                      \
@@ -794,17 +833,21 @@ KR_UNUSED KR_NOINLINE static void kr_text_add_doubled(KrStr* b, KrStrView s) {
         }                                                                     \
     }                                                                         \
     KR_UNUSED KR_NOINLINE static void kr_text_add_grow_##name(KrStr* b, type v) { \
+        if ((is_short) && b->cap - b->len >= 8u) {                            \
+            b->len += kr_fmt_##name(v, b->ptr + b->len);                      \
+            return;                                                           \
+        }                                                                     \
         uint8_t text[KR_FMT_MOST];                                            \
         KrStr made = {text, 0, KR_FMT_MOST};                                  \
         kr_text_add_##name(&made, v);                                         \
         kr_text_add(b, (KrStrView){text, made.len});                          \
     }
-KR_TEXT_ADD(i64, int64_t)
-KR_TEXT_ADD(u64, uint64_t)
-KR_TEXT_ADD(i128, kr_i128)
-KR_TEXT_ADD(u128, kr_u128)
-KR_TEXT_ADD(f32, float)
-KR_TEXT_ADD(f64, double)
+KR_TEXT_ADD(i64, int64_t, (uint64_t)v < 100000000u)
+KR_TEXT_ADD(u64, uint64_t, v < 100000000u)
+KR_TEXT_ADD(i128, kr_i128, false)
+KR_TEXT_ADD(u128, kr_u128, false)
+KR_TEXT_ADD(f32, float, false)
+KR_TEXT_ADD(f64, double, false)
 
 KR_UNUSED static inline void kr_text_add_bool(KrStr* b, bool v) {
     kr_text_add(b, v ? (KrStrView){(const uint8_t*)"true", 4} : (KrStrView){(const uint8_t*)"false", 5});

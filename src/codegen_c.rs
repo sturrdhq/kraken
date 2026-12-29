@@ -10887,13 +10887,25 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    KR_UNUSED KrStr v{dst} = {{NULL, 0, 0}};").unwrap();
             }
             IrInst::Format { dst, parts } => {
-                self.emit_format(&format!("&v{dst}"), None, parts);
+                self.emit_format(&format!("&v{dst}"), None, parts, false);
             }
             IrInst::AddFormat { text, parts, printed } => {
                 if parts.iter().any(IrFormatPart::has_steps) {
                     self.emit_show_parts(*text, parts, *printed);
                 } else {
-                    self.emit_format(&format!("v{text}"), Some(*printed), parts);
+                    let groups = Self::groups(parts, *printed);
+                    // Without optimizations, clang gives the array of each group a place of its own on the stack. A type with
+                    // many fields that contains itself would need too much of it.
+                    let shares = groups.len() > 1;
+                    if shares {
+                        writeln!(self.out, "    {{ KR_UNUSED uint8_t t[{MOST_IN_GROUP}];").unwrap();
+                    }
+                    for group in groups {
+                        self.emit_format(&format!("v{text}"), Some(*printed), group, shares);
+                    }
+                    if shares {
+                        writeln!(self.out, "    }}").unwrap();
+                    }
                 }
             }
             IrInst::Drop { local, flag } => {
@@ -11191,8 +11203,35 @@ impl<'a> CGenerator<'a> {
         Some((format!("kr_fmt_{name}({value}, "), most))
     }
 
-    /// Puts the parts at the end of the text behind the pointer `to`, or makes a new text of them there.
-    fn emit_format(&mut self, to: &str, added: Option<Printed>, parts: &[IrFormatPart]) {
+    /// The parts in groups that need at most `MOST_IN_GROUP` bytes each. All parts stay together if a text is among them,
+    /// because that can have any length, or if they are printed.
+    fn groups(parts: &[IrFormatPart], printed: Printed) -> Vec<&[IrFormatPart]> {
+        if printed != Printed::No {
+            return vec![parts];
+        }
+        let (mut groups, mut start, mut room) = (Vec::new(), 0, 0);
+        for (i, part) in parts.iter().enumerate() {
+            let name = part.value().and_then(|(_, ty)| shown_by_name(behind_refs(ty)));
+            let most = match part {
+                IrFormatPart::Text(text) => Some(text.len()),
+                _ if name.is_some() => name.map(|name| name.len()),
+                IrFormatPart::Value(_, ty, spec) => Self::format_writer("", behind_refs(ty), *spec).map(|(_, most)| most),
+                IrFormatPart::Item(..) => None,
+            };
+            let Some(most) = most else { return vec![parts] };
+            if room + most > MOST_IN_GROUP && i > start {
+                groups.push(&parts[start..i]);
+                (start, room) = (i, 0);
+            }
+            room += most;
+        }
+        groups.push(&parts[start..]);
+        groups
+    }
+
+    /// Puts the parts at the end of the text behind the pointer `to`, or makes a new text of them there. With `shares`, the array
+    /// `t` with `MOST_IN_GROUP` bytes is there already.
+    fn emit_format(&mut self, to: &str, added: Option<Printed>, parts: &[IrFormatPart], shares: bool) {
         let is_new = added.is_none();
         if is_new && parts.is_empty() {
             writeln!(self.out, "    *{to} = (KrStr){{NULL, 0, 0}};").unwrap();
@@ -11200,10 +11239,14 @@ impl<'a> CGenerator<'a> {
         }
         /// More than this doesn't go on the stack first.
         const MOST_ON_STACK: usize = 256;
+        /// With more numbers, there is hardly ever room for 8 bytes for each one, but not for the most that they can need.
+        const MOST_SHORT: usize = 3;
         // What the parts need at most: the bytes that are known here, and the lengths of the texts among them.
         let mut room = 0usize;
         let mut fixed = 0usize;
         let mut lengths = String::new();
+        // The whole numbers, or nothing if there are other values.
+        let mut numbers = Some(Vec::new());
         // The code that writes each part at `at`, where there is room for all of them, and the code that adds it.
         let mut writes = String::new();
         let mut adds = Vec::new();
@@ -11232,6 +11275,7 @@ impl<'a> CGenerator<'a> {
             let spec = *spec;
             let (value, ty) = (value_behind(*id, ty), behind_refs(ty));
             let Some((writer, most)) = Self::format_writer(&value, ty, spec) else {
+                numbers = None;
                 write!(lengths, " + {value}.len").unwrap();
                 let view = if *ty == Type::Str { format!("kr_str_as_view(&{value})") } else { value };
                 write!(writes, "at = kr_text_write(at, {view}); ").unwrap();
@@ -11240,6 +11284,10 @@ impl<'a> CGenerator<'a> {
                 continue;
             };
             room += most;
+            match numbers.as_mut().filter(|_| spec.is_none() && matches!(ty, Type::Int(ty) if ty.bits() <= 64)) {
+                Some(numbers) => numbers.push(format!("(uint64_t){value}")),
+                None => numbers = None,
+            }
             write!(writes, "at += {writer}at); ").unwrap();
             write!(made, "size_t n{on_stack} = {writer}t + {on_stack}); ").unwrap();
             write!(copies, "at = kr_text_write(at, (KrStrView){{t + {on_stack}, n{on_stack}}}); ").unwrap();
@@ -11278,9 +11326,15 @@ impl<'a> CGenerator<'a> {
         // One check for all parts. While nothing has to grow, a part can also be a piece of this same text.
         let at_once = !is_new && (has_texts || parts.len() > 1);
         if at_once {
+            // A whole number below 2^26 has 8 digits at most, and writes no more than 8 bytes. So a few of those often fit
+            // where there is no room for the longest ones, such as in `{"id":7}`.
+            let short = match numbers.filter(|all| (1..=MOST_SHORT).contains(&all.len())) {
+                Some(all) => format!(" || (({to})->cap - ({to})->len >= {}u && ({}) >> 26 == 0)", fixed + 8 * all.len(), all.join(" | ")),
+                None => String::new(),
+            };
             writeln!(
                 self.out,
-                "    if (KR_LIKELY(({to})->cap - ({to})->len >= {room}u{lengths})) {{ uint8_t* at = ({to})->ptr + ({to})->len; {writes}({to})->len = (size_t)(at - ({to})->ptr); }} else {{"
+                "    if (KR_LIKELY(({to})->cap - ({to})->len >= {room}u{lengths}{short})) {{ uint8_t* at = ({to})->ptr + ({to})->len; {writes}({to})->len = (size_t)(at - ({to})->ptr); }} else {{"
             )
             .unwrap();
         }
@@ -11288,8 +11342,17 @@ impl<'a> CGenerator<'a> {
             self.emit_show_parts(to.trim_start_matches('v').parse().expect("a variable"), parts, printed);
         } else if !is_new && has_texts {
             writeln!(self.out, "    KrStr made;").unwrap();
-            self.emit_format("&made", None, parts);
+            self.emit_format("&made", None, parts, false);
             writeln!(self.out, "    kr_text_add({to}, kr_str_as_view(&made)); kr_str_drop(&made);").unwrap();
+        } else if at_once && room <= MOST_IN_GROUP {
+            // Most values need far less than the most that they can need, so they often still fit, and then the text doesn't
+            // grow. One copy is also faster than a check for each value.
+            let array = if shares { String::new() } else { format!("uint8_t t[{room}]; ") };
+            writeln!(
+                self.out,
+                "    {array}uint8_t* at = t; {writes}kr_text_add({to}, (KrStrView){{t, (size_t)(at - t)}});"
+            )
+            .unwrap();
         } else {
             if fixed > 0 && adds.len() > 1 || has_texts {
                 writeln!(self.out, "    kr_text_reserve({to}, {fixed}u{lengths});").unwrap();
@@ -14310,11 +14373,17 @@ const SHA512_FAST: &str = "std/crypto::sha512_fast";
 /// The functions of the library that hide a number from clang, so that it makes no jump that depends on a secret.
 const HIDDEN: [&str; 2] = ["std/crypto::hidden", "std/hash::hidden"];
 
+/// So many bytes at most are written on the stack before they are added to a text. A type that contains itself can have
+/// 5,000 levels in JSON, each with such a group, and the smallest stack is 8 MB.
+const MOST_IN_GROUP: usize = 512;
+
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
     Some(match template {
         "std/json::nearest_float" => "return kr_float_of_digits",
         "std/json::plain_end" => "return kr_text_plain_end",
+        "std/json::with_room" => "return kr_text_with_room",
+        "std/json::give_back" => "kr_text_give_back",
         "std/json::write_text" => "kr_text_add_quoted",
         "std/csv::next_of" | "std/markdown::next_of" => "return kr_text_next_of",
         "std/csv::add_doubled" => "kr_text_add_doubled",

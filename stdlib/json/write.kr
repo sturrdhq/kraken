@@ -6,16 +6,37 @@
 /// no other word for them. A map has no fixed order, so its members come in another order in each run. A struct
 /// that contains itself can have 5,000 levels, and more is a panic.
 pub fn stringify[T](value: &T) -> str {
-    let mut out = str("")
+    let mut out = with_room(room_for(value))
     write_value(&mut out, value, 0)
+    give_back(&mut out)
     return out
 }
 
 /// Writes the same as `stringify`, but over several lines, with two spaces for each level.
 pub fn pretty[T](value: &T) -> str {
-    let mut out = str("")
+    let mut out = with_room(room_for(value))
     pretty_value(&mut out, value, 0)
+    give_back(&mut out)
     return out
+}
+
+/// How much memory the text for `value` gets at the start: what a text for this type usually needs, and the length of the
+/// texts in it. So most short texts never grow.
+// lint: allow(unused-function, unused-parameter)
+fn room_for[T](value: &T) -> usize {
+    // The compiler writes this for each type. See `src/checker/json.rs`.
+    return 0
+}
+
+/// The same for a `Json`. Its members and items can have any length, so this only counts them: 16 bytes for a member, such
+/// as `"kind":"login",`, and 4 for an item.
+fn room_of(value: &Json) -> usize {
+    when value {
+        Str(text) { return text.len() }
+        Array(items) { return items.len().min(8192) * 4 }
+        Object(members) { return members.len().min(8192) * 16 }
+        _ { return 0 }
+    }
 }
 
 /// Writes a value inside of another one. `level` is how many are around it.
@@ -52,12 +73,9 @@ struct Open {
 /// Writes a value. Shallow values use direct recursion to avoid heap allocation for the work stack;
 /// deep values switch to an explicit stack so it can't run out of stack, however deep the value is.
 fn write(value: &Json, pretty: bool) -> str {
-    let mut out = str("")
-    if !pretty {
-        write_compact(&mut out, value, 0)
-        return out
-    }
-    write_pretty(&mut out, value, 0)
+    let mut out = with_room(room_of(value))
+    if pretty { write_pretty(&mut out, value, 0) } else { write_compact(&mut out, value, 0) }
+    give_back(&mut out)
     return out
 }
 
@@ -256,7 +274,13 @@ fn write_num(out: &mut str, value: float) {
     if value.is_finite() { out.push_str(f"{value}") } else { out.push_str("null") }
 }
 
-// The C code of the compiler takes the place of these bodies. The first two look at 16 bytes at once.
+// The C code of the compiler takes the place of these bodies. `write_text` and `plain_end` look at 16 bytes at once.
+
+/// An empty text with room for so many bytes.
+fn with_room(_bytes: usize) -> str { return str("") }
+
+/// Gives back the memory that a finished text doesn't need, if that is more than after growing.
+fn give_back(_out: &mut str) {}
 
 /// Writes text in quotes, with an escape for each `"`, `\` and control character.
 fn write_text(_out: &mut str, _text: &str) {}

@@ -1486,6 +1486,34 @@ KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
     else { s.ptr = (uint8_t*)kr_xmalloc(v.len); memcpy(s.ptr, v.ptr, v.len); }
     return s;
 }
+KR_UNUSED KR_NOINLINE static size_t kr_text_long_cap(size_t bytes) {
+    size_t cap = 65536u;
+    while (cap < bytes) cap *= 2u;
+    return cap;
+}
+KR_UNUSED static inline KrStr kr_text_with_room(size_t bytes) {
+    size_t cap = bytes > 16u ? (bytes + 15u) & ~(size_t)15u : 16u;
+    if (KR_UNLIKELY(bytes > 32768u)) cap = kr_text_long_cap(bytes);
+    return (KrStr){(uint8_t*)kr_xmalloc(cap), 0, cap};
+}
+KR_UNUSED KR_NOINLINE static void kr_text_shrink(KrStr* b) {
+    size_t cap = b->len > 16u ? (b->len + 15u) & ~(size_t)15u : 16u;
+    if (b->cap > 512u) {
+        b->ptr = (uint8_t*)kr_xrealloc(b->ptr, b->cap, cap);
+    } else {
+        uint8_t* p = (uint8_t*)kr_xmalloc(cap);
+        for (size_t i = 0; i < cap; i += 16u) {
+            memcpy(p + i, b->ptr + i, 16);
+            __asm__("" : "+r"(p));
+        }
+        kr_free(b->ptr, b->cap);
+        b->ptr = p;
+    }
+    b->cap = cap;
+}
+KR_UNUSED static inline void kr_text_give_back(KrStr* b) {
+    if (b->cap > 16u && b->len <= (size_t)1 << (63 - __builtin_clzll(b->cap - 1u))) kr_text_shrink(b);
+}
 KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
     return kr_str_from_view(kr_str_as_view(&s));
 }
@@ -1846,7 +1874,7 @@ KR_UNUSED static inline uint8_t* kr_text_write(uint8_t* at, KrStrView s) {
     kr_text_copy(at, s);
     return at + s.len;
 }
-#define KR_TEXT_ADD(name, type)                                               \
+#define KR_TEXT_ADD(name, type, is_short)                                     \
     static void kr_text_add_grow_##name(KrStr* b, type v);                    \
     KR_UNUSED static void kr_text_add_##name(KrStr* b, type v) {              \
         if (KR_LIKELY(b->cap - b->len >= KR_FMT_MOST)) {                      \
@@ -1856,17 +1884,21 @@ KR_UNUSED static inline uint8_t* kr_text_write(uint8_t* at, KrStrView s) {
         }                                                                     \
     }                                                                         \
     KR_UNUSED KR_NOINLINE static void kr_text_add_grow_##name(KrStr* b, type v) { \
+        if ((is_short) && b->cap - b->len >= 8u) {                            \
+            b->len += kr_fmt_##name(v, b->ptr + b->len);                      \
+            return;                                                           \
+        }                                                                     \
         uint8_t text[KR_FMT_MOST];                                            \
         KrStr made = {text, 0, KR_FMT_MOST};                                  \
         kr_text_add_##name(&made, v);                                         \
         kr_text_add(b, (KrStrView){text, made.len});                          \
     }
-KR_TEXT_ADD(i64, int64_t)
-KR_TEXT_ADD(u64, uint64_t)
-KR_TEXT_ADD(i128, kr_i128)
-KR_TEXT_ADD(u128, kr_u128)
-KR_TEXT_ADD(f32, float)
-KR_TEXT_ADD(f64, double)
+KR_TEXT_ADD(i64, int64_t, (uint64_t)v < 100000000u)
+KR_TEXT_ADD(u64, uint64_t, v < 100000000u)
+KR_TEXT_ADD(i128, kr_i128, false)
+KR_TEXT_ADD(u128, kr_u128, false)
+KR_TEXT_ADD(f32, float, false)
+KR_TEXT_ADD(f64, double, false)
 
 KR_UNUSED static inline void kr_text_add_bool(KrStr* b, bool v) {
     kr_text_add(b, v ? (KrStrView){(const uint8_t*)"true", 4} : (KrStrView){(const uint8_t*)"false", 5});
