@@ -128,6 +128,8 @@ fn main() {
 //> had to wait: true
 ```
 
+If the values can be `none` themselves, as in a `Channel[int?]`, write `else err { ... }` or `else _ { ... }` here, because a plain `else` could mean [both](ref-optionals.md#an-optional-and-an-error).
+
 ## Share work between tasks
 
 Several tasks can take jobs from the same channel. Each job goes to one of them. [`share`](std-sync.md#share) makes another end of the same channel.
