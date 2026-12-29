@@ -19,6 +19,7 @@ mod copies;
 mod lists;
 mod maps;
 mod old_names;
+mod pointers;
 mod recheck;
 mod repair;
 
@@ -126,6 +127,9 @@ pub fn check_again(
     let is_known = project.files.iter().all(|f| f.errors.is_empty())
         && elsewhere.iter().all(|e| body_with(items(), e).is_some());
     let mut lints = with_errors(src, &file.program, analysis, here, is_known);
+    let mut of_pointers = pointers::advice(src, &file.path, analysis);
+    remove_allowed(src, &mut of_pointers);
+    lints.extend(of_pointers);
     lints.extend(
         elsewhere
             .iter()
@@ -2738,6 +2742,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/struct_keys_refused.txt"),
+            include_str!("../tests/programs/pointer_equality_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/moved_refused.txt"),
@@ -2930,6 +2935,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3129,6 +3135,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
+            include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -3698,6 +3705,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/struct_keys_refused.txt"),
+            include_str!("../tests/programs/pointer_equality_refused.txt"),
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/moved_refused.txt"),

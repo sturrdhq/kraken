@@ -22,7 +22,7 @@ use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Module, Proje
 use crate::reach;
 use crate::span::{Diagnostic, Span};
 use crate::stdlib;
-use crate::types::{EQUALS, EQUATABLE, FROM, FloatType, IntType, REPLACE};
+use crate::types::{EQUALS, EQUATABLE, FROM, FloatType, IntType, REPLACE, SAME_PLACE};
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
@@ -183,7 +183,7 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     let remarks = diagnostic.notes.iter_mut().chain(&mut diagnostic.help);
     for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
         *text = shown_names(text, |module, name| {
-            let is_built_in = module == "__builtin" || module.is_empty() && REPLACE.ends_with(&format!("::{name}"));
+            let is_built_in = module == "__builtin" || module.is_empty() && [REPLACE, SAME_PLACE].contains(&&*format!("::{name}"));
             if is_built_in {
                 return Some(name.to_string());
             }
@@ -994,8 +994,11 @@ impl Names<'_> {
             }
             Some((Imported::Wrong, _)) => REPORTED.to_string(),
             // The built-in one, and not a function with that name in the first module.
-            None if name == "replace" && place != Place::Type && !self.items[self.module].contains_key(name) => {
-                REPLACE.to_string()
+            None if matches!(name, "replace" | "same_place")
+                && place != Place::Type
+                && !self.items[self.module].contains_key(name) =>
+            {
+                format!("::{name}")
             }
             None if !self.items[self.module].contains_key(name) && self.c_items.contains_key(name) => {
                 let item = self.c_items[name];

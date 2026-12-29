@@ -7,7 +7,7 @@ use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
     CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, LetterOp, ListOp,
-    MAX_ARRAY_BYTES, NumberOp, REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, bytes_view, has_unknown_ty, is_bytes, is_view,
+    MAX_ARRAY_BYTES, NumberOp, REPLACE, SAME_PLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, bytes_view, has_unknown_ty, is_bytes, is_view,
     item_expected, pointee_expected,
 };
 
@@ -73,8 +73,8 @@ pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OPEN_NONE, OptionalUse, Wanted, count, extra_ref, how_to_fit,
-    in_module_of, is_built_in_member, letter_too_large, letters_or_parts, listed, or_in_docs, or_similar, short,
-    takes_no_self, takes_self, wrong_arguments,
+    how_to_meet, in_module_of, is_built_in_member, letter_too_large, letters_or_parts, listed, or_in_docs, or_similar,
+    short, takes_no_self, takes_self, wrong_arguments,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.

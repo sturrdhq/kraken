@@ -88,7 +88,7 @@ let ratio: f64 = 0.5
   - Value equality (`a == b`, `*pa == *pb`) compares contents. A type can say itself what counts as equal, with `equals` (Section 4).
   - Text compares by its content, and a `str` can be compared with a `&str`: `name == "Ada"`. The same goes for `<`, `<=`, `>` and `>=`.
   - Two `&[T]` compare their items: `xs[..2] == ys[..2]`, and also `&xs == &ys`.
-  - Pointer equality (`&a == &b` / `pa == pb` on other `&T` or `&mut T` types) compares memory addresses; dereference (`*pa == *pb`) to compare the pointed-to values.
+  - Two pointers compare the values that they point at, as in Rust: `&a == &b` gives the same as `a == b`, also for pointers inside a struct, an enum, a list or a map, and in code for many types. `same_place(pa, pb)` asks whether both lead to the same place in memory.
 - Boolean: `&&`, `||`, `!`
 - Ternary: `cond ? then_expr : else_expr` (right-associative; both branches must match type; short-circuiting)
 - Range: `0..5` leaves out its end (`0, 1, 2, 3, 4`), and `0..=5` has it. Both work in a `for`, in an index such as `xs[1..=3]` and in an arm of a `when`. Between two letters only `..=` is allowed, because in `'0'..'9'` the `9` would be missing without a word.
@@ -521,7 +521,7 @@ struct Deque[T] {
 
 - **`a == b` calls `equals`, and `a != b` gives the opposite.** So does every comparison with such a value inside: `[Deque[int]]`, `Deque[int]?`, maps, arrays, structs, enums, and `*a == *b` in generic code.
 - **The signature is always `fn equals(&self, other: &Type) -> bool`.** It doesn't need a `pub`, because `==` works everywhere.
-- **`equals` gets pointers to the two values themselves,** not to copies. So `self == other`, which compares addresses, is a quick way to see that both are the same value.
+- **`equals` gets pointers to the two values themselves,** not to copies. So `same_place(self, other)` is a quick way to see that both are the same value. `self == other` would call `equals` again, so it is an error there.
 - **`*self == *other` inside `equals` is an error,** because it would call `equals` again and never end.
 - **It is only compiled if the program uses it.** A `Deque[fn(int)]` is fine as long as nothing compares it.
 
