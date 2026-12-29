@@ -679,6 +679,9 @@ fn main() {
     numbers(1000, 2)
     numbers(3000, 1)
     numbers(1000, 3)
+    // 2 of 5 maps grow, so new ones begin with 1 slot again. Then 4 of 5.
+    for i in 0..3000 { numbers(1, if i % 5 < 2 { 3 } else { 1 }) }
+    for i in 0..1000 { numbers(1, if i % 5 < 4 { 3 } else { 1 }) }
 }
 "#;
 
@@ -709,12 +712,19 @@ fn new_maps_begin_with_as_many_slots_as_the_last_ones_needed() {
 
     assert!(first(1000, 1).iter().all(|&n| n == 1));
     let two = first(1000, 2);
-    assert!(two[..100].iter().all(|&n| n == 1), "{two:?}");
+    assert!(two[..80].iter().all(|&n| n == 1), "{two:?}");
     assert_eq!((count(&two, 1), count(&two, 2)), (10, 150));
     let one = first(3000, 1);
     assert_eq!(one[0], 2);
     assert_eq!(count(&one, 1), 160);
     let three = first(1000, 3);
     assert_eq!((count(&three, 1), count(&three, 4)), (10, 150));
+    let mut some = |maps: usize, large: usize| -> Vec<usize> {
+        (0..maps).map(|i| first(1, if i % 5 < large { 3 } else { 1 })[0]).collect()
+    };
+    let few = some(3000, 2);
+    assert_eq!(count(&few, 1), 160);
+    let most = some(1000, 4);
+    assert_eq!((count(&most, 1), count(&most, 4)), (10, 150));
     assert_eq!(slots.next(), None);
 }

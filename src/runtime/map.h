@@ -127,8 +127,8 @@ KR_THREAD_DATA(KrMapStarts, kr_map_starts_here, &kr_map_starts)
 /* How many slots a table with less than 4 slots gets next, if a map with entries of this size has already grown.
  *
  * In a program where most maps have one entry, 1 slot needs a third of the memory of 4. In one where most have more, it is a
- * table that each map makes and gives back for nothing. So each thread counts: if 9 of 10 maps grew, new ones begin with 2
- * or 4 slots. They do that until less than 6 of 10 grow. To notice that, every 16th map still begins with 1 slot. */
+ * table that each map makes and gives back for nothing. So each thread counts: if 3 of 4 maps grew, new ones begin with 2
+ * or 4 slots. They do that until less than half of them grow. To notice that, every 16th map still begins with 1 slot. */
 KR_UNUSED KR_NOINLINE static size_t kr_map_few(size_t cap, size_t entry) {
     unsigned char* needed = &kr_map_needed[kr_map_size(entry)];
     if (cap == 2u) {
@@ -144,12 +144,12 @@ KR_UNUSED KR_NOINLINE static size_t kr_map_few(size_t cap, size_t entry) {
     if (cap == 1u) {
         unsigned grew = start->grew + 1024u;
         start->grew = (uint16_t)(grew < 65535u ? grew : 65535u);
-        if (grew >= 58982u) start->more = true;
+        if (grew >= 49152u) start->more = true;
         return more;
     }
     if (start->more && (++start->turn & 15u) != 0) return more;
     start->grew = (uint16_t)(start->grew - (start->grew >> 6));
-    if (start->grew < 39321u) start->more = false;
+    if (start->grew < 32768u) start->more = false;
     return 1u;
 }
 
