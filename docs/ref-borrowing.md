@@ -47,7 +47,7 @@ fn main() {
 - `*n + 1` means the same, and costs the same.
 - To change the number, write the `*`: `*n += 1`. So everybody sees that something outside changes.
 - An `&` that you write yourself is one too many: `next(age)` fits an `int`, and `next(&age)` a `&int`.
-- Without a type, a variable keeps the pointer: `let a = n`. For a number of its own, write `let a: int = n`.
+- Without a type, a variable keeps the pointer: `let a = n`. For a number of its own, write `let a: int = n`. It's the same with [`if let`](ref-if.md#if-let): `if let best: int = xs.get(0) { ... }`.
 - The type of the number has to fit. For another one, write `n as float`.
 - A `&int?` that can be `none` isn't read by itself. Give it another value with `else`, or write [`.copy()`](ref-optionals.md) for an `int?`.
 - Everything else, such as a text, a list or a struct, needs a written `.copy()`, because that costs time and memory.

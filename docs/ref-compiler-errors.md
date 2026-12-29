@@ -585,7 +585,7 @@ fn main() { read(1) }
 error: a default value can't use another parameter, here `size`
 ```
 
-**Fix:** Use an optional, as in the help: `limit: int? = none`, and `let limit = limit else size * 2` in the function. See [Default values](ref-functions.md#default-values).
+**Fix:** Use an optional, as in the help: `limit: int? = none`, and `let limit = limit else size * 2` in the function. For a field of a struct, leave the default value out, and calculate it in a function that makes the struct, such as `new`. See [Default values](ref-functions.md#default-values).
 
 ### missing-field
 
