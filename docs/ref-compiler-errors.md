@@ -993,6 +993,22 @@ error: this block goes on, but doesn't say that there was an error
   = help: write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter
 ```
 
+It's the same after [`if let`](ref-if.md#if-let-with-a-call-that-can-fail):
+
+```kraken error
+fn load(n: int) -> int fails str { return n }
+
+fn main() {
+    if let size = load(1) { print(size) } else { print("none") }
+}
+```
+
+```text
+error: this block goes on, but doesn't say that there was an error
+  = help: write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter:
+              if let size = load(1) { print(size) } else _ { print("none") }
+```
+
 **Fix:** Remove the `else`, or name the error with `else err { ... }` or `else _ { ... }`. If a value is needed, write it in the last line of the block, or leave with `return`, `fail`, `break` or `continue`.
 
 ### ambiguous-else
@@ -1026,6 +1042,73 @@ fn main() { save() }
 error: unhandled error from `save`
   = help: say what happens if it fails:
               fn main() { save() else err { print(err) } }
+```
+
+An [`if let`](ref-if.md#if-let-with-a-call-that-can-fail) needs an `else` for the error:
+
+```kraken error
+fn load(n: int) -> int fails str { return n }
+
+fn main() {
+    if let size = load(1) { print(size) }
+}
+```
+
+```text
+error: unhandled error from `load`
+  = help: say what happens if it fails:
+              if let size = load(1) { print(size) } else err { print(err) }
+```
+
+With a second condition, the call can't fail there, so give it another value for that case:
+
+```kraken error
+fn file_size(name: &str) -> int fails str { return name.len() as int }
+
+fn main() {
+    if let size = file_size("a.txt"); size > 1000 { print(size) }
+}
+```
+
+```text
+error: unhandled error from `file_size`
+  = help: say what happens if it fails:
+              if let size = file_size("a.txt") else 0; size > 1000 { print(size) }
+```
+
+If that value would make the condition true, ask for the condition inside:
+
+```kraken error
+fn file_size(name: &str) -> int fails str { return name.len() as int }
+
+fn main() {
+    if let size = file_size("a.txt"); size < 1000 { print(size) }
+}
+```
+
+```text
+error: unhandled error from `file_size`
+  = help: ask for the condition inside, because there is no `size` if the call fails:
+              if let size = file_size("a.txt") {
+                  if size < 1000 { print(size) }
+              } else err { print(err) }
+```
+
+If a call can fail and can also give `none`, one `if let` isn't enough:
+
+```kraken error
+fn find(id: int) -> int? fails str { return id }
+
+fn main() {
+    if let x = find(3) { print(x) }
+}
+```
+
+```text
+error: this can give `none` and can also fail, so one `if let` isn't enough
+  = help: handle the error first, then ask for the value:
+              let found = find(3) else err { print(err); return }
+              if let x = found { print(x) }
 ```
 
 **Fix:** Use [`try`](ref-errors.md#try) or [`else`](ref-errors.md#else).
@@ -1080,6 +1163,39 @@ print(n)
 ```text
 error: optional `else` cannot bind an error variable
   = help: use `else { ... }` without a name
+```
+
+**Fix:** Write `else { ... }` without a name.
+
+### no-error-here
+
+There is a name after the `else` of an `if`, but nothing can fail there.
+
+```kraken body error
+let x = 3
+if x > 5 { print(x) } else err { print("no") }
+```
+
+```text
+error: a condition can't fail, so this `else` gets no error
+  = help: leave out the `err`:
+              if x > 5 { print(x) } else { print("no") }
+```
+
+An [optional](ref-optionals.md) can be `none`, but that is no error either:
+
+```kraken error
+fn find(id: int) -> int? { return id }
+
+fn main() {
+    if let x = find(3) { print(x) } else err { print("no") }
+}
+```
+
+```text
+error: this can give `none`, but it can't fail, so this `else` gets no error
+  = help: leave out the `err`:
+              if let x = find(3) { print(x) } else { print("no") }
 ```
 
 **Fix:** Write `else { ... }` without a name.

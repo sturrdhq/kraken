@@ -135,4 +135,4 @@ print(size)
 //> 42
 ```
 
-A variable can be `let mut` and can have a type: `if let n: u8 = 250; n > 100 { ... }`. The value can't be a call that can fail, because then there might be no `n` to use.
+A variable can be `let mut` and can have a type: `if let n: u8 = 250; n > 100 { ... }`. For a call that can fail, say what the variable is then: `if let size = file_size(name) else 0; size > 1000 { ... }`.
