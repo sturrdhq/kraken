@@ -11,14 +11,18 @@ Two pointers are equal if their values are, a line that does nothing is an error
 ### Changes that break programs
 
 **`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form. In a project whose `kraken.toml` names a Kraken before 0.7, `kraken lint` shows each place that means something else now, also where the pointers are inside other values: `a.next == b.next`, two lists of the type `[&User]`, or `all.contains(&user)`.
+
 Before:
+
 ```kraken old
 struct User {
     id: int
     fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
 }
 ```
+
 Now:
+
 ```kraken
 struct User {
     id: int
@@ -29,6 +33,7 @@ struct User {
 **A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. That also goes for `&&`, `+`, `==` and the other operators that can't begin a value, where the message was "expected expression" before. In a test, the help says to write `assert`.
 
 Before:
+
 ```kraken old
 fn small(x: int) -> bool { return x < 10 }
 
@@ -38,7 +43,9 @@ fn main() {
     print(found)
 }
 ```
+
 Now:
+
 ```kraken
 fn small(x: int) -> bool { return x < 10 }
 
@@ -53,6 +60,7 @@ fn main() {
 **`try_recv` and `recv_timeout` say why no value came.** Before, both gave `none` when nothing had come yet, and also when all senders were gone. So a loop with `recv_timeout(100) else { break }` ended at the first pause, and what came after it was lost without a message. Now both fail with `NotReceived`: `Empty` if there is nothing now (only `try_recv`), `TimedOut` if nothing came in time (only `recv_timeout`), and `NoSender` if all senders are gone and nothing is left. `recv` still gives `none` at the end. Lines with `else { break }`, `else { return }` or `else 0` build as before and do the same, so look at each loop that ends at a pause. `if let`, `== none` and `is_none()` need the value first, and the error says what to write. In a channel of optional values, such as `Channel[int?]`, write `else _ { .. }`.
 
 Before:
+
 ```kraken old
 import "std/sync"
 
@@ -73,7 +81,9 @@ fn main() {
     }
 }
 ```
+
 Now:
+
 ```kraken
 import "std/sync"
 
@@ -154,7 +164,9 @@ This version changes one rule from 0.6.0 and repairs two mistakes. The rule brea
 ### Changes that break programs
 
 **Only text in quotes becomes a `str` by itself.** Any other `&str` needs a `.copy()` where a `str` is needed: a variable, a parameter, a field, a constant, a part such as `line[0..3]`, and the result of a call. So you can see in the code where text is copied. The error shows your line with the `.copy()` in it, and `kraken lint --fix` changes old programs. `m.get_or_insert(name, 0)` now takes a `str` of your own, as `m[name] = 0` does. If you still need `name`, write `m.get_or_insert(name.copy(), 0)`, which only makes a copy if the key is new.
+
 Before:
+
 ```kraken old
 struct User { name: str, tags: [str] }
 fn main() {
@@ -164,7 +176,9 @@ fn main() {
     print(user)
 }
 ```
+
 Now:
+
 ```kraken
 struct User { name: str, tags: [str] }
 fn main() {
@@ -187,7 +201,9 @@ Structs and enums can be keys of maps, an error can be ignored or handled on the
 ### Changes that break programs
 
 **A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
+
 Before:
+
 ```kraken old
 struct Parser {
     text: &str
@@ -203,7 +219,9 @@ fn two(parser: &mut Parser) -> bool {
     return first == second
 }
 ```
+
 Now:
+
 ```kraken
 struct Parser {
     text: &str
