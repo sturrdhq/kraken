@@ -85,9 +85,11 @@ fn with_a_queue() fails str {
     let mut server = ServerWith.new(jobs.sender)
     try server.get("/job", add_job)
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
-    sync.spawn2(ask_and_stop, listener.port(), [str("/job"), str("/job")])
+    let port = listener.port()
+    let asked = sync.spawn(|| ask_and_stop(port, &[str("/job"), str("/job")]))
     print(ended(server, listener))
     print(queue.wait())
+    let _ = asked.wait()
 }
 
 fn clean_up() -> int { while true { sync.sleep_ms(60000) } }
@@ -101,9 +103,10 @@ fn ask(port: u16, path: &str) -> net.TcpStream fails str {
     return stream
 }
 
-fn ask_and_stop(port: u16, paths: [str]) {
+/// Whether the server could be stopped.
+fn ask_and_stop(port: u16, paths: &[str]) -> bool {
     let mut open: [net.TcpStream] = []
-    for path in &paths {
+    for path in paths {
         let stream = ask(port, path) else err {
             print(path, err)
             continue
@@ -112,11 +115,12 @@ fn ask_and_stop(port: u16, paths: [str]) {
     }
     net.stop() else err {
         print(err)
-        return
+        return false
     }
     // If they closed at once, `wait` could return `Ready`.
     sync.sleep_ms(300)
     open.clear()
+    return true
 }
 
 fn ended(server: ServerWith[Sender[str]], listener: net.TcpListener) -> str {
@@ -138,7 +142,8 @@ fn run(paths: [str]) fails str {
     try server.get("/endless", endless)
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     let start = clock.monotonic_ns()
-    sync.spawn2(ask_and_stop, listener.port(), paths)
+    let port = listener.port()
+    let asked = sync.spawn(|| ask_and_stop(port, &paths))
     print(ended(server, listener))
     // Without the right counter, it waits for the task that never ends.
     print("in time:", clock.monotonic_ns() - start < 15000000000)
@@ -153,6 +158,8 @@ fn run(paths: [str]) fails str {
     ] {
         if all.contains(what) { print(what) }
     }
+    // The leak checker of clang doesn't find what a task that still sleeps has in its variables.
+    let _ = asked.wait()
 }
 
 fn main() fails str {

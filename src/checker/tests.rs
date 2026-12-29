@@ -2038,9 +2038,10 @@ fn main() {
 }
 "#,
     );
-    // Inserting needs a `str`, and a `&str` becomes one by itself.
+    // Inserting needs a `str`: a text in quotes, or a copy.
     check_ok("fn main() { let mut m: [str: int] = [:]; m[\"c\"] = 3 }");
-    check_ok("fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k] = 3; m[k.trim()] = 4 }");
+    check_ok("fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k.copy()] = 3; m[k.trim().copy()] = 4; m[k] += 1 }");
+    check_any_err("fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k] = 3 }", "map_insert_needs_a_copy");
     // Removing with a `&str` borrowed from the same map must still be rejected while locked.
     check_any_err(
         "fn main() { let mut m: [str: str] = [str(\"a\"): str(\"a\")]; let v = m.get(\"a\") else { return }; let _ = m.remove(v) }",

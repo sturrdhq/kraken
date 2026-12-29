@@ -65,9 +65,9 @@ pub(crate) use generics::{replace_self, type_to_expr};
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
-use quoted::{Values, becomes_str, known_so_far, quoted_fits, value_of};
+use quoted::{Values, becomes_str, gives_only_quoted, known_so_far, points_to_text, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
-pub(crate) use quoted::has_only_quoted;
+pub(crate) use quoted::{copied_by, has_only_quoted, is_key_to_read};
 pub(crate) use traits::is_name_of;
 pub(crate) use unused_lines::without_semicolon;
 pub(crate) use wording::only_reads;
@@ -563,6 +563,13 @@ struct ExprInfo {
 }
 
 impl ExprInfo {
+    /// Leaves nothing of the value, after an error about it. Only whether it `diverges` stays.
+    #[cold]
+    #[inline(never)]
+    fn become_error(&mut self) {
+        *self = Self { diverges: self.diverges, ..Self::error() };
+    }
+
     fn error() -> Self {
         Self {
             ty: Type::Error,
@@ -1221,6 +1228,15 @@ impl<'a> FnChecker<'a> {
             }
             Some(_) => {}
         }
+    }
+
+    /// Reports what `make` gives. For the functions that call themselves: each value in them needs room on the stack in
+    /// every step, without optimization also if this step has no mistake.
+    #[cold]
+    #[inline(never)]
+    fn report_made(&mut self, make: impl FnOnce(&Self) -> Diagnostic) {
+        let found = make(self);
+        self.report(found);
     }
 
     /// Where the same error already is in `diagnostics`.

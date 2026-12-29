@@ -124,6 +124,8 @@ names is_ascii_digit, is_numeric, isdigit, isDigit, IsDigit -> ref-bool-and-char
 names is_alphabetic, is_ascii_alphabetic, isalpha, IsLetter -> ref-bool-and-char.html#is_letter
 names is_alphanumeric, is_ascii_alphanumeric, isalnum -> ref-bool-and-char.html#what-kind-of-character
 names is_whitespace, is_ascii_whitespace, isspace, IsSpace -> ref-bool-and-char.html#is_space
+names RecvTimeoutError, TryRecvError, RecvError -> std-sync.html#notreceived
+names TrySendError, SendTimeoutError -> std-sync.html#notsent
 
 # Words from other languages and everyday words, only for the search: words, between commas, then " -> ", then the place
 search string, strings, string type, substring -> ref-text.html

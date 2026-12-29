@@ -82,6 +82,136 @@ impl<'a> FnChecker<'a> {
         info
     }
 
+    /// Reports an `if` without an `else` where a value is needed.
+    #[cold]
+    #[inline(never)]
+    fn needs_else(&mut self, span: Span) {
+        let found = Diagnostic::error("this `if` has to give a value, so it needs an `else`", span).with_code("wrong-else");
+        self.report(found.with_help("add `else { ... }` with the value for when the condition is false"));
+    }
+
+    /// The value of a variable, a constant or a function called `name`.
+    #[inline(never)]
+    fn check_name(&mut self, name: &'a str, expected: Option<&Type>, span: Span) -> ExprInfo {
+        if let Some(id) = self.lookup_var(name) {
+            self.check_var_available(id, span);
+            self.note_name(id, span);
+            if self.vars[id].ty == Type::Void {
+                self.findings.nothing.names.insert(span);
+                ExprInfo { ty: Type::Void, ..ExprInfo::error() }
+            } else {
+                self.variable(id)
+            }
+        } else if let Some(cdef) = self.registry.consts.get(name) {
+            ExprInfo {
+                ty: cdef.ty.clone(),
+                value_depth: 0,
+                write_depth: usize::MAX,
+                place: Some(PlaceInfo {
+                    root: None,
+                    kind: PlaceKind::Const,
+                    fields: Vec::new(),
+                    deep: false,
+                    behind: None,
+                    through_ref: false,
+                    deref_of_mut_var: false,
+                    deref_of_imm_var: false,
+                    ref_targets: Vec::new(),
+                    passed: Vec::new(),
+                    mutable: false,
+                    is_const: true,
+                    through_immutable_ref: false,
+                    place_depth: 0,
+                    write_depth: usize::MAX,
+                    key_borrows: Vec::new(),
+                    closer: None,
+                    unions: None,
+                }),
+                ..ExprInfo::error()
+            }
+        } else if let Some(function) =
+            self.check_function_value(&Ident::new(name.to_string(), span), None, expected)
+        {
+            function
+        } else {
+            if name != REPORTED && !self.registry.wrong_consts.contains(name) {
+                let found = self.unknown_variable(name, span, false);
+                self.report(found);
+            }
+            ExprInfo::error()
+        }
+    }
+
+    /// `cond ? then_expr : else_expr`
+    #[inline(never)]
+    fn check_ternary(
+        &mut self,
+        (cond, then_expr, else_expr): (&'a Expr, &'a Expr, &'a Expr),
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        let open = self.temp_count;
+        let mut c = self.check_expr(cond, Some(&Type::Bool));
+        self.needs_value(&mut c, cond);
+        self.close_temps(open);
+        if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
+            self.wrong_condition("the condition before `?`", &c.ty, cond);
+        }
+        let snap = self.snapshot_vars();
+        let base_len = snap.len();
+        // The branches of a statement are statements too.
+        let around = self.statement;
+        let is_statement = around == Some(span);
+        self.skip_spans.push(cond.span);
+        self.skip_spans.push(else_expr.span);
+        self.statement = is_statement.then_some(then_expr.span);
+        let mut t = self.check_expr(then_expr, expected);
+        self.skip_spans.pop();
+        self.reject_unhandled_fallible(&t.ty, then_expr);
+        self.consume_value(&t, then_expr.span);
+        t.place = None;
+        let after_then = self.snapshot_vars();
+
+        self.restore_vars(snap);
+        let e_expected = first_known(expected, &t.ty, Some(else_expr));
+        self.skip_spans.push(then_expr.span);
+        self.statement = is_statement.then_some(else_expr.span);
+        let mut e = self.check_expr(else_expr, e_expected);
+        self.statement = around;
+        self.skip_spans.pop();
+        self.skip_spans.pop();
+        self.reject_unhandled_fallible(&e.ty, else_expr);
+        self.follow_as_str(&mut t, &e.ty, || Values::of([then_expr]));
+        self.consume_value(&e, else_expr.span);
+        e.place = None;
+        let after_else = self.snapshot_vars();
+
+        self.merge_two_branches(base_len, after_then, t.diverges, after_else, e.diverges);
+        self.merge_branch_expr_infos(t, e, expected, span)
+    }
+
+    /// Reports a range where a value is needed. `is_open` is the one without a start and an end.
+    #[cold]
+    #[inline(never)]
+    fn range_value(&mut self, is_open: bool, span: Span) -> ExprInfo {
+        let (message, help) = match is_open {
+            true => ("`..` can only be in a new value of a C struct", "write all of the values here"),
+            false => ("a range is not a value", "use it in a `for` loop, or as an index like `xs[0..3]`"),
+        };
+        self.report(Diagnostic::error(message, span).with_code("range-value").with_help(help));
+        ExprInfo::error()
+    }
+
+    /// Reports a cast that isn't possible.
+    #[cold]
+    #[inline(never)]
+    fn cannot_cast(&mut self, from: &Type, to: &Type, span: Span) {
+        self.report(Diagnostic::error(format!("cannot cast `{from}` to `{to}`"), span).with_code("cannot-cast"));
+    }
+
+    /// Checks any expression. A sum with 1,000 parts is in here 1,000 times at once, so this function has to need little stack.
+    /// That is why each kind of expression has a function of its own with `#[inline(never)]`. Without it, the compiler puts some
+    /// of them in here, and then every step takes the stack of the largest one.
     pub(super) fn check_expr_full(
         &mut self,
         expr: &'a Expr,
@@ -91,6 +221,8 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let path_goes_on = std::mem::take(&mut self.path_goes_on);
         let only_reads = std::mem::take(&mut self.only_reads) || as_place;
+        let written = expr.span;
+        let expr = copied_by(expr).filter(|_| self.is_late_copy(&written)).unwrap_or(expr);
         let mut info = match &expr.kind {
             ExprKind::Format(parts) => self.check_format(parts, expected, expr.span),
 
@@ -100,55 +232,7 @@ impl<'a> FnChecker<'a> {
 
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
-            ExprKind::Ident(name) => {
-                if let Some(id) = self.lookup_var(name) {
-                    self.check_var_available(id, expr.span);
-                    self.note_name(id, expr.span);
-                    if self.vars[id].ty == Type::Void {
-                        self.findings.nothing.names.insert(expr.span);
-                        ExprInfo { ty: Type::Void, ..ExprInfo::error() }
-                    } else {
-                        self.variable(id)
-                    }
-                } else if let Some(cdef) = self.registry.consts.get(name) {
-                    ExprInfo {
-                        ty: cdef.ty.clone(),
-                        value_depth: 0,
-                        write_depth: usize::MAX,
-                        place: Some(PlaceInfo {
-                            root: None,
-                            kind: PlaceKind::Const,
-                            fields: Vec::new(),
-                            deep: false,
-                            behind: None,
-                            through_ref: false,
-                            deref_of_mut_var: false,
-                            deref_of_imm_var: false,
-                            ref_targets: Vec::new(),
-                            passed: Vec::new(),
-                            mutable: false,
-                            is_const: true,
-                            through_immutable_ref: false,
-                            place_depth: 0,
-                            write_depth: usize::MAX,
-                            key_borrows: Vec::new(),
-                            closer: None,
-                            unions: None,
-                        }),
-                        ..ExprInfo::error()
-                    }
-                } else if let Some(function) =
-                    self.check_function_value(&Ident::new(name.clone(), expr.span), None, expected)
-                {
-                    function
-                } else {
-                    if name != REPORTED && !self.registry.wrong_consts.contains(name) {
-                        let found = self.unknown_variable(name, expr.span, false);
-                        self.report(found);
-                    }
-                    ExprInfo::error()
-                }
-            }
+            ExprKind::Ident(name) => self.check_name(name, expected, expr.span),
 
             ExprKind::List(elems) => self.check_list_literal(elems, expected, expr.span),
             ExprKind::ArrayRepeat { value, len } => {
@@ -172,69 +256,15 @@ impl<'a> FnChecker<'a> {
                 let mut src = self.check_expr(inner, inner.cast_expects(&dst));
                 self.needs_value(&mut src, inner);
                 if !src.ty.is_error() && !dst.is_error() && !self.is_valid_cast(&src.ty, &dst) {
-                    self.report(Diagnostic::error(format!("cannot cast `{}` to `{dst}`", src.ty), expr.span).with_code("cannot-cast"));
+                    self.cannot_cast(&src.ty, &dst, expr.span);
                 }
                 ExprInfo::primitive(dst)
             }
 
-            ExprKind::Range { start: None, end: None, .. } => {
-                let found = Diagnostic::error("`..` can only be in a new value of a C struct", expr.span);
-                self.report(found.with_code("range-value").with_help("write all of the values here"));
-                ExprInfo::error()
-            }
+            ExprKind::Range { start, end, .. } => self.range_value(start.is_none() && end.is_none(), expr.span),
 
-            ExprKind::Range { .. } => {
-                self.report(
-                    Diagnostic::error("a range is not a value", expr.span)
-                        .with_code("range-value")
-                        .with_help("use it in a `for` loop, or as an index like `xs[0..3]`"),
-                );
-                ExprInfo::error()
-            }
-
-            ExprKind::Ternary {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                let open = self.temp_count;
-                let mut c = self.check_expr(cond, Some(&Type::Bool));
-                self.needs_value(&mut c, cond);
-                self.close_temps(open);
-                if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
-                    self.report(self.wrong_condition("the condition before `?`", &c.ty, cond));
-                }
-                let snap = self.snapshot_vars();
-                let base_len = snap.len();
-                // The branches of a statement are statements too.
-                let around = self.statement;
-                let is_statement = around == Some(expr.span);
-                self.skip_spans.push(cond.span);
-                self.skip_spans.push(else_expr.span);
-                self.statement = is_statement.then_some(then_expr.span);
-                let mut t = self.check_expr(then_expr, expected);
-                self.skip_spans.pop();
-                self.reject_unhandled_fallible(&t.ty, then_expr);
-                self.consume_value(&t, then_expr.span);
-                t.place = None;
-                let after_then = self.snapshot_vars();
-
-                self.restore_vars(snap);
-                let e_expected = first_known(expected, &t.ty, Some(else_expr));
-                self.skip_spans.push(then_expr.span);
-                self.statement = is_statement.then_some(else_expr.span);
-                let mut e = self.check_expr(else_expr, e_expected);
-                self.statement = around;
-                self.skip_spans.pop();
-                self.skip_spans.pop();
-                self.reject_unhandled_fallible(&e.ty, else_expr);
-                self.follow_as_str(&mut t, &e.ty, || Values::of([&**then_expr]));
-                self.consume_value(&e, else_expr.span);
-                e.place = None;
-                let after_else = self.snapshot_vars();
-
-                self.merge_two_branches(base_len, after_then, t.diverges, after_else, e.diverges);
-                self.merge_branch_expr_infos(t, e, expected, expr.span)
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                self.check_ternary((cond, then_expr, else_expr), expected, expr.span)
             }
 
             ExprKind::If {
@@ -312,6 +342,9 @@ impl<'a> FnChecker<'a> {
             self.read_place(&mut info, expr.span);
         }
         self.open_temp(&mut info, as_place);
+        if written != expr.span {
+            self.check_late_copy(written, &info);
+        }
         self.copy_text_if_needed(&mut info, expected.filter(|_| !only_reads), expr);
         // A place isn't a value yet: these are the borrows on the way to it.
         if !as_place {
@@ -362,6 +395,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks `first[int]` or `Stack[int].map[str]` where a value goes.
+    #[inline(never)]
     fn check_function_with_types(&mut self, function: &Expr, types: &[TypeExpr], expected: Option<&Type>) -> ExprInfo {
         let found = match &function.kind {
             ExprKind::Ident(name) => {
@@ -380,6 +414,7 @@ impl<'a> FnChecker<'a> {
         found.unwrap_or_else(ExprInfo::error)
     }
 
+    #[inline(never)]
     pub(super) fn check_literal(
         &mut self,
         lit: &Literal,
@@ -467,6 +502,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_list_literal(
         &mut self,
         elems: &'a [Expr],
@@ -593,6 +629,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_array_repeat(
         &mut self,
         value: &'a Expr,
@@ -647,6 +684,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_map_literal(
         &mut self,
         entries: &'a [(Expr, Expr)],
@@ -736,6 +774,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_unary(
         &mut self,
         op: UnaryOp,
@@ -851,7 +890,7 @@ impl<'a> FnChecker<'a> {
                     // `let y = a` and then `* b`: the line gets the error that it does nothing, with `*` for the line before.
                     other if self.star_of_line == Some(span.start) => ExprInfo { ty: other, ..ExprInfo::error() },
                     other => {
-                        self.report(self.needs_pointer(expected, &other, inner, span));
+                        self.report_made(|this| this.needs_pointer(expected, &other, inner, span));
                         ExprInfo::error()
                     }
                 }
@@ -998,6 +1037,7 @@ impl<'a> FnChecker<'a> {
         owner.is_some_and(|owner| self.registry.has_equals(owner)) && is_param(left) && is_param(right)
     }
 
+    #[inline(never)]
     pub(super) fn check_binary(
         &mut self,
         left: &'a Expr,
@@ -1011,8 +1051,7 @@ impl<'a> FnChecker<'a> {
             && right.span.start.saturating_sub(left.span.end) <= 2
             && self.is_plain_number(times)
         {
-            let error = self.no_power(left, times, span);
-            self.report(error);
+            self.report_made(|this| this.no_power(left, times, span));
             return ExprInfo::error();
         }
         let is_arith_or_bit = matches!(
@@ -1076,16 +1115,29 @@ impl<'a> FnChecker<'a> {
             self.unlock_to(lock_start);
             (l, r)
         };
-        self.needs_value(&mut l, left);
-        self.needs_value(&mut r, right);
+        self.check_operands(op, (left, &mut l), (right, &mut r), span)
+    }
+
+    /// The value of `left op right`, after both sides were checked. This is apart from `check_binary`, which calls itself for
+    /// every part of a long sum.
+    #[inline(never)]
+    fn check_operands(
+        &mut self,
+        op: BinaryOp,
+        (left, l): (&'a Expr, &mut ExprInfo),
+        (right, r): (&'a Expr, &mut ExprInfo),
+        span: Span,
+    ) -> ExprInfo {
+        self.needs_value(l, left);
+        self.needs_value(r, right);
 
         if l.ty.is_error() || r.ty.is_error() {
             return ExprInfo::error();
         }
-        self.fit_numbers(left, &mut l, &r.ty);
+        self.fit_numbers(left, l, &r.ty);
         // `"GET" == line[..3]`
         if r.ty == bytes_view() && matches!(left.kind, ExprKind::Literal(Literal::Str(_))) {
-            l = self.check_quoted(Some(&r.ty), left.span);
+            *l = self.check_quoted(Some(&r.ty), left.span);
         }
 
         match op {
@@ -1094,14 +1146,14 @@ impl<'a> FnChecker<'a> {
                     self.report(self.cannot_apply(op, (&l.ty, left), (&r.ty, right), span));
                     return ExprInfo::error();
                 }
-                ExprInfo::primitive(l.ty)
+                ExprInfo::primitive(l.ty.clone())
             }
             BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
                 if !l.ty.is_int() || l.ty != r.ty {
                     self.report(self.cannot_apply(op, (&l.ty, left), (&r.ty, right), span));
                     return ExprInfo::error();
                 }
-                ExprInfo::primitive(l.ty)
+                ExprInfo::primitive(l.ty.clone())
             }
             BinaryOp::Eq | BinaryOp::NotEq => {
                 if matches!(
@@ -1194,6 +1246,7 @@ impl<'a> FnChecker<'a> {
         )
     }
 
+    #[inline(never)]
     pub(super) fn check_if_expr(
         &mut self,
         cond: &'a Expr,
@@ -1212,7 +1265,7 @@ impl<'a> FnChecker<'a> {
             self.needs_value(&mut c, cond);
             self.close_temps(open);
             if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
-                self.report(self.wrong_condition("`if` condition", &c.ty, cond));
+                self.wrong_condition("`if` condition", &c.ty, cond);
             }
         }
 
@@ -1269,8 +1322,7 @@ impl<'a> FnChecker<'a> {
             }
             None => {
                 if expect_value {
-                    let found = Diagnostic::error("this `if` has to give a value, so it needs an `else`", span).with_code("wrong-else");
-                    self.report(found.with_help("add `else { ... }` with the value for when the condition is false"));
+                    self.needs_else(span);
                     self.merge_two_branches(base_len, after_then, then_div, self.snapshot_vars(), false);
                     return ExprInfo::error();
                 }
@@ -1356,6 +1408,7 @@ impl<'a> FnChecker<'a> {
         (info.leave_block(first_var), diverges)
     }
 
+    #[inline(never)]
     pub(super) fn check_when_expr(
         &mut self,
         scrutinee: &'a Expr,
@@ -1759,48 +1812,14 @@ impl<'a> FnChecker<'a> {
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
         {
-            let missing: Vec<(&str, Span)> = edef
-                .variants
-                .iter()
-                .filter(|v| !covered_variants.contains_key(&v.name))
-                .map(|v| (v.name.as_str(), v.span))
-                .collect();
-            if !missing.is_empty() {
-                let names = listed(&missing.iter().map(|(name, _)| *name).collect::<Vec<_>>());
-                let message = format!("`when` does not cover every variant of `{ename}`");
-                let mut found = Diagnostic::error(message, span)
-                    .with_code("missing-variants")
-                    .with_primary_label(format!("missing {names}"));
-                let arms = if missing.len() == 1 { "an arm" } else { "arms" };
-                if missing.len() <= 3 {
-                    for (_, variant) in missing {
-                        found = found.with_label(variant, "not handled");
-                    }
-                    found = found.with_help(format!("add {arms} for {names}, or add a `_` arm to match the rest"));
-                } else {
-                    let declared = self.registry.declared_name(ename);
-                    let declared = self.registry.type_places.get(declared).copied().unwrap_or_default();
-                    found = found
-                        .with_label(declared, "defined here")
-                        .with_help("add arms for the missing variants, or add a `_` arm to match the rest");
-                }
-                self.report(found);
+            if edef.variants.iter().any(|v| !covered_variants.contains_key(&v.name)) {
+                self.missing_variants(ename, &covered_variants, span);
             }
         } else if *scr_info.ty.behind_pointers() == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
         {
-            let found = Diagnostic::error("`when` on `bool` does not cover both `true` and `false`", span)
-                .with_code("missing-cases")
-                .with_help("add the missing branch, or add a `_` arm");
-            self.report(found);
+            self.missing_bool(span);
         } else if enum_name.is_none() && *scr_info.ty.behind_pointers() != Type::Bool && !has_wildcard && !covers_optional {
-            let found = Diagnostic::error(format!("`when` on `{}` is not exhaustive", scr_info.ty), span)
-                .with_code("missing-cases")
-                .with_help("add a `_` arm to match the rest");
-            let is_none_missing = matches!(scr_info.ty, Type::Optional(_)) && !has_none;
-            self.report(match values.seen.few_missing(scr_info.ty.compared_in_when(), is_none_missing) {
-                Some(missing) => found.with_primary_label(format!("missing {}", listed(&missing.iter().map(String::as_str).collect::<Vec<_>>()))),
-                None => found,
-            });
+            self.not_exhaustive(&scr_info.ty, &values.seen, has_none, span);
         }
 
         let left = leaves.iter().flatten().filter(|left| moved_scrutinee && left.variable.is_none());
@@ -1819,6 +1838,61 @@ impl<'a> FnChecker<'a> {
         } else {
             ExprInfo::void()
         }
+    }
+
+    /// Reports the variants of the enum `ename` that no arm has.
+    #[cold]
+    #[inline(never)]
+    fn missing_variants(&mut self, ename: &str, covered: &HashMap<String, Span>, span: Span) {
+        let missing: Vec<(&str, Span)> = self.registry.enums[ename]
+            .variants
+            .iter()
+            .filter(|v| !covered.contains_key(&v.name))
+            .map(|v| (v.name.as_str(), v.span))
+            .collect();
+        let names = listed(&missing.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+        let message = format!("`when` does not cover every variant of `{ename}`");
+        let mut found = Diagnostic::error(message, span)
+            .with_code("missing-variants")
+            .with_primary_label(format!("missing {names}"));
+        let arms = if missing.len() == 1 { "an arm" } else { "arms" };
+        if missing.len() <= 3 {
+            for (_, variant) in missing {
+                found = found.with_label(variant, "not handled");
+            }
+            found = found.with_help(format!("add {arms} for {names}, or add a `_` arm to match the rest"));
+        } else {
+            let declared = self.registry.declared_name(ename);
+            let declared = self.registry.type_places.get(declared).copied().unwrap_or_default();
+            found = found
+                .with_label(declared, "defined here")
+                .with_help("add arms for the missing variants, or add a `_` arm to match the rest");
+        }
+        self.report(found);
+    }
+
+    /// Reports a `when` over a `bool` that has only one of the two.
+    #[cold]
+    #[inline(never)]
+    fn missing_bool(&mut self, span: Span) {
+        let found = Diagnostic::error("`when` on `bool` does not cover both `true` and `false`", span)
+            .with_code("missing-cases")
+            .with_help("add the missing branch, or add a `_` arm");
+        self.report(found);
+    }
+
+    /// Reports that the arms don't have every value of a `ty`.
+    #[cold]
+    #[inline(never)]
+    fn not_exhaustive(&mut self, ty: &Type, seen: &Seen, has_none: bool, span: Span) {
+        let found = Diagnostic::error(format!("`when` on `{ty}` is not exhaustive"), span)
+            .with_code("missing-cases")
+            .with_help("add a `_` arm to match the rest");
+        let is_none_missing = matches!(ty, Type::Optional(_)) && !has_none;
+        self.report(match seen.few_missing(ty.compared_in_when(), is_none_missing) {
+            Some(missing) => found.with_primary_label(format!("missing {}", listed(&missing.iter().map(String::as_str).collect::<Vec<_>>()))),
+            None => found,
+        });
     }
 
     /// Notes the value or the range of an arm in a `when` over a `ty`, and reports it if earlier arms have all of it.
@@ -2091,6 +2165,7 @@ impl<'a> FnChecker<'a> {
         out
     }
 
+    #[inline(never)]
     pub(super) fn check_field_access(
         &mut self,
         object: &'a Expr,
@@ -2429,6 +2504,7 @@ impl<'a> FnChecker<'a> {
         self.check_expr(index, Some(&Type::Int(IntType::Usize)))
     }
 
+    #[inline(never)]
     pub(super) fn check_index(&mut self, object: &'a Expr, index: &'a Expr, span: Span) -> ExprInfo {
         let mut obj = self.check_place_no_lock(object);
         self.needs_value(&mut obj, object);
@@ -2471,7 +2547,7 @@ impl<'a> FnChecker<'a> {
                 let mut idx = if is_refused { ExprInfo::error() } else { self.check_index_value(index) };
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
-                    self.report(self.wrong_index("list", &idx.ty, index));
+                    self.wrong_index("list", &idx.ty, index);
                 }
                 let elem_place = match place {
                     Some(mut p) => {
@@ -2514,7 +2590,7 @@ impl<'a> FnChecker<'a> {
                 let mut idx = if is_refused { ExprInfo::error() } else { self.check_index_value(index) };
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
-                    self.report(self.wrong_index("array", &idx.ty, index));
+                    self.wrong_index("array", &idx.ty, index);
                 } else if !idx.ty.is_error() {
                     self.check_const_array_index(index, len);
                 }
@@ -2640,6 +2716,7 @@ impl<'a> FnChecker<'a> {
         result
     }
 
+    #[inline(never)]
     pub(super) fn check_try_expr(&mut self, inner: &'a Expr, expected: Option<&Type>, span: Span) -> ExprInfo {
         let mut info = self.check_before_else(inner, expected, None);
         if info.ty.is_error() {
@@ -2737,6 +2814,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_else_value(
         &mut self,
         inner: &'a Expr,
@@ -2788,6 +2866,7 @@ impl<'a> FnChecker<'a> {
 
     /// Checks `inner else err { .. }`. The block leaves, or it goes on: then its last line gives the value, unless nobody
     /// needs one.
+    #[inline(never)]
     pub(super) fn check_else_block(
         &mut self,
         inner: &'a Expr,

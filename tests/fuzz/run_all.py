@@ -141,6 +141,7 @@ USUAL = {
     "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "keyfuzz": (SOME, 1, 1),
+    "latekeyfuzz": (SOME, 1, 1),
     "rustfuzz": (SOME, 25, 0.9),
     "canstore": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
     # In the long run, the compiler is too careful with some of the generated programs.
@@ -157,6 +158,7 @@ USUAL = {
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
     "resultfuzz": (SOME, 30, 0.1),
+    "nestfuzz": (SOME, 30, 0.9),
     "arrfuzz3_na": (SOME, 1, 0.05),
     "fuzz2_na": (SOME, 1, 0.04),
     "mapfuzz3_na": (SOME, 1, 0.1),
@@ -843,6 +845,11 @@ def main():
             lambda out: [],
         ),
         (
+            "latekeyfuzz",
+            [py, os.path.join(FUZZ_DIR, "latekeyfuzz.py"), kraken, os.path.join(tmp, "late"), str(seed), str(cnt(60, 8))],
+            lambda out: [],
+        ),
+        (
             "libfuzz",
             [py, os.path.join(FUZZ_DIR, "libfuzz.py"), kraken, os.path.join(tmp, "lib"), str(seed), str(cnt(6, 1))],
             check_stored,
@@ -915,6 +922,11 @@ def main():
         (
             "resultfuzz",
             [py, os.path.join(FUZZ_DIR, "resultfuzz.py"), kraken, os.path.join(tmp, "result"), str(seed), str(cnt(60, 15))],
+            check_tried,
+        ),
+        (
+            "nestfuzz",
+            [py, os.path.join(FUZZ_DIR, "nestfuzz.py"), kraken, os.path.join(tmp, "nest"), str(seed), str(cnt(80, 20))],
             check_tried,
         ),
         (

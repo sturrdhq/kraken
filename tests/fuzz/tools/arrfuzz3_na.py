@@ -48,6 +48,7 @@ fn ln(s: &str) -> int { return s.len() as int }
 fn am(s: &str) -> [str; 2] { return [s.copy(), mk(1).copy()] }
 fn av(a: &[str; 2]) -> &str { let c = a.copy(); return c[0].len() > 90 ? &a[0] : &a[1] }
 '''
+def cp(x): return f'({x}).copy()' if x[0]=='&' else f'{x}.copy()'   # `&a.copy()` is a pointer to the copy
 class G:
     def __init__(s,sd): s.r=random.Random(sd); s.c=0; s.sc=[[]]; s.ar=0; s.loop=0; s.dp=0
     def new(s,t): s.c+=1; v=f'v{s.c}'; s.sc[-1].append((v,t)); return v
@@ -79,14 +80,14 @@ class G:
         if u:o+=[lambda:f'tagof(&{u})']
         return r.choice(o)()
     def own(s):
-        r=s.r; o=[lambda:f'mk({r.randint(0,5)})']*3+[lambda:f'(opt({r.randint(0,5)}) else {{ {s.leave()} }})',lambda:f'(may({r.randint(0,5)}) else e {{ {s.leave()} }})',lambda:f'{s.view()}.copy()']
+        r=s.r; o=[lambda:f'mk({r.randint(0,5)})']*3+[lambda:f'(opt({r.randint(0,5)}) else {{ {s.leave()} }})',lambda:f'(may({r.randint(0,5)}) else e {{ {s.leave()} }})',lambda:f'{cp(s.view())}']
         x=s.pick('s')
         l=s.L(); al=s.L()
         if l:o+=[lambda:f'popv(&mut {l})']*2+[lambda:f'(popo(&mut {l}) else {{ {s.leave()} }})',lambda:f'({l}.pop() else {{ {s.leave()} }})',lambda:f'(eorv(&mut {l}) else e {{ e }})']
         if r.random()<.3 and s.dp<3:
             s.dp+=1; q=s.own(); s.dp-=1; o=[lambda:f'other({q})',lambda:f'same({q})']+([lambda:f'aid({q})']*2 if s.ar else [])
             return r.choice(o)()
-        if s.ar and r.random()<.5: o=o+[lambda:'str("gamma-text-gamma")',lambda:f'{s.view()}.copy()']
+        if s.ar and r.random()<.5: o=o+[lambda:'str("gamma-text-gamma")',lambda:f'{cp(s.view())}']
         if x:o+=[lambda:x]
         return r.choice(o)()
     def L(s):   # a place holding [str]

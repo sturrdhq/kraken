@@ -8,6 +8,7 @@ from jobs import JOBS
 K,OUT=map(os.path.abspath,sys.argv[1:3]); SEED,N=int(sys.argv[3]),int(sys.argv[4]); os.makedirs(OUT,exist_ok=True)
 TR=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
 def txt(s): return f'str("{s}-long-enough-to-live-on-the-heap")'
+# For a value that stays where it is: `&e` or `&*e`. Without that, S gives a `&str` and T a `str`.
 W='when %s { S(q) { q } T(q) { q } Z { "z" } }'
 # base: (type, constructor(own,tag), has a view, reads, writes through a &mut, prints)
 B={
@@ -62,7 +63,7 @@ class P:
     def fresh(s): s.k+=1; return f'x{s.k}'
     def rtxt(s): return {'&str':'return "r"','&str?':'return none','N':'return N(t: str("r"), v: "r")','E':'return E.Z','[&str]':'return []','fail':'return 1','both':'return "r"',None:'return'}[s.ret]
     def read(s):
-        r=s.r; n,b,m=r.choice(s.ps); x=s.fresh(); L=[f'let mut {x}: &str = {r.choice(B[b][3]).format(p=n)}']
+        r=s.r; n,b,m=r.choice(s.ps); x=s.fresh(); e=r.choice(B[b][3]); L=[f'let mut {x}: &str = {e.format(p=("&*" if m else "&")+n if e[:4]=="when" else n)}']
         for _ in range(r.choice([0,0,1,1,2])):
             y=s.fresh(); k=r.randrange(9)
             if k==0: L.append(f'let mut {y}: &str = id({x})')
@@ -70,7 +71,7 @@ class P:
             elif k==2: L.append(f'let mut {y}: &str = may({x}) else "none"')
             elif k==3: L.append(f'let mut {y}: &str = thr({x}) else "none"')
             elif k==4: L+= [f'let {y}l: [&str] = [{x}]',f'let mut {y}: &str = {y}l[0]']
-            elif k==5: L+= [f'let {y}e = E.S({x})',f'let mut {y}: &str = '+W%(y+'e')]
+            elif k==5: L+= [f'let {y}e = E.S({x})',f'let mut {y}: &str = '+f'when {y}e {{ S(q) {{ q }} T(_) {{ "t" }} Z {{ "z" }} }}']
             elif k==6: L.append(f'let mut {y}: &str = {x}.trim()')
             elif k==7: L+= [f'let mut {y}: &str = "start"',f'if c == 1 {{ {y} = {x} }}']
             elif k==8: L+= [f'let mut {y}m: [str: &str] = ["a": {x}]',f'let mut {y}: &str = {y}m["a"]']

@@ -188,18 +188,125 @@ fn many_senders_and_receivers() {
     println!("{} {}", all_done.recv().is_err(), total.lock().unwrap());
 }
 
+fn why_now(reason: TryRecvError) -> String {
+    match reason {
+        TryRecvError::Empty => "empty".to_string(),
+        TryRecvError::Disconnected => "no sender".to_string(),
+    }
+}
+
+fn now(from: &Receiver<i64>) -> String {
+    from.try_recv().map_or_else(why_now, |n| n.to_string())
+}
+
+fn soon(from: &Receiver<i64>, limit: Duration) -> String {
+    match from.recv_timeout(limit) {
+        Ok(n) => n.to_string(),
+        Err(RecvTimeoutError::Timeout) => "timed out".to_string(),
+        Err(RecvTimeoutError::Disconnected) => "no sender".to_string(),
+    }
+}
+
 fn nothing_yet_or_nothing_any_more() {
-    let (sender, receiver) = sync_channel(1);
-    let now = receiver.try_recv();
-    let later = receiver.recv_timeout(ms(5));
-    let ended = later == Err(RecvTimeoutError::Disconnected);
-    println!("{} {} {ended}", show(now.ok()), show(later.ok()));
+    let (sender, receiver) = sync_channel(2);
+    let from = &receiver;
+    println!("{} | {} | {} | false", now(from), soon(from, ms(5)), soon(from, ms(0)));
     let _ = sender.send(6);
+    let _ = sender.send(7);
     drop(sender);
-    println!("{} {}", show(receiver.try_recv().ok()), receiver.try_recv() == Err(TryRecvError::Disconnected));
-    let now = receiver.try_recv();
-    let next = receiver.recv();
-    println!("{} {} {}", show(now.ok()), show(next.ok()), show(receiver.recv_timeout(ms(5)).ok()));
+    println!("{} false", now(from));
+    println!("{} true", soon(from, ms(5)));
+    let (first, second) = (now(from), soon(from, ms(5)));
+    let (third, fourth) = (soon(from, ms(0)), soon(from, Duration::MAX));
+    println!("{first} | {second} | {third} | {fourth} | {}", show(from.recv().ok()));
+}
+
+fn sends_later(out: SyncSender<i64>, n: i64) {
+    sleep(ms(30));
+    if n > 0 {
+        let _ = out.send(n);
+    }
+}
+
+fn it_comes_while_somebody_waits() {
+    let (sender, receiver) = sync_channel(1);
+    let own = sender.clone();
+    spawn(move || sends_later(own, 8));
+    println!("{} {}", soon(&receiver, ms(60000)), now(&receiver));
+    spawn(move || sends_later(sender, 0));
+    println!("{} | {}", soon(&receiver, ms(60000)), now(&receiver));
+}
+
+fn a_pause_is_no_end() {
+    let (sender, receiver) = sync_channel(1);
+    spawn(move || {
+        for i in 1..11 {
+            sleep(ms(20));
+            if sender.send(i).is_err() {
+                println!("nobody");
+            }
+        }
+    });
+    let mut sum = 0;
+    let mut pauses = 0;
+    loop {
+        match receiver.recv_timeout(ms(2)) {
+            Ok(n) => sum += n,
+            Err(RecvTimeoutError::Timeout) => pauses += 1,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    println!("{sum} {}", pauses > 0);
+}
+
+/// A receiver has only one owner here, so there is one for each channel.
+fn nothing_is_lost_before_the_end() {
+    let mut sum = 0;
+    for round in 0..2000 {
+        let (sender, receiver) = sync_channel(2);
+        for i in 0..2 {
+            let sender = sender.clone();
+            spawn(move || {
+                for n in 0..round % 4 + i {
+                    if sender.send(format!("a text for the heap that nobody may forget {n}")).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        loop {
+            match receiver.recv_timeout(ms(1)) {
+                Ok(text) => sum += text.len(),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+    println!("{sum}");
+}
+
+fn what_comes_out_is_a_value() {
+    let (sender, receiver) = sync_channel(2);
+    let _ = sender.send(loud("thrown away"));
+    let _ = sender.send(loud("thrown away too"));
+    let _ = receiver.try_recv();
+    let _ = receiver.recv_timeout(ms(5));
+    if let Err(err) = receiver.try_recv() {
+        println!("{}", why_now(err));
+    }
+    println!("then");
+    let (sender, receiver) = sync_channel(2);
+    let _ = sender.send(None);
+    let _ = sender.send(Some(5));
+    drop(sender);
+    let ended = loop {
+        match receiver.try_recv() {
+            Ok(n) => println!("{}", show(n)),
+            Err(err) => break err,
+        }
+    };
+    println!("{}", why_now(ended));
 }
 
 fn at_the_same_time() {
@@ -235,6 +342,14 @@ fn main() {
     many_senders_and_receivers();
     println!("nothing yet, or nothing any more");
     nothing_yet_or_nothing_any_more();
+    println!("it comes while somebody waits");
+    it_comes_while_somebody_waits();
+    println!("a pause is no end");
+    a_pause_is_no_end();
+    println!("nothing is lost before the end");
+    nothing_is_lost_before_the_end();
+    println!("what comes out is a value");
+    what_comes_out_is_a_value();
     println!("both ends at the same time");
     at_the_same_time();
 }

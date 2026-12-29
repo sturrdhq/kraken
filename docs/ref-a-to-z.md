@@ -516,6 +516,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.next_key`](ref-maps.md#next_key) | The keys one by one, for an iterator over a map of your own. |
 | [`none`](ref-optionals.md) | `T?` and `none`. |
 | [`Nothing`](std-collections.md#nothing) | `std/collections` · A value that has nothing in it. |
+| [`NotReceived`](std-sync.md#notreceived) | `std/sync` · Why `try_recv` or `recv_timeout` got no value. |
 | [`NotSent`](std-sync.md#notsent) | `std/sync` · Why `try_send` or `send_timeout` could not send a value. |
 | [`NotSent.value`](std-sync.md#notsentvalue) | `std/sync` · The value that was not sent. |
 | [`now_ms`](std-clock.md#now_ms) | `std/clock` · Returns the current wall-clock time as milliseconds since the Unix epoch (1970-01-01T00:00:00Z). |

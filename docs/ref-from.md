@@ -110,7 +110,7 @@ fn main() {
 //> ["hello"]
 ```
 
-If the function stores a copy, as in `self.all.push(word)` into a `[str]`, no `from` is needed.
+If the function stores a copy, as in `self.all.push(word.copy())`, no `from` is needed.
 
 ## The compiler checks it
 
