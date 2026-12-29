@@ -59,7 +59,39 @@ if let age = ages.get("Ada") {
 - A new value moves into `x`. A field such as `user.address` stays where it is, and `x` is a pointer to what is in it. For a pointer that can change it, write `if let x = &mut user.address { ... }`.
 - A pointer to a number stays a pointer. With a type, `x` is [a number of its own](ref-borrowing.md#a-pointer-to-a-number): `if let age: int = ages.get("Ada") { ... }`.
 - `if let x = o` moves the value out of the variable `o`, but only if there is one.
-- For a call that can [fail](ref-errors.md), handle the error first: `if let x = try load() { ... }`.
+
+## if let with a call that can fail
+
+For a call that can [fail](ref-errors.md), name the error after `else`:
+
+```kraken
+fn load(name: &str) -> str fails str {
+    if name == "" { fail "no name" }
+    return f"the text of {name}"
+}
+
+fn main() {
+    for name in ["notes.txt", ""] {
+        if let text = load(name) {
+            print(text)
+        } else err {
+            print("not loaded:", err)
+        }
+    }
+}
+//> the text of notes.txt
+//> not loaded: no name
+```
+
+If the call works, only the first block runs. If it fails, only the block after `else` runs. Then the program goes on after both.
+
+- `text` only exists in the first block, and `err` only in the second one.
+- If the reason doesn't matter, write `else _ { ... }`.
+- The `else` can't be left out, so no error is lost by accident.
+- It can give a value too: `let size = if let text = load(name) { text.len() } else _ { 0 }`.
+- To pass the error on to the caller, use [`try`](ref-errors.md#try) instead.
+
+If the rest of the function needs the value, [`let text = load(name) else err { ... }`](ref-errors.md#else) is shorter.
 
 ## if let with a condition
 

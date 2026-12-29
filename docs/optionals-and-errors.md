@@ -96,13 +96,14 @@ fn main() {
 //> failed: 5 is odd
 ```
 
-There are three ways to call such a function:
+There are four ways to call such a function:
 
 | Way | What happens on an error |
 | :--- | :--- |
 | `try half(n)` | Your function ends with the same error, or with [one made out of it](ref-errors.md#to-another-type-of-error) |
 | `half(n) else err { ... }` | The block runs, and `err` is the error. It leaves, or its last line is the value |
 | `half(n) else 0` | You get another value |
+| `if let h = half(n) { ... } else err { ... }` | One block runs for the result, and the other one for the error |
 
 ## Go on after an error
 
@@ -135,6 +136,24 @@ fn main() {
 ```
 
 A block that goes on has to give the error a name, as in `else err { ... }`. If the error doesn't matter, write `else _ { ... }`. So you can see each place where a program drops an error. `load(false) else 0` needs no name, because the value that comes instead stands right there.
+
+If there is something to do in both cases, use [`if let`](ref-if.md#if-let-with-a-call-that-can-fail). The result only exists in the first block:
+
+```kraken
+fn load(name: &str) -> int fails str {
+    if name == "" { fail "no name" }
+    return 7
+}
+
+fn main() {
+    if let count = load("notes") {
+        print("loaded:", count)
+    } else err {
+        print("not loaded:", err)
+    }
+}
+//> loaded: 7
+```
 
 ## Errors with more than a text
 

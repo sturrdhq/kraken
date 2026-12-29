@@ -92,6 +92,26 @@ The functions in the last two rows can [fail](ref-errors.md), and the error says
 | The time is over | `TimedOut` | `TimedOut` |
 | Never again | `NoReceiver`: all receivers are gone | `NoSender`: all senders are gone, and nothing is left |
 
+With [`if let`](ref-if.md#if-let-with-a-call-that-can-fail), a task can take a job if one is there, and do something else if not:
+
+```kraken
+import "std/sync"
+
+fn main() {
+    let jobs = sync.channel[str](4)
+    let _ = jobs.sender.send("job 1")
+    for _ in 0..2 {
+        if let job = jobs.receiver.try_recv() {
+            print("run", job)
+        } else err {
+            print("no job:", err)
+        }
+    }
+}
+//> run job 1
+//> no job: Empty
+```
+
 With a time limit of 0, `send_timeout` and `recv_timeout` try once and then fail with `TimedOut`. With a negative one, they wait as long as it takes.
 
 A loop that waits with a time limit should only end after `NoSender`. With `else { break }`, it would already end at the first pause, and miss what comes later:
