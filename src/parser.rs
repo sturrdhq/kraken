@@ -397,10 +397,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A line that starts with an operator that can't begin a value, such as `&&` or `+`, after the line `last` that
-    /// gives a value: it was probably meant as the end of that one. Says so, leaves out the line and gives true. After
-    /// another line, the error stays "expected expression".
-    fn ends_line_before(&mut self, last: &Stmt) -> bool {
+    /// A line that starts with an operator that can't begin a value, such as `&&` or `+`, after the lines `stmts` of a
+    /// block, which can go on: it was probably meant as the end of the last one. Says so, leaves out the line and gives
+    /// true. After another line, the error stays "expected expression".
+    fn ends_line_before(&mut self, stmts: &[Stmt]) -> bool {
         let op = self.peek();
         let only_between = matches!(
             op.kind,
@@ -424,7 +424,7 @@ impl<'a> Parser<'a> {
         if !only_between || !after_newline {
             return false;
         }
-        if !matches!(last.kind, StmtKind::Let { .. } | StmtKind::Assign { .. } | StmtKind::Fail(_) | StmtKind::Return(Some(_))) {
+        if !self.can_go_on(stmts) {
             return false;
         }
         let Some(end) = self.tokens[..self.pos].iter().rev().find(|token| token.kind != TokenKind::Newline) else {
@@ -447,12 +447,61 @@ impl<'a> Parser<'a> {
                 .with_change(Span::new(op.span.start, rest), String::new());
         }
         self.diagnostics.push(found);
-        let at = self.pos;
-        self.sync_stmt();
-        if self.pos == at {
-            self.bump();
+        self.bump();
+        let mut open = self.skip_line(usize::from(op.kind == TokenKind::Question));
+        // `? a` and `: b` on lines of their own: once the `?` is at the end of the line before, the `:` line is right.
+        while open > 0 {
+            let next = self.pos + self.tokens[self.pos..].iter().take_while(|token| token.kind == TokenKind::Newline).count();
+            if self.tokens.get(next).is_none_or(|token| token.kind != TokenKind::Colon) {
+                break;
+            }
+            self.pos = next;
+            open = self.skip_line(open);
         }
         true
+    }
+
+    /// True if the last of the lines `stmts` gives a value and can go on with an operator on the next line: a `let`, an
+    /// assignment, a `fail` or `return` with a value, or a line that starts with `-`, `*`, `&` or `||` after one of
+    /// these, which the checker reports as the end of the line before.
+    fn can_go_on(&self, stmts: &[Stmt]) -> bool {
+        let Some((last, before)) = stmts.split_last() else {
+            return false;
+        };
+        match &last.kind {
+            StmtKind::Let { .. } | StmtKind::Assign { .. } | StmtKind::Fail(_) | StmtKind::Return(Some(_)) => true,
+            StmtKind::Expr { .. } => {
+                let at = self.tokens.partition_point(|token| token.span.start < last.span.start);
+                let starts_line = at.checked_sub(1).is_some_and(|at| self.tokens[at].kind == TokenKind::Newline);
+                let first = self.tokens.get(at).filter(|token| token.span.start == last.span.start).map(|token| &token.kind);
+                let is_operator = matches!(first, Some(TokenKind::Minus | TokenKind::Star | TokenKind::Amp | TokenKind::PipePipe));
+                starts_line && is_operator && self.can_go_on(before)
+            }
+            _ => false,
+        }
+    }
+
+    /// Skips the rest of a line that is left out, with what is in brackets, also over more lines, up to the end of the
+    /// line or to a closing bracket that it didn't open. Gives how many `?` of a choice are still without their `:`
+    /// after it, with `open` of them before it.
+    fn skip_line(&mut self, open: usize) -> usize {
+        let (mut depth, mut questions) = (0usize, open);
+        while !self.is_eof() {
+            if depth == 0 && self.at_missing_brace() {
+                break;
+            }
+            match self.peek_kind() {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if depth == 0 => break,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
+                TokenKind::Newline | TokenKind::Semicolon if depth == 0 => break,
+                TokenKind::Question if depth == 0 => questions += 1,
+                TokenKind::Colon if depth == 0 => questions = questions.saturating_sub(1),
+                _ => {}
+            }
+            self.bump();
+        }
+        questions
     }
 
     fn sync_stmt(&mut self) {
@@ -2044,9 +2093,7 @@ impl<'a> Parser<'a> {
                 }
                 let before = self.pos;
                 self.unfinished = None;
-                if let Some(last) = stmts.last()
-                    && self.ends_line_before(last)
-                {
+                if self.ends_line_before(&stmts) {
                     self.skip_separators();
                     continue;
                 }
@@ -4620,8 +4667,27 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             assert_eq!(errors.iter().filter(|e| e.message == "a line can't start with `+`").count(), count, "{src}");
             assert!(count == 2 || errors[0].change.is_empty(), "{src}");
         }
+        // The line before can start with an operator too, with one that can begin a value: the checker says that it goes
+        // on with the line before it. `? a` and `: b` on lines of their own are one error, and so is a line that goes on
+        // in brackets.
+        for (lines, op, after) in [
+            ("let y = a\n    - b\n    + c", "+", "let y = a\n    - b +\n    c"),
+            ("let y = a\n    * b\n    && c", "&&", "let y = a\n    * b &&\n    c"),
+            ("let y = a\n    || b > 1\n    && c", "&&", "let y = a\n    || b > 1 &&\n    c"),
+            ("let x = c\n    ? 1\n    : 2", "?", "let x = c ?\n    1\n    : 2"),
+            ("let x = c\n    ? 1 : 2\n    + 3", "?", "let x = c ?\n    1 : 2\n    + 3"),
+            ("let ok = a\n    && xs.any(|x| {\n        return x > 1\n    })", "&&", "let ok = a &&\n    xs.any(|x| {\n        return x > 1\n    })"),
+        ] {
+            let (message, _, out, count) = joined(&format!("fn main() {{\n{lines}\n}}"));
+            assert_eq!(message, format!("a line can't start with `{op}`"), "{lines}");
+            assert_eq!(out, format!("fn main() {{\n{after}\n}}"), "{lines}");
+            assert_eq!(count, 1 + usize::from(lines.ends_with("+ 3")), "{lines}");
+        }
         // After a line without a value, and for an operator that can begin one, the errors stay as they were.
         assert_eq!(first_error("fn main() {\nprint(a)\n    + b\n}"), "expected expression, found `+`");
+        assert_eq!(first_error("fn main() {\nprint(a)\n    - b\n    + c\n}"), "expected expression, found `+`");
+        let (_, errors) = parse_with_recovery(&lexer::lex("fn main() {\nlet x = c\n    + 1\n    : 2\n}").expect("lexes"));
+        assert!(errors.len() > 1 && errors[0].message == "a line can't start with `+`", "{errors:?}");
         assert!(parse_with_recovery(&lexer::lex("fn main() {\nlet x = a\n    - b\n}").unwrap()).1.is_empty());
     }
 
