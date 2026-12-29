@@ -1223,12 +1223,13 @@ fn main() {
     let mut tried = 0
     let mut seed: u64 = 1
     for len in 0..70 {
-        for kind in 0..12 {
+        for kind in 0..14 {
             let mut xs: [f64] = []
             for _ in 0..len {
                 seed = (seed * 1103515245 + 12345) % 2147483648
                 let pick = (seed / 65536) as usize
                 // Only one of the special numbers, two of them, all, or few among many others.
+                // At the end, one of the two zeros is the smallest number of all, and then the largest.
                 xs.push(
                     if kind < 7 {
                         special[kind]
@@ -1238,6 +1239,10 @@ fn main() {
                         special[pick % 7]
                     } else if kind == 9 && pick % 9 == 0 {
                         special[0]
+                    } else if kind >= 12 && pick % 7 == 0 {
+                        special[3 + pick / 7 % 2]
+                    } else if kind >= 12 {
+                        if kind == 12 { pick as f64 + 1.0 } else { -1.0 - pick as f64 }
                     } else {
                         pick as f64 - 16000.0
                     },
@@ -1259,7 +1264,7 @@ fn main() {
     zeros[39] = 0.0
     print(zeros.max(), zeros.min(), zeros.sum())
 }
-//> 840 0
+//> 980 0
 //> 0 -0 2 nan
 //> -0 -0
 //> 0 -0 0

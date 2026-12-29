@@ -1833,8 +1833,9 @@ KR_MIN_MAX_OF(kr_min_of_f64, double, 2, "2d", "d", "fminnm", "fminnmp")
 KR_MIN_MAX_OF(kr_max_of_f64, double, 2, "2d", "d", "fmaxnm", "fmaxnmp")
 #else
 /* x86-64 needs several instructions for it, so it uses `x < m ? x : m`, which is one and keeps `m` if `x` is a nan. It can't
- * tell -0.0 from 0.0, and `worst` is also what is left if all are nan, so these go the simple way again. */
-#define KR_MIN_MAX_OF(name, type, k, sign, worst, one)                        \
+ * tell -0.0 from 0.0, and `worst` is also what is left if all are nan. For these two results, one more loop finds out which one
+ * it is, several items at once like the loop before it. */
+#define KR_MIN_MAX_OF(name, type, bits, k, sign, worst, one)                  \
     KR_UNUSED static type name(const type* xs, size_t n) {                    \
         type m[k];                                                            \
         if (n < 2 * k) {                                                      \
@@ -1849,14 +1850,25 @@ KR_MIN_MAX_OF(kr_max_of_f64, double, 2, "2d", "d", "fmaxnm", "fmaxnmp")
             for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0]; \
         }                                                                     \
         if (m[0] != 0 && m[0] != worst) return m[0];                          \
-        type best = xs[0];                                                    \
-        for (size_t i = KR_FIRST(n); i < n; i++) best = one(best, xs[i]);     \
-        return best;                                                          \
+        bool any = false;                                                     \
+        if (m[0] == 0) {                                                      \
+            const type zero = one((type)0.0, (type)-0.0);                     \
+            bits want;                                                        \
+            memcpy(&want, &zero, sizeof(want));                               \
+            for (size_t i = 0; i < n; i++) {                                  \
+                bits x;                                                       \
+                memcpy(&x, &xs[i], sizeof(x));                                \
+                any |= x == want;                                             \
+            }                                                                 \
+            return any ? zero : -zero;                                        \
+        }                                                                     \
+        for (size_t i = 0; i < n; i++) any |= xs[i] == worst;                 \
+        return any ? worst : xs[0];                                           \
     }
-KR_MIN_MAX_OF(kr_min_of_f32, float, 16, <, INFINITY, kr_min_f32)
-KR_MIN_MAX_OF(kr_max_of_f32, float, 16, >, -INFINITY, kr_max_f32)
-KR_MIN_MAX_OF(kr_min_of_f64, double, 8, <, INFINITY, kr_min_f64)
-KR_MIN_MAX_OF(kr_max_of_f64, double, 8, >, -INFINITY, kr_max_f64)
+KR_MIN_MAX_OF(kr_min_of_f32, float, uint32_t, 16, <, INFINITY, kr_min_f32)
+KR_MIN_MAX_OF(kr_max_of_f32, float, uint32_t, 16, >, -INFINITY, kr_max_f32)
+KR_MIN_MAX_OF(kr_min_of_f64, double, uint64_t, 8, <, INFINITY, kr_min_f64)
+KR_MIN_MAX_OF(kr_max_of_f64, double, uint64_t, 8, >, -INFINITY, kr_max_f64)
 #endif
 KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
     if (v >= 0) return kr_fmt_u64((uint64_t)v, out);
@@ -2222,7 +2234,7 @@ mod tests {
         assert_eq!(different, ["kr_short_free", "kr_short_xmalloc"], "not the same as in the runtime");
         let min_and_max = |c: &'static str| {
             let start = c.find("#if defined(__aarch64__)\n#define KR_IS_KNOWN_MINUS_ZERO").expect("the start of the macro");
-            let end = c[start..].find("\nKR_MIN_MAX_OF(kr_max_of_f64, double, 8").expect("the last use");
+            let end = c[start..].find("\nKR_MIN_MAX_OF(kr_max_of_f64, double, uint64_t").expect("the last use");
             &c[start..start + end]
         };
         assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));
