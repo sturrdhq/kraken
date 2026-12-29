@@ -863,8 +863,8 @@ impl<'a> FnChecker<'a> {
         let is_new = next.span != span && next.span != start;
         let found = if is_new { found.with_label(next.span, STILL_USED) } else { found };
         if next.next_round {
-            let by_hand = if action == "mutably borrow" { self.receive_by_hand(id) } else { None };
-            return found.with_some_help(other.or(by_hand));
+            let shared = if action == "mutably borrow" { self.share_for_loop(id) } else { None };
+            return found.with_some_help(other.or(shared));
         }
         let var = &self.vars[id];
         let found = match needs_more_room(action) {
@@ -887,7 +887,7 @@ impl<'a> FnChecker<'a> {
 
     /// The help for `for job in self.jobs { self.work(job) }`, if `holder` is the variable that has the receiver of
     /// such a loop.
-    fn receive_by_hand(&self, holder: VarId) -> Option<String> {
+    fn share_for_loop(&self, holder: VarId) -> Option<String> {
         let VarInfo { name, decl_span, .. } = &*self.vars[holder];
         if name != generics::RECEIVER_HELD {
             return None;
@@ -895,10 +895,10 @@ impl<'a> FnChecker<'a> {
         let over = generics::as_written(self.first_values.get(decl_span)?);
         let over = over.behind_ref().unwrap_or(over).short_text()?;
         let mut scopes = self.remaining_scopes.iter().rev();
-        let (_, item) = scopes.find_map(|scope| generics::names_of_loop(scope.remaining.first()?, *decl_span))?;
+        let names = scopes.find_map(|scope| generics::names_of_loop(scope.remaining.first()?, *decl_span))?;
         Some(format!(
-            "the loop keeps `{over}` borrowed until it ends. To borrow it only for a moment in each round, write:\n\
-             while true {{\n    let {item} = {over}.recv() else {{ break }}\n    ..\n}}"
+            "the loop keeps `{over}` borrowed until it ends. Give it a receiver of its own:\n\
+             for {names} in {over}.share() {{ .. }}"
         ))
     }
 

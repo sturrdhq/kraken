@@ -886,10 +886,11 @@ struct Pool {
 
     fn add(&mut self, job: int) { self.done += job }
 
-    fn count_by_hand(&mut self) -> int {
-        while true {
-            let job = self.jobs.recv() else { break }
+    // With a receiver of its own, the loop leaves `self` free.
+    fn add_all(&mut self, last: int) -> int {
+        for job in self.jobs.share() {
             self.add(job)
+            if job == last { break }
         }
         return self.done
     }
@@ -915,7 +916,8 @@ fn main() {
     for x in pool_of(&pool).jobs { if x == 1 { break } }
     print(pool.count())
     let mut other = Pool(jobs: start(4).receiver, done: 0)
-    print(other.count_by_hand())
+    print(other.add_all(2))
+    print(other.add_all(0))
 
     for a in start(2).receiver {
         for b in start(a).receiver { print(a, b) }
@@ -927,6 +929,7 @@ fn main() {
 //> 1 2
 //> got 1
 //> 5
+//> 3
 //> 10
 //> 1 1
 //> 2 1

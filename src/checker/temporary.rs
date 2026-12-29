@@ -44,11 +44,8 @@ impl<'a> FnChecker<'a> {
         let keeper = self.name_for(new, false, "");
         let own = if self.is_changed(held, new) { "let mut" } else { "let" };
         let rest = self.remaining_scopes.last().map(|scope| scope.remaining).unwrap_or_default();
-        let names = match rest.iter().find_map(|stmt| generics::names_of_loop(stmt, over)) {
-            Some((Some(number), item)) => format!("{number}, {item}"),
-            Some((None, item)) => item.to_string(),
-            None => "x".to_string(),
-        };
+        let names = rest.iter().find_map(|stmt| generics::names_of_loop(stmt, over));
+        let names = names.unwrap_or_else(|| "x".to_string());
         let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
         let lines = new.text_with(None).zip(held.text_with(Some((new.span, &format!("{and}{keeper}")))));
         let lines = lines.map(|(new, rest)| format!(":\n{own} {keeper} = {new}\nfor {names} in {rest} {{ .. }}"));

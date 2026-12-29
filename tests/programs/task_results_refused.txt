@@ -457,7 +457,7 @@ fn main() {
     print(pool.done)
 }
 //> cannot mutably borrow `self` while it is borrowed
-//> the loop keeps `self.jobs` borrowed until it ends. To borrow it only for a moment in each round, write:
+//> the loop keeps `self.jobs` borrowed until it ends. Give it a receiver of its own:
 
 === loop_over_a_receiver_with_one_name_twice
 import "std/sync"
@@ -467,3 +467,31 @@ fn main() {
     for a, a in c.receiver { print(a) }
 }
 //> both variables of this `for` are called `a`
+
+=== loop_over_a_receiver_in_a_new_list
+import "std/sync"
+import { Receiver } from "std/sync"
+
+struct Pool { jobs: Receiver[int] }
+
+fn pools() -> [Pool] { return [Pool(jobs: sync.channel[int](4).receiver)] }
+
+fn main() { for x in pools()[0].jobs { print(x) } }
+//> this value is gone before the loop starts
+//> keep the value in a variable first:
+
+=== loop_over_a_receiver_in_a_new_value_that_closes_itself
+import "std/sync"
+import { Receiver } from "std/sync"
+
+struct Pool {
+    jobs: Receiver[int]
+
+    auto fn close(self) { print("closes") }
+}
+
+fn pool() -> Pool { return Pool(jobs: sync.channel[int](4).receiver) }
+
+fn main() { for x in pool().jobs { print(x) } }
+//> this value is gone before the loop starts
+//> keep the value in a variable first:

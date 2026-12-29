@@ -725,9 +725,8 @@ impl Rewrite for OwnLoops {
     }
 }
 
-/// The names that the program gives to the number and the item of a loop, if `stmt` is what `OwnLoops` has made of one
-/// over what is at `over`.
-pub(super) fn names_of_loop(stmt: &Stmt, over: Span) -> Option<(Option<&str>, &str)> {
+/// `x` or `i, x`, if `stmt` is what `OwnLoops` has made of `for x in` or `for i, x in` with what is at `over`.
+pub(super) fn names_of_loop(stmt: &Stmt, over: Span) -> Option<String> {
     let StmtKind::While { cond, body } = &stmt.kind else { return None };
     if cond.span.end != over.end || cond.span.start >= over.start {
         return None;
@@ -736,11 +735,14 @@ pub(super) fn names_of_loop(stmt: &Stmt, over: Span) -> Option<(Option<&str>, &s
     let number = body.stmts.get(1).and_then(|stmt| match &stmt.kind {
         StmtKind::Let { name, value, .. } => {
             let is_number = matches!(&value.kind, ExprKind::Ident(of) if of == COUNT);
-            is_number.then_some(name.name.as_str())
+            is_number.then_some(&name.name)
         }
         _ => None,
     });
-    Some((number, item.name.as_str()))
+    Some(match number {
+        Some(number) => format!("{number}, {}", item.name),
+        None => item.name.clone(),
+    })
 }
 
 /// What the program says that a loop goes over, without the pointer that `OwnLoops` puts around it.
@@ -3317,9 +3319,13 @@ impl<'a> FnChecker<'a> {
             if let Some(item) = item {
                 self.wants_one_name(names, &item.to_string(), span);
             }
-            // Nobody else has the value in `for x in work().lines`, so the loop keeps that part of it.
-            let has_owner = iter.place.as_ref().is_some_and(|place| place.root.is_some() || place.through_ref);
-            let hold = match (has_owner, pointer.is_some()) {
+            // Nobody else has the value in `for x in work().lines`, so the loop keeps that part of it. Nothing can be
+            // taken out of a list or a value that closes itself. There, the error for a pointer says what to write.
+            let can_take = |place: &PlaceInfo| {
+                place.root.is_none() && !place.through_ref && !place.deep && place.closer.is_none()
+            };
+            let stays = iter.place.as_ref().is_some_and(|place| !can_take(place));
+            let hold = match (stays, pointer.is_some()) {
                 (false, _) => Hold::Receiver,
                 (true, false) => Hold::ReceiverAt,
                 (true, true) => Hold::ReceiverThrough,
