@@ -1669,6 +1669,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListChange { elem_ty, .. }
             | IrInst::ListLen { elem_ty, .. }
             | IrInst::ListGet { elem_ty, .. }
+            | IrInst::ListEnd { elem_ty, .. }
             | IrInst::ListContains { elem_ty, .. }
             | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
@@ -9894,6 +9895,33 @@ impl<'a> CGenerator<'a> {
                     .unwrap();
                 }
             }
+            // Written at its place, and `clang` is told that the address of an item isn't NULL. Otherwise it compares the pointer
+            // with NULL too, and a loop that reads both ends takes 20% longer. It isn't enough to tell it about the memory of
+            // the list: with `-fwrapv`, it thinks that `&data[len - 1]` could still be NULL.
+            // It is true for items without fields too: in C, every type has a byte (`_dummy`, `_empty`), and a struct of C with
+            // nothing in it is an error. So a list with items never asks for 0 bytes, the only time `kr_xmalloc` gives NULL.
+            IrInst::ListEnd { dst, list, last, elem_ty, is_ref } => {
+                let (data, len) = match self.func.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
+                    Some(hb) => (hb.ptr_name.clone(), hb.len_name.clone()),
+                    None => {
+                        let list = self.fields_of(*list, *is_ref);
+                        (format!("{list}data"), format!("{list}len"))
+                    }
+                };
+                let item = if *last { format!("{data}[{len} - 1]") } else { format!("{data}[0]") };
+                let opt = self.local_type(*dst).clone();
+                let (some, none) = if is_nullable_pointer(&opt) {
+                    (format!("v{dst} = &{item}; KR_ALWAYS(v{dst} != NULL);"), format!("v{dst} = NULL;"))
+                } else if *elem_ty == Type::Str {
+                    let none = self.put_none(&opt, &format!("v{dst}"));
+                    let some = self.put_some(&opt, &format!("v{dst}"), &format!("kr_str_as_view(&{item})"));
+                    (some, format!("v{dst}.val.ptr = NULL; {none}"))
+                } else {
+                    let some = self.put_some(&opt, &format!("v{dst}"), &self.ref_to(elem_ty, &item));
+                    (some, self.put_none(&opt, &format!("v{dst}")))
+                };
+                writeln!(self.out, "    if ({len} > 0) {{ {some} }} else {{ {none} }}").unwrap();
+            }
             IrInst::ListContains {
                 dst,
                 position,
@@ -15780,6 +15808,18 @@ fn classify_inst_for_hoist(
                 tracker.disqualify(root);
             }
         }
+        IrInst::ListEnd { dst, list, is_ref, .. } => {
+            disq!(*dst);
+            let root = resolve_alias(*list, alias_to_root);
+            if shapes
+                .get(&root)
+                .is_some_and(|&(_, s_ref, _, is_str)| !is_str && s_ref == *is_ref)
+            {
+                tracker.mark_access(root, false);
+            } else {
+                tracker.disqualify(root);
+            }
+        }
         IrInst::ListGet {
             dst,
             list,
@@ -16259,6 +16299,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ListPop { dst, .. }
         | IrInst::ListLen { dst, .. }
         | IrInst::ListGet { dst, .. }
+        | IrInst::ListEnd { dst, .. }
         | IrInst::ListContains { dst, .. }
         | IrInst::ListJoin { dst, .. }
         | IrInst::ArrayInit { dst, .. }
@@ -17512,7 +17553,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             visit_place_reads(object, on_read);
             on_read(*more);
         }
-        IrInst::ListLen { list, .. } => on_read(*list),
+        IrInst::ListLen { list, .. } | IrInst::ListEnd { list, .. } => on_read(*list),
         IrInst::ListGet { list, index, .. } => {
             on_read(*list);
             on_read(*index);

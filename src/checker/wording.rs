@@ -7,7 +7,7 @@ use super::lending::pointed_at;
 use super::stmts::is_assignable;
 use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
 use super::*;
-use crate::analysis::{METHODS, Method, On};
+use crate::analysis::{METHODS, Method, On, name_of_end};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
@@ -348,6 +348,8 @@ pub(super) enum Wanted {
     Here,
     Param(Span),
     Return(Span),
+    /// Behind `else`, with the end of what stands before it.
+    Else(usize),
 }
 
 /// The help for somebody who compares two pointers, but only needs to know if they are the same.
@@ -459,6 +461,15 @@ impl<'a> FnChecker<'a> {
             return found.with_help(format!(
                 "`{list}.remove(i)` takes out the item with the number `i`. To take out a value, look for it first: `if let i = {list}.index_of(&value) {{ {list}.remove(i) }}`"
             ));
+        }
+        let is_known = |other: &str| built_in_methods(ty).any(|known| known == other) || own.iter().any(|(known, _)| *known == other);
+        if let Some(end) = name_of_end(name, is_known) {
+            // Elsewhere, `begin` and `end` are places, and the `peek` of a queue is its first item.
+            if !own.is_empty() || matches!(name.as_str(), "begin" | "end" | "peek") {
+                return found.with_help(format!("did you mean `{end}`?"));
+            }
+            let help = format!("this is `.{end}()` in Kraken, and it gives `none` for an empty list");
+            return found.with_help(help).with_change(method.span, end);
         }
         if let Some(here) = own_method(ty, name).filter(|_| own.is_empty()) {
             return found.with_help(format!("this is `.{here}()` in Kraken")).with_change(method.span, here);
@@ -1290,7 +1301,7 @@ impl<'a> FnChecker<'a> {
         let types = format!("expected `{expected}`, found `{}`", actual.ty);
         let mut found = Diagnostic::error(format!("type mismatch: {types}"), span).with_code("type-mismatch");
         let (place, label) = match wanted {
-            Wanted::Here => (Span::default(), String::new()),
+            Wanted::Here | Wanted::Else(_) => (Span::default(), String::new()),
             Wanted::Param(span) => (span, format!("parameter takes `{expected}`")),
             Wanted::Return(span) => (span, format!("return type is `{expected}`")),
         };
@@ -1437,7 +1448,7 @@ impl<'a> FnChecker<'a> {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
             return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
         }
-        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here)) {
+        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here | Wanted::Else(_))) {
             return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {

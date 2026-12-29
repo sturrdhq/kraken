@@ -3100,17 +3100,16 @@ impl<'a> FnChecker<'a> {
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_position(&args[0], "list");
                     self.unlock_to(lock_start);
-                    let elem_flat = !self.contains_borrow(&elem_ty);
-                    let (recv_borrow_depth, recv_borrows) =
-                        self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
-                    let ref_ty = Type::make_ref(false, *elem_ty);
-                    ExprInfo {
-                        ty: Type::Optional(Box::new(ref_ty)),
-                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
-                        value_depth: recv_borrow_depth,
-                        borrowed_vars: recv_borrows,
-                        ..ExprInfo::error()
+                    self.item_or_none(&recv, &deref_place, *elem_ty, span)
+                }
+                "first" | "last" => {
+                    if !args.is_empty() {
+                        self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    self.item_or_none(&recv, &deref_place, *elem_ty, span)
                 }
                 _ => {
                     let found = self.no_method(&recv, object, method);
@@ -3183,17 +3182,16 @@ impl<'a> FnChecker<'a> {
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_position(&args[0], "array");
                     self.unlock_to(lock_start);
-                    let elem_flat = !self.contains_borrow(&elem_ty);
-                    let (recv_borrow_depth, recv_borrows) =
-                        self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
-                    let ref_ty = Type::make_ref(false, *elem_ty);
-                    ExprInfo {
-                        ty: Type::Optional(Box::new(ref_ty)),
-                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
-                        value_depth: recv_borrow_depth,
-                        borrowed_vars: recv_borrows,
-                        ..ExprInfo::error()
+                    self.item_or_none(&recv, &deref_place, *elem_ty, span)
+                }
+                "first" | "last" => {
+                    if !args.is_empty() {
+                        self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    self.item_or_none(&recv, &deref_place, *elem_ty, span)
                 }
                 _ => {
                     let resizes = ListOp::method(&method.name).is_some_and(|op| op != ListOp::Reverse);
@@ -3262,17 +3260,7 @@ impl<'a> FnChecker<'a> {
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.unlock_to(lock_start);
-                    let val_flat = !self.contains_borrow(&v_ty);
-                    let (recv_borrow_depth, recv_borrows) =
-                        self.receiver_borrow_info(&recv, &deref_place, val_flat, span);
-                    let ref_ty = Type::make_ref(false, *v_ty);
-                    ExprInfo {
-                        ty: Type::Optional(Box::new(ref_ty)),
-                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
-                        value_depth: recv_borrow_depth,
-                        borrowed_vars: recv_borrows,
-                        ..ExprInfo::error()
-                    }
+                    self.item_or_none(&recv, &deref_place, *v_ty, span)
                 }
                 "remove" => {
                     if !can_take_out {

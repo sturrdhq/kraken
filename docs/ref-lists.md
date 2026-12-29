@@ -19,7 +19,7 @@ A list owns its items: they are freed together with it. The items are next to ea
 
 ## Read and change an item
 
-`xs[i]` is the item at position `i`. The first one is 0. A position outside the list is a [panic](ref-panics.md). [`get`](#get) gives `none` instead.
+`xs[i]` is the item at position `i`. The first one is 0. A position outside the list is a [panic](ref-panics.md). [`get`](#get) gives `none` instead, and so do [`first`](#first) and [`last`](#last) for an empty list.
 
 ```kraken body
 let mut xs = [10, 20, 30]
@@ -86,6 +86,35 @@ fn get(&self, index: int) -> &T?
 ```
 
 A pointer to the item at a position, or `none` if there is no such item.
+
+### first
+
+```api
+fn first(&self) -> &T?
+```
+
+A pointer to the first item, or `none` if the list is empty.
+
+### last
+
+```api
+fn last(&self) -> &T?
+```
+
+A pointer to the last item, or `none` if the list is empty.
+
+```kraken body
+let xs = [10, 20, 30]
+let empty: [int] = []
+print(xs.first(), xs.last(), empty.last())
+print(xs.last().copy() else 0, empty.last().copy() else 0)
+if let newest = xs.last() { print(newest) }
+//> 10 30 none
+//> 30 0
+//> 30
+```
+
+With `.copy()`, you get the number itself and not a pointer to it. For a list of texts, `names.last() else "nobody"` is enough. To take the last item out of the list, use [`pop`](#pop).
 
 ### slice
 

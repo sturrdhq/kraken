@@ -1,6 +1,6 @@
 use super::generics::is_known;
 use super::wording::same_place_instead;
-use super::written::{name_of, with_sign};
+use super::written::{is_one_with_dot, name_of, with_sign};
 use super::*;
 use crate::arm_numbers::{self, Seen};
 use crate::names::{module_of, without_modules};
@@ -2465,7 +2465,8 @@ impl<'a> FnChecker<'a> {
                 self.part_of(&obj, &place, (**item).clone(), span)
             }
             Type::List(elem_ty) => {
-                let mut idx = self.check_index_value(index);
+                let is_refused = self.refuse_negative_position(object, index);
+                let mut idx = if is_refused { ExprInfo::error() } else { self.check_index_value(index) };
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
                     self.report(self.wrong_index("list", &idx.ty, index));
@@ -2507,7 +2508,8 @@ impl<'a> FnChecker<'a> {
                 }
             }
             Type::Array(elem_ty, len) => {
-                let mut idx = self.check_index_value(index);
+                let is_refused = self.refuse_negative_position(object, index);
+                let mut idx = if is_refused { ExprInfo::error() } else { self.check_index_value(index) };
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
                     self.report(self.wrong_index("array", &idx.ty, index));
@@ -2762,7 +2764,8 @@ impl<'a> FnChecker<'a> {
             }
             let mut fb = me.check_expr(fallback, fb_expected);
             me.reject_unhandled_fallible(&fb.ty, fallback);
-            me.check_value_type(&unwrapped.ty, &mut fb, fallback);
+            let wanted = if is_one_with_dot(inner) { Wanted::Else(inner.span.end) } else { Wanted::Here };
+            me.check_type_for(&unwrapped.ty, &mut fb, fallback, wanted);
             me.consume_value(&fb, fallback.span);
             fb
         });

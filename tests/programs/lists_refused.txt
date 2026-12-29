@@ -717,3 +717,54 @@ fn main() {
     m.get_or_insert(1, 0)
 }
 //> cannot change `m` with `.get_or_insert()`, because `m` was made without `mut`
+
+=== first_with_an_argument
+fn main() { print([1, 2].first(1)) }
+//> `.first()` takes no arguments
+
+=== last_of_an_array_with_an_argument
+fn main() { let xs: [int; 2] = [1, 2]
+print(xs.last(0)) }
+//> `.last()` takes no arguments
+
+=== list_grows_while_its_last_item_is_borrowed
+fn main() {
+    let mut xs = [str("a")]
+    let last = xs.last() else { return }
+    xs.push(str("b"))
+    print(last)
+}
+//> cannot push into `xs` while it is borrowed
+
+=== list_moves_while_its_first_item_is_borrowed
+fn eat(xs: [str]) {}
+
+fn main() {
+    let xs = [str("a")]
+    let first = xs.first() else { return }
+    eat(xs)
+    print(first)
+}
+//> cannot move `xs` while it is borrowed
+
+=== last_item_of_a_list_that_is_gone
+fn last_word() -> &str? {
+    let words = [str("a")]
+    return words.last()
+}
+
+fn main() { print(last_word()) }
+//> cannot return a borrow of local variable `words`
+
+=== change_through_last
+fn main() {
+    let mut xs = [1]
+    let last = xs.last() else { return }
+    *last = 2
+}
+//> cannot change what `last` points at, because `last` is a `&`
+
+=== last_of_a_map
+fn main() { let ages = ["Ada": 36]
+print(ages.last()) }
+//> `[&str: int]` has no method `last`
