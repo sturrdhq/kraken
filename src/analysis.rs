@@ -10611,6 +10611,18 @@ fn main() {
         message.rsplit('`').next().map(String::from)
     }
 
+    /// The program with each `.copy()` that the compiler asks for.
+    fn with_copies(mut src: String) -> String {
+        for _ in 0..10 {
+            let program = lexer::lex(&src).and_then(|t| parser::parse(&t)).expect("parses");
+            let errors = checker::check(&program).err().unwrap_or_default();
+            let missing = errors.into_iter().find(|error| error.code == Some("missing-copy"));
+            let Some(missing) = missing else { return src };
+            src = crate::lint::apply(&src, missing.change);
+        }
+        panic!("still needs a copy: {src}")
+    }
+
     /// Every mix of three branches has the type that the compiler gives it, and so do the generic
     /// calls in them.
     #[test]
@@ -10704,7 +10716,7 @@ fn main() {
                 ]);
             }
             for value in ways {
-                let src = format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n");
+                let src = with_copies(format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n"));
                 let Some(vars) = compare(&src) else { continue };
                 let Some(real) = type_in_checker(&src, "x") else {
                     continue;

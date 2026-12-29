@@ -887,6 +887,11 @@ impl<'a> FnChecker<'a> {
             let owns_keys = |map: &Type| matches!(map.behind_pointers(), Type::Map(key, _) if **key == Type::Str);
             let is_own_key = sig.name == GET_OR_INSERT && pname == "key" && owns_keys(&sig.params[0].1);
             if is_own_key && *pty == Type::StrView && info.ty == Type::Str {
+                // In `yes ? own.copy() : view.copy()`, the map can't make the copies itself: without them, `own` would be given
+                // away. This mistake only tells `check_get_or_insert` so.
+                if copied_by(&arg.value).is_none() {
+                    self.mistake("missing-copy", "each branch needs its own copy", arg.value.span);
+                }
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }

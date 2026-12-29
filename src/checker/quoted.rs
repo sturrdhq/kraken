@@ -267,6 +267,10 @@ impl<'a> FnChecker<'a> {
                 return found;
             }
             self.findings.late_copies.extend(copies.iter().map(|copy| (*copy, false)));
+            // Without its copy, a `user.name` in a branch was given away.
+            for copy in args.iter().take(1).flat_map(|key| Values::of([&key.value]).others) {
+                copied_by(copy).map(|text| self.findings.moved_fields.remove(&text.span));
+            }
         }
         let mut sig = sig.clone();
         if !args.first().is_some_and(|key| is_key_to_read(&key.value, |copy| self.is_late_copy(copy))) {
