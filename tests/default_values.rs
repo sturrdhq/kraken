@@ -18,7 +18,7 @@ fn the_program_is_the_same_as_with_the_values_written_out() {
 
 #[test]
 fn mistakes_with_default_values_say_what_to_write() {
-    must_be_refused(include_str!("programs/defaults_refused.txt"), 38);
+    must_be_refused(include_str!("programs/defaults_refused.txt"), 41);
 }
 
 /// The line below the help has to be a program that works.
@@ -42,4 +42,38 @@ fn the_help_shows_the_right_line() {
         let out = program(right).kraken(&["run"]);
         assert_eq!(text(&out.stdout), printed, "{}", text(&out.stderr));
     }
+}
+
+/// The help has the names that the program uses: with the module in front, or the one after `as`.
+#[test]
+fn the_help_knows_the_names_of_other_modules() {
+    let net = "pub enum Kind { Plain, Safe }\n\npub struct Box[T] { pub item: T }\n\npub struct Opts { pub port: int = 1, pub host: str }\n\npub fn connect(host: &str, port: int = 8080) -> int { return port + host.len() as int }\n";
+    let imports = "import \"net\"\nimport { connect, connect as dial, Opts, Opts as Settings } from \"net\"\n\n";
+    let check = |code: &str, command: &str| {
+        let source = Source::new("the_help_knows_the_names", &format!("{imports}{code}\n"));
+        std::fs::write(source.0.join("net.kr"), net).expect("the module");
+        let out = source.kraken(&[command]);
+        (text(&out.stdout), text(&out.stderr))
+    };
+    for (wrong, right) in [
+        ("fn main() { print([\"a\"].map(net.connect)) }", "fn main() { print([\"a\"].map(|host| net.connect(host))) }"),
+        ("fn main() { print([\"a\"].map(dial)) }", "fn main() { print([\"a\"].map(|host| dial(host))) }"),
+    ] {
+        let found = check(wrong, "check").1;
+        assert!(found.lines().any(|line| line.trim() == right), "{right}\n{found}");
+        assert_eq!(check(right, "run"), ("[8081]\n".to_string(), String::new()));
+    }
+    for (wrong, help) in [
+        ("fn work() { print(net.Opts(port: 2)) }", "write it too: `net.Opts(port: 2, host: ...)`"),
+        ("fn work() { print(Opts(port: 2)) }", "write it too: `Opts(port: 2, host: ...)`"),
+        ("fn work() { print(Opts()) }", "write it too: `Opts(host: ...)`"),
+        ("fn work() { print(connect(port: 2, host: \"a\")) }", "the same order as the parameters: `connect(host: \"a\", port: 2)`"),
+        ("fn pick() -> net.Kind { return net.Kind.Plain }\n\nfn work(k: net.Kind = pick()) {}", "`k: net.Kind? = none`, and call it in the function: `let k = k else pick()`"),
+        ("fn made() -> net.Box[int] { return net.Box(item: 1) }\n\nfn work(k: &net.Box[int] = &made()) {}", "`k: &net.Box[int]? = none`, and call it in the function: `let k = k else &made()`"),
+    ] {
+        let found = check(&format!("{wrong}\n\nfn main() {{ work() }}"), "check").1;
+        assert!(found.contains(help), "{help}\n{found}");
+    }
+    let found = check("fn main() { print(Settings(port: 2)) }", "check").1;
+    assert!(found.contains("needs `host`") && !found.contains("write it too"), "{found}");
 }

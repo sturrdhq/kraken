@@ -3600,10 +3600,10 @@ impl<'a> FnChecker<'a> {
                     // Nobody expects a task from it, so it starts a function without a result.
                     None => Some(self.hidden_form(&format!("{}_only", name.name), name.span)),
                 };
-                return Some(self.function_value(sig.as_ref(), expected, name.span));
+                return Some(self.function_value(sig.as_ref(), expected, (name.span, true)));
             }
             let sig = self.version_as_value(&name.name, None, written, expected, name);
-            return Some(self.function_value(sig.as_ref(), expected, name.span));
+            return Some(self.function_value(sig.as_ref(), expected, (name.span, written.is_none())));
         }
         let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
         let is_built_in = is_builtin_function(&name.name) || [BUILTIN_ASSERT, REPLACE, SAME_PLACE].contains(&&*name.name);
@@ -3615,7 +3615,7 @@ impl<'a> FnChecker<'a> {
             } else if written.is_some() {
                 (not_generic(&name.name), "not-generic")
             } else {
-                return Some(self.function_value(Some(&sig), expected, name.span));
+                return Some(self.function_value(Some(&sig), expected, (name.span, true)));
             }
         } else if matches!(name.name.as_str(), "assert" | "replace" | "same_place") {
             (built_in(&name.name), "not-a-value")
@@ -3666,11 +3666,12 @@ impl<'a> FnChecker<'a> {
             }
             None => sig,
         };
-        Some(self.function_value(sig.as_ref(), expected, member.span))
+        Some(self.function_value(sig.as_ref(), expected, (member.span, false)))
     }
 
     /// A function as a value. It gets the type that is expected of it, if it fits that one.
-    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, span: Span) -> ExprInfo {
+    /// `is_all` is true if `span` is all of the expression, see `takes_fewer`.
+    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, (span, is_all): (Span, bool)) -> ExprInfo {
         let Some(sig) = sig else {
             return ExprInfo::error();
         };
@@ -3697,7 +3698,7 @@ impl<'a> FnChecker<'a> {
         while let Some(Type::Optional(inner)) = wanted {
             wanted = Some(inner);
         }
-        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, span)) {
+        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, (span, is_all))) {
             self.report(found);
             return ExprInfo::error();
         }

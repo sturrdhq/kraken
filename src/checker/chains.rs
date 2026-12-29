@@ -254,7 +254,7 @@ impl<'a> FnChecker<'a> {
         if let Some((message, code)) = problem {
             let mut found = Diagnostic::error(message, f.span).with_code(code);
             if let ("closure-params", ExprKind::Ident(function)) = (code, &f.kind) {
-                found = self.or_in_closure(found, function);
+                found = self.or_in_closure(found, function, f.span);
             }
             if code == "unhandled-error" {
                 found = found.with_help(format!("handle the error in a closure: `{name}(|x| f(x) else ..)`"));

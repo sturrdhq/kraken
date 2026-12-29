@@ -274,12 +274,16 @@ impl Expr {
         (text.chars().count() <= 70).then_some(text)
     }
 
-    /// The name of something as it is written here: a function of `std/os` can be `args` or `os.args`.
     fn written_name(&self, full: &str) -> Option<String> {
-        let name = short(full);
-        let module = module_of(full);
-        let with_module = format!("{}.{name}", module.rsplit('/').next().unwrap_or(module));
-        let length = self.span.end - self.span.start;
-        [name.to_string(), with_module].into_iter().find(|text| text.len() == length)
+        name_with_length(full, self.span.end - self.span.start)
     }
+}
+
+/// The name of something as it is written where it takes this many bytes: a function of `std/os` can be `args` or `os.args`.
+/// `None` if it has another name there, from an `import` with `as`.
+pub(super) fn name_with_length(full: &str, length: usize) -> Option<String> {
+    let name = short(full);
+    let module = module_of(full);
+    let with_module = format!("{}.{name}", module.rsplit('/').next().unwrap_or(module));
+    [name.to_string(), with_module].into_iter().find(|text| text.len() == length)
 }
