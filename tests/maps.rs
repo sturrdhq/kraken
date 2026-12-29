@@ -663,3 +663,58 @@ fn a_table_with_two_slots_is_only_for_maps_that_stay_small() {
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
     assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), slots);
 }
+
+const LEARNS: &str = r#"
+fn numbers(maps: int, entries: int) {
+    for n in 0..maps {
+        let mut m: [int: int] = [:]
+        for i in 0..entries { m[n + i] = i }
+        assert(m.len() as int == entries)
+        for i in 0..entries { assert(m[n + i] == i) }
+    }
+}
+
+fn main() {
+    numbers(1000, 1)
+    numbers(1000, 2)
+    numbers(3000, 1)
+    numbers(1000, 3)
+}
+"#;
+
+/// If nearly all maps with entries of one size grow, new ones begin with more slots. Every 16th still begins with 1 slot, so
+/// that this ends when the maps stay small again.
+#[test]
+fn new_maps_begin_with_as_many_slots_as_the_last_ones_needed() {
+    let dir = TempDir::new("learns");
+    let old = "    uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));\n    uint64_t marks = ~0ULL;\n";
+    let code = c_code(&dir.0, LEARNS);
+    assert_eq!(code.matches(old).count(), 1);
+    let code = code.replace(old, &format!("    printf(\"%zu \", cap);\n{old}"));
+    let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+    let out = run_checked(&build(&dir.0, "checked", &code, &checks));
+    let mut slots = out.split_whitespace().map(|n| n.parse::<usize>().expect("a number"));
+    // The slots of the first table of each map.
+    let mut first = |maps: usize, entries: usize| -> Vec<usize> {
+        let mut table = || slots.next().expect("one more table");
+        let of_one = |_| {
+            let first = table();
+            let mut last = first;
+            while last < entries { last = table() }
+            first
+        };
+        (0..maps).map(of_one).collect()
+    };
+    let count = |maps: &[usize], slots: usize| maps[maps.len() - 160..].iter().filter(|&&n| n == slots).count();
+
+    assert!(first(1000, 1).iter().all(|&n| n == 1));
+    let two = first(1000, 2);
+    assert!(two[..100].iter().all(|&n| n == 1), "{two:?}");
+    assert_eq!((count(&two, 1), count(&two, 2)), (10, 150));
+    let one = first(3000, 1);
+    assert_eq!(one[0], 2);
+    assert_eq!(count(&one, 1), 160);
+    let three = first(1000, 3);
+    assert_eq!((count(&three, 1), count(&three, 4)), (10, 150));
+    assert_eq!(slots.next(), None);
+}

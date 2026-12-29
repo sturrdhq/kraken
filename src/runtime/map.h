@@ -98,9 +98,12 @@ KR_UNUSED KR_NOINLINE static uint64_t kr_map_new_salt(void) {
 
 KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + kr_map_marks(cap); }
 
-/* Whether a map with entries of this size, in units of 8 bytes, has got more than two. Larger ones share the last
- * place. Several tasks can read and write it at once, so that is always done with atomic operations. */
-KR_UNUSED static unsigned char kr_map_past_two[33];
+/* The most slots that a map with entries of this size, in units of 8 bytes, has needed: 0 for at most 1, then 2, and 4 for more.
+ * Larger entries share the last place. Several tasks can read and write it at once, so that is always done with atomic
+ * operations. If one of them overwrites a 4 with a 2, the next map with a third entry repairs it. */
+KR_UNUSED static unsigned char kr_map_needed[33];
+
+KR_UNUSED static inline size_t kr_map_size(size_t entry) { return entry < 256u ? entry >> 3 : 32u; }
 
 /* What a thread has seen of the maps with entries of one size. */
 typedef struct KrMapStart {
@@ -120,19 +123,23 @@ KR_THREAD_DATA(KrMapStarts, kr_map_starts_here, &kr_map_starts)
 #define kr_map_starts_here() (&kr_map_starts)
 #endif
 
-/* How many slots a table with less than 4 slots gets next.
+/* How many slots a table with less than 4 slots gets next, if a map with entries of this size has already grown.
  *
  * In a program where most maps have one entry, 1 slot needs a third of the memory of 4. In one where most have more, it is a
  * table that each map makes and gives back for nothing. So each thread counts: if 9 of 10 maps grew, new ones begin with 2
  * or 4 slots. They do that until less than 6 of 10 grow. To notice that, every 16th map still begins with 1 slot. */
 KR_UNUSED KR_NOINLINE static size_t kr_map_few(size_t cap, size_t entry) {
-    size_t size = entry < 256u ? entry >> 3 : 32u;
+    unsigned char* needed = &kr_map_needed[kr_map_size(entry)];
     if (cap == 2u) {
-        __atomic_store_n(&kr_map_past_two[size], 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(needed, 4u, __ATOMIC_RELAXED);
         return 4u;
     }
-    KrMapStart* start = &kr_map_starts_here()->of[size];
-    size_t more = __atomic_load_n(&kr_map_past_two[size], __ATOMIC_RELAXED) != 0 ? 4u : 2u;
+    size_t more = __atomic_load_n(needed, __ATOMIC_RELAXED);
+    if (more == 0) {
+        more = 2u;
+        __atomic_store_n(needed, 2u, __ATOMIC_RELAXED);
+    }
+    KrMapStart* start = &kr_map_starts_here()->of[kr_map_size(entry)];
     if (cap == 1u) {
         unsigned grew = start->grew + 1024u;
         start->grew = (uint16_t)(grew < 65535u ? grew : 65535u);
@@ -150,6 +157,7 @@ KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len, size_t entry
     if (cap < 4u) {
         /* With small entries, 4 slots need hardly more memory than 1. */
         if (entry < 16u) return 4u;
+        if (cap == 0 && __atomic_load_n(&kr_map_needed[kr_map_size(entry)], __ATOMIC_RELAXED) == 0) return 1u;
         return kr_map_few(cap, entry);
     }
     return len >= kr_map_room(cap) / 2u ? cap * 2u : cap;
