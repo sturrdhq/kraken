@@ -366,6 +366,67 @@ fn main() {
 }
 //> 150 true true
 
+=== after_a_crash_in_a_key_a_map_is_as_it_was
+import "std/sync"
+
+struct Bad { n: int, name: str, stops: bool }
+
+impl Hashable for Bad {
+    fn key(&self) -> str {
+        let few = [1]
+        return if self.stops { f"{few[9 + self.n as usize]}" } else { f"{self.name} {self.n}" }
+    }
+}
+
+fn bad(n: int, stops: bool) -> Bad {
+    return Bad(n: n, name: "a name that is long enough", stops: stops)
+}
+
+struct Kept {
+    all: [Bad: str]
+    size: int
+    right: &sync.Mutex[int]
+
+    /// Also runs after a crash, and sees the map as it was before.
+    auto fn close(self) {
+        let mut found = 0
+        for i in 0..self.size {
+            if let v = self.all.get(bad(i, false)) {
+                if *v == f"a value that is long enough {i}" { found += 1 }
+            }
+        }
+        let mut seen = 0
+        for k, v in self.all { if v.ends_with(f" {k.n}") { seen += 1 } }
+        if self.all.len() as int == self.size && found == self.size && seen == self.size {
+            self.right.update(|n| { *n += 1 })
+        } else {
+            print("WRONG", self.size, self.all.len(), found, seen)
+        }
+    }
+}
+
+fn main() {
+    let right = sync.Mutex.new(0)
+    for size in 0..20 {
+        for way in 0..3 {
+            let done = sync.catch_panic(|| {
+                let mut kept = Kept(all: [:], size: size, right: &right)
+                for i in 0..size { kept.all[bad(i, false)] = f"a value that is long enough {i}" }
+                if way == 0 { kept.all[bad(size, true)] = str("never") }
+                if way == 1 {
+                    *kept.all.get_or_insert(bad(size, true), str("never")) = str("never")
+                }
+                if way == 2 { let _ = kept.all.remove(bad(size, true)) }
+                1
+            }) else 0
+            // An empty map has no key to compare with.
+            if done != 0 && size > 0 { print("NO CRASH", size, way) }
+        }
+    }
+    right.update(|n| { print(*n) })
+}
+//> 60
+
 === a_set_keeps_the_value_that_was_there_first
 import { Set } from "std/collections"
 import { Equatable, Hashable } from "std/traits"
@@ -383,7 +444,7 @@ impl Equatable for User {
     fn equals(&self, other: &User) -> bool { return self.id == other.id }
 }
 
-fn user(id: int, name: &str) -> User { return User(id: id, name: name) }
+fn user(id: int, name: &str) -> User { return User(id: id, name: name.copy()) }
 
 /// The names, in the order of the ids.
 fn names(set: &Set[User]) -> str {
@@ -432,6 +493,167 @@ fn main() {
 //> true true 1 new
 //> new 3
 
+=== a_set_keeps_the_first_of_two_values_that_can_be_told_apart
+import { Set } from "std/collections"
+
+// Keys without an own rule on the outside. Which of two equal ones is in the set afterwards? "first" is right everywhere.
+struct Tag { text: &str }
+
+struct Mixed { name: str, from_line: &str }
+
+struct User { id: int, note: str }
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+struct Team { lead: User, city: str }
+
+enum Seat { Of(User), Named(str, &str), Free }
+
+struct Box[T] { value: T, more: str }
+
+fn user(note: &str) -> User { return User(id: 1, note: note.copy()) }
+
+fn add[T: Hashable](s: &mut Set[T] from v, v: T) -> bool { return s.insert(v) }
+
+fn which(note: &str) -> &str { return note == "first" ? "first" : "SECOND" }
+
+fn place(k: &str, first: &str) -> &str { return same_place(k, first) ? "first" : "SECOND" }
+
+fn main() {
+    let one = f"te{"xt"}"
+    let two = f"tex{"t"}"
+    let mut views: Set[&str] = Set.new()
+    print(views.insert(&one), views.insert(&two), views.len())
+    for k in views.iter() { print("&str:", place(k, &one)) }
+    let mut tags: Set[Tag] = Set.new()
+    print(tags.insert(Tag(text: &one)), add(&mut tags, Tag(text: &two)))
+    for k in tags.iter() { print("&str in a struct:", place(k.text, &one)) }
+    let mut mixed: Set[Mixed] = Set.new()
+    print(
+        mixed.insert(Mixed(name: "n", from_line: &one)),
+        add(&mut mixed, Mixed(name: "n", from_line: &two)),
+    )
+    for k in mixed.iter() { print("&str next to a text:", place(k.from_line, &one)) }
+    let mut teams: Set[Team] = Set.new()
+    print(
+        teams.insert(Team(lead: user("first"), city: "c")),
+        add(&mut teams, Team(lead: user("second"), city: "c")),
+    )
+    for k in teams.iter() { print("own rule in a field:", which(&k.lead.note)) }
+    let mut maybe: Set[User?] = Set.new()
+    print(
+        maybe.insert(user("first")),
+        add(&mut maybe, user("second")),
+        maybe.insert(none),
+        maybe.insert(none),
+    )
+    for k in maybe.iter() { if let u = k { print("own rule in an optional:", which(&u.note)) } }
+    let mut pairs: Set[[User; 2]] = Set.new()
+    print(
+        pairs.insert([user("first"), user("first")]),
+        add(&mut pairs, [user("second"), user("second")]),
+    )
+    for k in pairs.iter() { print("own rule in an array:", which(&k[0].note), which(&k[1].note)) }
+    let mut seats: Set[Seat] = Set.new()
+    print(seats.insert(Seat.Of(user("first"))), add(&mut seats, Seat.Of(user("second"))))
+    let mut named: Set[Seat] = Set.new()
+    print(named.insert(Seat.Named("x", &one)), named.insert(Seat.Named("x", &two)))
+    for k in [&seats, &named] {
+        for seat in k.iter() {
+            when seat {
+                Of(u) { print("own rule in an enum:", which(&u.note)) }
+                Named(_, at) { print("&str in an enum:", place(at, &one)) }
+                Free {}
+            }
+        }
+    }
+    let mut boxes: Set[Box[User]] = Set.new()
+    print(
+        boxes.insert(Box(value: user("first"), more: "m")),
+        add(&mut boxes, Box(value: user("second"), more: "m")),
+    )
+    for k in boxes.iter() { print("own rule in a generic struct:", which(&k.value.note)) }
+    let mut deep: Set[Box[Box[&str]]] = Set.new()
+    print(
+        deep.insert(Box(value: Box(value: &one, more: "a"), more: "b")),
+        add(&mut deep, Box(value: Box(value: &two, more: "a"), more: "b")),
+    )
+    for k in deep.iter() { print("&str two levels down:", place(k.value.value, &one)) }
+}
+//> true false 1
+//> &str: first
+//> true false
+//> &str in a struct: first
+//> true false
+//> &str next to a text: first
+//> true false
+//> own rule in a field: first
+//> true false true false
+//> own rule in an optional: first
+//> true false
+//> own rule in an array: first first
+//> true false
+//> true false
+//> own rule in an enum: first
+//> &str in an enum: first
+//> true false
+//> own rule in a generic struct: first
+//> true false
+//> &str two levels down: first
+
+=== a_set_frees_one_of_two_equal_values
+import { Set } from "std/collections"
+
+// A `Set` can keep the new one of two such values, because nobody can tell them apart. Each one is freed once.
+struct Plain { name: str, more: str?, two: [str; 2] }
+
+enum Fruit { Named(str, int), None }
+
+fn plain(i: int) -> Plain {
+    return Plain(
+        name: f"n{i % 2}",
+        more: i % 2 == 0 ? f"more{i % 2}" : none,
+        two: [f"a{i % 2}", "b"],
+    )
+}
+
+fn add[T: Hashable](s: &mut Set[T] from v, v: T) -> bool { return s.insert(v) }
+
+fn main() {
+    let mut words: Set[str] = Set.new()
+    let mut plains: Set[Plain] = Set.new()
+    let mut maybe: Set[str?] = Set.new()
+    let mut fruits: Set[Fruit] = Set.new()
+    let mut new = 0
+    for i in 0..60 {
+        if words.insert(f"word {i % 20}") { new += 1 }
+        if add(&mut plains, plain(i)) { new += 1 }
+        if maybe.insert(i % 3 == 0 ? none : f"maybe {i % 3}") { new += 1 }
+        if add(&mut fruits, i % 4 == 0 ? Fruit.None : Fruit.Named(f"fruit {i % 4}", i % 4)) {
+            new += 1
+        }
+    }
+    print(new, words.len(), plains.len(), maybe.len(), fruits.len())
+    for i in 0..3 {
+        let one: str? = f"maybe {i}"
+        print(words.contains(&f"word {i * 10}"), plains.contains(&plain(i)), maybe.contains(&one))
+    }
+    let more = Set.of(&[f"word 1", f"word 1", f"word 30"])
+    print(
+        words.union(&more).len(),
+        more.union(&words).len(),
+        words.intersection(&more).len(),
+        more == Set.of(&[f"word 30", f"word 1"]),
+    )
+}
+//> 29 20 2 3 4
+//> true true false
+//> true true true
+//> false true true
+//> 21 21 1 true
+
 === a_text_that_nothing_reads_later_goes_into_the_map
 struct Row { name: str, n: int }
 
@@ -462,13 +684,13 @@ fn main() {
 
     // Read later: in the value, in the next statement, through a pointer.
     let a = f"{"a"} text that is long enough for the heap"
-    m.get_or_insert(a, a.len())
+    m.get_or_insert(a.copy(), a.len())
     let b = f"{"b"} text that is long enough for the heap"
-    m.get_or_insert(b, 1)
+    m.get_or_insert(b.copy(), 1)
     print(b)
     let c = f"{"c"} text that is long enough for the heap"
     let view: &str = &c
-    m.get_or_insert(c, 2)
+    m.get_or_insert(c.copy(), 2)
     print(view)
 
     // A variable from outside the loop, which gets a new text each time, and one that doesn't.
@@ -477,7 +699,7 @@ fn main() {
     for i in 0..3 {
         m.get_or_insert(d, i as usize)
         d = f"{i} is a text that is long enough for the heap"
-        *m.get_or_insert(e, 0) += i as usize
+        *m.get_or_insert(e.copy(), 0) += i as usize
     }
 
     // Only on one way.
@@ -486,12 +708,12 @@ fn main() {
         if i > 0 { m.get_or_insert(f, i as usize) } else { print(f) }
     }
     let row = Row(name: f"{"r"} text that is long enough for the heap", n: 3)
-    m.get_or_insert(row.name, 7)
+    m.get_or_insert(row.name.copy(), 7)
     print(row.name, row.n)
 
     // In a closure, which can run again.
     let g = f"{"g"} text that is long enough for the heap"
-    let add = |m: &mut [str: usize]| { *m.get_or_insert(g, 0) += 1 }
+    let add = |m: &mut [str: usize]| { *m.get_or_insert(g.copy(), 0) += 1 }
     add(&mut m)
     add(&mut m)
 
@@ -523,3 +745,54 @@ fn main() {
 //> 0 2 3
 //> 1 2 3
 //> 2 0 0
+
+=== a_room_that_is_never_compared
+// A type that contains itself in a map with a key function. Its `==` is made, even if nothing uses it.
+struct Place {
+    name: str
+}
+
+impl Hashable for Place {
+    fn key(&self) -> &str { return &self.name }
+}
+
+struct Room {
+    doors: [Place: Room]
+}
+
+fn main() {
+    let room = Room(doors: [:])
+    print(room.doors.len())
+}
+//> 0
+
+=== rooms_compared_by_the_key_function
+// The same with `==`: the key of one map is found in the other one by its name.
+struct Place {
+    name: str
+    floor: int
+}
+
+impl Hashable for Place {
+    fn key(&self) -> &str { return &self.name }
+}
+
+impl Equatable for Place {
+    fn equals(&self, other: &Place) -> bool { return self.name == other.name }
+}
+
+struct Room {
+    doors: [Place: Room]
+}
+
+fn main() {
+    let mut a = Room(doors: [:])
+    a.doors[Place(name: "east", floor: 1)] = Room(doors: [:])
+    let mut b = Room(doors: [:])
+    b.doors[Place(name: "east", floor: 2)] = Room(doors: [:])
+    print(a == b, a.doors.contains(Place(name: "east", floor: 9)))
+    b.doors[Place(name: "east", floor: 3)].doors[Place(name: "up", floor: 4)] = Room(doors: [:])
+    print(a == b, b.doors.len())
+}
+//> true true
+//> false 1

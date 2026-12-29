@@ -211,6 +211,7 @@ Everything in `std/sync`:
 | [`Channel`](#channel-1) | A queue between tasks with two ends: what one task sends into `sender`, another one takes out of `receiver`, in the same order. |
 | [`NotSent`](#notsent) | Why `try_send` or `send_timeout` could not send a value. |
 | [`Sender`](#sender) | The end of a channel that values go into. |
+| [`NotReceived`](#notreceived) | Why `try_recv` or `recv_timeout` got no value. |
 | [`Receiver`](#receiver) | The end of a channel that values come out of. |
 | [`Mutex`](#mutex-1) | A task-aware mutex protecting an owned value of type `T`. |
 | [`Shared`](#shared-1) | An atomically reference-counted immutable value shared across tasks without copying. |
@@ -522,6 +523,20 @@ auto fn close(self)
 
 Closes this sender. This also happens by itself when it goes out of scope.
 
+## NotReceived
+
+```api
+enum NotReceived
+```
+
+Why `try_recv` or `recv_timeout` got no value.
+
+| Variant | Meaning |
+| :--- | :--- |
+| `Empty` | There is nothing now. Only `try_recv` fails with this. |
+| `TimedOut` | Nothing came before the time was over. Only `recv_timeout` fails with this. |
+| `NoSender` | All senders are gone and nothing is left, so nothing can come any more. |
+
 ## Receiver
 
 ```api
@@ -543,19 +558,19 @@ left.
 ### Receiver.try_recv
 
 ```api
-fn try_recv(&self) -> T?
+fn try_recv(&self) -> T fails NotReceived
 ```
 
-Takes the next value if there is one now. `has_ended` tells whether another one can come.
+Takes the next value if there is one now. If not, the error says why: see `NotReceived`.
 
 ### Receiver.recv_timeout
 
 ```api
-fn recv_timeout(&self, timeout_ms: int) -> T?
+fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived
 ```
 
-Takes the next value, waiting up to `timeout_ms` (negative for no limit). Returns `none` if the time is
-over, or if no other value can come. `has_ended` tells which.
+Takes the next value, waiting up to `timeout_ms` (negative for no limit). If none comes, the error says
+why: see `NotReceived`.
 
 ### Receiver.has_ended
 

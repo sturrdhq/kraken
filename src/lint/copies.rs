@@ -1,4 +1,4 @@
-//! Advice for a text that is copied for nothing: `greet(&name)` copies `name` if `greet` takes a `str`.
+//! Advice for a text that is copied for nothing: `greet(name.copy())`, if `greet` only reads it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,6 +6,7 @@ use super::lists::only_read;
 use super::repair::root_of;
 use super::{Fix, Lint, Severity};
 use crate::analysis::{Analysis, GivenText, Kind, METHODS, On, Symbol, TextArg, Ty};
+use crate::checker::copied_by;
 use crate::ast::{CallArg, Expr, ExprKind, FnDecl, Item, Node, Program, StmtKind, UnaryOp, in_block, in_expr};
 use crate::span::Span;
 
@@ -65,7 +66,7 @@ struct Code<'a> {
     args: HashMap<Span, Vec<&'a TextArg>>,
     /// Each use of a variable with a `str`.
     texts: HashMap<Span, &'a Symbol>,
-    /// Each `&name` that is copied.
+    /// Each `name.copy()` where a `str` is needed.
     copies: HashSet<Span>,
     /// Each `&name` that a list or a map only compares with what it has.
     looked_up: HashSet<Span>,
@@ -75,7 +76,7 @@ struct Code<'a> {
     read: HashSet<Span>,
     /// What needs a value, and can still need it until its own end: the call for an argument.
     needed_by: HashMap<Span, Span>,
-    /// Each `&name`, by where the name is.
+    /// Each `&name`, and each `name.copy()` where a `str` is needed, by where the name is.
     borrows: HashMap<Span, Span>,
     /// What is called and all its arguments, for each argument.
     calls: HashMap<Span, (&'a Expr, &'a [CallArg])>,
@@ -119,11 +120,12 @@ impl<'a> Code<'a> {
         match &expr.kind {
             ExprKind::Unary { op: UnaryOp::Ref, expr: name } if matches!(name.kind, ExprKind::Ident(_)) => {
                 self.borrows.insert(name.span, expr.span);
-                if self.copies.contains(&expr.span) {
-                    self.copied.push((expr.span, name.span));
-                }
             }
             ExprKind::Call { callee, args } => {
+                if let Some(name) = copied_by(expr).filter(|_| self.copies.contains(&expr.span)) {
+                    self.borrows.insert(name.span, expr.span);
+                    self.copied.push((expr.span, name.span));
+                }
                 self.calls.extend(args.iter().map(|arg| (arg.value.span, (&**callee, &args[..]))));
             }
             // Whoever gets it can call it more than once.
@@ -163,7 +165,7 @@ impl<'a> Code<'a> {
             let fix = changes.filter(|_| !function.is_pub).map(|changes| {
                 let mut edits = vec![(param.ty.span, "&str".to_string())];
                 edits.extend(borrows.into_iter().flatten().map(|at| (at, String::new())));
-                edits.extend(changes.into_iter().flatten().map(|at| (Span::new(at, at), "&".to_string())));
+                edits.extend(changes.into_iter().flatten());
                 Fix { title: "Take a `&str`".to_string(), safe: true, edits }
             });
             let (function, name) = (&function.name.name, &param.name.name);
@@ -179,12 +181,13 @@ impl<'a> Code<'a> {
     /// Whether this use of a parameter only reads it, also as a `&str`. If so, there can be a `&` in front of it
     /// that has to go then.
     fn reads(&self, at: Span, function: &FnDecl) -> Option<Option<Span>> {
-        // A task owns what it uses, so it can't have a `&str` from outside.
-        if self.analysis.task_closures.iter().any(|closure| has(*closure, at)) {
+        // A closure that can be kept owns what it uses, like the one of a task, so it can't have a `&str` from outside.
+        let lent = &self.analysis.lent_closures;
+        if self.closures.iter().any(|closure| has(*closure, at) && !lent.contains(closure)) {
             return None;
         }
         if let Some(borrow) = self.borrows.get(&at) {
-            // `names.push(&name)` copies the text anyway, so the function can need its own one.
+            // `names.push(name.copy())` copies the text anyway, so the function can need its own one.
             return (!self.copies.contains(borrow)).then_some(Some(Span::new(borrow.start, at.start)));
         }
         if self.read.contains(&at) {
@@ -205,30 +208,32 @@ impl<'a> Code<'a> {
         found.then_some(None)
     }
 
-    /// Where a call needs a `&` once the function takes a `&str`. None if it isn't clear that it still compiles.
-    fn for_a_view(&self, arg: &TextArg) -> Option<Option<usize>> {
+    /// What changes in a call once the function takes a `&str`. None if it isn't clear that it still compiles.
+    fn for_a_view(&self, arg: &TextArg) -> Option<Vec<(Span, String)>> {
         let (_, args) = self.calls.get(&arg.value)?;
         let value = &args.iter().find(|other| other.value.span == arg.value)?.value;
+        let with_sign = |value: &Expr| {
+            use ExprKind::{Call, Field, Format, Ident, Index};
+            let is_short = matches!(value.kind, Ident(_) | Field { .. } | Index { .. } | Call { .. } | Format(_));
+            is_short.then(|| (Span::new(value.span.start, value.span.start), "&".to_string()))
+        };
         match arg.given {
-            GivenText::Quoted => Some(None),
-            GivenText::Pointer | GivenText::Unknown => None,
-            GivenText::Own => {
-                use ExprKind::{Call, Field, Format, Ident, Index};
-                let is_short = matches!(value.kind, Ident(_) | Field { .. } | Index { .. } | Call { .. } | Format(_));
-                is_short.then_some(Some(value.span.start))
-            }
-            GivenText::View => Some(None),
+            GivenText::Quoted => Some(Vec::new()),
+            GivenText::CopyOfPointer | GivenText::Unknown => None,
+            GivenText::Own => Some(vec![with_sign(value)?]),
+            GivenText::Copy => Some(vec![with_sign(copied_by(value)?)?, without_copy(value)?]),
+            GivenText::CopyOfView => Some(vec![without_copy(value)?]),
         }
     }
 
     /// Whether the call changes the text while the function runs, or gives it away, so only a copy can stay as it is:
-    /// `log.put(&log.lines[0])` with a `&mut self`.
+    /// `log.put(log.lines[0].copy())` with a `&mut self`.
     fn needs_its_copy(&self, arg: &TextArg) -> bool {
         let Some((callee, args)) = self.calls.get(&arg.value).filter(|_| is_copied(arg)) else { return false };
         let is_text = |other: &&Expr| other.span == arg.value;
         let is_borrowed = |other: &&Expr| match &other.kind {
             ExprKind::Unary { op: UnaryOp::Ref, expr } => root_of(expr).is_some(),
-            _ => false,
+            _ => copied_by(other).is_some_and(|text| root_of(text).is_some()),
         };
         let names: Vec<&str> = args.iter().map(|other| &other.value).filter(is_text).flat_map(names_in).collect();
         let is_read = self.analysis.symbols[arg.function].receiver == Some("&self") && root_of(callee).is_some();
@@ -237,7 +242,7 @@ impl<'a> Code<'a> {
         others.any(|name| names.contains(&name))
     }
 
-    /// Advice for a `&name` that is copied, although nothing uses `name` afterwards.
+    /// Advice for a `name.copy()`, although nothing uses `name` afterwards.
     fn last_use(&self, at: Span, used: Span) -> Option<Lint> {
         let symbol = self.texts.get(&used)?;
         if !matches!(symbol.kind, Kind::Param | Kind::Let { .. }) {
@@ -245,14 +250,14 @@ impl<'a> Code<'a> {
         }
         // It can run again without a new variable.
         let runs_again = |body: &Span| has(*body, at) && !has(*body, symbol.span);
-        // In `each(|n| print(n, name), keep(&name))`, the closure points at `name` until `each` has ended.
+        // In `each(|n| print(n, name), keep(name.copy()))`, the closure points at `name` until `each` has ended.
         let is_held = |used: Span| {
             let mut around = self.closures.iter().filter(|closure| has(**closure, used) && !has(**closure, at));
             around.any(|closure| self.needed_by.iter().any(|(part, by)| has(*part, *closure) && has(*by, at)))
         };
         // Nothing can still point into the text.
         let is_done = |used: Span| {
-            // `print(name, keep(&name))` reads `name` after the call in it.
+            // `print(name, keep(name.copy()))` reads `name` after the call in it.
             let is_over = |value| self.needed_by.get(value).is_none_or(|by| !has(*by, at) || *value == at);
             let is_gone = |borrow| (self.copies.contains(borrow) || self.looked_up.contains(borrow)) && is_over(borrow);
             let is_read = self.read.contains(&used) && is_over(&used);
@@ -265,9 +270,9 @@ impl<'a> Code<'a> {
         Some(Lint {
             help: Some(format!("give the text away: `{name}`")),
             fix: Some(Fix {
-                title: "Leave out the `&`".to_string(),
+                title: "Leave out the `.copy()`".to_string(),
                 safe: true,
-                edits: vec![(Span::new(at.start, used.start), String::new())],
+                edits: vec![leave_out(at, used)?],
             }),
             ..lint(format!("this copies `{name}`, and nothing uses `{name}` afterwards"), at)
         })
@@ -296,7 +301,18 @@ fn lint(message: String, span: Span) -> Lint {
 }
 
 fn is_copied(arg: &TextArg) -> bool {
-    matches!(arg.given, GivenText::View | GivenText::Pointer)
+    matches!(arg.given, GivenText::Copy | GivenText::CopyOfView | GivenText::CopyOfPointer)
+}
+
+/// Takes the `.copy()` away from `name.copy()`.
+fn without_copy(expr: &Expr) -> Option<(Span, String)> {
+    leave_out(expr.span, copied_by(expr)?.span)
+}
+
+/// Takes away what is behind `text` in `copy`. None if something else is there too, such as a bracket or a comment.
+fn leave_out(copy: Span, text: Span) -> Option<(Span, String)> {
+    let is_plain = copy.start == text.start && copy.end - text.end == ".copy()".len();
+    is_plain.then(|| (Span::new(text.end, copy.end), String::new()))
 }
 
 fn has(outer: Span, inner: Span) -> bool {
@@ -370,8 +386,8 @@ mod tests {
 
     #[test]
     fn a_function_that_only_reads_its_text() {
-        let calls = "greet(&name); greet(\"x\"); greet(user.name.copy()); greet(f\"{name}!\"); greet(user.name)";
-        let after = "greet(&name); greet(\"x\"); greet(&user.name.copy()); greet(&f\"{name}!\"); greet(&user.name)";
+        let calls = "greet(name.copy()); greet(\"x\"); greet(user.name.copy()); greet(f\"{name}!\"); greet(user.name)";
+        let after = "greet(&name); greet(\"x\"); greet(&user.name); greet(&f\"{name}!\"); greet(&user.name)";
         let bodies = [
             "print(text)",
             "print(f\"{text}!\", text.len(), text == \"x\", text[1..], text.trim())",
@@ -379,14 +395,14 @@ mod tests {
         ];
         for body in bodies {
             let calls = calls.replace("; greet(user.name)", "");
-            let after = after.replace("; greet(&user.name)", "");
+            let after = after.trim_end_matches("; greet(&user.name)");
             let function = |ty: &str, body: &str| format!("fn greet(text: {ty}) {{ {body} }}");
-            check(&function("str", body), &calls, (&function("&str", &body.replace("&text", "text")), &after));
+            check(&function("str", body), &calls, (&function("&str", &body.replace("&text", "text")), after));
         }
         // Also if only a closure reads it.
         check(
             "fn greet(text: str) { each(|n| print(n, text)) }\n\nfn each(f: &fn(int)) { f(1); f(2) }",
-            "greet(&name); each(|_| greet(&name))",
+            "greet(name.copy()); each(|_| greet(name.copy()))",
             (
                 "fn greet(text: &str) { each(|n| print(n, text)) }\n\nfn each(f: &fn(int)) { f(1); f(2) }",
                 "greet(&name); each(|_| greet(&name))",
@@ -397,12 +413,12 @@ mod tests {
             let texts = format!("fn count(xs: &[str], text: {ty}) -> usize {{ return xs.filter(|x| x != text).len() }}");
             format!("{texts}\n\nfn greet(text: {ty}) -> bool {{ return sync.catch_panic(|| print(text)) }}")
         };
-        let calls = "print(count(&[\"x\"], &name), greet(&name), name)";
-        check(&functions("str"), calls, (&functions("&str"), calls));
+        let calls = |text: &str| format!("print(count(&[\"x\"], {text}), greet({text}), name)");
+        check(&functions("str"), &calls("name.copy()"), (&functions("&str"), &calls("&name")));
         // Two of them in one function, and a name in front of the value.
         check(
             "fn both(a: str, b: str) -> bool { return a.contains(&b) }",
-            "print(both(&name, b: &name), name.len())",
+            "print(both(name.copy(), b: name.copy()), name.len())",
             ("fn both(a: &str, b: &str) -> bool { return a.contains(b) }", "print(both(&name, b: &name), name.len())"),
         );
     }
@@ -412,7 +428,7 @@ mod tests {
         let functions = [
             "fn greet(text: str) -> str { return text }",
             "fn greet(text: str) -> User { return User(name: text) }",
-            "fn greet(text: str) { let mut all: [str] = []; all.push(&text); print(all, text) }",
+            "fn greet(text: str) { let mut all: [str] = []; all.push(text.copy()); print(all, text) }",
             "fn greet(text: str) { let own = text; print(own) }",
             "fn greet(text: &str) { print(text) }",
             "fn greet(text: str) { print(text) }\n\nfn call(f: fn(str)) { f(\"x\") }\n\nfn all() { call(greet) }",
@@ -420,8 +436,17 @@ mod tests {
             "fn greet(text: str) { let _task = sync.spawn(|| print(text)) }",
             "fn greet(text: str) -> usize { return sync.spawn_os[usize](|| text.len()).wait() }",
             "fn greet(text: str) -> usize { return start(|| [\"x\"].map(|x| x.len() + text.len()).len()).wait() }",
+            // So does every closure that can be kept.
+            "fn greet(text: str) -> (fn() -> usize) { return || text.len() }",
+            "fn greet(text: str) -> (fn() -> usize) {\n    let kept = || text.len()\n    return kept\n}",
+            "fn greet(text: str) -> (fn() -> bool)? { return text.is_empty() ? none : || text.contains(\"x\") }",
+            "struct Run { go: fn() -> usize }\n\nfn greet(text: str) -> Run { return Run(go: || text.len()) }",
+            "fn greet(text: str) { let mut all: [fn() -> usize] = []; all.push(|| text.len()); print(all.len()) }",
         ];
-        functions.iter().for_each(|f| unchanged(f, "print(greet(&name)); print(name)".trim_start_matches("print(")));
+        functions.iter().for_each(|f| {
+            let is_view = f.contains("(text: &str)");
+            unchanged(f, if is_view { "greet(&name); print(name)" } else { "greet(name.copy()); print(name)" })
+        });
     }
 
     #[test]
@@ -430,55 +455,56 @@ mod tests {
                         fn each(f: &fn(str)) { for i in 0..2 { f(f\"{i}\") } }\n\n\
                         fn with(f: &fn(int), user: User) { f(1); print(user.name) }";
         let better = [
-            "print(keep(&name).name)",
-            "print(name); print(keep(&name).name)",
-            "print(name.len(), name == \"x\", keep(&name).name)",
-            "print(keep(&name).name, keep(&name).name)",
-            "for _ in 0..2 { let own = str(\"x\"); print(keep(&own).name) }",
-            "user.rename(&name)",
-            "user = User(name: &name)",
-            "let mut ages: [str: int] = [:]; print(ages.contains(&name)); ages[&name] = 1",
-            "let mut ages: [str: int] = [:]; *ages.get_or_insert(\"x\", 0) += 1; ages[&name] = 1",
-            "let ages: [str: int] = [\"x\": 1]; let found = ages.get(&name); print(ages[&name], keep(&name).name, found)",
-            "let all: [str] = [\"x\"]; print(all.index_of(&name), name == &user.name, keep(&name).name)",
-            "let mut all: [str] = [\"x\"]; all[0] = &name",
-            "let mut all: [str] = []; all.push(&name)",
-            "each(|x| print(x == name)); print(keep(&name).name)",
-            "let all = [str(\"x\")]; let some = all.filter(|x| x == name); print(keep(&name).name, some.len())",
-            "print(sync.catch_panic(|| print(name))); print(keep(&name).name)",
-            "let kept = keep(&name); let _task = sync.spawn(|| print(kept.name))",
-            "with(|x| print(x, name == \"x\"), keep(\"x\")); with(|x| print(x), keep(&name))",
-            "each(|x| { let own = str(\"y\"); print(x, keep(&own).name) })",
-            "each(|x: str| { print(x); print(keep(&x).name) })",
+            "print(keep(name.copy()).name)",
+            "print(name); print(keep(name.copy()).name)",
+            "print(name.len(), name == \"x\", keep(name.copy()).name)",
+            "print(keep(name.copy()).name, keep(name.copy()).name)",
+            "for _ in 0..2 { let own = str(\"x\"); print(keep(own.copy()).name) }",
+            "user.rename(name.copy())",
+            "user = User(name: name.copy())",
+            "let mut ages: [str: int] = [:]; print(ages.contains(&name)); ages[name.copy()] = 1",
+            "let mut ages: [str: int] = [:]; *ages.get_or_insert(\"x\", 0) += 1; ages[name.copy()] = 1",
+            "let ages: [str: int] = [\"x\": 1]; let found = ages.get(&name); print(ages[&name], keep(name.copy()).name, found)",
+            "let all: [str] = [\"x\"]; print(all.index_of(&name), name == &user.name, keep(name.copy()).name)",
+            "let mut all: [str] = [\"x\"]; all[0] = name.copy()",
+            "let mut ages: [str: int] = [:]; print(ages.get_or_insert(name.copy(), 0))",
+            "let mut ages: [str: usize] = [:]; print(ages.get_or_insert(name.copy(), keep(name.copy()).name.len()))",
+            "let mut all: [str] = []; all.push(name.copy())",
+            "each(|x| print(x == name)); print(keep(name.copy()).name)",
+            "let all = [str(\"x\")]; let some = all.filter(|x| x == name); print(keep(name.copy()).name, some.len())",
+            "print(sync.catch_panic(|| print(name))); print(keep(name.copy()).name)",
+            "let kept = keep(name.copy()); let _task = sync.spawn(|| print(kept.name))",
+            "with(|x| print(x, name == \"x\"), keep(\"x\")); with(|x| print(x), keep(name.copy()))",
+            "each(|x| { let own = str(\"y\"); print(x, keep(own.copy()).name) })",
+            "each(|x: str| { print(x); print(keep(x.copy()).name) })",
         ];
         for code in better {
-            let at = code.rfind('&').expect("a pointer");
-            check(function, code, (function, &format!("{}{}", &code[..at], &code[at + 1..])));
+            let (before, after) = code.rsplit_once(".copy()").expect("a copy");
+            check(function, code, (function, &format!("{before}{after}")));
         }
         let needed = [
-            "print(keep(&name).name); print(name)",
-            "for _ in 0..2 { print(keep(&name).name) }",
-            "print(keep(&name).name); let _task = sync.spawn(|| print(name))",
-            "print([\"x\"].map(|x| x.len() + name.len()), keep(&name).name)",
-            "let mut all = [str(\"x\")]; all.retain(|x| x != keep(&name).name); print(all)",
-            "while keep(&name).name == \"x\" {}",
-            "let part = name.trim(); print(keep(&name).name, part)",
-            "if user.name == \"x\" { print(keep(&name).name) } else { print(name) }",
-            "print(name == &user.name, keep(&user.name).name)",
+            "print(keep(name.copy()).name); print(name)",
+            "for _ in 0..2 { print(keep(name.copy()).name) }",
+            "print(keep(name.copy()).name); let _task = sync.spawn(|| print(name))",
+            "print([\"x\"].map(|x| x.len() + name.len()), keep(name.copy()).name)",
+            "let mut all = [str(\"x\")]; all.retain(|x| x != keep(name.copy()).name); print(all)",
+            "while keep(name.copy()).name == \"x\" {}",
+            "let part = name.trim(); print(keep(name.copy()).name, part)",
+            "if user.name == \"x\" { print(keep(name.copy()).name) } else { print(name) }",
+            "print(name == &user.name, keep(user.name.copy()).name)",
             // Something around the call still reads the text.
-            "print(name, keep(&name).name)",
-            "print(f\"{name} {keep(&name).name}\")",
-            "print(name == keep(&name).name)",
-            "print(name.contains(keep(&name).name[..1]))",
-            "let mut ages: [str: usize] = [name.copy(): 1]; ages[&name] += keep(&name).name.len()",
-            "let mut ages: [str: usize] = [:]; print(ages.get_or_insert(&name, keep(&name).name.len()))",
+            "print(name, keep(name.copy()).name)",
+            "print(f\"{name} {keep(name.copy()).name}\")",
+            "print(name == keep(name.copy()).name)",
+            "print(name.contains(keep(name.copy()).name[..1]))",
+            "let mut ages: [str: usize] = [name.copy(): 1]; ages[&name] += keep(name.copy()).name.len()",
             // A closure can run more than once, and a closure can't give away what is outside of it.
-            "each(|x| print(keep(&name).name, x))",
+            "each(|x| print(keep(name.copy()).name, x))",
             // The closure points at the text until the call around it has ended.
-            "with(|x| print(x, name), keep(&name))",
-            "with(|x| each(|y| print(x, y, name)), keep(&name))",
-            "with(|x| print(x, keep(&name).name), keep(&name))",
-            "each(|x| { if x == \"0\" { print(keep(&name).name) } })",
+            "with(|x| print(x, name), keep(name.copy()))",
+            "with(|x| each(|y| print(x, y, name)), keep(name.copy()))",
+            "with(|x| print(x, keep(name.copy()).name), keep(name.copy()))",
+            "each(|x| { if x == \"0\" { print(keep(name.copy()).name) } })",
             // Here the text is only looked up.
             "let ages: [str: int] = [\"x\": 1]; print(ages.contains(&name), ages.get(&name))",
             "let mut ages: [str: int] = [name.copy(): 1]; ages[&name] += 1; print(ages[&name])",
@@ -492,7 +518,7 @@ mod tests {
 
     #[test]
     fn a_fix_only_where_the_program_still_compiles() {
-        let main = "fn main() {\n    let mut user = User(name: \"Bo\")\n    user.show(&user.name)\n    print(user.name)\n}\n";
+        let main = "fn main() {\n    let mut user = User(name: \"Bo\")\n    user.show(user.name.copy())\n    print(user.name)\n}\n";
         let programs = [
             // The text belongs to what the function changes, so it needs the copy.
             "struct User {\n    name: str\n\n    fn show(&mut self, text: str) { self.name = \"\"; print(text) }\n}\n",
@@ -502,7 +528,7 @@ mod tests {
             "trait Show {\n    fn show(&self, text: str)\n}\n\nstruct User {\n    name: str\n}\n\nimpl Show for User {\n    fn show(&self, text: str) { print(text) }\n}\n",
         ];
         // A `&&str` doesn't fit a `&str`.
-        let pointer = "fn show(text: str) { print(text) }\n\nfn main() {\n    let name = \"a\"\n    show(&name)\n}\n";
+        let pointer = "fn show(text: str) { print(text) }\n\nfn main() {\n    let word = \"a\"\n    let name = &word\n    show(name.copy())\n}\n";
         let (after, others) = fixed(pointer);
         assert_eq!((&after[..], others.len()), (pointer, 1), "{others:?}");
         for (i, program) in programs.iter().enumerate() {
@@ -510,10 +536,11 @@ mod tests {
             let (after, others) = fixed(&program);
             assert_eq!((after, others.len()), (program, usize::from(i == 1)), "{others:?}");
         }
-        let changed = "fn grow(text: &mut str) -> int {\n    text.push('!')\n    return 1\n}\n\nfn show(text: str, _n: int) { print(text) }\n\nfn main() {\n    let mut name = str(\"a\")\n    show(&name, grow(&mut name))\n    print(name)\n}\n";
+        let changed = "fn grow(text: &mut str) -> int {\n    text.push('!')\n    return 1\n}\n\nfn show(text: str, _n: int) { print(text) }\n\nfn main() {\n    let mut name = str(\"a\")\n    show(name.copy(), grow(&mut name))\n    print(name)\n}\n";
         assert_eq!(fixed(changed), (changed.to_string(), Vec::new()));
         let after = "struct User {\n    name: str\n\n    fn show(&self, text: &str) { print(text) }\n}\n";
         let program = format!("{}\n{main}", after.replace("&str", "str"));
+        let main = main.replace("user.name.copy()", "&user.name");
         assert_eq!(fixed(&program), (format!("{after}\n{main}"), Vec::new()));
     }
 }

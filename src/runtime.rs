@@ -94,6 +94,14 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_ITS_OWN)
 #define KR_ITS_OWN * restrict
 #endif
+/* All of what a `&` points to can be read as long as the function runs. Only x86-64 is told, see `param` in codegen_c.rs. */
+#if !defined(KR_READABLE)
+#if defined(__x86_64__)
+#define KR_READABLE static 1
+#else
+#define KR_READABLE
+#endif
+#endif
 /* A call of such a function never becomes a jump, also not if it is the last thing that a function does. So the function
    that called it is still there for the message of a crash. */
 #if defined(__has_attribute)

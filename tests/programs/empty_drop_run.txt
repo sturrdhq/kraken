@@ -1,0 +1,415 @@
+=== a_text_beside_the_list
+struct Node { name: str, below: [Node], note: str? }
+
+fn node(n: int) -> Node { return Node(name: f"node {n}", below: [], note: f"note {n}") }
+
+fn gone[T](_: T) {}
+
+fn main() {
+    let mut sum: usize = 0
+    for i in 0..5 {
+        let mut one = node(i)
+        sum += one.name.len()
+        if i > 2 { one.below.push(node(i * 10)) }
+        gone(one)
+    }
+    let mut kept = node(7)
+    kept = node(8)
+    print(sum, kept.name, kept.below.len())
+}
+//> 30 node 8 0
+=== fields_close_in_their_order
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+struct Node { first: Item, below: [Node], last: Item }
+
+fn node(id: int) -> Node { return Node(first: Item(id: id), below: [], last: Item(id: id + 1)) }
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(node(1))
+    print("with others")
+    let mut a = node(10)
+    a.below.push(node(20))
+    a.below.push(node(30))
+    gone(a)
+    print("a list")
+    gone([node(40), node(50)])
+    print("end")
+}
+//> close 1
+//> close 2
+//> with others
+//> close 10
+//> close 20
+//> close 21
+//> close 30
+//> close 31
+//> close 11
+//> a list
+//> close 40
+//> close 41
+//> close 50
+//> close 51
+//> end
+=== two_lists_of_which_one_is_empty
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+struct Two { left: [Two], mark: Item, right: [Two] }
+
+fn two(id: int) -> Two { return Two(left: [], mark: Item(id: id), right: []) }
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(two(1))
+    let mut a = two(2)
+    a.left.push(two(3))
+    gone(a)
+    let mut b = two(4)
+    b.right.push(two(5))
+    gone(b)
+}
+//> close 1
+//> close 3
+//> close 2
+//> close 4
+//> close 5
+=== a_map
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+struct Folder { name: str, parts: [str: Folder], mark: Item }
+
+fn folder(id: int) -> Folder { return Folder(name: f"folder {id}", parts: [:], mark: Item(id: id)) }
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(folder(1))
+    let mut a = folder(2)
+    a.parts["below"] = folder(3)
+    gone(a)
+    let mut b = folder(4)
+    b.parts["below"] = folder(5)
+    b.parts.remove("below")
+    print("removed")
+    gone(b)
+    let all: [str: Folder] = [:]
+    gone(all)
+}
+//> close 1
+//> close 3
+//> close 2
+//> close 5
+//> removed
+//> close 4
+=== optionals
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+struct Link { next: Link?, others: [Link], more: [Link]?, mark: Item }
+
+fn link(id: int) -> Link { return Link(next: none, others: [], more: none, mark: Item(id: id)) }
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(link(1))
+    let mut a = link(2)
+    a.next = link(3)
+    gone(a)
+    let mut b = link(4)
+    b.more = [link(5)]
+    gone(b)
+    let mut c = link(6)
+    c.more = []
+    gone(c)
+    let mut d = link(7)
+    d.others.push(link(8))
+    gone(d)
+    let nothing: Link? = none
+    gone(nothing)
+    let one: Link? = link(9)
+    gone(one)
+}
+//> close 1
+//> close 3
+//> close 2
+//> close 5
+//> close 4
+//> close 6
+//> close 8
+//> close 7
+//> close 9
+=== an_enum
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+enum Value {
+    Nothing
+    Number(int)
+    Text(str)
+    List([Value])
+    Table([str: Value])
+    Both(first: Item, all: [Value], last: Item)
+    Inside(Value)
+}
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(Value.Nothing)
+    gone(Value.Number(1))
+    gone(Value.Text(f"text {2}"))
+    gone(Value.List([]))
+    gone(Value.List([Value.Text(f"text {3}"), Value.List([])]))
+    gone(Value.Table([:]))
+    gone(Value.Table(["a": Value.Text(f"text {4}")]))
+    gone(Value.Both(first: Item(id: 1), all: [], last: Item(id: 2)))
+    let inner = Value.Both(first: Item(id: 4), all: [], last: Item(id: 5))
+    gone(Value.Both(first: Item(id: 3), all: [inner], last: Item(id: 6)))
+    gone(Value.Inside(Value.Both(first: Item(id: 7), all: [], last: Item(id: 8))))
+    print("end")
+}
+//> close 1
+//> close 2
+//> close 3
+//> close 4
+//> close 5
+//> close 6
+//> close 7
+//> close 8
+//> end
+=== an_enum_in_a_struct
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+enum Kind {
+    Leaf
+    Name(str)
+    Marked(Item)
+    Call([Expr])
+    Neg(Expr)
+}
+
+struct Expr { kind: Kind, name: str, mark: Item }
+
+fn expr(kind: Kind, id: int) -> Expr {
+    return Expr(kind: kind, name: f"name {id}", mark: Item(id: id))
+}
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(expr(Kind.Leaf, 1))
+    gone(expr(Kind.Name(f"inside {2}"), 2))
+    gone(expr(Kind.Marked(Item(id: 3)), 4))
+    gone(expr(Kind.Call([]), 5))
+    gone(expr(Kind.Call([expr(Kind.Leaf, 6), expr(Kind.Marked(Item(id: 7)), 8)]), 9))
+    gone(expr(Kind.Neg(expr(Kind.Name(f"inside {10}"), 10)), 11))
+    gone(Kind.Marked(Item(id: 12)))
+    gone(Kind.Call([]))
+}
+//> close 1
+//> close 2
+//> close 3
+//> close 4
+//> close 5
+//> close 6
+//> close 7
+//> close 8
+//> close 9
+//> close 10
+//> close 11
+//> close 12
+=== through_another_type
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+struct Room { name: str, doors: [Door], mark: Item }
+
+struct Door { mark: Item, to: Room? }
+
+fn room(id: int) -> Room { return Room(name: f"room {id}", doors: [], mark: Item(id: id)) }
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(room(1))
+    gone(Door(mark: Item(id: 2), to: none))
+    gone(Door(mark: Item(id: 3), to: room(4)))
+    let mut a = room(5)
+    a.doors.push(Door(mark: Item(id: 6), to: none))
+    a.doors.push(Door(mark: Item(id: 7), to: room(8)))
+    gone(a)
+}
+//> close 1
+//> close 2
+//> close 3
+//> close 4
+//> close 6
+//> close 7
+//> close 8
+//> close 5
+=== a_struct_in_the_struct
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+struct Core { mark: Item, below: [Tree], name: str }
+
+struct Tree { first: Item, core: Core, last: Item }
+
+fn tree(id: int) -> Tree {
+    return Tree(
+        first: Item(id: id),
+        core: Core(mark: Item(id: id + 1), below: [], name: f"core {id}"),
+        last: Item(id: id + 2),
+    )
+}
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(tree(1))
+    let mut a = tree(4)
+    a.core.below.push(tree(7))
+    gone(a)
+}
+//> close 1
+//> close 2
+//> close 3
+//> close 4
+//> close 5
+//> close 7
+//> close 8
+//> close 9
+//> close 6
+=== arrays_with_few_and_with_many_places
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+struct Quad { parts: [Quad?; 4], mark: Item }
+
+struct Wide { parts: [[Wide]; 9], name: str, mark: Item }
+
+fn quad(id: int) -> Quad { return Quad(parts: [none, none, none, none], mark: Item(id: id)) }
+
+fn wide(id: int) -> Wide {
+    return Wide(parts: [[], [], [], [], [], [], [], [], []], name: f"wide {id}", mark: Item(id: id))
+}
+
+fn gone[T](_: T) {}
+
+fn main() {
+    gone(quad(1))
+    let mut a = quad(2)
+    a.parts[3] = quad(3)
+    a.parts[0] = quad(4)
+    gone(a)
+    gone(wide(5))
+    let mut b = wide(6)
+    b.parts[8].push(wide(7))
+    gone(b)
+}
+//> close 1
+//> close 4
+//> close 3
+//> close 2
+//> close 5
+//> close 7
+//> close 6
+=== an_empty_list_with_room
+struct Item {
+    id: int
+
+    auto fn close(self) { print("close", self.id) }
+}
+
+struct Node { below: [Node], mark: Item }
+
+fn node(id: int) -> Node { return Node(below: [], mark: Item(id: id)) }
+
+fn gone[T](_: T) {}
+
+fn main() {
+    let mut a = node(1)
+    for i in 2..5 { a.below.push(node(i)) }
+    while true {
+        let last = a.below.pop() else { break }
+        print("popped", last.mark.id)
+    }
+    print(a.below.len())
+    gone(a)
+}
+//> popped 4
+//> close 4
+//> popped 3
+//> close 3
+//> popped 2
+//> close 2
+//> 0
+//> close 1
+=== a_moved_field_and_a_new_value
+struct Node { name: str, below: [Node], by_name: [str: Node] }
+
+fn node(n: int) -> Node { return Node(name: f"node {n}", below: [], by_name: [:]) }
+
+fn main() {
+    let mut a = node(1)
+    a.below.push(node(2))
+    let below = a.below
+    a.below = []
+    print(a.name, below.len())
+    let mut all: [Node] = []
+    for i in 0..4 {
+        all.push(node(i))
+        all[0] = node(i * 10)
+    }
+    print(all[0].name, all.len())
+    all[1].by_name["x"] = node(5)
+    all[1] = node(6)
+    print(all[1].name)
+}
+//> node 1 1
+//> node 30 4
+//> node 6
+=== a_deep_one
+struct Node { name: str, below: [Node] }
+
+fn main() {
+    let mut top = Node(name: "bottom", below: [])
+    for i in 0..200000 { top = Node(name: f"level {i}", below: [top]) }
+    print(top.name)
+}
+//> level 199999

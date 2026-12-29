@@ -920,6 +920,8 @@ impl ListOp {
 // The checker relies on what these built-in functions do. No declared function can have such a name, also not a method of
 // a type that is called `map`.
 pub const REPLACE: &str = "::replace";
+/// The same for the built-in `same_place`.
+pub const SAME_PLACE: &str = "::same_place";
 const EXTEND: &str = "::list.extend";
 pub const GET_OR_INSERT: &str = "::map.get_or_insert";
 
@@ -1030,8 +1032,8 @@ impl FnSig {
         Self::built_in("map.next_key", [("self", map), ("at", at)], result)
     }
 
-    /// `fn get_or_insert(&mut self from key, value, key: K, value: V) -> &mut V` of a map. With `str` keys, `key` is a
-    /// `&str`: the map only copies the text if it doesn't have the key yet.
+    /// `fn get_or_insert(&mut self from key, value, key: K, value: V) -> &mut V` of a map. With `str` keys, this is the one for
+    /// a key that the map only reads: `key` is a `&str`, and the map copies the text if it doesn't have the key yet.
     pub fn get_or_insert(key: Type, value: Type, keeps: [bool; 2]) -> Self {
         let map = Type::make_ref(true, Type::Map(Box::new(key.clone()), Box::new(value.clone())));
         let is_copied = key == Type::Str;
@@ -1052,6 +1054,12 @@ impl FnSig {
         sig.param_from[0] = whole(1);
         sig.return_from = Some(whole(0));
         sig
+    }
+
+    /// `fn same_place(a: &T, b: &T) -> bool`
+    pub fn same_place(ty: Type) -> Self {
+        let pointer = Type::make_ref(false, ty);
+        Self::built_in(SAME_PLACE, [("a", pointer.clone()), ("b", pointer)], Type::Bool)
     }
 
     /// Every parameter a result can borrow from: the ones in its `from`, `self` for a method that has
@@ -1660,12 +1668,13 @@ pub struct TypeRegistry {
     /// called, by function and place. Only the checker works out how the types of branches fit
     /// together, and what is called.
     pub expr_types: HashMap<String, HashMap<Span, Type>>,
-    /// Every expression with a `&str` that is copied, because a `str` is needed there, by function and place.
+    /// Every `word.copy()` that gives a `str` although `word` is a pointer to a `&str` or a `&mut str`, because a `str` is
+    /// needed there, by function and place.
     pub text_copies: HashMap<String, HashSet<Span>>,
+    /// Every `word.copy()` as a key for `get_or_insert` that the map only makes if the key is new, by function and place.
+    pub late_copies: HashMap<String, HashSet<Span>>,
     /// Every `p.a` that moves the field out of `p`, by function and place.
     pub moved_fields: HashMap<String, HashSet<Span>>,
-    /// Every `word` in `m.get_or_insert(word, 0)` that nothing reads after that, by function and place.
-    pub last_texts: HashMap<String, HashSet<Span>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.
@@ -3480,8 +3489,8 @@ impl TypeRegistry {
         sig.gives().all(|what| self.gives_no_more(&as_type, sig, what))
     }
 
-    /// What `==` looks at in a value of type `ty`. It doesn't look inside a type with its own `equals`, and
-    /// the only pointer that it follows is a `&[T]`.
+    /// What `==` looks at in a value of type `ty`. It follows every pointer, and doesn't look inside a type with its own
+    /// `equals`.
     pub fn compared(&self, ty: &Type) -> Compared {
         let mut found = Compared::default();
         self.add_compared(ty, &mut HashSet::new(), &mut found);
@@ -3498,7 +3507,7 @@ impl TypeRegistry {
             Type::Struct(name) | Type::Enum(name) if self.has_equals(name) => {
                 found.by_equals.insert(name.clone());
             }
-            Type::Ref { inner, .. } if is_view(ty) => self.add_compared(inner, visited, found),
+            Type::Ref { inner, .. } => self.add_compared(inner, visited, found),
             // One map looks for the keys of the other.
             Type::Map(key, value) => {
                 found.by_key.extend(self.by_key(key));
@@ -3619,7 +3628,14 @@ impl TypeRegistry {
         !self.own_equals.is_empty() && !self.compared(ty).by_equals.is_empty()
     }
 
-    /// The same with the `key` of the keys of a map too.
+    /// Whether the function that compares two values of type `ty` gets their addresses. An `equals` needs them. For a large value, a
+    /// copy would take longer than most comparisons, because the first field that is different ends them.
+    pub fn is_compared_by_address(&self, ty: &Type) -> bool {
+        const LARGE: usize = 64;
+        self.compares_by_equals(ty) || self.estimated_type_size(ty).is_some_and(|size| size > LARGE)
+    }
+
+    /// True if comparing two values of type `ty` can call an `equals`, or the `key` of the keys of a map.
     pub fn compares_by_function(&self, ty: &Type) -> bool {
         if self.own_equals.is_empty() && self.own_keys.is_empty() {
             return false;
@@ -3897,7 +3913,8 @@ impl TypeRegistry {
         Some(Conversion::From { owner: owner.to_string(), function: stored.to_string(), of_trait })
     }
 
-    /// Whether `ty` has the trait `of_trait` in a function with the limits `here`. A pointer to a type with it doesn't.
+    /// Whether `ty` has the trait `of_trait` in a function with the limits `here`. A pointer to a type with it doesn't,
+    /// except for `Equatable`: `==` compares what two pointers lead to.
     pub fn has_trait(&self, ty: &Type, of_trait: &str, here: &[Limit]) -> HasTrait {
         let no = || HasTrait::No { inner: ty.clone(), needs: of_trait.to_string() };
         let owner = match ty {
@@ -3921,9 +3938,8 @@ impl TypeRegistry {
                     false => no(),
                 };
             }
-            // `==` has compared the addresses of two pointers since before there was this trait.
-            Type::Ref { .. } => return no(),
             _ if of_trait == EQUATABLE => return self.is_equatable(ty, here),
+            Type::Ref { .. } => return no(),
             _ if of_trait == HASHABLE => return self.is_hashable(ty, here),
             Type::StrView => return no(),
             _ if [CODABLE, ENCODABLE, DECODABLE].contains(&of_trait) => {

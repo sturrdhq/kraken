@@ -15,9 +15,11 @@ use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
 use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
+use super::quoted::Late;
 use super::stmts::is_assignable;
 use super::taken::TakenAlong;
 use super::traits::type_named;
+use super::written::Edits;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
 use crate::token::IntSuffix;
 use crate::types::{ConstArm, ImplDef, NOTHING, TASK, TEXT_OF, version_name};
@@ -177,12 +179,15 @@ pub(super) struct Findings {
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
     /// called.
     pub(super) expr_types: HashMap<Span, Type>,
-    /// Every expression with a `&str` that is copied, because a `str` is needed there.
+    /// Every `word.copy()` that gives a `str` although `word` is a pointer to a `&str` or a `&mut str`, because a `str` is
+    /// needed there.
     pub(super) text_copies: HashSet<Span>,
+    /// Every `word.copy()` as a key for `get_or_insert`, and whether the map can make it itself, only if the key is new.
+    pub(super) late_copies: HashMap<Span, Late>,
+    /// Every `str` that is given away as the key in `m.get_or_insert(name, 0)`, and how to write `name.copy()` instead.
+    pub(super) given_keys: HashMap<Span, Edits>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
-    /// Every `word` in `m.get_or_insert(word, 0)` that nothing reads after that, so the map can have its text.
-    pub(super) last_texts: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
     pub(super) by_limit: HashMap<Span, (String, String)>,
     /// The calls of a function that a type parameter has because of a limit, if the `from` of the trait says that the
@@ -1651,8 +1656,9 @@ impl<'p> ProgramChecker<'p> {
                 self.registry.c_arms.append(&mut findings.c_arms);
                 self.registry.union_changes.append(&mut findings.union_changes);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
+                let late = findings.late_copies.iter().filter(|(_, late)| **late != Late::No).map(|(copy, _)| *copy);
+                self.registry.late_copies.insert(f.key(), late.collect());
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
-                self.registry.last_texts.insert(f.key(), std::mem::take(&mut findings.last_texts));
                 if kind != BodyKind::Alone {
                     let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);
                     self.registry.counted.extend(counted);
@@ -2250,6 +2256,17 @@ pub(super) fn is_about(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
 // Choosing the version a call uses
 // =============================================================================
 
+/// What a check changes in a function, before that.
+struct State {
+    vars: Vec<SharedVar>,
+    settled: HashMap<usize, Vec<SharedVar>>,
+    reported: usize,
+    locks: Held,
+    temps: usize,
+    /// How many states each loop around it has.
+    frames: Vec<(usize, usize)>,
+}
+
 impl<'a> FnChecker<'a> {
     /// Checks an argument only to learn its type, and leaves everything else as it was. Also tells
     /// whether that type is only a guess, because of a literal in a generic call: `id(1)`.
@@ -2269,29 +2286,45 @@ impl<'a> FnChecker<'a> {
 
     /// Does `check` without any effect on the function, apart from what it gives. That can be a guess.
     pub(super) fn try_out<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, bool) {
-        let vars = self.vars.clone();
-        let settled = self.settled_loops.clone();
-        let reported = self.diagnostics.len();
-        let locks = self.held();
-        let temps = self.temp_count;
-        let frames: Vec<(usize, usize)> = self
-            .loop_frames
-            .iter()
-            .map(|f| (f.break_states.len(), f.continue_states.len()))
-            .collect();
+        let before = self.state();
         let guessed = std::mem::take(&mut self.guessed);
         let found = check(self);
-        let result = (found, std::mem::replace(&mut self.guessed, guessed));
-        self.vars = vars;
-        self.settled_loops = settled;
-        self.take_errors_after(reported);
-        self.unlock_to(locks);
-        self.open_temps.retain(|t| t.id < temps);
-        for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(frames) {
+        self.go_back(before);
+        (found, std::mem::replace(&mut self.guessed, guessed))
+    }
+
+    /// Does `check`. If that finds a mistake, everything is as before, and there is no result.
+    pub(super) fn unless_wrong<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        let before = self.state();
+        let found = check(self);
+        if self.diagnostics.len() == before.reported {
+            return Some(found);
+        }
+        self.go_back(before);
+        None
+    }
+
+    fn state(&self) -> State {
+        State {
+            vars: self.vars.clone(),
+            settled: self.settled_loops.clone(),
+            reported: self.diagnostics.len(),
+            locks: self.held(),
+            temps: self.temp_count,
+            frames: self.loop_frames.iter().map(|f| (f.break_states.len(), f.continue_states.len())).collect(),
+        }
+    }
+
+    fn go_back(&mut self, before: State) {
+        self.vars = before.vars;
+        self.settled_loops = before.settled;
+        self.take_errors_after(before.reported);
+        self.unlock_to(before.locks);
+        self.open_temps.retain(|t| t.id < before.temps);
+        for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(before.frames) {
             frame.break_states.truncate(breaks);
             frame.continue_states.truncate(continues);
         }
-        result
     }
 
     /// Fits a written type to an actual one, and records what each type parameter in it has to be.
@@ -3401,7 +3434,8 @@ impl<'a> FnChecker<'a> {
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
         let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
-        let (problem, code) = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
+        let is_built_in = is_builtin_function(&name.name) || [BUILTIN_ASSERT, REPLACE, SAME_PLACE].contains(&&*name.name);
+        let (problem, code) = if is_built_in {
             (built_in(&name.name), "not-a-value")
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
@@ -3411,7 +3445,7 @@ impl<'a> FnChecker<'a> {
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
-        } else if matches!(name.name.as_str(), "assert" | "replace") {
+        } else if matches!(name.name.as_str(), "assert" | "replace" | "same_place") {
             (built_in(&name.name), "not-a-value")
         } else {
             return None;

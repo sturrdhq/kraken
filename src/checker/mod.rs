@@ -7,7 +7,7 @@ use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
     CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, LetterOp, ListOp,
-    MAX_ARRAY_BYTES, NumberOp, REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, bytes_view, has_unknown_ty, is_bytes, is_view,
+    MAX_ARRAY_BYTES, NumberOp, REPLACE, SAME_PLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, bytes_view, has_unknown_ty, is_bytes, is_view,
     item_expected, pointee_expected,
 };
 
@@ -41,6 +41,7 @@ mod stmts;
 mod taken;
 mod temporary;
 mod traits;
+mod unused_lines;
 mod uses;
 mod wording;
 mod written;
@@ -64,17 +65,18 @@ pub(crate) use generics::{replace_self, type_to_expr};
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
-use quoted::{Values, becomes_str, known_so_far, quoted_fits, value_of};
+use quoted::{Values, becomes_str, gives_only_quoted, known_so_far, points_to_text, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
-pub(crate) use quoted::has_only_quoted;
+pub(crate) use quoted::{copied_by, has_only_quoted, is_key_to_read};
 pub(crate) use traits::is_name_of;
+pub(crate) use unused_lines::without_semicolon;
 pub(crate) use wording::only_reads;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OPEN_NONE, OptionalUse, Wanted, count, extra_ref, how_to_fit,
-    in_module_of, is_built_in_member, letter_too_large, letters_or_parts, listed, or_in_docs, or_similar, short,
-    takes_no_self, takes_self, wrong_arguments,
+    how_to_meet, in_module_of, is_built_in_member, letter_too_large, letters_or_parts, listed, or_in_docs, or_similar,
+    short, takes_no_self, takes_self, wrong_arguments,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -561,6 +563,13 @@ struct ExprInfo {
 }
 
 impl ExprInfo {
+    /// Leaves nothing of the value, after an error about it. Only whether it `diverges` stays.
+    #[cold]
+    #[inline(never)]
+    fn become_error(&mut self) {
+        *self = Self { diverges: self.diverges, ..Self::error() };
+    }
+
     fn error() -> Self {
         Self {
             ty: Type::Error,
@@ -975,6 +984,13 @@ struct FnChecker<'a> {
     call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
     statement: Option<Span>,
+    /// Where in its block the statement stands that is checked now.
+    line: unused_lines::Line,
+    /// Lines that are only a value that the function could give back. They are reported only if the function can't get
+    /// to its end, because otherwise the error that a `return` is missing says it better.
+    kept_values: Vec<Diagnostic>,
+    /// The last line of an `else` block that has to give a value. If it ends with `;`, the block has an error of its own.
+    else_value_end: Option<Span>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -1107,6 +1123,9 @@ impl<'a> FnChecker<'a> {
             only_reads: false,
             call_before_else: None,
             statement: None,
+            line: unused_lines::Line::First,
+            kept_values: Vec::new(),
+            else_value_end: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
             body: None,
@@ -1205,6 +1224,15 @@ impl<'a> FnChecker<'a> {
             }
             Some(_) => {}
         }
+    }
+
+    /// Reports what `make` gives. For the functions that call themselves: each value in them needs room on the stack in
+    /// every step, without optimization also if this step has no mistake.
+    #[cold]
+    #[inline(never)]
+    fn report_made(&mut self, make: impl FnOnce(&Self) -> Diagnostic) {
+        let found = make(self);
+        self.report(found);
     }
 
     /// Where the same error already is in `diagnostics`.

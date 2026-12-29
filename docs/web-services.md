@@ -84,7 +84,7 @@ struct Piece { text: str }
 
 fn ask(text: &str, key: &str) fails CallError {
     let call = Call.post("https://api.example.com/ask").bearer(key)
-    let mut answer = try call.json(&Question(text: text)).open()
+    let mut answer = try call.json(&Question(text: text.copy())).open()
     while true {
         let event = (try answer.next_event()) else { break }
         let piece: Piece = json.parse(&event.data) else _ { continue }

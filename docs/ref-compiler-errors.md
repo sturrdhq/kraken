@@ -194,6 +194,29 @@ error: type mismatch: expected `int`, found `&str`
 
 **Fix:** Change one of the two, or [convert](ref-conversions.md) the value.
 
+### missing-copy
+
+A `str` is needed, but the text is a `&str`, which only points at a text. Only [text in quotes](ref-text.md#where-a-str-is-needed) becomes a `str` by itself.
+
+```kraken error
+struct User { name: str }
+
+fn main() {
+    let line = "Ada admin"
+    let user = User(name: line[0..3])
+    print(user.name)
+}
+```
+
+```text
+error: type mismatch: expected `str`, found `&str`
+  = note: a `str` has a text of its own, and a `&str` only points to one
+  = help: copy the text:
+              let user = User(name: line[0..3].copy())
+```
+
+**Fix:** Copy the text, as the message shows. `kraken lint --fix` does it in the whole program. If the function or the struct only reads the text, it can also take a `&str`.
+
 ### cannot-apply
 
 The operator doesn't work for these types. Two number types never mix by themselves.
@@ -323,6 +346,23 @@ error: `log` does not return a value
 ```
 
 **Fix:** Call it on a line of its own.
+
+### unused-value
+
+A line is only a value, and [nothing uses it](ref-syntax.md#lines-that-do-nothing).
+
+```kraken body error
+let mut count = 0
+count == 1
+print(count)
+```
+
+```text
+error: nothing uses this comparison
+  = help: to give `count` a new value, write `=` instead of `==`
+```
+
+**Fix:** Do what the message says for this line. Often an operator such as `||` or `-` has to go to the end of the line before.
 
 ### range-value
 
@@ -636,7 +676,21 @@ error: `.finish()` takes `self` by value, not a borrow
 
 ### missing-return
 
-A path through the function has no `return`.
+A path through the function has no `return`. That is also so if the last line is only the value, because a function never gives it back [by itself](ref-functions.md#return).
+
+```kraken error
+fn next(n: int) -> int { n + 1 }
+
+fn main() { print(next(1)) }
+```
+
+```text
+error: `next` can finish without returning a value
+  = help: a function only gives back a value with `return`, so write it before the value:
+              fn next(n: int) -> int { return n + 1 }
+```
+
+Or it returns only in some cases:
 
 ```kraken error
 fn sign(n: int) -> int {
@@ -651,7 +705,7 @@ error: `sign` can finish without returning a value
   = help: add a `return` with a value of type `int` after the `if`
 ```
 
-**Fix:** Add one at the end.
+**Fix:** Write `return` before the value, or add a `return` at the end.
 
 ### missing-return-value
 
@@ -1875,7 +1929,7 @@ error: `equals` has the wrong signature for `==`
 struct Point {
     x: int
 
-    fn equals(&self, other: &Point) -> bool { return *self == *other }
+    fn equals(&self, other: &Point) -> bool { return self == other }
 }
 
 fn main() { print(Point(x: 1) == Point(x: 1)) }
@@ -1883,10 +1937,10 @@ fn main() { print(Point(x: 1) == Point(x: 1)) }
 
 ```text
 error: `equals` calls itself directly, which would loop forever
-  = help: compare the fields directly instead
+  = help: compare the fields instead. To ask whether both are the same value in memory, write `same_place(self, other)`
 ```
 
-**Fix:** Compare the fields.
+**Fix:** Compare the fields: `return self.x == other.x`.
 
 ### next-signature
 
@@ -2858,7 +2912,7 @@ fn main() {
 error: `show` only works with a function that gives a value
 ```
 
-**Fix:** Give a value in the last line of the closure, or use another function.
+**Fix:** Give a result with `return`, or use another function.
 
 ## Modules
 

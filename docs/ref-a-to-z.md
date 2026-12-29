@@ -321,6 +321,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`fill`](std-template.md#fill) | `std/template` · Puts the values into the places of a template. |
 | [`.filter`](ref-lists.md#filter) | A list with the items that f says yes to. |
 | [`.find`](ref-all-methods.md#find) |  |
+| [`.first`](ref-lists.md#first) | A pointer to the first item, or none if the list is empty. |
 | [`float`](ref-floats.md#types) | float is another name for f64. |
 | [`float`](std-random.md#float) | `std/random` · A number from 0 up to 1. |
 | [`.floor`](ref-floats.md#floor) | The next whole number below, as a float. |
@@ -447,6 +448,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 
 | Name | What it is |
 | :--- | :--- |
+| [`.last`](ref-lists.md#last) | A pointer to the last item, or none if the list is empty. |
 | [`.len`](ref-all-methods.md#len) |  |
 | [`lerp`](std-math.md#lerp) | `std/math` · Linearly interpolates between `a` and `b` by factor `t`. |
 | [`let`](ref-variables.md#let) | let name = value makes a variable. |
@@ -514,6 +516,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.next_key`](ref-maps.md#next_key) | The keys one by one, for an iterator over a map of your own. |
 | [`none`](ref-optionals.md) | `T?` and `none`. |
 | [`Nothing`](std-collections.md#nothing) | `std/collections` · A value that has nothing in it. |
+| [`NotReceived`](std-sync.md#notreceived) | `std/sync` · Why `try_recv` or `recv_timeout` got no value. |
 | [`NotSent`](std-sync.md#notsent) | `std/sync` · Why `try_send` or `send_timeout` could not send a value. |
 | [`NotSent.value`](std-sync.md#notsentvalue) | `std/sync` · The value that was not sent. |
 | [`now_ms`](std-clock.md#now_ms) | `std/clock` · Returns the current wall-clock time as milliseconds since the Unix epoch (1970-01-01T00:00:00Z). |

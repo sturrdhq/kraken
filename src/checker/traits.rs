@@ -1109,11 +1109,14 @@ impl<'a> FnChecker<'a> {
         Some(ExprInfo::primitive(Type::Str))
     }
 
-    /// True if the trait is `Equatable` and the type has it without an `equals`: then `==` compares every field.
+    /// True if the trait is `Equatable`, and what a `ty` points at has it without an `equals`: `==` compares every field, or
+    /// what two pointers lead to.
     fn compares_by_language(&self, of_trait: &str, ty: &Type) -> bool {
-        let value = ty.behind_pointers();
+        let value = value_behind(ty);
+        let has_own = matches!(value, Type::Struct(name) | Type::Enum(name)
+            if self.registry.has_equals(name) || self.registry.stand_ins.contains(name));
         of_trait == EQUATABLE
-            && !TypeRegistry::named(value).is_some_and(|name| self.registry.has_equals(name) || self.registry.stand_ins.contains(name))
+            && !has_own
             && self.registry.has_trait(value, EQUATABLE, self.limits) == HasTrait::Yes
     }
 
@@ -1128,14 +1131,14 @@ impl<'a> FnChecker<'a> {
         name: &Ident,
     ) -> Option<ExprInfo> {
         let of_trait = self.registry.by_limit.get(&name.span).filter(|_| name.name == EQUALS)?;
-        if !self.compares_by_language(of_trait, &recv.ty) {
+        // A `T` that is a `&str` looks the same here as a pointer to a `T` that is a `str`. The argument tells which it is.
+        let other = args.last().map_or_else(|| recv.ty.clone(), |arg| self.type_of(&arg.value).0);
+        if !self.compares_by_language(of_trait, &other) {
             return None;
         }
         if let Some(place) = &recv.place {
             self.check_place_not_locked(place, false, "use", object.span);
         }
-        // A `T` that is a `&str` looks the same here as a pointer to a `T` that is a `str`. The argument tells which it is.
-        let other = args.last().map_or_else(|| recv.ty.clone(), |arg| self.type_of(&arg.value).0);
         Some(self.check_two_equal(value_behind(&other), Some(&recv.ty), args, span))
     }
 
@@ -1237,9 +1240,14 @@ fn wrong_rule(of_trait: &str, owner: &str, i: &ImplDecl) -> Option<Diagnostic> {
     })
 }
 
-/// The type of the value that an argument for `&Self` points at. A `&str` is a pointer to a `str` here.
+/// The type of the value that an argument for `&Self` points at. A `&str` is a pointer to a `str` here, and behind a `&&User`
+/// is another pointer.
 fn value_behind(ty: &Type) -> &Type {
-    if *ty == Type::StrView { &Type::Str } else { ty.behind_pointers() }
+    match ty {
+        Type::StrView => &Type::Str,
+        Type::Ref { inner, .. } => inner,
+        ty => ty,
+    }
 }
 
 /// How many pointers are in front of a value.

@@ -126,11 +126,11 @@ fn test_NAME(keys: u64) {
         if (x >> 8) % 4 == 0 {
             // A new key gets the value. One that is there keeps its own, and what comes back can change it.
             let made = val_NAME(n + step)
-            if (x >> 12) % 2 == 0 { m.get_or_insert(AMPk, made) } else { m.get_or_insert(key_NAME(n), made) }
+            if (x >> 12) % 2 == 0 { m.get_or_insert(KCOPY, made) } else { m.get_or_insert(key_NAME(n), made) }
             let i = at else pairs.len()
             if at.is_none() { pairs.push(Pair_NAME(k: key_NAME(n), v: val_NAME(n + step))) }
             if (x >> 13) % 2 == 0 {
-                *m.get_or_insert(k, val_NAME(0)) = val_NAME(step)
+                *m.get_or_insert(KCOPY, val_NAME(0)) = val_NAME(step)
                 pairs[i].v = val_NAME(step)
             }
             // First it mostly fills, then it mostly empties, and so on.
@@ -169,6 +169,46 @@ fn test_NAME(keys: u64) {
     }
     print("NAME", m.len())
 }
+
+/// Many maps that never get large. A table with fewer than 8 slots can be full, and grows in another way than larger ones.
+fn small_NAME() {
+    let mut x = 1181783497276652981u64
+    let mut entries = 0usize
+    for round in 0..1200 {
+        let mut m: [KEY: VAL] = [:]
+        let mut pairs: [Pair_NAME] = []
+        x = next(x)
+        let keys = 1 + (x >> 30) % 11
+        for step in 0..(x >> 40) % 20 {
+            x = next(x)
+            let n = ((x >> 20) % keys) as int
+            let at = find_NAME(&pairs, &key_NAME(n))
+            let new = val_NAME(round + step as int)
+            when x % 12 {
+                0 | 1 {
+                    let gone = m.remove(AMPkey_NAME(n))
+                    assert(gone.is_some() == at.is_some())
+                    if at.is_some() { let _ = pairs.remove(at else 0) }
+                }
+                2 | 3 {
+                    m.get_or_insert(key_NAME(n), new)
+                    if at.is_none() { pairs.push(Pair_NAME(k: key_NAME(n), v: val_NAME(round + step as int))) }
+                }
+                4 { m.reserve(((x >> 40) % 9) as int) }
+                5 { m = m.copy() }
+                _ {
+                    m[key_NAME(n)] = new
+                    let pair = Pair_NAME(k: key_NAME(n), v: val_NAME(round + step as int))
+                    if at.is_some() { pairs[at else 0] = pair } else { pairs.push(pair) }
+                }
+            }
+            check_NAME(&m, &pairs)
+            for n in 0..11 { assert(m.contains(AMPkey_NAME(n)) == find_NAME(&pairs, &key_NAME(n)).is_some()) }
+        }
+        entries += m.len()
+    }
+    print("small NAME", entries)
+}
 "#;
 
 #[test]
@@ -199,15 +239,15 @@ fn maps_do_the_same_as_a_plain_list() {
             .replace("KCOPY", if key_is_text { "k.copy()" } else { "k" })
             .replace("VCOPY", if val_is_small { "v" } else { "v.copy()" })
             .replace("AMP", if key_is_text { "&" } else { "" });
-        main += &format!("    test_{name}({keys})\n");
+        main += &format!("    test_{name}({keys})\n    small_{name}()\n");
     }
     let dir = TempDir::new("list");
     let code = c_code(&dir.0, &(program + &main + "}\n"));
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
-    // These maps are small. In the second program, all tables with 8 slots or more have a salt, as large ones do.
-    for code in [&code, &with_salts_from(&code, "8")] {
+    // These maps are small. In the second program, all tables with 16 slots or more have a salt, as large ones do.
+    for code in [&code, &with_salts_from(&code, "16")] {
         let out = run_checked(&build(&dir.0, "checked", code, &checks));
-        assert_eq!(out.lines().count(), kinds.len(), "{out}");
+        assert_eq!(out.lines().count(), kinds.len() * 2, "{out}");
     }
 }
 
@@ -391,9 +431,9 @@ fn the_first_parts_of_several_maps_make_a_new_one_quickly() {
 fn a_map_takes_one_byte_for_each_slot() {
     let dir = TempDir::new("memory");
     let program = build(&dir.0, "counted", &counted(&c_code(&dir.0, COUNTED)), &["-O2"]);
-    // Up to 7 of 8 slots can be full, or 3 of 4. Each has a key and a value of 8 bytes, and its mark. 8 marks are the
-    // fewest.
-    for (n, slots) in [(1, 4), (3, 4), (4, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
+    // Up to 7 of 8 slots can be full, and all of a table with fewer. Each has a key and a value of 8 bytes, and its mark.
+    // 8 marks are the fewest.
+    for (n, slots) in [(1, 1), (2, 4), (4, 4), (5, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
         let out = run(&program, &["nothing", &n.to_string()]);
         // A large table also has a number of 8 bytes.
         let bytes = slots * 16 + slots.max(8) + if slots < 1024 { 0 } else { 8 };
@@ -446,7 +486,7 @@ fn values_with_nothing_in_them_do_the_same_as_in_rust() {
     assert_eq!(run_checked(&build(&dir.0, "kraken", &code, &checked)), run(&rust, &[]));
 
     // All entries share one value, so tasks with maps of their own would write to it at the same time.
-    let start = code.find("kr_fn_new_one(KrS_Bell v0[restrict static 1]) {").expect("the function in C");
+    let start = code.find("kr_fn_new_one(KrS_Bell v0[restrict KR_READABLE]) {").expect("the function in C");
     let body = code[start..].split("\n}").next().unwrap();
     assert!(body.contains("(*v1)") && !body.contains("(*v1) ="), "{body}");
 }

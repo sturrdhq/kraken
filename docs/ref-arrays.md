@@ -51,7 +51,7 @@ These methods are the same as for a list:
 | Method | What it does |
 | :--- | :--- |
 | [`len`](ref-lists.md#len), [`is_empty`](ref-lists.md#is_empty) | The length |
-| [`get`](ref-lists.md#get), [`slice`](ref-lists.md#slice) | An item or a part, or `none` |
+| [`get`](ref-lists.md#get), [`first`](ref-lists.md#first), [`last`](ref-lists.md#last), [`slice`](ref-lists.md#slice) | An item or a part, or `none` |
 | [`contains`](ref-lists.md#contains), [`index_of`](ref-lists.md#index_of) | Search |
 | [`swap`](ref-lists.md#swap) | Swaps two items |
 | [`sort_by`](ref-lists.md#sort_by) | Sorts the items |

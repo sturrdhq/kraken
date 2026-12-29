@@ -397,6 +397,64 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A line that starts with an operator that can't begin a value, such as `&&` or `+`, after the line `last` that
+    /// gives a value: it was probably meant as the end of that one. Says so, leaves out the line and gives true. After
+    /// another line, the error stays "expected expression".
+    fn ends_line_before(&mut self, last: &Stmt) -> bool {
+        let op = self.peek();
+        let only_between = matches!(
+            op.kind,
+            TokenKind::AmpAmp
+                | TokenKind::Plus
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::Gt
+                | TokenKind::LtEq
+                | TokenKind::GtEq
+                | TokenKind::LtLt
+                | TokenKind::GtGt
+                | TokenKind::Caret
+                | TokenKind::Question
+        );
+        let before = self.pos.checked_sub(1).and_then(|at| self.tokens.get(at));
+        let after_newline = before.is_some_and(|token| token.kind == TokenKind::Newline);
+        if !only_between || !after_newline {
+            return false;
+        }
+        if !matches!(last.kind, StmtKind::Let { .. } | StmtKind::Assign { .. } | StmtKind::Fail(_) | StmtKind::Return(Some(_))) {
+            return false;
+        }
+        let Some(end) = self.tokens[..self.pos].iter().rev().find(|token| token.kind != TokenKind::Newline) else {
+            return false;
+        };
+        let op = op.clone();
+        let shown = op.kind.describe();
+        let mut found = Diagnostic::error(format!("a line can't start with {shown}"), op.span)
+            .with_primary_label("so this is a line of its own")
+            .with_label(Span::new(end.span.end.saturating_sub(1), end.span.end), "the line ends here")
+            .with_help(format!("to go on with the line before, put the {shown} at its end"));
+        // After a `;` the operator would not join the two lines, and after the `}` of a block it would be hard to read.
+        // The end can be that of a line that was left out before, with an operator at its start too.
+        if !matches!(end.kind, TokenKind::Semicolon | TokenKind::RBrace) {
+            let next = self.peek_at(1);
+            let rest = if matches!(next.kind, TokenKind::Newline | TokenKind::Eof) { op.span.end } else { next.span.start };
+            let text = shown.trim_matches('`');
+            found = found
+                .with_change(Span::new(end.span.end, end.span.end), format!(" {text}"))
+                .with_change(Span::new(op.span.start, rest), String::new());
+        }
+        self.diagnostics.push(found);
+        let at = self.pos;
+        self.sync_stmt();
+        if self.pos == at {
+            self.bump();
+        }
+        true
+    }
+
     fn sync_stmt(&mut self) {
         while !self.is_eof() && !self.at_missing_brace() {
             match self.peek_kind() {
@@ -1986,6 +2044,12 @@ impl<'a> Parser<'a> {
                 }
                 let before = self.pos;
                 self.unfinished = None;
+                if let Some(last) = stmts.last()
+                    && self.ends_line_before(last)
+                {
+                    self.skip_separators();
+                    continue;
+                }
                 match self.parse_stmt() {
                     Ok(stmt) => {
                         max_h = max_h.max(self.expr_height);
@@ -4516,6 +4580,49 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         for (body, want) in refused {
             assert_eq!(first_error(&format!("fn main() {{ {body} }}")), want, "{body}");
         }
+    }
+
+    /// A line that starts with an operator that can't begin a value, after a line with a value, was probably meant as the
+    /// end of that line. The changes put the operator there.
+    #[test]
+    fn a_line_that_starts_with_an_operator_between_values() {
+        let joined = |src: &str| {
+            let (_, errors) = parse_with_recovery(&lexer::lex(src).expect("lexes"));
+            let first = errors.first().unwrap_or_else(|| panic!("no error in {src}"));
+            let mut out = src.to_string();
+            let mut change = first.change.clone();
+            change.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+            change.iter().for_each(|(span, new)| out.replace_range(span.start..span.end, new));
+            (first.message.clone(), first.help.clone().unwrap_or_default(), out, errors.len())
+        };
+        for (before, line, after) in [
+            ("let x = a", "+ b", "let x = a +\n    b"),
+            ("x = f(a)", "&& b", "x = f(a) &&\n    b"),
+            ("return a", "== b", "return a ==\n    b"),
+            ("let x = c", "? 1 : 2", "let x = c ?\n    1 : 2"),
+            ("fail a", "/ 2", "fail a /\n    2"),
+        ] {
+            let src = format!("fn main() {{\n{before}\n    {line}\n}}");
+            let op = line.split(' ').next().unwrap();
+            let (message, help, out, count) = joined(&src);
+            assert_eq!(message, format!("a line can't start with `{op}`"), "{src}");
+            assert_eq!(help, format!("to go on with the line before, put the `{op}` at its end"), "{src}");
+            assert_eq!(out, format!("fn main() {{\n{after}\n}}"), "{src}");
+            assert_eq!(count, 1, "{src}");
+        }
+        // After a `;` or a block, the same error, but nothing to copy. Two such lines are two errors.
+        for (src, count) in [
+            ("fn main() {\nlet x = a;\n    + b\n}", 1),
+            ("fn main() {\nlet x = if c { 1 } else { 2 }\n    + b\n}", 1),
+            ("fn main() {\nlet x = a\n    + b\n    + c\n}", 2),
+        ] {
+            let (_, errors) = parse_with_recovery(&lexer::lex(src).expect("lexes"));
+            assert_eq!(errors.iter().filter(|e| e.message == "a line can't start with `+`").count(), count, "{src}");
+            assert!(count == 2 || errors[0].change.is_empty(), "{src}");
+        }
+        // After a line without a value, and for an operator that can begin one, the errors stay as they were.
+        assert_eq!(first_error("fn main() {\nprint(a)\n    + b\n}"), "expected expression, found `+`");
+        assert!(parse_with_recovery(&lexer::lex("fn main() {\nlet x = a\n    - b\n}").unwrap()).1.is_empty());
     }
 
     fn first_error(src: &str) -> String {

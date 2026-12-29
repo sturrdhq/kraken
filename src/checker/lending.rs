@@ -86,6 +86,13 @@ impl FnChecker<'_> {
         if only_reads {
             return self.needs_mut(expected, value, wanted);
         }
+        if let Wanted::Else(end) = wanted
+            && !mutable
+            && self.registry.is_auto_copy(inner)
+        {
+            let help = format!("before the `else` is a `{expected}`, which only points at the value, so add `.copy()` to get the `{inner}` itself");
+            return Some((help, vec![(at(end), ".copy()".to_string())]));
+        }
         if let ExprKind::Unary { op: UnaryOp::Deref, expr: pointer } = &value.kind
             && (!mutable || actual.place.as_ref().is_some_and(|place| place.mutable))
         {
@@ -154,8 +161,8 @@ impl FnChecker<'_> {
             _ if is_there => ("", Vec::new()),
             Type::Ref { mutable: false, .. } if self.registry.is_auto_copy(given.behind_pointers()) => (" of both", in_front(value, "*")),
             Type::Ref { mutable: false, .. } => copy,
-            // A text that is only read becomes a `str` of its own.
-            Type::StrView => ("", Vec::new()),
+            Type::StrView if gives_only_quoted(value) => ("", Vec::new()),
+            Type::StrView => copy,
             _ if is_place(value) && !self.registry.is_auto_copy(given) && !self.is_last_use(value) => copy,
             _ => ("", Vec::new()),
         };
@@ -257,7 +264,7 @@ impl FnChecker<'_> {
         match wanted {
             // The function has no pointer to it, so it can't change it.
             Wanted::Param(_) => false,
-            Wanted::Here => true,
+            Wanted::Here | Wanted::Else(_) => true,
             // What belongs to the function is gone after it.
             Wanted::Return(_) => root.is_some_and(|id| matches!(self.vars[id].ty, Type::Ref { .. })),
         }

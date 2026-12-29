@@ -647,7 +647,7 @@ fn main() {
 //> ...
 //> 6 |     area(1, a)
 //>   |             ^ expected `str?`, found `&str?`
-//>   = help: the text can be missing, so it isn't copied by itself: use `a.copy()`
+//>   = help: copy the text, if there is one: `a.copy()`
 //>
 //> error: `area` takes 2 arguments, found 1
 //>  --> main.kr:7:5
@@ -657,6 +657,58 @@ fn main() {
 //> ...
 //> 7 |     area(1)
 //>   |     ^^^^^^^
+
+=== a text that is only pointed to
+fn add(names: &mut [str], line: &str) {
+    for word in line.split(" ") {
+        names.push(word)
+    }
+}
+
+fn main() {
+    let mut names: [str] = ["Ada"]
+    add(&mut names, "Bo Cleo")
+    print(names)
+}
+//> error: type mismatch: expected `str`, found `&str`
+//>  --> main.kr:3:20
+//>   |
+//> 3 |         names.push(word)
+//>   |                    ^^^^
+//>   = note: a `str` has a text of its own, and a `&str` only points to one
+//>   = help: copy the text:
+//>               names.push(word.copy())
+
+=== a text behind a sign
+struct User { name: str }
+
+fn title(user: &User) -> str { return &user.name }
+
+fn main() { print(title(&User(name: "Ada"))) }
+//> error: type mismatch: expected `str`, found `&str`
+//>  --> main.kr:3:39
+//>   |
+//> 3 | fn title(user: &User) -> str { return &user.name }
+//>   |                                       ^^^^^^^^^^
+//>   = note: a `str` has a text of its own, and a `&str` only points to one
+//>   = help: copy the text:
+//>               fn title(user: &User) -> str { return user.name.copy() }
+
+=== a text over several lines
+fn first(line: &str) -> str {
+    return line
+        .trim()
+}
+
+fn main() { print(first(" a ")) }
+//> error: type mismatch: expected `str`, found `&str`
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     return line
+//>   |            ^^^^
+//>   = note: a `str` has a text of its own, and a `&str` only points to one
+//>   = help: copy the text:
+//>               .trim().copy()
 
 === wrong result
 fn f(a: i32) -> i64 { return a }
@@ -3354,3 +3406,474 @@ fn main() {}
 //> 3 |     print(line.starts_with(name), line == name)
 //>   |                                   ^^^^^^^^^^^^
 //>   = help: the bytes of a text are `name.bytes()`
+
+=== a line that starts with an operator
+fn small(x: int) -> bool { return x < 10 }
+fn is_seven(x: int) -> bool { return x == 77 }
+fn main() {
+    let found = small(77)
+        || is_seven(77)
+    print(found)
+}
+//> error: this line does nothing
+//>  --> main.kr:5:9
+//>   |
+//> 4 |     let found = small(77)
+//>   |                         - the line ends here
+//> 5 |         || is_seven(77)
+//>   |         ^^^^^^^^^^^^^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `||` at its end:
+//>               let found = small(77) ||
+//>                   is_seven(77)
+
+=== a line after return that starts with an operator
+fn twice(x: int) -> int {
+    return x * 2
+        - 1
+}
+fn main() { print(twice(2)) }
+//> error: this line does nothing
+//>  --> main.kr:3:9
+//>   |
+//> 2 |     return x * 2
+//>   |                - the line ends here
+//> 3 |         - 1
+//>   |         ^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `-` at its end:
+//>               return x * 2 -
+//>                   1
+
+=== a line that starts with an operator after a semicolon
+fn main() {
+    let a = 1
+    let y = a;
+        - a
+    print(y)
+}
+//> error: this line does nothing
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let y = a;
+//>   |             - the line ends here
+//> 4 |         - a
+//>   |         ^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `-` at its end
+
+=== a function of a module alone
+import "std/sync"
+fn main() {
+    sync.yield_now
+}
+//> error: nothing uses this name
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     sync.yield_now
+//>   |     ^^^^^^^^^^^^^^
+//>   = help: to call it, write `()` after `yield_now`
+
+=== a comparison of a call alone
+fn g() -> int { return 1 }
+fn main() {
+    g() == 1
+}
+//> error: nothing uses this comparison
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     g() == 1
+//>   |     ^^^^^^^^
+//>   = help: leave it out, or use it
+
+=== a function name alone
+fn go() { print(1) }
+fn main() {
+    go
+}
+//> error: nothing uses this name
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     go
+//>   |     ^^
+//>   = help: to call it, write `go()`
+
+=== a comparison for a new value
+fn main() {
+    let mut count = 0
+    count == 1
+    print(count)
+}
+//> error: nothing uses this comparison
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     count == 1
+//>   |     ^^^^^^^^^^
+//>   = help: to give `count` a new value, write `=` instead of `==`
+
+=== a last line without return
+fn twice(x: int) -> int {
+    let y = x * 2
+    when y {
+        0 { 1 }
+        _ { y }
+    }
+}
+fn main() { print(twice(2)) }
+//> error: `twice` can finish without returning a value
+//>  --> main.kr:4:13
+//>   |
+//> 1 | fn twice(x: int) -> int {
+//>   |                     --- must return `int`
+//> ...
+//> 4 |         0 { 1 }
+//>   |             ^ this value isn't returned
+//>   = help: a function only gives back a value with `return`, so write it before the value:
+//>               0 { return 1 }
+
+=== a line that starts with an operator that can't begin a value
+fn small(x: int) -> bool { return x < 10 }
+fn main() {
+    let found = small(77)
+        && small(5)
+    print(found)
+}
+//> error: a line can't start with `&&`
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let found = small(77)
+//>   |                         - the line ends here
+//> 4 |         && small(5)
+//>   |         ^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `&&` at its end:
+//>               let found = small(77) &&
+//>                   small(5)
+
+=== a line that starts with an operator that can't begin a value after a semicolon
+fn main() {
+    let a = 1
+    let y = a;
+        + a
+    print(y)
+}
+//> error: a line can't start with `+`
+//>  --> main.kr:4:9
+//>   |
+//> 3 |     let y = a;
+//>   |              - the line ends here
+//> 4 |         + a
+//>   |         ^ so this is a line of its own
+//>   = help: to go on with the line before, put the `+` at its end
+
+=== an operator that can't begin a value after a line without one
+fn main() {
+    let a = 1
+    print(a)
+        == 2
+}
+//> error: expected expression, found `==`
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         == 2
+//>   |         ^^
+
+=== receiving without an else
+import "std/sync"
+
+fn show(n: int?) -> str { return f"{n else -1}" }
+
+fn take(r: &sync.Receiver[int]) -> int? { return r.try_recv() }
+
+fn main() {
+    let c = sync.channel[int](4)
+    let r = &c.receiver
+    let _ = r.recv_timeout(100)
+    r.try_recv()
+    if let n = r.try_recv() { print(n) }
+    print(show(r.try_recv()), r.try_recv() == none, r.recv_timeout(1).is_some())
+    let last = r.recv_timeout(100)
+    print(last else 0)
+    if let n = r.recv_timeout(100) { print(n) }
+}
+//> error: unhandled error from `try_recv`
+//>    --> main.kr:5:50
+//>     |
+//>   5 | fn take(r: &sync.Receiver[int]) -> int? { return r.try_recv() }
+//>     |                                                  ^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:296:39
+//>     |
+//> 296 |     pub fn try_recv(&self) -> T fails NotReceived {
+//>     |                                       ----------- can fail with `std/sync.NotReceived`
+//>     = note: `try_recv` gives no `none`. Its error says why there is no value: there is nothing now (`Empty`), or all senders are gone (`NoSender`)
+//>     = help: say what happens if no value comes. To give back `none` then, write:
+//>                 fn take(r: &sync.Receiver[int]) -> int? { return r.try_recv() else { return none } }
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:10:13
+//>     |
+//>  10 |     let _ = r.recv_timeout(100)
+//>     |             ^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: if it doesn't matter whether a value came, say so:
+//>                 r.recv_timeout(100) else _ {}
+//>
+//> error: unhandled error from `try_recv`
+//>    --> main.kr:11:5
+//>     |
+//>  11 |     r.try_recv()
+//>     |     ^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:296:39
+//>     |
+//> 296 |     pub fn try_recv(&self) -> T fails NotReceived {
+//>     |                                       ----------- can fail with `std/sync.NotReceived`
+//>     = note: `try_recv` gives no `none`. Its error says why there is no value: there is nothing now (`Empty`), or all senders are gone (`NoSender`)
+//>     = help: if it doesn't matter whether a value came, say so:
+//>                 r.try_recv() else _ {}
+//>
+//> error: unhandled error from `try_recv`
+//>    --> main.kr:12:16
+//>     |
+//>  12 |     if let n = r.try_recv() { print(n) }
+//>     |                ^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:296:39
+//>     |
+//> 296 |     pub fn try_recv(&self) -> T fails NotReceived {
+//>     |                                       ----------- can fail with `std/sync.NotReceived`
+//>     = note: `try_recv` gives no `none`. Its error says why there is no value: there is nothing now (`Empty`), or all senders are gone (`NoSender`)
+//>     = help: take the value before the `if`, and say there what happens if none comes: `let n = ... else { ... }`
+//>
+//> error: unhandled error from `try_recv`
+//>    --> main.kr:13:16
+//>     |
+//>  13 |     print(show(r.try_recv()), r.try_recv() == none, r.recv_timeout(1).is_some())
+//>     |                ^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:296:39
+//>     |
+//> 296 |     pub fn try_recv(&self) -> T fails NotReceived {
+//>     |                                       ----------- can fail with `std/sync.NotReceived`
+//>     = note: `try_recv` gives no `none`. Its error says why there is no value: there is nothing now (`Empty`), or all senders are gone (`NoSender`)
+//>     = help: say behind the call what happens if no value comes, such as `else _ { return }` or `else err { ... }`
+//>
+//> error: unhandled error from `try_recv`
+//>    --> main.kr:13:31
+//>     |
+//>  13 |     print(show(r.try_recv()), r.try_recv() == none, r.recv_timeout(1).is_some())
+//>     |                               ^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:296:39
+//>     |
+//> 296 |     pub fn try_recv(&self) -> T fails NotReceived {
+//>     |                                       ----------- can fail with `std/sync.NotReceived`
+//>     = note: `try_recv` gives no `none`. Its error says why there is no value: there is nothing now (`Empty`), or all senders are gone (`NoSender`)
+//>     = help: say behind the call what happens if no value comes, such as `else _ { return }` or `else err { ... }`
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:13:53
+//>     |
+//>  13 |     print(show(r.try_recv()), r.try_recv() == none, r.recv_timeout(1).is_some())
+//>     |                                                     ^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: say behind the call what happens if no value comes, such as `else _ { return }` or `else err { ... }`
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:14:16
+//>     |
+//>  14 |     let last = r.recv_timeout(100)
+//>     |                ^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: say what happens if no value comes. With this, the rest of the function doesn't run:
+//>                 let last = r.recv_timeout(100) else { return }
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:16:16
+//>     |
+//>  16 |     if let n = r.recv_timeout(100) { print(n) }
+//>     |                ^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: take the value before the `if`, and leave here if none comes:
+//>             let n = r.recv_timeout(100) else { return }
+
+=== receiving in a loop without an else
+import "std/sync"
+
+fn work(r: sync.Receiver[int]) -> int {
+    let mut sum = 0
+    for _ in 0..10 {
+        let n = r.recv_timeout(100)
+        sum += n
+        if let n = r.recv_timeout(100) { sum += n } else { print("nothing") }
+        let next = r.try_recv()
+        if next == none { sync.sleep_ms(1) }
+        if let mut n = r.recv_timeout(100) { n += 1; sum += n }
+    }
+    let n = r.recv_timeout(100)
+    return n else sum
+}
+
+fn main() {
+    let c = sync.channel[int](4)
+    let r = c.receiver
+    let first = sync.spawn(|| r.recv_timeout(5))
+    print(first.wait() == none, work(sync.channel[int](4).receiver))
+}
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:6:17
+//>     |
+//>   6 |         let n = r.recv_timeout(100)
+//>     |                 ^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: say what happens if no value comes. With this, the rest of this round doesn't run, and the loop ends after the last value:
+//>                 let n = r.recv_timeout(100) else err { when err { NoSender { break } _ { continue } } }
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:8:20
+//>     |
+//>   8 |         if let n = r.recv_timeout(100) { sum += n } else { print("nothing") }
+//>     |                    ^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: take the value before the `if`, and say there what happens if none comes: `let n = ... else { ... }`
+//>
+//> error: unhandled error from `try_recv`
+//>    --> main.kr:9:20
+//>     |
+//>   9 |         let next = r.try_recv()
+//>     |                    ^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:296:39
+//>     |
+//> 296 |     pub fn try_recv(&self) -> T fails NotReceived {
+//>     |                                       ----------- can fail with `std/sync.NotReceived`
+//>     = note: `try_recv` gives no `none`. Its error says why there is no value: there is nothing now (`Empty`), or all senders are gone (`NoSender`)
+//>     = help: say behind the call what happens if no value comes, such as `else _ { return }` or `else err { ... }`
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:11:24
+//>     |
+//>  11 |         if let mut n = r.recv_timeout(100) { n += 1; sum += n }
+//>     |                        ^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: take the value before the `if`, and leave here if none comes:
+//>             let mut n = r.recv_timeout(100) else err { when err { NoSender { break } _ { continue } } }
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:13:13
+//>     |
+//>  13 |     let n = r.recv_timeout(100)
+//>     |             ^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: say behind the call what happens if no value comes, such as `else _ { return }` or `else err { ... }`
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:20:31
+//>     |
+//>  20 |     let first = sync.spawn(|| r.recv_timeout(5))
+//>     |                               ^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: write `try` before it to give the error to whoever calls this closure, or handle it with `else err { ... }`
+
+=== receiving values that can be none without an else
+import "std/sync"
+
+fn take(r: &sync.Receiver[int?]) -> int?? { return r.try_recv() }
+
+fn main() {
+    let c = sync.channel[int?](4)
+    let n = c.receiver.recv_timeout(100)
+    print(n else 0)
+    if let n = c.receiver.try_recv() { print(n) }
+    let m = c.receiver.recv_timeout(100) else { return }
+    print(m else 0)
+}
+//> error: unhandled error from `try_recv`
+//>    --> main.kr:3:52
+//>     |
+//>   3 | fn take(r: &sync.Receiver[int?]) -> int?? { return r.try_recv() }
+//>     |                                                    ^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:296:39
+//>     |
+//> 296 |     pub fn try_recv(&self) -> T fails NotReceived {
+//>     |                                       ----------- can fail with `std/sync.NotReceived`
+//>     = note: `try_recv` gives no `none`. Its error says why there is no value: there is nothing now (`Empty`), or all senders are gone (`NoSender`)
+//>     = help: say what happens if no value comes. To give back `none` then, write:
+//>                 fn take(r: &sync.Receiver[int?]) -> int?? { return r.try_recv() else _ { return none } }
+//>
+//> error: unhandled error from `recv_timeout`
+//>    --> main.kr:7:13
+//>     |
+//>   7 |     let n = c.receiver.recv_timeout(100)
+//>     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:302:60
+//>     |
+//> 302 |     pub fn recv_timeout(&self, timeout_ms: int) -> T fails NotReceived {
+//>     |                                                            ----------- can fail with `std/sync.NotReceived`
+//>     = note: `recv_timeout` gives no `none`. Its error says why there is no value: nothing came in time (`TimedOut`), or all senders are gone (`NoSender`)
+//>     = help: say what happens if no value comes. With this, the rest of the function doesn't run:
+//>                 let n = c.receiver.recv_timeout(100) else _ { return }
+//>
+//> error: unhandled error from `try_recv`
+//>    --> main.kr:9:16
+//>     |
+//>   9 |     if let n = c.receiver.try_recv() { print(n) }
+//>     |                ^^^^^^^^^^^^^^^^^^^^^ error is not handled here
+//>     |
+//>    ::: <std>/sync/sync.kr:296:39
+//>     |
+//> 296 |     pub fn try_recv(&self) -> T fails NotReceived {
+//>     |                                       ----------- can fail with `std/sync.NotReceived`
+//>     = note: `try_recv` gives no `none`. Its error says why there is no value: there is nothing now (`Empty`), or all senders are gone (`NoSender`)
+//>     = help: take the value before the `if`, and say there what happens if none comes: `let n = ... else _ { ... }`
+//>
+//> error: ambiguous `else` on `int? fails std/sync.NotReceived`
+//>   --> main.kr:10:13
+//>    |
+//> 10 |     let m = c.receiver.recv_timeout(100) else { return }
+//>    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>    = help: handle the error first with `else err { ... }`

@@ -930,3 +930,23 @@ fn main() {
     server.listen("127.0.0.1", 0u16) else _ { return }
 }
 //> contains a borrow that may not outlive the task
+
+=== deque_has_front_and_not_first
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[int].new()
+    a.push_back(1)
+    print(a.first())
+}
+//> `collections.Deque[int]` has no method `first`
+
+=== deque_has_back_and_not_last
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[int].new()
+    a.push_back(1)
+    print(a.last())
+}
+//> `collections.Deque[int]` has no method `last`

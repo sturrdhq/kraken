@@ -374,6 +374,7 @@ fn is_short(inst: &IrInst) -> bool {
             | IrInst::UnwrapErr { .. }
             | IrInst::ListLen { .. }
             | IrInst::ListGet { .. }
+            | IrInst::ListEnd { .. }
             | IrInst::ArrayGet { .. }
             | IrInst::StrLen { .. }
             | IrInst::StrAsView { .. }

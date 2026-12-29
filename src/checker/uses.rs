@@ -497,6 +497,7 @@ mod tests {
             include_str!("../../tests/programs/struct_keys_run.txt"),
             include_str!("../../tests/programs/hashable_run.txt"),
             include_str!("../../tests/programs/equatable_run.txt"),
+            include_str!("../../tests/programs/pointer_equality_run.txt"),
             include_str!("../../tests/programs/methods_run.txt"),
         ];
         let (mut read, mut gone) = (0, 0);
