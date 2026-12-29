@@ -53,6 +53,9 @@ const OF_LIBRARY: [&str; 24] = [
 ];
 /// What the name of an `encode` or `decode` starts with in the code. See `Code::own`.
 const OWN: &str = "own_";
+
+/// Before the name of a variant in an arm, as in `arm_Circle(f0) { .. }`. Without it, nobody could tell it from a variable.
+const ARM: &str = "arm_";
 /// The bits of one `seen`.
 const MARKS: usize = 64;
 /// An array with more items than this can only be read if the items are numbers, characters or `bool`.
@@ -874,6 +877,11 @@ fn has_decode(registry: &TypeRegistry, ty: &Type) -> bool {
     found
 }
 
+/// True for `own_0` with `own_` as `before`.
+fn is_numbered(name: &str, before: &str) -> bool {
+    name.strip_prefix(before).is_some_and(|number| number.parse::<usize>().is_ok())
+}
+
 /// Gives the variables of the made code and its `params` another name if a type in that code has the same one. Otherwise the
 /// code would find the variable `parser` where it makes a struct `parser`.
 fn make_room_for(types: &HashSet<&str>, params: &mut [Param], tokens: &mut [Token]) {
@@ -889,12 +897,14 @@ fn make_room_for(types: &HashSet<&str>, params: &mut [Param], tokens: &mut [Toke
             Some(TokenKind::LParen | TokenKind::Comma) => matches!(tokens.get(i + 1), Some(Token { kind: TokenKind::Colon, .. })),
             _ => false,
         };
+        let TokenKind::Ident(name) = &mut tokens[i].kind else { continue };
+        if is_of_type {
+            continue;
+        }
         // All other names are variables, except `T0`, `own_0` and the functions of the library.
-        if let TokenKind::Ident(name) = &mut tokens[i].kind
-            && !is_of_type
-            && !name.starts_with('T')
-            && of_library(name).is_none()
-        {
+        if let Some(variant) = name.strip_prefix(ARM) {
+            *name = variant.to_string();
+        } else if of_library(name).is_none() && !["T", OWN].iter().any(|before| is_numbered(name, before)) {
             rename(name);
         }
     }
@@ -1809,7 +1819,7 @@ impl<'r> Code<'r> {
         if is_only_names(self.registry, name) {
             self.line("out.push_str(when value {");
             for Variant { declared, name, .. } in &all {
-                self.line(&format!("{declared} {{ {} }}", literal(&format!("\"{}\"", escaped(name)))));
+                self.line(&format!("{ARM}{declared} {{ {} }}", literal(&format!("\"{}\"", escaped(name)))));
             }
             return self.line("})");
         }
@@ -1829,7 +1839,7 @@ impl<'r> Code<'r> {
             let (of, number) = (self.ty(&Type::Enum(name.to_string())), self.number(i));
             let function = if self.is_pretty { "pretty_variant" } else { "write_variant" };
             let values = vec!["_"; variant.places.len()].join(", ");
-            self.line(&format!("{}({values}) {{ {function}[{of}, {number}](out, value, level) }}", variant.declared));
+            self.line(&format!("{ARM}{}({values}) {{ {function}[{of}, {number}](out, value, level) }}", variant.declared));
         }
         self.line("}");
     }
@@ -1838,7 +1848,7 @@ impl<'r> Code<'r> {
     fn write_variant(&mut self, variant: &Variant) {
         let names: Vec<String> = variant.places.iter().map(|&(member, i)| place(member, i)).collect();
         let values = if names.is_empty() { String::new() } else { format!("({})", names.join(", ")) };
-        self.line(&format!("{}{values} {{", variant.declared));
+        self.line(&format!("{ARM}{}{values} {{", variant.declared));
         self.add("{");
         self.between("first");
         let colon = if self.is_pretty { ": " } else { ":" };

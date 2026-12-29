@@ -20,6 +20,16 @@ enum name { start, form }
 // lint: allow(naming)
 struct state[T] { item: T, key: [state[T]] }
 
+struct Circle { r: int }
+
+/// The variant has the name of its struct.
+enum Shape { Circle(Circle), Empty }
+
+/// A variant with the name of its enum, with and without values.
+enum Side { Side(int), Other }
+
+enum Turn { Turn, Stop }
+
 fn there_and_back[T](text: &str) {
     let made: T = json.parse(text) else err {
         print("!", err.to_text())
@@ -39,6 +49,9 @@ fn main() {
     )
     there_and_back[state[name]]("{\"item\":\"start\",\"key\":[{\"item\":\"form\",\"key\":[]}]}")
     there_and_back[[name: level]]("{\"start\":{\"type\":\"low\"}}")
+    there_and_back[[Shape]]("[{\"type\":\"Circle\",\"value\":{\"r\":3}},{\"type\":\"Empty\"}]")
+    there_and_back[[Side]]("[{\"type\":\"Side\",\"value\":4},{\"type\":\"Other\"}]")
+    there_and_back[[Turn: Turn]]("{\"Turn\":\"Stop\"}")
     there_and_back[parser]("{\"w\":1,\"level\":\"mid\"}")
     print(json.pretty(&v1(f0: 8, out: level.one(9))))
 }
@@ -51,6 +64,9 @@ fn main() {
 //> true value(state: [parser(w: 6, level: low)], text: {"a": low}, seen0: v1(f0: 7, out: low), name: form)
 //> true state(item: start, key: [state(item: form, key: [])])
 //> true {start: low}
+//> true [Circle(Circle(r: 3)), Empty]
+//> true [Side(4), Other]
+//> true {Turn: Stop}
 //> ! level: expected `low`, `high`, `one` or `two`, found "mid" (line 1, column 16)
 //> {
 //>   "f0": 8,
