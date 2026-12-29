@@ -2826,7 +2826,7 @@ fn add(names: [str]) -> [str] {
 
 fn main() {
     for i in 0..3 { i += 1 }
-    let twice = |x: int| { x *= 2; x }
+    let twice = |x: int| { x *= 2; return x }
     print(next(1), add([]), twice(1))
 }
 //> error: cannot change `n`, because it is a parameter
@@ -2859,7 +2859,7 @@ fn main() {
 //> error: cannot change `x`, because it was not made with `let mut`
 //>   --> main.kr:15:28
 //>    |
-//> 15 |     let twice = |x: int| { x *= 2; x }
+//> 15 |     let twice = |x: int| { x *= 2; return x }
 //>    |                  -         ^
 //>    |                  |
 //>    |                  made here
@@ -2892,7 +2892,7 @@ fn main() {
     let twice = |x: int| {
         let mut x = x
         x *= 2
-        x
+        return x
     }
     let mut n = 1
     next_of_caller(&mut n)
@@ -5264,3 +5264,128 @@ fn main() {
 //>   |           ^^^^^ expected `&mut User`, found `User`
 //>   = help: the `*` reads the value, and a pointer to it is needed here, so leave out the `*`:
 //>               older(user)
+
+=== a closure in one line without return
+fn main() {
+    let doubled = [1, 2].map(|x| { x * 2 })
+    print(doubled)
+}
+//> error: this value isn't returned
+//>  --> main.kr:2:36
+//>   |
+//> 2 |     let doubled = [1, 2].map(|x| { x * 2 })
+//>   |                                    ^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`. For one value alone, leave out the `{ }`:
+//>               let doubled = [1, 2].map(|x| x * 2)
+
+=== a closure with two lines without return
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        double + 1
+    })
+    print(sums)
+}
+//> error: this value isn't returned
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         double + 1
+//>   |         ^^^^^^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`, so write it before the value:
+//>               return double + 1
+
+=== a closure that returns in one branch only
+fn main() {
+    let names = [1, 2].map(|x| {
+        print(x)
+        if x > 1 { return "many" } else { "one" }
+    })
+    print(names)
+}
+//> error: this value isn't returned
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         if x > 1 { return "many" } else { "one" }
+//>   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: a closure with `{ }` only gives back a value with `return`, so write it before the value:
+//>               if x > 1 { return "many" } else { return "one" }
+
+=== a task that ends with a call
+import "std/sync"
+
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let task = sync.spawn(|| { save(1) })
+    task.wait()
+}
+//> error: this closure doesn't say whether it gives back the value of its last line
+//>  --> main.kr:6:32
+//>   |
+//> 6 |     let task = sync.spawn(|| { save(1) })
+//>   |                                ^^^^^^^
+//>   = help: to give it back, write `return` before it. If nobody needs it, write `let _ =` before it
+//=
+import "std/sync"
+
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let task = sync.spawn(|| { return save(1) })
+    print(task.wait())
+    let quiet = sync.spawn(|| { let _ = save(1) })
+    quiet.wait()
+}
+
+=== a closure with a name that ends with a call
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let twice = |n: int| {
+        print(n)
+        save(n * 2)
+    }
+    print(twice(1))
+}
+//> error: this closure doesn't say whether it gives back the value of its last line
+//>  --> main.kr:6:9
+//>   |
+//> 6 |         save(n * 2)
+//>   |         ^^^^^^^^^^^
+//>   = help: to give it back, write `return` before it. If nobody needs it, write `let _ =` before it
+//=
+fn save(n: int) -> bool { return n > 0 }
+
+fn main() {
+    let twice = |n: int| {
+        print(n)
+        return save(n * 2)
+    }
+    print(twice(1))
+    let quiet = |n: int| { let _ = save(n) }
+    quiet(1)
+}
+
+=== a closure with a way that gives nothing
+fn main() {
+    let half = |x: int| {
+        if x % 2 == 0 { return x / 2 }
+        print("odd")
+    }
+    print(half(4))
+}
+//> error: this closure has to give a `int`
+//>  --> main.kr:4:9
+//>   |
+//> 4 |         print("odd")
+//>   |         ^^^^^^^^^^^^
+//>   = help: write `return` and the value at the end
+//=
+fn main() {
+    let half = |x: int| {
+        if x % 2 == 0 { return x / 2 }
+        print("odd")
+        return 0
+    }
+    print(half(4))
+}

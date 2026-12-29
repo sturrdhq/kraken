@@ -82,7 +82,7 @@ fn closures_of_tasks_work_in_a_large_program() {
             "fn f{i}(k: int) -> int {{
     return sync.spawn(|| {{
         let inner = sync.catch_panic(|| sync.spawn(|| at(k)).wait() + {i}) else 0
-        inner + (sync.catch_panic(|| at(k + 1)) else 100)
+        return inner + (sync.catch_panic(|| at(k + 1)) else 100)
     }}).wait()
 }}
 "

@@ -523,7 +523,7 @@ fn main() {
     }))
     print(conv(&xs, |_| {
         own = own[1..].copy()
-        own[2..].copy()
+        return own[2..].copy()
     }))
     let mut user = User(
         name: "a name that is long enough",
@@ -542,7 +542,7 @@ fn main() {
         twice(
             |t| {
                 let u: &str = t.trim()
-                u.copy()
+                return u.copy()
             },
             "  y ",
         ),

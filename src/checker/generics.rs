@@ -7,6 +7,7 @@
 //! A generic function is also checked once by itself, with a stand-in for each type parameter. That
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
+use super::closure_return::CLOSURE_RETURN;
 use super::*;
 use super::calls::results;
 use super::chains::{Chains, ListCall, Places, name_the_chains};
@@ -2189,6 +2190,7 @@ const CERTAIN: &[&str] = &[
     "borrow-conflict",
     "cannot-construct",
     "closing-order",
+    CLOSURE_RETURN,
     "duplicate",
     "endless-equals",
     "endless-versions",

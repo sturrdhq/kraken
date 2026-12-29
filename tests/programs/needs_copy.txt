@@ -238,7 +238,7 @@ fn main() {
     }))
     print(conv(&xs, |_| {
         own = own[1..]
-        own[2..]
+        return own[2..]
     }))
     let mut user = User(
         name: "a name that is long enough",
@@ -257,7 +257,7 @@ fn main() {
         twice(
             |t| {
                 let u: &str = t.trim()
-                u
+                return u
             },
             "  y ",
         ),
@@ -282,7 +282,7 @@ fn main() {
 //! 39:15 expected `str`, found `&str`
 //! 40:16 expected `str`, found `&str`
 //! 43:15 expected `str`, found `&str`
-//! 44:9 expected `str`, found `&str`
+//! 44:16 expected `str`, found `&str`
 //! 51:24 expected `str`, found `&str`
 //! 52:24 expected `str`, found `&str`
 //! 53:33 expected `str`, found `&str`
@@ -290,7 +290,7 @@ fn main() {
 //! 57:40 expected `str`, found `&str`
 //! 57:74 expected `str`, found `&str`
 //! 59:19 expected `str`, found `&str`
-//! 63:17 expected `str`, found `&str`
+//! 63:24 expected `str`, found `&str`
 //! 71:16 expected `str?`, found `&str`
 //! 73:25 expected `str?`, found `&str`
 //> ["one text that is long enough", "two, which is long enough too"]

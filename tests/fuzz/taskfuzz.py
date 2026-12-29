@@ -137,6 +137,8 @@ class Function:
             # What a loop gives away has to be back for its next round.
             if of in ('file', 'user', 'optional', 'list') and (root(place) == place or root(place) not in self.gone) and self.r.random() >= self.wild * 2:
                 new = self.new('file' if '.' in place else of); self.write(depth, f'{place} = {new[0]}', f'{place} = {new[1]};'); self.did(place, 'back')
+        # In Rust, the `;` says that a task doesn't give what its last line gives. In Kraken, a `return` after it does.
+        if kind in ('task', 'catch') and not gives and self.kraken[-1].startswith(('    ' * depth + 'sync.', '    ' * depth + '})')): self.kraken.append('    ' * depth + 'return')
         if kind in ('task', 'catch') and not gives and self.kraken[-1] == '    ' * depth + '}': self.ends.add(len(self.kraken) - 1)
         after, mine = {p for p in self.gone if root(p) in names}, {p for p in self.used if root(p) in names}
         given = mine if kind == 'task' else {p for p in self.gave if root(p) in names}

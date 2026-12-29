@@ -101,6 +101,54 @@ fn closures_are_checked() {
     }
 }
 
+/// A closure in `{ }` gives a value only with `return`, as a function does. Where its place takes a closure with a value and
+/// one without, and something uses the call, the message shows both ways.
+#[test]
+fn a_closure_in_brackets_needs_a_return() {
+    const NOT: &str = "this value isn't returned";
+    const BOTH: &str = "this closure doesn't say whether it gives back the value of its last line";
+    let head = "import \"std/os\"\nimport { spawn, Mutex } from \"std/sync\"\nfn work() -> int { return 1 }\nfn quiet() { print(1) }\nfn risky(x: int) -> int fails str { if x > 5 { fail \"big\" }; return x }\nfn each(xs: &[int], f: &fn(int)) { for x in xs { f(x) } }\nfn pick(x: int, f: &fn(int) -> int) -> int { return f(x) }\nfn main() {\n    let xs = [1, 2]\n    let c = xs.len() > 1\n    let names = Mutex.new([1])\n";
+    for (name, lines, want) in [
+        ("short", "print(pick(1, |x| x * 2))", ""),
+        ("with return", "print(pick(1, |x| {\n        let y = x * 2\n        return y + 1\n    }))", ""),
+        ("one line", "print(pick(1, |x| { x * 2 }))", NOT),
+        ("two lines", "print(pick(1, |x| {\n        let y = x * 2\n        y + 1\n    }))", NOT),
+        ("map", "print(xs.map(|x| {\n        let y = x * 2\n        y + 1\n    }).len())", NOT),
+        ("call, a value is needed", "print(pick(1, |x| {\n        quiet()\n        work()\n    }))", NOT),
+        ("nothing is needed", "each(&xs, |x| { print(x) })", ""),
+        ("nothing is needed, a call with a value", "each(&xs, |x| {\n        print(x)\n        work()\n    })", ""),
+        ("lock alone", "names.with_lock(|all| { all.pop() })", ""),
+        ("spawn alone", "spawn(|| { work() })", ""),
+        ("lock, used", "let n = names.with_lock(|all| { all.pop() })\n    print(n else 0)", BOTH),
+        ("spawn, used", "let task = spawn(|| { work() })\n    print(task.wait())", BOTH),
+        ("spawn, used, gives nothing", "let task = spawn(|| { quiet() })\n    task.wait()", ""),
+        ("closure with a name, a call", "let f = |x: int| {\n        print(x)\n        work()\n    }\n    print(f(1))", BOTH),
+        ("closure with a name, a sum", "let f = |x: int| {\n        print(x)\n        x + 1\n    }\n    print(f(1))", NOT),
+        ("if with values", "print(pick(1, |x| {\n        print(x)\n        if x > 1 { 1 } else { 2 }\n    }))", NOT),
+        ("if, one arm returns", "print(pick(1, |x| {\n        print(x)\n        if x > 1 { return 1 } else { 2 }\n    }))", NOT),
+        ("else if, one arm returns", "print(pick(1, |x| {\n        print(x)\n        if x > 3 { 3 } else if x > 1 { return 1 } else { 2 }\n    }))", NOT),
+        ("when with values", "print(pick(1, |x| {\n        print(x)\n        when x {\n            1 { 5 }\n            _ { 6 }\n        }\n    }))", NOT),
+        ("if without { } of the closure", "print(pick(1, |x| if x == 1 {\n        let a = 5\n        a + 1\n    } else { 0 }))", ""),
+        ("error not handled", "print(pick(1, |x| {\n        print(x)\n        risky(x)\n    }))", "unhandled error from `risky`"),
+        ("fail and value", "let f = |x: int| {\n        if x > 1 { fail \"big\" }\n        x + 1\n    }\n    print(f(1) else 0)", NOT),
+        ("panic at the end", "print(pick(1, |x| {\n        print(x)\n        os.exit(1)\n    }))", ""),
+        ("return, then panic", "print(pick(1, |x| {\n        if x > 0 { return 5 }\n        os.exit(1)\n    }))", ""),
+        ("return, then nothing", "print(pick(1, |x| {\n        if x > 0 { return 5 }\n        print(x)\n    }))", "this closure has to give a `int`"),
+        ("nested, inner one", "print(pick(1, |x| {\n        return pick(x, |y| {\n            print(y)\n            y + 1\n        })\n    }))", NOT),
+        ("nested, both", "print(pick(1, |x| {\n        print(x)\n        pick(x, |y| {\n            print(y)\n            y + 1\n        })\n    }))", NOT),
+        ("empty", "spawn(|| {})", ""),
+        ("comment before the value", "print(pick(1, |x| {\n        print(x)\n        // the next one\n        x + 1\n    }))", NOT),
+        ("line break inside", "print(pick(1, |x| {\n        print(x)\n        x +\n            1\n    }))", NOT),
+    ] {
+        let project = project_in(&format!("--- main.kr\n{head}    {lines}\n    print(c)\n}}\n"));
+        let found: Vec<String> = project.check().2.into_iter().map(|error| error.message).collect();
+        match want {
+            "" => assert_eq!(found, Vec::<String>::new(), "{name}"),
+            _ => assert!(!found.is_empty() && found.iter().all(|message| message == want), "{name}: {found:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_closure_that_cannot_fail_makes_a_call_that_cannot_fail() {
     let all = programs(include_str!("../../tests/programs/closure_errors_refused.txt"));
@@ -4051,7 +4099,7 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
     let found: Vec<String> = errors(src).into_iter().map(|e| e.0).collect();
     assert_eq!(found, ["nothing uses this name", "nothing uses this field"]);
     // In a closure, the last line is the value already.
-    check_ok("fn main() {\n    let f = |x: int| {\n        let y = x * 2\n        y + 1\n    }\n    print(f(1))\n}\n");
+    check_ok("fn main() {\n    let f = |x: int| {\n        let y = x * 2\n        return y + 1\n    }\n    print(f(1))\n}\n");
     // A call does something, also with `try`, `else` or `? :` around it, and so does the value that a block gives.
     check_ok(
         "fn note(x: int) -> int {\n    print(x)\n    return x\n}\nfn ready(x: int) -> bool { return note(x) > 0 }\n\

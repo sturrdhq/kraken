@@ -367,6 +367,9 @@ impl<'a> FnChecker<'a> {
         head: Span,
     ) -> Option<(FnType, Around)> {
         let (gives, fails) = (wanted.return_type == Type::Unknown, wanted.error_type == Some(Type::Unknown));
+        if gives {
+            self.open_closures.insert(closure.body.span);
+        }
         let mut wanted = self.with_results(closure, at, runs, wanted, head);
         // Working that out reports nothing. So what was wrong there has to be found again now.
         if gives && wanted.return_type.is_error() {

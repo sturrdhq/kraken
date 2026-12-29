@@ -192,18 +192,18 @@ class Function:
             f = self.f_value(depth + 1); return (f'run({f[0]}, x)', f'run({f[1]}, x)') if f[0].startswith('|') else (f'{f[0]}(x) + 1', f'({f[1]})(x) + 1')
         if way == 8:
             f = self.f_value(depth + 1); n = self.number_()
-            return (f'{{\n        let mut s = x\n        for i in 0..3 {{ s = run({f[0]}, s + i) % 1000 }}\n        s + {n[0]}\n    }}',
+            return (f'{{\n        let mut s = x\n        for i in 0..3 {{ s = run({f[0]}, s + i) % 1000 }}\n        return s + {n[0]}\n    }}',
                     f'{{ let mut s = x; for i in 0..3 {{ s = run({f[1]}, s + i) % 1000 }} s + {n[1]} }}')
         if way == 9:
             c, f, n = self.condition(), self.f_value(depth + 1), self.number_()
-            return (f'{{\n        if {c[0]} {{ return {n[0]} }}\n        let h = {f[0]}\n        h(h(x))\n    }}' if not f[0].startswith('|') else f'{{\n        if {c[0]} {{ return {n[0]} }}\n        let h: fn(int) -> int = {f[0]}\n        h(h(x))\n    }}',
+            return (f'{{\n        if {c[0]} {{ return {n[0]} }}\n        let h = {f[0]}\n        return h(h(x))\n    }}' if not f[0].startswith('|') else f'{{\n        if {c[0]} {{ return {n[0]} }}\n        let h: fn(int) -> int = {f[0]}\n        return h(h(x))\n    }}',
                     f'{{ if {c[1]} {{ return {n[1]} }} let h = {f[1]}; h(h(x)) }}')
         if way == 10 and self.way == 'crash' and self.maybe(0.5): return 'risky(x)', 'risky(x)'
         if way == 11 and self.maybe(0.08):   # a mistake
             v = self.taken_whole('F')
-            if v: return f'{{\n        eat({v.name})\n        x\n    }}', f'{{ eat({v.name}); x }}'
+            if v: return f'{{\n        eat({v.name})\n        return x\n    }}', f'{{ eat({v.name}); x }}'
             v = self.find('n')
-            if v: return f'{{\n        {v.name} += 1\n        x\n    }}', f'{{ {v.name} += 1; x }}'
+            if v: return f'{{\n        {v.name} += 1\n        return x\n    }}', f'{{ {v.name} += 1; x }}'
         g = self.find('g')
         if g: return f'{g.name}("abc").len() as int + x', f'{g.name}("abc").len() as i64 + x'
         return 'x * 3 % 1000', 'x * 3 % 1000'

@@ -190,7 +190,7 @@ fn main() {
     let app = App(
         load: |n| {
             let a = try small(n)
-            a + (try train(n + 2)) + word.len() as int
+            return a + (try train(n + 2)) + word.len() as int
         },
         other: |n| try train(n),
     )
@@ -214,7 +214,7 @@ fn main() {
     show(|n| (try small(n)) + (try train(n + 3)), 0)
     let first: fn(int) -> int fails str = |n| {
         if n > 5 { fail f"big {n}" }
-        try train(n)
+        return try train(n)
     }
     for n in [2, 4, 6] {
         let value = call_kept(first, n) else err {
@@ -251,7 +251,7 @@ fn main() {
         let mut mine = own.copy()
         mine.sort_by(|a, b| a() < b())
         mine.retain(|f| f() > 7)
-        mine.map(|f| f())
+        return mine.map(|f| f())
     })
     print(fs.map(|f| f()))
     print(task.wait())
@@ -284,7 +284,7 @@ fn sorts(at: int) -> int {
     let mut calls = 0
     fs.sort_by(|a, b| {
         calls += 1
-        a() + xs[calls >= at ? 5 : 0] < b()
+        return a() + xs[calls >= at ? 5 : 0] < b()
     })
     return calls
 }
@@ -295,7 +295,7 @@ fn retains(at: int) -> int {
     let mut calls = 0
     fs.retain(|f| {
         calls += 1
-        f() % 2 == xs[calls >= at ? 5 : 0]
+        return f() % 2 == xs[calls >= at ? 5 : 0]
     })
     return calls
 }
