@@ -271,11 +271,28 @@ fn main() {
     let mut long = str("")
     for _ in 0..1000 { long.push('a') }
     go("long", &User(id: 1, name: long))
+    go("text", &str("a short text"))
+    go("floats", &[12.99, 0.5, -3.25])
+    go("bools", &[true, false])
+    go("letters", &["a", "b"])
+    // A large text has the block that doubling gives, and keeps it.
+    for _ in 0..19000 { digits.push(7) }
+    go("large-digits", &digits)
+    let mut lists = str("{")
+    for i in 0..11 {
+        if i > 0 { lists.push(',') }
+        lists.push_str(f"\"list{i}\":[")
+        for n in 0..1000 { lists.push_str(n > 0 ? ",123456" : "123456") }
+        lists.push(']')
+    }
+    lists.push('}')
+    let many: Json = json.parse(&lists) else { return }
+    go("large-any", &many)
 }
 "#;
 
 /// The text for a short value never has to grow, and it keeps no more memory than one that has grown: 16 bytes, or the next
-/// power of two.
+/// power of two. Large texts grow as every other text does.
 #[test]
 fn short_json_gets_its_room_at_once() {
     let dir = TempDir::new("short_json");
@@ -287,6 +304,9 @@ fn short_json_gets_its_room_at_once() {
         ("static inline void* kr_xmalloc(size_t size) {\n", "    kr_bytes += size;\n"),
         ("static inline void kr_free(void* ptr, size_t size) {\n", "    kr_bytes -= size;\n"),
         ("    if (same_kind) {\n", "        kr_bytes += new_size - old_size;\n"),
+        // A Mac moves pages of large blocks, which the lines above don't count.
+        ("static inline void kr_text_fit_open(KrStr* b) {\n", "    if (b->cap >= 65536u) kr_bytes = b->cap;\n"),
+        ("static void kr_text_shrink(KrStr* b) {\n", "    if (b->cap >= 65536u) kr_bytes = 0;\n"),
         ("static void kr_fn_begin(void) {\n", "    kr_moves = kr_bytes = 0;\n"),
         ("static void kr_fn_end(KrStrView v0, size_t v1) {\n", "    printf(\"%zu %zu \", kr_moves, kr_bytes);\n"),
     ] {
@@ -297,10 +317,16 @@ fn short_json_gets_its_room_at_once() {
     let out = Command::new(&program).output().expect("run the program");
     let out = String::from_utf8(out.stdout).expect("text");
     let lines: Vec<&str> = out.lines().filter(|line| *line != "begin").collect();
-    assert_eq!(lines.len(), 11, "{out}");
+    assert_eq!(lines.len(), 17, "{out}");
     for line in lines {
         let [moves, bytes, what, len] = line.split(' ').collect::<Vec<_>>()[..] else { panic!("{line}") };
         let [moves, bytes, len] = [moves, bytes, len].map(|n| n.parse::<usize>().expect("a number"));
+        if what.starts_with("large") {
+            assert_eq!(bytes, len.next_power_of_two(), "{what}:\n{out}");
+            continue;
+        }
+        // A text on its own needs room for the 8 bytes that are written behind it.
+        let len = if what == "text" { len + 8 } else { len };
         assert_eq!(moves, 0, "{what} had to grow:\n{out}");
         assert!((len..=len.next_power_of_two().max(16)).contains(&bytes), "{what} keeps {bytes} bytes for {len}:\n{out}");
     }

@@ -1496,15 +1496,14 @@ KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
     else { s.ptr = (uint8_t*)kr_xmalloc(v.len); memcpy(s.ptr, v.ptr, v.len); }
     return s;
 }
-KR_UNUSED KR_NOINLINE static size_t kr_text_long_cap(size_t bytes) {
-    size_t cap = 65536u;
-    while (cap < bytes) cap *= 2u;
-    return cap;
-}
 KR_UNUSED static inline KrStr kr_text_with_room(size_t bytes) {
+    if (KR_UNLIKELY(bytes > 32768u)) return (KrStr){NULL, 0, 0};
     size_t cap = bytes > 16u ? (bytes + 15u) & ~(size_t)15u : 16u;
-    if (KR_UNLIKELY(bytes > 32768u)) cap = kr_text_long_cap(bytes);
     return (KrStr){(uint8_t*)kr_xmalloc(cap), 0, cap};
+}
+KR_UNUSED static inline size_t kr_text_power(size_t bytes) {
+    if (bytes <= 24u) return 16u;
+    return bytes > 32768u ? bytes : (size_t)1 << (64 - __builtin_clzll(bytes - 1u));
 }
 KR_UNUSED KR_NOINLINE static void kr_text_shrink(KrStr* b) {
     size_t cap = b->len > 16u ? (b->len + 15u) & ~(size_t)15u : 16u;
@@ -1521,8 +1520,11 @@ KR_UNUSED KR_NOINLINE static void kr_text_shrink(KrStr* b) {
     }
     b->cap = cap;
 }
-KR_UNUSED static inline void kr_text_give_back(KrStr* b) {
-    if (b->cap > 16u && b->len <= (size_t)1 << (63 - __builtin_clzll(b->cap - 1u))) kr_text_shrink(b);
+KR_UNUSED static inline void kr_text_fit(KrStr* b) {
+    if (b->cap > 16u && b->cap <= 65536u && b->len <= (size_t)1 << (63 - __builtin_clzll(b->cap - 1u))) kr_text_shrink(b);
+}
+KR_UNUSED static inline void kr_text_fit_open(KrStr* b) {
+    if (b->len <= b->cap / 2u && b->cap > 16u && b->cap <= 65536u && (b->cap & (b->cap - 1u)) == 0) kr_text_shrink(b);
 }
 KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
     return kr_str_from_view(kr_str_as_view(&s));

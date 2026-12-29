@@ -463,24 +463,23 @@ KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
     }
 }
 
-/* A text with more than 32 KB gets the same size as one that has grown to it: `bytes` is only a guess for a list, and with a
- * size that is a little too small, glibc can give the memory back to Linux after each text and has to fetch it again for the
- * next one. */
-KR_UNUSED KR_NOINLINE static size_t kr_text_long_cap(size_t bytes) {
-    size_t cap = 65536u;
-    while (cap < bytes) cap *= 2u;
-    return cap;
-}
-
-/* An empty text with room for `bytes`. Small blocks of memory have a multiple of 16 bytes anyway. */
+/* An empty text with room for `bytes`, which is only a guess. Small blocks of memory have a multiple of 16 bytes anyway. A
+ * large text starts with nothing and grows, as every other text does: for it, the few steps cost nothing, and a guess that is
+ * much too large would cost memory. */
 KR_UNUSED static inline KrStr kr_text_with_room(size_t bytes) {
+    if (KR_UNLIKELY(bytes > 32768u)) return (KrStr){NULL, 0, 0};
     size_t cap = bytes > 16u ? (bytes + 15u) & ~(size_t)15u : 16u;
-    if (KR_UNLIKELY(bytes > 32768u)) cap = kr_text_long_cap(bytes);
     return (KrStr){(uint8_t*)kr_xmalloc(cap), 0, cap};
 }
 
-/* For a text that began with a guess. If it has more memory than it would have after growing, which is the next power of two,
- * it keeps only what it needs. `b->cap` is at least 16. */
+/* The room for a value with a list or a map in it. Its text can get much longer than the guess. From a power of two it grows
+ * to the same sizes as a text that starts with nothing. */
+KR_UNUSED static inline size_t kr_text_power(size_t bytes) {
+    if (bytes <= 24u) return 16u;
+    return bytes > 32768u ? bytes : (size_t)1 << (64 - __builtin_clzll(bytes - 1u));
+}
+
+/* Leaves only the memory that a finished text needs. */
 KR_UNUSED KR_NOINLINE static void kr_text_shrink(KrStr* b) {
     size_t cap = b->len > 16u ? (b->len + 15u) & ~(size_t)15u : 16u;
     if (b->cap > 512u) {
@@ -497,8 +496,15 @@ KR_UNUSED KR_NOINLINE static void kr_text_shrink(KrStr* b) {
     }
     b->cap = cap;
 }
-KR_UNUSED static inline void kr_text_give_back(KrStr* b) {
-    if (b->cap > 16u && b->len <= (size_t)1 << (63 - __builtin_clzll(b->cap - 1u))) kr_text_shrink(b);
+/* Does that if the text has more memory than it would have after growing, which is the next power of two. A block above 64 KB
+ * stays as it is: from 128 KB on, glibc remembers how large the freed blocks were. If they are smaller than what the next text
+ * asks for, it gets new pages from Linux for each text, and twitter.json took 50 % longer. */
+KR_UNUSED static inline void kr_text_fit(KrStr* b) {
+    if (b->cap > 16u && b->cap <= 65536u && b->len <= (size_t)1 << (63 - __builtin_clzll(b->cap - 1u))) kr_text_shrink(b);
+}
+/* The same for a value with a list or a map in it. If it has grown, it has the right size already. */
+KR_UNUSED static inline void kr_text_fit_open(KrStr* b) {
+    if (b->len <= b->cap / 2u && b->cap > 16u && b->cap <= 65536u && (b->cap & (b->cap - 1u)) == 0) kr_text_shrink(b);
 }
 
 #if defined(__APPLE__)

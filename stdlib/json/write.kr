@@ -8,7 +8,7 @@
 pub fn stringify[T](value: &T) -> str {
     let mut out = with_room(room_for(value))
     write_value(&mut out, value, 0)
-    fit_text(&mut out)
+    fit_for(value, &mut out)
     return out
 }
 
@@ -16,7 +16,7 @@ pub fn stringify[T](value: &T) -> str {
 pub fn pretty[T](value: &T) -> str {
     let mut out = with_room(room_for(value))
     pretty_value(&mut out, value, 0)
-    fit_text(&mut out)
+    fit_for(value, &mut out)
     return out
 }
 
@@ -28,7 +28,13 @@ fn room_for[T](value: &T) -> usize {
     return 0
 }
 
-/// The same for a `Json`. Its members and items can have any length, so this only counts them: 16 bytes for a member, such
+/// Gives back memory of the finished text for `value`, if the guess was much too large.
+// lint: allow(unused-function, unused-parameter)
+fn fit_for[T](value: &T, out: &mut str) {
+    // The compiler writes this for each type too.
+}
+
+/// The length for a `Json`. Its members and items can have any length, so this only counts them: 16 bytes for a member, such
 /// as `"kind":"login",`, and 4 for an item.
 fn room_of(value: &Json) -> usize {
     when value {
@@ -73,9 +79,9 @@ struct Open {
 /// Writes a value. Shallow values use direct recursion to avoid heap allocation for the work stack;
 /// deep values switch to an explicit stack so it can't run out of stack, however deep the value is.
 fn write(value: &Json, pretty: bool) -> str {
-    let mut out = with_room(room_of(value))
+    let mut out = with_room(list_room(room_of(value)))
     if pretty { write_pretty(&mut out, value, 0) } else { write_compact(&mut out, value, 0) }
-    fit_text(&mut out)
+    fit_open(&mut out)
     return out
 }
 
@@ -279,8 +285,14 @@ fn write_num(out: &mut str, value: float) {
 /// An empty text with room for so many bytes.
 fn with_room(_bytes: usize) -> str { return str("") }
 
-/// Gives back the memory that a finished text doesn't need, if that is more than after growing.
+/// The guess `bytes` for a value with a list or a map in it, as a power of two.
+fn list_room(bytes: usize) -> usize { return bytes }
+
+/// Gives back the memory that a finished text doesn't need, if it is more than after growing.
 fn fit_text(_out: &mut str) {}
+
+/// The same for a value with a list or a map in it.
+fn fit_open(_out: &mut str) {}
 
 /// Writes text in quotes, with an escape for each `"`, `\` and control character.
 fn write_text(_out: &mut str, _text: &str) {}
