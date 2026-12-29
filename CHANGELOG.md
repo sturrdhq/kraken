@@ -8,6 +8,11 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **`for x in c.receiver` reads a channel to its end.** The loop ends when all senders are closed and everything is read, as `while true` with `recv() else { break }` does. The receiver can still be used after the loop.
+  - `kraken lint` says so if such a loop waits forever, because the same function still has a sender itself, and shows the line that closes it. It only does if that is certain.
+
 ## 0.7.0
 
 Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.
@@ -120,8 +125,6 @@ fn main() {
 
 ### New
 
-- **`for x in c.receiver` reads a channel to its end.** The loop ends when all senders are closed and everything is read, as `while true` with `recv() else { break }` does. The receiver can still be used after the loop.
-  - `kraken lint` says so if such a loop waits forever, because the same function still has a sender itself, and shows the line that closes it. It only does if that is certain.
 - **`first()` and `last()` for lists**, parts of lists and fixed arrays: `if let newest = names.last() { print(newest) }`. Like `get`, they give a pointer to the item, or `none` if the list is empty. For a number, write `xs.last().copy() else 0`. `xs[-1]` now has a help that shows both ways to the last item, and so does `xs.last() else 0`.
 - **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
 - **A type can say when two of its values are equal**: `impl Equatable for User { fn equals(&self, other: &User) -> bool { return self.id == other.id } }`. `==`, `!=`, `contains` and `index_of` use it, also inside of lists and other structs. In generic code, `[T: Equatable]` takes every type that `==` can compare, and `a.equals(b)` compares two of them. A function `equals` that is written in the type itself works as before.
