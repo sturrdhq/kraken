@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+## 0.7.0
+
+Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.
+
 ### Changes that break programs
 
 **`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form. In a project whose `kraken.toml` names a Kraken before 0.7, `kraken lint` shows each place that means something else now, also where the pointers are inside other values: `a.next == b.next`, two lists of the type `[&User]`, or `all.contains(&user)`.
