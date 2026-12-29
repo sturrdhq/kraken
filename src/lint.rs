@@ -1848,7 +1848,7 @@ fn all() -> int fails str {
     #[test]
     fn a_default_value_can_have_a_character_to_cut() {
         for (default, given, want) in [("abc", "abc", 0), ("é", "abc", 1), ("abc", "é", 1)] {
-            let src = format!("fn cut(end: usize = 1, text: &str = \"{default}\") -> &str {{ return text[0..end] }}\nfn main() {{ print(cut(), cut(text: \"{given}\")) }}");
+            let src = format!("fn cut(from: usize = 0, text: &str = \"{default}\") {{\n    for i in from..text.len() {{ print(text[i..i + 1]) }}\n}}\nfn main() {{ cut(); cut(text: \"{given}\") }}");
             let all = lints(&src);
             assert!(all.iter().all(|l| l.severity != Severity::Error), "{src}: {all:?}");
             assert_eq!(all.iter().filter(|l| l.rule == "split-character").count(), want, "{src}");
