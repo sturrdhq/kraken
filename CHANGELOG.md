@@ -47,7 +47,7 @@ If the last line is a call such as `save(x)`, and something uses the call that t
 
 ### Faster
 
-- **Reading JSON of an unknown shape into a `Json` is faster and can need less memory.** On Linux with an AMD processor, short messages and lists of many small objects take about 25% less time, a file with many numbers in small objects 35% less, and one with long texts 20% less. A list whose objects all have the same names needs up to 55% less memory. Writing a `Json` with many names takes about 10% less time, and up to 35% less if the file is large. The values and the messages for wrong texts are the same.
+- **Reading JSON of an unknown shape into a `Json` is faster and can need less memory.** On Linux with an AMD processor, a short message takes about 20% less time if it is given back before the next one is read, and about 10% less if all of them stay in memory. Files read as a whole take about 25% less time with many small objects, 35% less with many numbers in small objects, and 20% less with long texts. With an ARM processor, short messages take 5 to 15% less time. A list whose objects all have the same names needs up to 55% less memory. Writing a `Json` with many names takes about 10% less time, and up to 40% less if the file is large. What got worse: reading a list of nothing but short numbers takes up to 5% more time. The values and the messages for wrong texts are the same.
 
 ## 0.7.1
 
