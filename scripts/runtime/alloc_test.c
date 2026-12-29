@@ -7,6 +7,7 @@
  *   alloc_test own       threads get back the blocks that they freed, and then those of others
  *   alloc_test crowd     more threads than places, all at once
  *   alloc_test mixed     one thread uses every size again and again
+ *   alloc_test sizes     each round needs another size, on one thread and on many
  *   alloc_test keep-here   small blocks are kept while large ones come and go
  *   alloc_test keep-there  the same, but another thread frees the large ones
  *   alloc_test large     threads grow, shrink and swap blocks of many MB
@@ -547,6 +548,72 @@ static void mixed(void) {
     check_all_returned("mixed");
 }
 
+/* ---- sizes --------------------------------------------------------------- */
+
+enum { SIZES_COUNT = 4000, SIZES_THREADS = 40, SIZES_BLOCKS = 700 };
+
+/* Each round needs blocks of another size, and frees them in the order of `way`: 0 as they were made, 1 the other way round,
+ * 2 in a random order, 3 like 0 but some of them go to other threads. */
+static void sizes_round(Block** b, size_t count, size_t size, unsigned way, uint32_t* rng) {
+    for (size_t i = 0; i < count; i++) {
+        b[i] = (Block*)kr_xmalloc(size);
+        fill(b[i], size, next_random(rng));
+    }
+    for (size_t i = count - 1u; way == 2 && i > 0; i--) {
+        size_t j = next_random(rng) % (i + 1u);
+        Block* one = b[i];
+        b[i] = b[j];
+        b[j] = one;
+    }
+    for (size_t i = 0; i < count; i++) {
+        Block* one = b[way == 1 ? count - 1u - i : i];
+        if (way == 3 && i % 64u == 0) {
+            one = atomic_exchange_explicit(&slots[next_random(rng) % SLOTS], one, memory_order_acq_rel);
+            if (one == NULL) continue;
+        }
+        check_block(one);
+        kr_free(one, one->size);
+    }
+}
+
+static void* sizes_worker(void* arg) {
+    uint32_t rng = 7u + (uint32_t)(uintptr_t)arg * 7919u;
+    Block** b = (Block**)calloc(SIZES_BLOCKS, sizeof(Block*));
+    CHECK(b != NULL, "sizes: calloc");
+    for (int round = 0; round < 60 * SCALE; round++) {
+        uint32_t r = next_random(&rng);
+        sizes_round(b, SIZES_BLOCKS, (1u + (r >> 4) % 32u) * 16u, r % 4u, &rng);
+    }
+    free(b);
+    return NULL;
+}
+
+/* Freed blocks that lie side by side have to become blocks of another size, before a thread takes new memory. */
+static void sizes(void) {
+    static Block* b[SIZES_COUNT];
+    uint32_t rng = 3;
+    for (size_t round = 0; round < 64; round++) {
+        sizes_round(b, SIZES_COUNT, (1u + round * 5u % 32u) * 16u, round < 32u ? 0 : 1, &rng);
+    }
+    size_t used = atomic_load(&slab_bytes) - kr_tls.slab_rem;
+    size_t largest = (size_t)SIZES_COUNT * 512u;
+    printf("sizes: the largest round needed %.2f MiB, all used %.2f MiB\n", (double)largest / (double)MIB,
+           (double)used / (double)MIB);
+    /* With new memory for each size it would be more than 16 times as much. */
+    CHECK(used <= 8u * largest, "sizes: memory grew to %zu bytes", used);
+
+    pthread_t t[SIZES_THREADS];
+    for (uintptr_t i = 0; i < SIZES_THREADS; i++) t[i] = start(sizes_worker, (void*)i);
+    for (int i = 0; i < SIZES_THREADS; i++) join(t[i]);
+    for (size_t i = 0; i < SLOTS; i++) {
+        Block* one = atomic_exchange(&slots[i], NULL);
+        if (one == NULL) continue;
+        check_block(one);
+        kr_free(one, one->size);
+    }
+    check_all_returned("sizes");
+}
+
 /* ---- keep ---------------------------------------------------------------- */
 
 /* Each step keeps one small block, which needs new memory now and then, and uses
@@ -953,6 +1020,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "own") == 0) own();
     else if (strcmp(mode, "crowd") == 0) crowd();
     else if (strcmp(mode, "mixed") == 0) mixed();
+    else if (strcmp(mode, "sizes") == 0) sizes();
     else if (strcmp(mode, "keep-here") == 0) keep_here(kept_blocks);
     else if (strcmp(mode, "keep-there") == 0) keep_there(kept_blocks);
     else if (strcmp(mode, "handoff") == 0) handoff();
@@ -968,7 +1036,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "large-again") == 0) large_again();
     else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|own|crowd|mixed|keep-here|keep-there|large|large-last|large-sizes|large-direct|large-once|large-turn|large-behind|large-again|large-zeros\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|own|crowd|mixed|sizes|keep-here|keep-there|large|large-last|large-sizes|large-direct|large-once|large-turn|large-behind|large-again|large-zeros\n");
         return 2;
     }
     return 0;

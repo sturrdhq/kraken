@@ -537,7 +537,7 @@ fn a_map_takes_one_byte_for_each_slot() {
     let program = build(&dir.0, "counted", &counted(&c_code(&dir.0, COUNTED)), &["-O2"]);
     // Up to 7 of 8 slots can be full, and all of a table with fewer. Each has a key and a value of 8 bytes, and its mark.
     // 8 marks are the fewest.
-    for (n, slots) in [(1, 1), (2, 4), (4, 4), (5, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
+    for (n, slots) in [(1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
         let out = run(&program, &["nothing", &n.to_string()]);
         // A large table also has a number of 8 bytes.
         let bytes = slots * 16 + slots.max(8) + if slots < 1024 { 0 } else { 8 };
@@ -685,4 +685,145 @@ fn loops_and_next_key_stay_inside_the_table() {
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
     assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), "right\n");
     assert_eq!(run(&build(&dir.0, "fast", &code, &["-O3"]), &[]), "right\n");
+}
+
+const FEW: &str = r#"
+fn numbers(maps: int, entries: int) {
+    for _ in 0..maps {
+        let mut m: [int: int] = [:]
+        for i in 0..entries { m[i] = i }
+        for i in 0..entries { assert(m[i] == i) }
+    }
+}
+
+fn texts(entries: int) {
+    let mut m: [str: int] = [:]
+    for i in 0..entries { m[f"{i}"] = i }
+    for i in 0..entries { assert(m[&f"{i}"] == i) }
+}
+
+fn small(entries: int) {
+    let mut m: [i32: i32] = [:]
+    for i in 0..entries { m[i as i32] = 1 }
+    assert(m.len() as int == entries)
+}
+
+fn main() {
+    numbers(2, 2)
+    numbers(2, 3)
+    numbers(1, 2)
+    texts(2)
+    texts(5)
+    texts(2)
+    small(5)
+}
+"#;
+
+/// Maps with two entries have a table with 2 slots, until one with entries of the same size gets a third one. Then the table
+/// after the first one has 4 slots at once, so that maps with more entries don't need one more table each.
+#[test]
+fn a_table_with_two_slots_is_only_for_maps_that_stay_small() {
+    let dir = TempDir::new("few");
+    let old = "    uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));\n    uint64_t marks = ~0ULL;\n";
+    let first = "    uint8_t* entries = (uint8_t*)kr_xmalloc_on(st, kr_map_bytes(cap, entry));\n";
+    let mut code = c_code(&dir.0, FEW);
+    for place in [first, old] {
+        assert_eq!(code.matches(place).count(), 1);
+        code = code.replace(place, &format!("    printf(\"%zu \", cap);\n{place}"));
+    }
+    let slots = "1 2 1 2 1 2 4 1 4 1 4 1 2 1 2 4 8 1 4 4 8 ";
+    let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+    assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), slots);
+}
+
+const LEARNS: &str = r#"
+fn numbers(maps: int, entries: int) {
+    for n in 0..maps {
+        let mut m: [int: int] = [:]
+        for i in 0..entries { m[n + i] = i }
+        assert(m.len() as int == entries)
+        for i in 0..entries { assert(m[n + i] == i) }
+    }
+}
+
+/// `large` of 10 maps have 3 entries, the others 1.
+fn some(maps: int, large: int) {
+    for n in 0..maps { numbers(1, if n * 7 % 10 < large { 3 } else { 1 }) }
+}
+
+/// Copies that grow, next to maps with 1 entry.
+fn copies(maps: int) {
+    let first: [int: int] = [0: 0]
+    for n in 0..maps {
+        let mut m = first.copy()
+        for i in 1..3 { m[i] = i }
+        for i in 0..3 { assert(m[i] == i) }
+        numbers(1, 1)
+    }
+}
+
+/// Copies keep all entries, and one with 1 entry has 1 slot.
+fn small_copies(maps: int) {
+    for n in 0..maps {
+        let mut m: [int: int] = [:]
+        m[n] = 1
+        let mut one = m.copy()
+        assert(one.len() == 1 && one[n] == 1)
+        one[n + 1] = 2
+        let two = one.copy()
+        assert(two.len() == 2 && two[n] == 1 && two[n + 1] == 2 && m.len() == 1)
+    }
+}
+
+fn main() {
+    numbers(2000, 1)
+    numbers(60000, 2)
+    numbers(60000, 1)
+    numbers(60000, 3)
+    some(60000, 5)
+    some(60000, 8)
+    numbers(60000, 1)
+    copies(60000)
+    numbers(60000, 3)
+    small_copies(3000)
+}
+"#;
+
+/// If most maps with entries of one size grow, new ones begin with more slots. About every 128th still begins with 1 slot, so
+/// that this ends when the maps stay small again. Copies that grow don't count, as nobody counted when they began.
+#[test]
+fn new_maps_begin_with_as_many_slots_as_the_last_ones_needed() {
+    let dir = TempDir::new("learns");
+    let code = c_code(&dir.0, LEARNS);
+    let first = "    uint8_t* entries = (uint8_t*)kr_xmalloc_on(st, kr_map_bytes(cap, entry));\n";
+    let copy = "    out.cap = kr_map_copy_cap(marks, v.cap, v.len, sizeof(KrMapEntry_i64__i64));\n";
+    assert_eq!((code.matches(first).count(), code.matches(copy).count()), (1, 1));
+    let code = code.replace(first, &format!("{first}    printf(\"%zu \", cap);\n"));
+    let code = code.replace(copy, &format!("{copy}    printf(\"c%zu \", out.cap);\n"));
+    let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+    let out = run_checked(&build(&dir.0, "checked", &code, &checks));
+    // Each map has one first table, so they tell which step is which. Copies have a `c` in front.
+    let (copies, first): (Vec<&str>, Vec<&str>) = out.split_whitespace().partition(|slots| slots.starts_with('c'));
+    let mut next = 0;
+    // How many of the last 20,000 maps of a step begin with so many slots.
+    let mut share = |maps: usize, slots: &str| {
+        next += maps;
+        first[next - maps.min(20_000)..next].iter().filter(|n| **n == slots).count()
+    };
+    assert_eq!(share(2_000, "1"), 2_000);
+    let two = share(60_000, "2");
+    assert_eq!(share(60_000, "1"), 20_000);
+    let three = share(60_000, "4");
+    assert_eq!(share(60_000, "1"), 20_000);
+    let most = share(60_000, "4");
+    assert_eq!(share(60_000, "1"), 20_000);
+    assert_eq!(share(60_001, "1"), 20_000);
+    let last = share(60_000, "4");
+    for larger in [two, three, most, last] {
+        assert!((19_700..19_950).contains(&larger), "{two} {three} {most} {last}");
+    }
+    assert_eq!(first.len(), next + 3_000);
+    let small = &copies[60_000..];
+    let copies = |slots: &str| small.iter().filter(|n| **n == slots).count();
+    assert_eq!((copies("c1"), copies("c4"), copies("c2")), (3000, 3000, 0));
 }

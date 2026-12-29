@@ -777,6 +777,11 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 #define KR_SLAB_MAX ((size_t)(4 * 1024 * 1024))
 #define KR_BATCH_BYTES ((size_t)(16 * 1024))
 #define KR_BATCH_MAX ((size_t)256)
+/* How many lists with a gap a thread looks at before it asks the system for memory: of one size, and of all. */
+#define KR_CUT_TRIES 2u
+#define KR_CUT_GAPS ((size_t)4)
+/* With large requests it is one list for each 128 KB that it is about to ask for. */
+#define KR_CUT_LOOK ((size_t)(128 * 1024))
 
 /* All zero is a valid start: with no blocks and no room, both the first
  * allocation and the first free of a thread take the slow path. */
@@ -793,7 +798,11 @@ typedef struct KrAllocState {
     size_t slab_rem;
     size_t slab_next;
     struct KrPlace* place; /* NULL until the thread needs one */
+    size_t cut_class;      /* where `kr_slab_from_lists` goes on, less 1 */
+    uint32_t map_wait;     /* new maps left before one is counted, see map.h */
+    uint32_t map_random;
 } KrAllocState;
+#define KR_HAS_ALLOC_STATE
 
 /* Lists that a thread doesn't need now. Threads share a place if there are more
  * than KR_PLACES of them. */
@@ -869,8 +878,8 @@ KR_UNUSED static void kr_ready_set(size_t c, size_t bit, bool ready) {
     else atomic_fetch_and_explicit(&kr_shared[c].ready, ~bit, memory_order_release);
 }
 
-KR_UNUSED static void kr_place_push(KrPlace* p, size_t c, void* list) {
-    kr_lock(&p->lock);
+/* The caller holds the lock of the place. */
+KR_UNUSED static void kr_place_link(KrPlace* p, size_t c, void* list) {
     void* older = p->newest[c];
     kr_block_set_word(list, 1, older);
     p->newest[c] = list;
@@ -880,13 +889,18 @@ KR_UNUSED static void kr_place_push(KrPlace* p, size_t c, void* list) {
         p->oldest[c] = list;
         kr_ready_set(c, (size_t)1 << (p - kr_places), true);
     }
+}
+
+KR_UNUSED static void kr_place_push(KrPlace* p, size_t c, void* list) {
+    kr_lock(&p->lock);
+    kr_place_link(p, c, list);
     kr_unlock(&p->lock);
 }
 
 /* A thread takes the newest list from its own place. From the place of another
- * thread it takes the oldest one, because that thread needs its newest ones next. */
-KR_UNUSED static void* kr_place_pop(KrPlace* p, size_t c, bool own) {
-    kr_lock(&p->lock);
+ * thread it takes the oldest one, because that thread needs its newest ones next.
+ * The caller holds the lock of the place. */
+KR_UNUSED static void* kr_place_unlink(KrPlace* p, size_t c, bool own) {
     void* list = own ? p->newest[c] : p->oldest[c];
     if (list != NULL && p->newest[c] == p->oldest[c]) {
         p->newest[c] = NULL;
@@ -897,6 +911,12 @@ KR_UNUSED static void* kr_place_pop(KrPlace* p, size_t c, bool own) {
     } else if (list != NULL) {
         p->oldest[c] = kr_block_word(kr_block_word(list, 0), 1);
     }
+    return list;
+}
+
+KR_UNUSED static void* kr_place_pop(KrPlace* p, size_t c, bool own) {
+    kr_lock(&p->lock);
+    void* list = kr_place_unlink(p, c, own);
     kr_unlock(&p->lock);
     return list;
 }
@@ -1064,6 +1084,76 @@ KR_UNUSED static inline void kr_free_small(KrAllocState* st, void* ptr, size_t c
     kr_block_set_word(ptr, 0, head);
 }
 
+/* Returns the size of a list in bytes if its blocks lie side by side without a gap, or 0. `low` gets the lowest address. */
+KR_UNUSED static size_t kr_list_run(void* list, size_t c, uint8_t** low) {
+    size_t b = c << 4;
+    uintptr_t first = (uintptr_t)list;
+    uintptr_t at = first;
+    /* The list is in the reverse of the order in which the blocks were freed. */
+    size_t step = (uintptr_t)kr_block_word(list, 0) < first ? (size_t)0 - b : b;
+    uintptr_t next;
+    for (;;) {
+        next = (uintptr_t)kr_block_word((void*)at, 0);
+        uintptr_t expected = at + step;
+        /* Without this, the compiler takes `next` for the next address, as the two are the same. Then each load waits for the
+         * one before it. */
+        __asm__("" : "+r"(expected));
+        if (next != expected) break;
+        at += step;
+    }
+    if (next != 0) return 0;
+    *low = (uint8_t*)(at < first ? at : first);
+    return (at < first ? first - at : at - first) + b;
+}
+
+/* Values that were made one after the other are often freed in the same order too, for example the old tables of many maps that
+ * grow. Then whole lists of freed blocks are one piece of memory. Before a thread asks the system for more, it cuts such a
+ * piece into blocks of the size that it needs. Lists that are neighbours are joined first, because the end of each piece is
+ * too small for a block and leaves a gap.
+ *
+ * Most of these blocks aren't in the cache. So if the lists have gaps, it only looks at a few of them, and the next time it
+ * goes on with the size where it stopped. */
+KR_UNUSED static bool kr_slab_from_lists(KrAllocState* st) {
+    KrPlace* p = st->place;
+    size_t own = (size_t)1 << (p - kr_places);
+    size_t looks = st->slab_next / KR_CUT_LOOK;
+    if (looks < KR_CUT_GAPS) looks = KR_CUT_GAPS;
+    size_t gaps = 0;
+    for (size_t i = 1; i < KR_CLASSES; i++) {
+        size_t c = st->cut_class + 1u;
+        if ((atomic_load_explicit(&kr_shared[c].ready, memory_order_relaxed) & own) != 0) {
+            uint8_t* start = NULL;
+            size_t size = 0;
+            kr_lock(&p->lock);
+            for (size_t tries = 0; size < KR_SLAB_MIN && p->oldest[c] != NULL;) {
+                uint8_t* low = NULL;
+                size_t more = kr_list_run(p->oldest[c], c, &low);
+                if (more < KR_SMALL_MAX) {
+                    if (size > 0) break;
+                    /* A list with a gap goes to the other end, so that it isn't in the way of the next ones. */
+                    kr_place_link(p, c, kr_place_unlink(p, c, false));
+                    gaps++;
+                    if (++tries == KR_CUT_TRIES || gaps == looks) break;
+                    continue;
+                }
+                if (size > 0 && low + more != start && start + size != low) break;
+                if (size == 0 || low < start) start = low;
+                size += more;
+                kr_place_unlink(p, c, false);
+            }
+            kr_unlock(&p->lock);
+            if (size > 0) {
+                st->slab_cur = start;
+                st->slab_rem = size;
+                return true;
+            }
+        }
+        st->cut_class = (st->cut_class + 1u) % (KR_CLASSES - 1u);
+        if (gaps == looks) break;
+    }
+    return false;
+}
+
 KR_UNUSED static void kr_new_slab(KrAllocState* st) {
     size_t rem = st->slab_rem;
     st->slab_rem = 0;
@@ -1079,6 +1169,7 @@ KR_UNUSED static void kr_new_slab(KrAllocState* st) {
         st->slab_cur = (uint8_t*)rest;
         return;
     }
+    if (kr_slab_from_lists(st)) return;
 
     size_t slab_sz = st->slab_next ? st->slab_next : KR_SLAB_MIN;
     st->slab_cur = (uint8_t*)malloc(slab_sz);
@@ -1491,17 +1582,8 @@ KR_UNUSED KR_NOINLINE static void kr_large_free(void* ptr, size_t bytes) {
 }
 #endif
 
-KR_UNUSED static inline void* kr_xmalloc(size_t size) {
-    if (size == 0) return NULL;
-    if (size > KR_SMALL_MAX) {
-#if defined(__APPLE__)
-        if (size >= KR_LARGE) return kr_large_new(size, KR_LARGE_STAYS);
-#endif
-        void* p = malloc(size);
-        if (!p) kr_fatal("out of memory");
-        return p;
-    }
-    KrAllocState* st = kr_tls_here();
+/* `size` is 1 to KR_SMALL_MAX. */
+KR_UNUSED static inline void* kr_xmalloc_small(KrAllocState* st, size_t size) {
     size_t c = (size + 15u) >> 4;
     KrClass* cl = &st->cls[c];
     void* f = cl->head;
@@ -1520,6 +1602,24 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
         return p;
     }
     return kr_alloc_slow(st, c);
+}
+
+KR_UNUSED static inline void* kr_xmalloc(size_t size) {
+    if (size == 0) return NULL;
+    if (size > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        if (size >= KR_LARGE) return kr_large_new(size, KR_LARGE_STAYS);
+#endif
+        void* p = malloc(size);
+        if (!p) kr_fatal("out of memory");
+        return p;
+    }
+    return kr_xmalloc_small(kr_tls_here(), size);
+}
+
+/* For a caller that needs the state of its thread too. Finding it takes time on macOS. */
+KR_UNUSED static inline void* kr_xmalloc_on(KrAllocState* st, size_t size) {
+    return size <= KR_SMALL_MAX ? kr_xmalloc_small(st, size) : kr_xmalloc(size);
 }
 
 KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
@@ -1591,6 +1691,25 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     return q;
 }
 
+#endif
+
+#if !defined(KR_HAS_ALLOC_STATE)
+/* Only what the maps need, see map.h. */
+typedef struct KrAllocState {
+    uint32_t map_wait;
+    uint32_t map_random;
+} KrAllocState;
+
+static _Thread_local KrAllocState kr_tls;
+#if defined(KR_TASKS)
+KR_THREAD_DATA(KrAllocState, kr_tls_here, &kr_tls)
+#else
+#define kr_tls_here() (&kr_tls)
+#endif
+KR_UNUSED static inline void* kr_xmalloc_on(KrAllocState* st, size_t size) {
+    (void)st;
+    return kr_xmalloc(size);
+}
 #endif
 
 /* ============================================================================
@@ -3530,7 +3649,7 @@ fn main() {
                     let bin = &dir.build(name, source, flags);
                     std::thread::scope(|s| {
                         let tests = [
-                            "order", "own", "crowd", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
+                            "order", "own", "crowd", "mixed", "sizes", "keep-here", "keep-there", "handoff", "swap", "exits",
                             "large", "large-last", "large-sizes", "large-direct", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {
