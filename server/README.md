@@ -7,7 +7,7 @@ Pure-Kraken HTTP/1.1 server for the Kraken website, pre-rendered docs, SQLite FT
 - **Landing page, Playground, and Docs**: Pre-renders `site/index.html`, `site/playground.html`, and every chapter in `docs/SUMMARY.md` at startup with `ETag` / `If-None-Match` `304` caching and strict security headers (`CSP`, `nosniff`, `DENY`, `same-origin`).
 - **SQLite 3.55 + FTS5 Search**: Indexes every docs chapter section-by-section into an SQLite FTS5 virtual table at startup and serves ranked results at `GET /search?q=...`.
 - **Expiring Playground Shares**: Stores temporary snippets (`POST /api/share`, `GET /api/share/:id`) in SQLite with 128-bit base64url IDs, 60 s–24 h TTL (default 3 hours), and automatic expiry cleanup.
-- **Playground Run & Format**: Executes `POST /api/run` and `POST /api/fmt` via `std/exec` + `std/fs` with strict body limits (64 KiB / 5,000 lines), timeouts, temp-directory cleanup, and optional Linux `sandbox` isolation (`KRAKEN_SANDBOX`).
+- **Playground Run & Format**: Executes `POST /api/run` and `POST /api/fmt` via `std/exec` + `std/fs` with strict body limits (64 KiB / 5,000 lines) and timeouts. On the website, each program runs in a sandbox (`KRAKEN_SANDBOX`).
 - **Health Check & Graceful Shutdown**: Serves `GET /health` (`200 {"ok": true}`) and handles `SIGTERM`/`SIGINT` cleanly via `std/net.stop_on_signals()`.
 
 ## Build
@@ -36,7 +36,7 @@ Then open <http://127.0.0.1:8080>.
 | `KRAKEN_DOCS_DIR` | `--docs-dir` | `docs` | Path to `SUMMARY.md` and Markdown chapters |
 | `KRAKEN_DB_PATH` | `--db` | `kraken-site.db` | SQLite database file (or `:memory:`) |
 | `KRAKEN_BIN` | `--kraken-bin` | `kraken` | Path to the `kraken` compiler binary |
-| `KRAKEN_SANDBOX` | `--sandbox` | *(empty)* | Optional path to compiled `docker/sandbox/sandbox` binary |
+| `KRAKEN_SANDBOX` | `--sandbox` | *(empty)* | The path of `ask-launcher` from `docker/sandbox/`, which runs programs in the sandbox. Without it, programs run without a sandbox. That is only for your own computer |
 | `KRAKEN_DOWNLOAD_DIR` | `--download-dir` | *(empty)* | A folder with `install.sh` and the archives. The server keeps them in memory, for `/install.sh` and `/download/` |
 | `KRAKEN_VISITOR_HEADER` | | *(empty)* | The header in which a proxy says who the visitor is, for the limits of each visitor. Only set it if the proxy replaces what visitors send themselves. Pier does that with `x-forwarded-for` |
 | `KRAKEN_GITHUB` | `--github` | *(empty)* | The address of the repository, for `{{github}}` in the pages. Without it, the pages have no link to it |
@@ -56,7 +56,7 @@ scripts/deploy-site.sh --prod     # production
 The script builds `kraken` for macOS and Linux on your computer (`scripts/build-downloads.sh`), and Pier builds the rest from `docker/site/Dockerfile`. Run the probe again after a change in `docker/sandbox/`, and before the first deployment on a new server.
 
 - Pier sets `PORT`, and asks `GET /health` if the server is well.
-- The server has to start as root, because only root can give each playground job a user of its own. See `docker/sandbox/README.md`.
+- The container starts `launcher` as root, and `launcher` starts the server as a user without rights. See `docker/sandbox/README.md`.
 - The playground refuses every program with the word `extern`, because C code doesn't follow the rules of Kraken.
 - Share links are in a file inside the container, so a new version of the website forgets them. They are temporary anyway.
 

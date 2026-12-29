@@ -16,6 +16,19 @@ kraken panic: list index out of bounds: index 2, len 2
 - **The lines below** are the functions that led there, up to `main` or the first function of the [task](concurrency.md).
 - The text goes to the error output, after everything that the program has printed. The exit code isn't 0.
 
+The text says what was wrong, with the values:
+
+| Code | Text |
+| :--- | :--- |
+| `xs[i]` with an `i` of -1 | `list index out of bounds: index -1, len 3` |
+| `xs[1..9]` | `list part out of bounds: 1..9, len 3` |
+| `xs[2..1]` | `list part starts at 2, but ends at 1` |
+| `text[2..9]` | `text part out of bounds: 2..9, len 6` |
+| `text[0..1]` with the text `"é!"` | ``text part 0..1 ends in the middle of `é` (bytes 0..2)`` |
+| `assert(a > 3)` | `assertion failed: a > 3` |
+
+For a part of a text with `..=`, a release build leaves the numbers out, because they would make loops slower. With `--debug`, they are there.
+
 You don't have to turn anything on for this. It works with `--debug` and `--release`, and costs no time while nothing panics.
 
 A [`close`](ref-closing.md) that runs by itself has no place in its line, because no call for it stands in the code.

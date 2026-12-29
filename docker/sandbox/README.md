@@ -1,7 +1,13 @@
 # Playground sandbox
 
-This lets Pier safely run code that strangers write. It is only the sandbox and its
-tests. The playground is in `server/`, and uses it if `KRAKEN_SANDBOX` is set.
+This lets Pier safely run code that strangers write. The playground is in `server/`, and
+uses this if `KRAKEN_SANDBOX` is the path of `ask-launcher`. There are three programs:
+
+| | Runs as | What it does |
+| :--- | :--- | :--- |
+| `launcher` | root, with 5 of its rights | Starts the website as a user without rights, and does one job after the other for it |
+| `ask-launcher` | the website's user | Hands one program to the launcher, and ends as the job did |
+| `sandbox` | root, until it starts the job | Runs one stage of a job. It is what keeps the program in |
 
 The website uses it since December 2026. What the whole server lets visitors do is in
 `server/SECURITY.md`. Deploying needs Jeremiah's approval first.
@@ -10,29 +16,33 @@ The website uses it since December 2026. What the whole server lets visitors do 
 scripts/sandbox-test.sh
 ```
 
-This builds the sandbox and attacks it in local Docker, with the same container
-settings that Pier gives an app.
+This builds the three programs and attacks them in local Docker, with the same container
+settings that Pier gives an app. `test.sh` attacks the sandbox from the place of a job, and
+`launcher-test.sh` attacks the launcher from the place of the website.
+Never start `launcher-test.sh` on the real server, also not in a preview: it makes a thousand
+connections at once and uses up all processes, and other apps share that server.
 
 ## How it works
 
-The server puts the code in a folder of its own and runs two stages:
+The website starts `ask-launcher run` or `ask-launcher format`, with the program as its
+input. The launcher puts the program in a folder of its own and runs two stages:
 
 ```
-sandbox compile /tmp/kraken-a1b2c3 20017    # main.kr -> main, in that folder
-sandbox run     /tmp/kraken-a1b2c3 20017
+sandbox compile /run/jobs/20017 20017    # main.kr -> main, in that folder
+sandbox run     /run/jobs/20017 20017
 ```
 
 To format code, it runs one stage in a new folder:
 
 ```
-sandbox format /tmp/kraken-d4e5f6 20018     # prints main.kr, formatted
+sandbox format /run/jobs/20018 20018     # prints main.kr, formatted
 ```
 
 The compile stage gives a new folder to the job's user. As this is root, it first makes
 sure that it is the folder of a job:
 
-- It is directly inside `TMPDIR`, or `/tmp` if that is not set. `fs.make_temp_dir` uses
-  the same place.
+- It is directly inside `TMPDIR`, or `/tmp` if that is not set. The launcher sets it to
+  `/run/jobs`.
 - No part of the path is a symbolic link.
 - It belongs to root, has mode 700, and has only `main.kr`, which is not a link.
 
@@ -72,29 +82,32 @@ new namespaces and nested cgroups are refused, even for root. So tools such as
 a separate user for each job, Landlock for files, seccomp for system calls, and
 resource limits. If one of them is missing, the sandbox does not run the job.
 
-## What the server has to do
+## What the launcher does
 
-- Start as root, because only root can switch to the job's user.
-- Give each running job its own user number from 20000 to 29999. Start from a random
+`launcher.c` and `launcher.h` say how, and `server/SECURITY.md` says what it is for. In short:
+
+- It starts first and as root, because only root can switch to the job's user. It keeps only
+  the rights that it and the sandbox need.
+- It starts the website as a user from 10001 to 19000, a random one at each start, without
+  groups, rights or open files. This user can have 320 processes and threads. If the website
+  ends, the launcher ends too.
+- It has a process of its own for each connection, 8 at the same time. The first process never
+  touches what the website sends, so the website can't make it wait.
+- It gives each running job its own user number from 20000 to 29999, starting from a random
   one. Linux counts processes for each number on the whole machine, so a preview and
-  production should not use the same numbers.
-- Keep the numbers 30000 to 39999 unused. The sandbox uses the job's number plus
-  10000 to clean up.
-- Make the folder with `fs.make_temp_dir`, write only `main.kr` into it, and delete it
-  afterwards. `main.kr` stays with root, so others have to be able to read it, which is
-  normal. The folder keeps them out.
-- If `TMPDIR` is set, use a folder of root that others cannot change, or one with the
-  sticky bit, like `/tmp`.
-- Watch the free disk space. A compile job can write files of up to 32 MB each,
-  and nothing limits how many. Stop taking jobs when space is low.
-- Let the sandbox end by itself, which it does soon after its time limit. If the
-  server kills it, processes that the job started can stay. They are only killed
-  when a later job with the same user number ends.
-- Refuse large code. 1 MB of simple functions took almost 10 s to compile. 64 KB
-  is plenty for a playground.
-- Limit how many jobs run at once. The memory limits are for each process, and
-  Pier gives an app 1 GB in total by default. If memory runs out, Linux stops jobs
-  before the server. The tests check this.
+  production should not use the same numbers. The sandbox uses the job's number plus 10000 to
+  clean up, so 30000 to 39999 stay unused.
+- It runs two jobs at once. The memory limits are for each process, and Pier gives an app 1 GB
+  in total by default. If memory runs out, Linux stops jobs before the server. The tests check
+  this.
+- It takes programs of up to 64 KB. 1 MB of simple functions took almost 10 s to compile.
+- It lets the sandbox end by itself, which it does soon after its time limit. If the sandbox or
+  the launcher's process for a job is killed, the launcher ends what the job started and
+  deletes its folder.
+- At the start, it deletes the folders of jobs that were running when the container stopped.
+
+One thing is left to do: a compile job can write files of up to 32 MB each, and nothing limits
+how many. The launcher doesn't look at the free disk space.
 
 ## Results on the real Pier server
 

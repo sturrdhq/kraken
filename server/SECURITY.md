@@ -17,6 +17,26 @@ Everybody can use the website without an account. There are no cookies and no pa
 
 A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON is read straight into three fields, so everything else in it takes no memory. A connection ends after 100 requests. At most 128 MB can wait for slow visitors.
 
+## The website has no rights of root
+
+The container starts one small C program as root, `docker/sandbox/launcher.c`. It starts the website as the user `site`, who has no rights: this user can't change the files of the website, the compiler or the sandbox, and can only write to the database and to `/tmp`.
+
+Only root can give each job a user of its own. So the launcher does the jobs of the playground, and the website asks it through a local socket. There are two requests: "compile and run this text" and "format this text". A request has no path, no user, no number of a job and no option.
+
+- Only root and `site` can open the socket, and the launcher asks Linux who the other side is.
+- A job gets one of the two places when its whole request is there. A request has 2 seconds to arrive, and 8 can be open at once.
+- Each request is read by a process of its own. The first process of the launcher never touches what the website sends, so the website can't stop it. It ends everything that takes too long.
+- `site` is another user number at each start. The launcher gives it the folder of the database, but only if that belonged to root or to an earlier `site`. If anybody else owns the folder, the website doesn't start. So a disk that is mounted there later needs root as its owner, and two containers can't use it at the same time.
+- `site` can have at most 320 processes and threads. So the website can't use up what the launcher needs to end a job.
+- The folder of a job is in `/run/jobs`, where only root can make something. A helper with the user of the job empties it, and root only deletes the empty folder. So a link or a very deep folder of a job never leads root anywhere.
+- The user of a job is used again only when all its processes have ended and its folder is gone.
+- The launcher keeps 5 of the rights of root: to give a folder away, to open it, to end processes, and to change the user and the group.
+- If the website ends, so do the launcher and all jobs. Pier then starts the container again.
+
+**What somebody who takes over the website could still do:** read and change shared programs, show other pages to visitors until the next start, use the network of the container, and start programs in the sandbox.
+
+`docker/sandbox/launcher-test.sh` attacks all of this from the place of the website.
+
 ## Running a program
 
 1. **No C.** A program with the word `extern` anywhere, also in a comment, is refused before the compiler starts (`has_extern` in `runner.kr`). So a program can only do what Kraken and its library allow. That is only as good as the borrow checker: with a mistake in it, a program could do anything also without this word. So don't rely on this step. The sandbox has to hold alone.
@@ -25,11 +45,11 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 3. **The sandbox** (`docker/sandbox/sandbox.c`) assumes that step 1 has failed and the program does what it wants:
    - Each job has a Linux user of its own, and everything of that user is killed at the end.
    - **Files:** Landlock. The program can read itself, `libc` and `libm`, and write nothing. The compiler can read `/usr`, and write only in the folder of the job.
-   - The server deletes this folder afterwards. It never follows a link in it. The rules above also refuse to make one.
+   - The launcher deletes this folder afterwards, see above.
    - **System calls:** seccomp has a list of what is allowed. There is no network, no new process, and `execve` works once. So `http.get`, `std/net`, `std/tls` and `std/exec` only give an error.
    - **Threads:** up to 63, only in the form that `pthread_create` uses. Tasks need them.
    - **Limits:** 5 seconds, 3 seconds of processor time, 384 MB and 256 KB of output for the program. 10 seconds and 1 GB for the compiler.
-4. **If a part of the sandbox can't be set up, nothing runs.** The visitor gets a `500`, and the reason is only in the log.
+4. **If a part of the sandbox can't be set up, nothing runs.** The visitor gets a `500`, and the reason is only in the log. It is the same if the launcher doesn't answer.
 
 `docker/sandbox/test.sh` attacks all of this, and `scripts/deploy-site.sh --probe` does it on the real server.
 
@@ -39,11 +59,10 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 - **Who a visitor is** comes from `X-Forwarded-For` (`KRAKEN_VISITOR_HEADER`). The proxy of Pier replaces what a visitor sends in it; this was tried on 27 December 2026. Another app on the same machine could get around the proxy if it reaches the container directly.
 - **With IPv6, one visitor usually has a whole network of addresses**, and each one would count as a visitor of its own. The website has no IPv6 address today. If it gets one, the first 64 bits have to count as the visitor.
 - **Searches wait for each other.** Hundreds at once make the search slow, but not the pages.
-- **A server that is ended hard leaves the folder of a running job behind** until the next version of the website.
-- **All jobs share the kernel of the server.** A hole in Linux itself could let a job out into the container, which runs as root, next to other apps on the same machine. A virtual machine for each job would be stronger, but Pier has none.
+- **All jobs share the kernel of the server.** A hole in Linux itself could let a job out into the container, and maybe to other apps on the same machine. A virtual machine for each job would be stronger, but Pier has none.
 - **A program can ask whether a file exists**, also outside of its folder, with `fs.exists`. Landlock only stops it from opening files, listing folders and changing anything.
 - **Threads make it larger.** With them, a program can try races in the kernel that a single thread can't.
 - **The disk during a compile job.** A compiler that was taken over could write many files of 32 MB in 10 seconds. The folder is deleted afterwards. The server doesn't look at the free space.
-- **`KRAKEN_SANDBOX` has to be set.** Without it, programs run without a sandbox, which is for a developer's own computer. The image sets it.
+- **`KRAKEN_SANDBOX` has to be set.** Without it, programs run without a sandbox, which is for a developer's own computer. The image sets it to `ask-launcher`.
 - **The checksums of the downloads come from the same server as the downloads.** They find a broken download, but not a server that somebody has taken over. There is no signature.
 - **The log has the path of each request**, so also the names of shared programs. It has the address of the proxy, and not of the visitor. The database only has a hash of it, which can't be turned back. If the compiler crashes with a program, the log has the place in the compiler, and nothing of the program.
