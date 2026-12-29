@@ -3054,7 +3054,8 @@ impl<'a> FnChecker<'a> {
         call: Span,
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
-        if !self.registry.defaults.is_empty() {
+        let has_default = |p: &Param| self.registry.defaults.contains_key(&p.span);
+        if !self.registry.defaults.is_empty() && t.decl.params.iter().any(has_default) {
             // Before the types: each argument has to stand at the place of its parameter for them.
             let params = t.decl.params[usize::from(has_receiver)..].iter();
             let params: Vec<(&str, Span)> = params.map(|p| (p.name.name.as_str(), p.span)).collect();
