@@ -20,7 +20,7 @@ test "keeps a value between the limits" {
 ```
 
 - A test has a name and a block. Every name in a file must be different.
-- [`assert`](ref-built-in-functions.md#assert) fails the test if something isn't true. The second argument is what it says then.
+- [`assert`](ref-built-in-functions.md#assert) fails the test if something isn't true, and shows the condition. With a second argument, it says that instead.
 - `kraken run` and `kraken build` leave the tests out.
 
 ## Run them

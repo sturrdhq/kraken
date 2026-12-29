@@ -45,7 +45,7 @@ folder=$(mktemp -d)
 [ "${1:-}" = --folder ] || trap 'rm -rf "$folder"' EXIT
 cp "target/$target/release/kraken" docker/pier-probe/probe.sh "$folder/"
 mkdir "$folder/sandbox"
-cp docker/sandbox/{sandbox.c,attack.c,test.sh,libraries.kr} "$folder/sandbox/"
+cp docker/sandbox/{*.c,*.h,*.sh,libraries.kr} "$folder/sandbox/"
 cp -R server site docs "$folder/"
 mkdir "$folder/download"
 cp scripts/install.sh target/downloads/kraken-*.tar.gz{,.sha256} "$folder/download/"

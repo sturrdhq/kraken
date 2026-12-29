@@ -1465,12 +1465,61 @@ KR_HANDOVER static void kr_task_on(KrWorker* w, KrTask* t) {
     (void)t;
 }
 
+#if defined(KR_TASKS_ASAN)
+/* With AddressSanitizer, a variable whose address is used isn't on the stack, but in a frame of a "fake stack". The leak
+ * checker only looks at the fake stack of what a thread runs right now. So at the end of the program, it reported
+ * everything that only such a variable of a waiting task owns. That is why a task shows it these frames while it waits.
+ *
+ * The address of each frame in use is on the real stack. There are 11 sizes of frames, from 64 bytes on, and those of one
+ * size lie next to each other. So one range for each size is enough, however deep the calls go. */
+#define KR_FAKE_SIZES 11u
+
+typedef struct KrFakes {
+    char* low[KR_FAKE_SIZES];
+    char* high[KR_FAKE_SIZES];
+} KrFakes;
+
+/* `from` is where the used part of the stack begins. */
+__attribute__((no_sanitize("address"), noinline)) static void kr_fakes_show(KrFakes* shown, KrTask* t, void** from) {
+    memset(shown, 0, sizeof *shown);
+    void* fake = __asan_get_current_fake_stack();
+    if (fake == NULL) return;
+    for (void** at = from; at < (void**)(void*)(t->low + KR_TASK_STACK); at++) {
+        void *low = NULL, *high = NULL;
+        if (__asan_addr_is_in_fake_stack(fake, *at, &low, &high) == NULL) continue;
+        uint32_t i = 0;
+        while (i < KR_FAKE_SIZES - 1 && ((size_t)64 << i) < (size_t)((char*)high - (char*)low)) i++;
+        if (shown->low[i] == NULL || (char*)low < shown->low[i]) shown->low[i] = (char*)low;
+        if ((char*)high > shown->high[i]) shown->high[i] = (char*)high;
+    }
+    for (uint32_t i = 0; i < KR_FAKE_SIZES; i++) {
+        if (shown->low[i] != NULL) __lsan_register_root_region(shown->low[i], (size_t)(shown->high[i] - shown->low[i]));
+    }
+}
+
+__attribute__((no_sanitize("address"), noinline)) static void kr_fakes_hide(KrFakes* shown) {
+    for (uint32_t i = 0; i < KR_FAKE_SIZES; i++) {
+        if (shown->low[i] != NULL) __lsan_unregister_root_region(shown->low[i], (size_t)(shown->high[i] - shown->low[i]));
+    }
+}
+
+/* Some addresses are only in registers. The first line writes those into the frame of the function that uses this, which
+ * lies around its frame address. */
+#define KR_FAKES_SHOW(shown, t) \
+    __builtin_unwind_init();    \
+    kr_fakes_show(shown, t, (void**)__builtin_frame_address(0) - 32)
+#endif
+
 /* Gives the thread back to the worker. Returns when the task goes on, maybe on another
  * thread. */
 KR_HANDOVER static void kr_task_stop(KrTask* t, KrTaskStop why) {
     KrWorker* w = *kr_worker_place();
     w->stop = why;
 #if defined(KR_TASKS_ASAN)
+    KrFakes fakes;
+    if (why != KR_STOP_ENDED) {
+        KR_FAKES_SHOW(&fakes, t);
+    }
     __sanitizer_start_switch_fiber(why == KR_STOP_ENDED ? NULL : &t->fake, w->asan_low, w->asan_size);
 #endif
 #if defined(KR_TASKS_TSAN)
@@ -1478,6 +1527,9 @@ KR_HANDOVER static void kr_task_stop(KrTask* t, KrTaskStop why) {
 #endif
     kr_switch(&t->sp, w->sp);
     kr_task_on(*kr_worker_place(), t);
+#if defined(KR_TASKS_ASAN)
+    kr_fakes_hide(&fakes);
+#endif
 }
 
 typedef struct KrBelow {
@@ -1514,6 +1566,8 @@ KR_HANDOVER static void kr_task_call_below(void (*run)(void* args), void* args) 
     KrBelow b = {run, args, w, t};
     kr_stack_guard_below(w->low, w->high);
 #if defined(KR_TASKS_ASAN)
+    KrFakes fakes;
+    KR_FAKES_SHOW(&fakes, t);
     void* fake = NULL;
     __sanitizer_start_switch_fiber(&fake, w->asan_low, w->asan_size);
 #endif
@@ -1524,6 +1578,7 @@ KR_HANDOVER static void kr_task_call_below(void (*run)(void* args), void* args) 
     kr_call_on(&b, kr_task_run_below, (void*)((uintptr_t)w->sp & ~(uintptr_t)15));
 #if defined(KR_TASKS_ASAN)
     __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+    kr_fakes_hide(&fakes);
 #endif
 #if defined(KR_TASKS_TSAN)
     __tsan_switch_to_fiber(t->fiber, 0);

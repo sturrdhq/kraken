@@ -19,7 +19,7 @@ perl -MIO::Socket::INET -e '
 
 facts() {
     echo "== the server"
-    echo "sandbox.c: $(sha256sum /opt/sandbox/sandbox.c | cut -d' ' -f1)"
+    for file in sandbox.c launcher.c launcher.h ask-launcher.c; do echo "$file: $(sha256sum /opt/sandbox/$file | cut -d' ' -f1)"; done
     echo "processor: $(uname -m), $(nproc) cores,$(sed -n 's/^model name[^:]*://p' /proc/cpuinfo | head -n 1)"
     echo "linux: $(uname -r)"
     awk '/^(MemTotal|MemAvailable):/ { printf "%s %d MB\n", $1, $2 / 1024 }' /proc/meminfo
@@ -110,6 +110,7 @@ suite() {
     start=$(date +%s%N)
     AT_ONCE=4 timeout -k 5 240 /opt/sandbox/test.sh 2>&1 | cut -c1-400
     echo "took $(ms "$start") ms, exit ${PIPESTATUS[0]}"
+    # Not launcher-test.sh: it makes a thousand connections at once and uses up all processes, and others share this server.
 }
 
 if mkdir /var/probe-started 2>/dev/null; then

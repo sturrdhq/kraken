@@ -1,0 +1,73 @@
+// The program ends while tasks still wait. What they own isn't lost: their variables still have it. This is for the leak
+// checker on Linux, which didn't see the variables of a waiting task and reported their memory.
+import "std/os"
+import "std/sync"
+
+struct Box { text: str, items: [int] }
+
+fn change(b: &mut Box) { b.items.push(b.text.len() as int) }
+
+/// Writes over old addresses in the free part of the stack. With one of them left, the checker would find the memory
+/// anyway. A smaller array wouldn't be on the stack in this build.
+fn write_over(n: int) -> int {
+    let mut xs: [int; 10000] = [n; 10000]
+    for i in 1..10000 { xs[i] = xs[i - 1] % 7 + i }
+    return xs[n % 10000]
+}
+
+fn wait_long(n: int) {
+    if write_over(n) >= 0 { sync.sleep_ms(1000000) }
+}
+
+fn in_a_struct(n: int) -> int {
+    let mut b = Box(text: f"box {n}", items: [n])
+    change(&mut b)
+    wait_long(n)
+    return b.items.len() as int
+}
+
+fn in_a_list(n: int) -> int {
+    let mut names = [f"name {n}"]
+    names.push(f"another {n}")
+    wait_long(n)
+    return names.len() as int
+}
+
+fn in_a_map(n: int) -> int {
+    let mut ages = [f"key {n}": n]
+    ages["b"] = 2
+    wait_long(n)
+    return ages.len() as int
+}
+
+/// Each call has one of its own.
+fn in_many_calls(n: int, left: int) -> int {
+    let mut b = Box(text: f"call {left}", items: [n])
+    change(&mut b)
+    if left == 0 { wait_long(n) } else { return in_many_calls(n, left - 1) + b.items.len() as int }
+    return b.items.len() as int
+}
+
+/// Ends the program while `main` waits for this.
+fn end_it(ms: int) -> int {
+    sync.sleep_ms(ms)
+    print("the end, and nothing is lost")
+    if ms > 0 { os.exit(0) }
+    return ms
+}
+
+fn main() {
+    for n in 0..5 {
+        let _ = sync.spawn(|| in_a_struct(n))
+        let _ = sync.spawn(|| in_a_list(n))
+        let _ = sync.spawn(|| in_a_map(n))
+        let _ = sync.spawn(|| in_many_calls(n, 100))
+    }
+    let mut b = Box(text: "main".copy(), items: [1])
+    change(&mut b)
+    print(b.items.len(), "in main")
+    print(sync.spawn(|| end_it(50)).wait(), b.text)
+}
+
+//> 2 in main
+//> the end, and nothing is lost
