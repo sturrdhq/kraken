@@ -584,12 +584,12 @@ fn main() {
 fn main() {
     let clean = |text: &str| {
         if text == "" { return "empty" }
-        if text.starts_with(" ") { return text }
+        if text.starts_with(" ") { return text.copy() }
         return f"[{text}]"
     }
     print(clean(""), clean(" a"), clean("b"))
     let check = |text: &str| {
-        if text == "" { fail text }
+        if text == "" { fail text.copy() }
         if text == "x" { fail f"not {text}" }
         return text.len()
     }

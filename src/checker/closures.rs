@@ -138,8 +138,8 @@ struct Outside {
 }
 
 /// Whether the type `found` of what leaves a closure becomes a `str` because of `ty`, which leaves it in another place: first
-/// `fail "not found"` and then `fail f"no {name}"`. A `&str` is copied into a `str` by itself, and the other way round the text
-/// would be gone.
+/// `fail "not found"` and then `fail f"no {name}"`. The text in quotes becomes a `str` by itself, and any other `&str` needs a
+/// written copy. The other way round, the built text would be gone.
 fn becomes_own_text(found: &Type, ty: &Type) -> bool {
     *found == Type::StrView && *ty == Type::Str
 }

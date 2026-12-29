@@ -317,3 +317,37 @@ fn main() {
     print(name(1))
 }
 //> cannot return formatted text as `&str`
+
+=== a_text_of_the_caller_needs_a_copy
+fn main() {
+    let clean = |text: &str| {
+        if text == "" { return "empty" }
+        if text.starts_with(" ") { return text }
+        return f"[{text}]"
+    }
+    print(clean("a"))
+}
+//> type mismatch: expected `str`, found `&str`
+
+=== an_error_of_the_caller_needs_a_copy
+fn main() {
+    let check = |text: &str| {
+        if text == "" { fail text }
+        if text == "x" { fail f"not {text}" }
+        return text.len()
+    }
+    print(check("a") else 0)
+}
+//> type mismatch: expected `str`, found `&str`
+
+=== a_text_in_a_variable_needs_a_copy
+fn main() {
+    let check = |n: int| {
+        let why = "one"
+        if n == 1 { fail why }
+        if n == 2 { fail f"two: {n}" }
+        return n
+    }
+    print(check(3) else 0)
+}
+//> type mismatch: expected `str`, found `&str`
