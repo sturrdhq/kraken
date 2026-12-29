@@ -106,7 +106,7 @@ class F:
             if c: s.out(dd, f'if {c[0]} {{', f'if {c[1]}:'); dd += 1
             start, new, read = {'int': (('0', '0'), e, (z, z)), 'int?': (('none', 'None'), e, (f'({z} else 3)', f'(3 if {z} is None else {z})')), 'bool': (('false', 'False'), (f'({e[0]}) % 2 == 0', f'({e[1]}) % 2 == 0'), (f'({z} ? 3 : 1)', f'(3 if {z} else 1)')),
               'float': (('0.0', '0.0'), (f'(({e[0]}) % 50) as float', f'({e[1]}) % 50'), (f'({z} > 9.0 ? 3 : 1)', f'(3 if {z} > 9 else 1)')), 'char': (("'a'", '97'), (f"({e[0]}) % 3 == 0 ? 'b' : 'c'", f'98 if ({e[1]}) % 3 == 0 else 99'), (f"({z} == 'b' ? 5 : ({z} == 'a' ? 7 : 2))", f'(5 if {z} == 98 else 7 if {z} == 97 else 2)')),
-              'u8': (('0', '0'), (f'(({e[0]}) % 90) as u8', f'({e[1]}) % 90'), (f'({z} as int)', z)), 'text': (('"none"', '"none"'), (f'({e[0]}) % 2 == 0 ? "even" : "o"', f'"even" if ({e[1]}) % 2 == 0 else "o"'), (f'({z}.len() as int)', f'len({z})')),
+              'u8': (('0', '0'), (f'(({e[0]}) % 90) as u8', f'({e[1]}) % 90'), (f'({z} as int)', z)), 'text': (('"no"', '"no"'), (f'({e[0]}) % 2 == 0 ? "even" : "o"', f'"even" if ({e[1]}) % 2 == 0 else "o"'), (f'({z}.len() as int)', f'len({z})')),
               'pair': (('W(a: 1, b: 2)', '(1, 2)'), (f'W(a: ({e[0]}) % 9, b: 5)', f'(({e[1]}) % 9, 5)'), (f'({z}.a * 10 + {z}.b)', f'({z}[0] * 10 + {z}[1])'))}[t]
             s.own.append((f'let mut {z}' + (f': {t}' if t in ('int?', 'u8') else '') + f' = {start[0]}', f'{z} = {start[1]}')); s.out(dd, f'{z} = {new[0]}', f'{z} = {new[1]}'); s.tail.append(read)
             if c: s.k.append('    ' * (d + 1) + '}')
@@ -125,8 +125,8 @@ class F:
         if kind != 'row' or not row: lst = f'w{n}'; v = [s.r.randint(0, 30) for _ in range(s.r.randint(1, 5))]; s.out(d, f'let mut {lst} = {v}', f'{lst} = {v}'); kind = kind if kind != 'row' else 'own'
         for j in range(s.r.randint(1, 3)):
             t = s.r.choice(['int', 'int?', 'bool', 'float', 'char', 'u8', 'text', 'usize']); z = f'z{n}{"abc"[j]}'; zs.append((z, t))
-            start = {'int': ('0', '0'), 'int?': ('none', 'None'), 'bool': ('false', 'False'), 'float': ('0.0', '0.0'), 'char': ("'a'", '97'), 'u8': ('0', '0'), 'usize': ('0', '0'), 'text': ('"none"', '"none"')}[t]
-            read = {'int': (z, z), 'int?': (f'({z} else 3)', f'(3 if {z} is None else {z})'), 'bool': (f'({z} ? 3 : 1)', f'(3 if {z} else 1)'), 'float': (f'({z} > 9.0 ? 3 : 1)', f'(3 if {z} > 9 else 1)'), 'char': (f"({z} == 'b' ? 5 : 7)", f'(5 if {z} == 98 else 7)'), 'text': (f'({z}.len() as int)', f'len({z})')}.get(t, (f'({z} as int)', z))
+            start = {'int': ('0', '0'), 'int?': ('none', 'None'), 'bool': ('false', 'False'), 'float': ('0.0', '0.0'), 'char': ("'a'", '97'), 'u8': ('0', '0'), 'usize': ('0', '0'), 'text': ('"no"', '"no"')}[t]
+            read = {'int': (z, z), 'int?': (f'({z} else 3)', f'(3 if {z} is None else {z})'), 'bool': (f'({z} ? 3 : 1)', f'(3 if {z} else 1)'), 'float': (f'({z} > 9.0 ? 3 : 1)', f'(3 if {z} > 9 else 1)'), 'char': (f"({z} == 'b' ? 5 : ({z} == 'a' ? 7 : 2))", f'(5 if {z} == 98 else 7 if {z} == 97 else 2)'), 'text': (f'({z}.len() as int)', f'len({z})')}.get(t, (f'({z} as int)', z))
             s.own.append((f'let mut {z}' + (f': {t}' if t in ('int?', 'u8', 'usize') else '') + f' = {start[0]}', f'{z} = {start[1]}')); s.tail.append(read)
         E = [(l, l)]
         if kind == 'mut': s.out(d, f'for {x} in &mut {lst} {{', f'for i{n} in range(len({lst})):'); it = (f'*{x}', f'{lst}[i{n}]')
