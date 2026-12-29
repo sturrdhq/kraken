@@ -523,10 +523,6 @@ fn all_at_once(work: &[Box<dyn Fn() -> Result<(), String> + Sync + '_>]) -> Resu
     first_err.into_inner().map_or(Ok(()), Err)
 }
 
-/// The time of every shared header. Clang refuses a compiled header if its source has another time than before. With
-/// this one, a header that somebody deleted can be written again.
-const HEADER_TIME: Duration = Duration::from_secs(1_000_000_000);
-
 /// Atomically writes `contents` to `dest` only if `dest` does not already exist.
 fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), String> {
     if dest.is_file() {
@@ -537,7 +533,8 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
     let seq = ONCE_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!("tmp_{label}_{pid}_{seq}"));
-    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(UNIX_EPOCH + HEADER_TIME));
+    let time = UNIX_EPOCH + cache::HEADER_TIME;
+    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(time));
     fs::File::create(&tmp).and_then(write).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         not_written(&tmp, &e)
