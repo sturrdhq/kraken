@@ -69,6 +69,20 @@ fn main() { print(sum(|x| x + 1), sum(|x| x * 2)) }
     assert!(functions.contains(" _kr_table_") && !functions.contains("malloc("), "{functions}");
 }
 
+/// A build only compiles again what has other C code, so the names in a function must not depend on the ones before it.
+#[test]
+fn the_tables_of_each_function_are_counted_from_the_start() {
+    let c = c_code(
+        "fn one(n: int) -> int { return [3, 4, 5][n] }
+fn other(n: int) -> int { return [6, 7, 8][n] + [1, 2][n] }
+fn main() { print(one(0), other(1)) }
+",
+    );
+    let number = |line: &&str| line.split_once("_kr_table_")?.1.split_once('[').map(|(number, _)| number.to_string());
+    let names: Vec<_> = tables(&c).iter().filter_map(number).collect();
+    assert_eq!(names, ["0", "0", "1"], "{:?}", tables(&c));
+}
+
 /// The source has a name for the values and writes them once. A table has them once for each place of the name.
 /// clang knows the numbers of a table and does several divisions by them at once. On ARM, a loop that needs each result for
 /// the next division would take longer that way. In `sum /= d`, it can't do several at once.

@@ -723,6 +723,8 @@ struct OfFunction<'a> {
     skipped_alias_defs: HashSet<LocalId>,
     /// The locals that say where a loop over a map is.
     map_loops: HashSet<LocalId>,
+    /// How many tables it has so far. They are counted for each function, so its code doesn't depend on those before it.
+    tables: usize,
     kept_branches: HashSet<BlockId>,
     /// The blocks of memory that the function uses twice.
     kept: Kept,
@@ -9960,8 +9962,8 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
             }
             IrInst::ListConst { dst, elem_ty, values, fixed: true } => {
-                let name = format!("_kr_table_{}", self.list_const_counter);
-                self.list_const_counter += 1;
+                let name = format!("_kr_table_{}", self.func.tables);
+                self.func.tables += 1;
                 self.out.push_str("    {\n");
                 let list = self.emit_table(&name, elem_ty, values);
                 let m = self.mangle(elem_ty);
