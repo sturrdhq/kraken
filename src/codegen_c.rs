@@ -10518,6 +10518,8 @@ impl<'a> CGenerator<'a> {
                 let vw = str_to_view_expr(*s, *is_owned, *is_ref);
                 let fn_name = if *checked_opt {
                     "kr_strview_slice_opt"
+                } else if last.is_some() {
+                    "kr_strview_slice_last"
                 } else {
                     "kr_strview_slice_checked"
                 };

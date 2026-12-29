@@ -1869,10 +1869,28 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_text_par
         (int)(end - first), (const char*)s.ptr + first, first, end);
 }
 
+/* `s[a..=b]` isn't a part of the text `s`, see `kr_strview_slice_last`. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_text_last(KrStrView s, const KrAt* at) {
+    KR_PANIC_SHOW(at, "text part is out of bounds, ends before it starts, or cuts a character in two, len %zu", s.len);
+}
+
 KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t start, size_t end, const KrAt* at) {
     KrOpt_strview o = kr_strview_slice_opt(s, start, end);
     if (o.val.len == SIZE_MAX) {
         kr_panic_text_part(s, start, end, at);
+    }
+    return o.val;
+}
+
+/* For `s[a..=b]`. In fast code the message comes without the numbers: a loop that has to keep them took up to 13 % more time. */
+KR_UNUSED static inline KrStrView kr_strview_slice_last(KrStrView s, size_t start, size_t end, const KrAt* at) {
+    KrOpt_strview o = kr_strview_slice_opt(s, start, end);
+    if (o.val.len == SIZE_MAX) {
+#if defined(__OPTIMIZE__)
+        kr_panic_text_last(s, at);
+#else
+        kr_panic_text_part(s, start, end, at);
+#endif
     }
     return o.val;
 }
