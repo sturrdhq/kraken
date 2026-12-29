@@ -1766,7 +1766,7 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
             if (m[0] != 0 && m[0] != worst) return m[0];                      \
         }                                                                     \
         type best = xs[0];                                                    \
-        for (size_t i = 1; i < n; i++) best = one(best, xs[i]);               \
+        for (size_t i = n & 1; i < n; i++) best = one(best, xs[i]);           \
         return best;                                                          \
     }
 KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
