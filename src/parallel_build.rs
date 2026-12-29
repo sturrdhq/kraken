@@ -1658,16 +1658,6 @@ KR_UNUSED static inline ptrdiff_t kr_rem_isize(ptrdiff_t a, ptrdiff_t b, const K
     if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic_at("integer overflow in remainder", at);
     return a % b;
 }
-KR_UNUSED static inline kr_i128 kr_div_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in division", at);
-    return a / b;
-}
-KR_UNUSED static inline kr_i128 kr_rem_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in remainder", at);
-    return a % b;
-}
 KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
     return a / b;
@@ -1675,29 +1665,6 @@ KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* 
 KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
     return a % b;
-}
-KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    return a / b;
-}
-KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    return a % b;
-}
-KR_UNUSED static inline bool kr_mul_ovf_u128(kr_u128 a, kr_u128 b, kr_u128* out) {
-    *out = a * b;
-    return a != 0 && b > KR_U128_MAX / a;
-}
-KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out) {
-    *out = (kr_i128)((kr_u128)a * (kr_u128)b);
-    if (a == 0 || b == 0) return false;
-    if (a == -1) return b == KR_I128_MIN;
-    if (b == -1) return a == KR_I128_MIN;
-    kr_u128 ua = a < 0 ? ((kr_u128)0 - (kr_u128)a) : (kr_u128)a;
-    kr_u128 ub = b < 0 ? ((kr_u128)0 - (kr_u128)b) : (kr_u128)b;
-    bool neg = (a < 0) != (b < 0);
-    kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
-    return ub > limit / ua;
 }
 #if defined(KR_CASTS_FIT) && __clang_major__ >= (defined(__apple_build_version__) ? 15 : 14)
 #define KR_FLOAT_TO(name, type, v) ((type)(v))
