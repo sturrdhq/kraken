@@ -6,8 +6,9 @@
 - `docs/ref-a-to-z.md`, the list of everything that has a name
 - `docs/changelog.md`, from `CHANGELOG.md`
 - `site/js/docs-index.json`, for the search and for the links in code examples
+- the version of Kraken on the pages in VERSION, from `Cargo.toml`
 
-Run it after a change in docs/ or in the standard library. `--check` only says whether something is old, or whether
+Run it after a change in docs/, in the standard library or of the version. `--check` only says whether something is old, or whether
 the website would show a measured number, see MEASURED.
 """
 
@@ -38,6 +39,12 @@ MEASURED = re.compile("|".join([
     r"\bRust(?: with \w+)?: \d|\d in Rust\b",
     r"\b(?:fast|faster|slow|slower|long|longer|less|more|much)\b[^.;:]{0,20}\b(?:as|than) (?:in )?Rust\b",
 ]))
+# The pages that say which version this is, and how they say it. Only the first two numbers are on them.
+VERSION = {
+    "docs/status-and-roadmap.md": r"(?<=Kraken is at version )\d+\.\d+",
+    "site/index.html": r"\bv\d+\.\d+",
+    "site/playground.html": r"\bv\d+\.\d+",
+}
 KEYWORDS = "as break continue else enum fail fails false fn for if import in let mut none pub return struct true try when while".split()
 
 
@@ -332,6 +339,13 @@ def changelog() -> str:
     return re.sub(r"^(\s*Before:\n\n\s*```kraken)$", r"\1 old", text, flags=re.M)
 
 
+def with_version(path: str) -> tuple[str, str | None]:
+    """The page with the version from `Cargo.toml`, and what is wrong if it doesn't say a version any more."""
+    number = re.search(r'^version = "(\d+\.\d+)\.', (ROOT / "Cargo.toml").read_text(encoding="utf-8"), re.M)[1]
+    text, count = re.subn(VERSION[path], lambda m: ("v" if m[0][0] == "v" else "") + number, (ROOT / path).read_text(encoding="utf-8"))
+    return text, None if count else f"{path} doesn't say which version this is. If that is on purpose, take it out of VERSION in scripts/build-docs.py"
+
+
 def measured_numbers() -> list[str]:
     """The lines of the changelog, also those under "Next", and of the docs that have a measured number in their text."""
     found = []
@@ -368,6 +382,10 @@ def main() -> int:
                      for i in m.items for x in [i, *i.parts] if not x.text]
     put(DOCS / "ref-all-methods.md", methods_page(built_in_methods()))
     put(DOCS / "changelog.md", changelog())
+    for page in VERSION:
+        text, missing = with_version(page)
+        put(ROOT / page, text)
+        problems += [missing] if missing else []
     if not (DOCS / "ref-a-to-z.md").exists() and not check:
         (DOCS / "ref-a-to-z.md").write_text("# A to Z\n", encoding="utf-8")
     measured = measured_numbers()

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arm_numbers::Ends;
-use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
+use crate::ast::{Expr, ExprKind, FnDecl, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
@@ -1617,6 +1617,8 @@ pub struct TypeRegistry {
     pub wrong_consts: HashSet<String>,
     /// Where each file of the program starts. The full name of something in C has the number of its file.
     pub file_starts: Vec<usize>,
+    /// See `Program::renamed`.
+    pub renamed: HashSet<usize>,
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
     pub c_arms: Vec<Vec<ConstArm>>,
@@ -1684,6 +1686,12 @@ pub struct TypeRegistry {
     pub defaults: HashMap<Span, Option<Expr>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
+    /// Without anything generic: the functions and tests that changed while they were checked, by their keys. All others are
+    /// as they are written, so the program doesn't have to be copied for them.
+    pub changed: HashMap<String, FnDecl>,
+    /// With anything generic: the keys of the functions that didn't change. They have no body in `expanded`, because it is the
+    /// one in the program.
+    pub as_written: HashSet<String>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.
     pub private: HashMap<String, Span>,
     /// The functions whose body the compiler makes for a type of the user. They can use its private fields,

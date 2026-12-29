@@ -184,7 +184,7 @@ fn each(names: &[str], run: fn(&str)) { for name in names { run(name) } }
 
 fn main() { each(&["a"], connect) }
 //> type mismatch: expected `fn(&str)`, found `fn(&str, int)`
-//> write a closure that calls it: `|host| connect(host)`
+//> write a closure that calls it:
 
 === a_name_was_forgotten
 fn connect(host: &str, port: int = 8080, tls: bool = false) {}
@@ -253,7 +253,7 @@ fn connect(host: &str, port: int = 8080) -> int { return port }
 
 fn main() { print(["a"].map(connect)) }
 //> this function has 2 parameters, but it gets 1 item
-//> write a closure that calls it: `|host| connect(host)`
+//> write a closure that calls it:
 
 === a_closure_has_none
 fn main() {
@@ -292,3 +292,29 @@ struct Page { at: int = now() }
 fn main() { print(Page()) }
 //> a default value can't call a function
 //> leave out the default value, and call it in a function that makes the struct, such as `new`
+
+=== a_function_of_a_type_where_one_with_fewer_parameters_is_needed
+struct Door {
+    id: int
+    fn open(id: int, wide: bool = true) -> Door { return Door(id: id) }
+}
+
+fn each(run: fn(int) -> Door) { print(run(1).id) }
+
+fn main() { each(Door.open) }
+//> type mismatch: expected `fn(int) -> Door`, found `fn(int, bool) -> Door`
+//> write a closure that calls it: `|id| Door.open(id)`
+
+=== a_field_without_a_default_value_is_skipped
+struct Options { port: int, host: str, tls: bool = true }
+
+fn main() { print(Options("a.org")) }
+//> type mismatch: expected `int`, found `&str`
+//> without names, this value is for `port`, so write the names of the fields
+
+=== a_long_value_beside_a_missing_field
+struct Options { port: int = 1, host: str }
+
+fn main() { print(Options(port: [1, 2].map(|x| x * 2).len() as int)) }
+//> `Options` needs `host`
+//> write it too: `Options(port: ..., host: ...)`

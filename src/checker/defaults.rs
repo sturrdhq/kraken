@@ -8,14 +8,15 @@ use std::collections::HashMap;
 use crate::ast::*;
 use crate::names::{module_of, without_impl};
 use crate::span::{Diagnostic, Span};
-use crate::types::{FnSig, SigPlaces, Type};
+use crate::types::{FnSig, SigPlaces, Type, TypeRegistry};
 
 use super::c_structs::ZERO_REST;
 use super::decls::ProgramChecker;
-use super::generics::{Rewrite, mentions, type_params_of};
+use super::generics::{Rewrite, mentions, type_params_of, walk_type};
 use super::numbers::becomes_number;
 use super::quoted::gives_only_quoted;
 use super::stmts::is_assignable;
+use super::temporary::name_with_length;
 use super::traits::is_name_of;
 use super::wording::{count, or_similar, short};
 use super::{FnChecker, is_builtin_type, json};
@@ -151,22 +152,63 @@ fn text_of(value: &Expr) -> String {
         in_expr(value, &mut |node| {
             has_module |= matches!(node, Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if name.contains("::"));
         });
-        Some(value_text(value)).filter(|text| !has_module && text.chars().count() <= 70)
+        Some(value_text(value)).filter(|text| !has_module && !text.contains("...") && text.chars().count() <= 70)
     };
     value.text_with(None).or_else(with_operators).unwrap_or("...".to_string())
 }
 
-/// How `ty` is written where it is known without its module.
-fn text_of_type(ty: &TypeExpr) -> String {
-    let text = fmt_type(ty);
-    let mut pieces = text.split("::").peekable();
-    let mut short = String::new();
-    while let Some(piece) = pieces.next() {
-        let is_module = pieces.peek().is_some();
-        let name = piece.rfind([' ', '[', '(', '&', '*']).map_or(0, |at| at + 1);
-        short.push_str(if is_module { &piece[..name] } else { piece });
+/// Gives each type the name that it is written with, see `name_with_length`. One with another name from an `as` keeps its
+/// full name.
+struct AsWritten<'a> {
+    registry: &'a TypeRegistry,
+}
+
+impl Rewrite for AsWritten<'_> {
+    fn type_expr(&mut self, ty: &mut TypeExpr) {
+        let whole = ty.span;
+        // With a module in front, the place of a name with brackets is the whole type.
+        let is_all = matches!(ty.kind, TypeKind::Generic { .. });
+        let (name, span) = match &mut ty.kind {
+            TypeKind::Named(name) => (name, whole),
+            TypeKind::Generic { name: Ident { name, span }, .. } => (name, *span),
+            _ => return,
+        };
+        if self.registry.renamed.contains(&span.end) {
+            return;
+        }
+        let module = module_of(name).rsplit('/').next().unwrap_or_default();
+        let written = if is_all && span == whole {
+            Some(format!("{module}.{}", short(name)))
+        } else {
+            name_with_length(name, span.end - span.start)
+        };
+        if let Some(written) = written {
+            *name = written;
+        }
     }
-    short
+}
+
+/// How the optional of `ty` is written in the program, or `ty` itself if it is one. `None` if that isn't certain.
+fn text_of_optional(ty: &TypeExpr, registry: &TypeRegistry) -> Option<String> {
+    let mut ty = ty.clone();
+    walk_type(&mut ty, &mut AsWritten { registry });
+    let span = ty.span;
+    if fmt_type(&ty).len() != span.end - span.start {
+        return None;
+    }
+    let is_optional = matches!(ty.kind, TypeKind::Optional(_));
+    Some(fmt_type(&if is_optional { ty } else { TypeExpr { kind: TypeKind::Optional(Box::new(ty)), span } }))
+}
+
+/// Where the name in front of the brackets of `call` ends, if the first value comes right after the bracket.
+fn end_of_name(args: &[CallArg], call: Span) -> usize {
+    let start = |arg: &CallArg| arg.name.as_ref().map_or(arg.span.start, |name| name.span.start);
+    args.first().map_or(call.end.saturating_sub(1), start).saturating_sub(1)
+}
+
+/// That name as it is written: `connect` or `net.connect`. `None` if it isn't one of these.
+fn name_in_call(full: &str, args: &[CallArg], call: Span) -> Option<String> {
+    name_with_length(full, end_of_name(args, call).saturating_sub(call.start))
 }
 
 /// `host`, or `host` and `port`.
@@ -191,7 +233,7 @@ fn left_out(
     params: &[(&str, Span)],
     args: &[CallArg],
     span: Span,
-    defaults: &HashMap<Span, Option<Expr>>,
+    registry: &TypeRegistry,
 ) -> Result<Vec<LeftOut>, Box<Diagnostic>> {
     let wrong = |message: String, at: Span| Diagnostic::error(message, at).with_code("argument-form");
     let mut given: Vec<Option<&CallArg>> = vec![None; params.len()];
@@ -219,7 +261,13 @@ fn left_out(
                     let before = args.iter().take_while(|arg| arg.name.is_none()).map(|arg| text_of(&arg.value));
                     let call: Vec<String> = before.chain(named).collect();
                     let found = wrong(format!("`{}` comes before `{later}`", name.name), name.span);
-                    return Err(Box::new(found.with_help(format!("the arguments have the same order as the parameters: `{function}({})`", call.join(", ")))));
+                    let help = "the arguments have the same order as the parameters";
+                    // With another name from an `as`, the line would have the wrong one.
+                    if registry.renamed.contains(&end_of_name(args, span)) {
+                        return Err(Box::new(found.with_help(help)));
+                    }
+                    let function = name_in_call(function, args, span).unwrap_or(function.to_string());
+                    return Err(Box::new(found.with_help(format!("{help}: `{function}({})`", call.join(", ")))));
                 }
                 if at > next {
                     skips = skips.or(Some(name));
@@ -244,11 +292,20 @@ fn left_out(
         next = at + 1;
     }
     let absent = || (0..params.len()).filter(|&i| given[i].is_none());
-    let missing: Vec<(&str, Span)> = absent().map(|i| params[i]).filter(|(_, place)| !defaults.contains_key(place)).collect();
+    let missing: Vec<(&str, Span)> = absent().map(|i| params[i]).filter(|(_, place)| !registry.defaults.contains_key(place)).collect();
     if !missing.is_empty() {
         return Err(Box::new(needs(function, &missing, span).with_code("argument-count")));
     }
     Ok(absent().map(|at| LeftOut { at, field: None, of: params[at].1 }).collect())
+}
+
+const NO_DEFAULTS: &str = "a function that is used as a value has no default values";
+
+/// Adds the closure to write around the function at `at`: `|host| net.connect(host)` for `net.connect`.
+fn in_closure(found: Diagnostic, names: &str, at: Span) -> Diagnostic {
+    let mut found = found.with_note(NO_DEFAULTS).with_help("write a closure that calls it");
+    found.change = vec![(Span::new(at.start, at.start), format!("|{names}| ")), (Span::new(at.end, at.end), format!("({names})"))];
+    found
 }
 
 impl<'a> FnChecker<'a> {
@@ -261,7 +318,7 @@ impl<'a> FnChecker<'a> {
     /// Looks for the parameters that a call leaves out. True if the call can't be checked as it is: the default values
     /// have to be put in first, or there is a mistake, which is reported here. The arguments are checked then.
     pub(super) fn leaves_out_params(&mut self, function: &str, params: &[(&str, Span)], args: &'a [CallArg], call: Span) -> bool {
-        match left_out(function, params, args, call, &self.registry.defaults) {
+        match left_out(function, params, args, call, self.registry) {
             Ok(all) if all.is_empty() => return false,
             Ok(all) => self.complete(call, all),
             Err(found) => self.report(*found),
@@ -325,7 +382,10 @@ impl<'a> FnChecker<'a> {
         }
         let given = given.iter().zip(args).filter(|(_, arg)| !is_put_in(arg.value.span)).map(|(field, arg)| format!("{field}: {}", text_of(&arg.value)));
         let all: Vec<String> = given.chain(missing.iter().map(|(field, _)| format!("{field}: ..."))).collect();
-        let line = format!("{name}({})", all.join(", "));
+        // With another name from an `as`, the line would have the wrong one.
+        let is_other = self.registry.renamed.contains(&end_of_name(args, call));
+        let Some(written) = name_in_call(name, args, call).filter(|_| !is_other) else { return Some(found) };
+        let line = format!("{written}({})", all.join(", "));
         let them = if missing.len() == 1 { "it" } else { "them" };
         // The types of `Stack[int]` belong to the version, and may not be written there. A wrong name has a message of its own.
         let is_wrong = |arg: &CallArg| arg.name.as_ref().is_some_and(|name| !fields.iter().any(|(field, ..)| *field == name.name));
@@ -340,7 +400,10 @@ impl<'a> FnChecker<'a> {
         let mut fitting = fields[at + 1..].iter().filter(|(_, ty, _)| self.can_be(value, given, ty));
         let Some((meant, ..)) = fitting.next() else { return };
         let is_last = args.get(at + 1).is_none_or(|next| is_put_in(next.value.span));
-        let is_clear = is_last && fitting.next().is_none();
+        // The line has to be a program that works, so nothing else can be missing.
+        let others = fields[at..].iter().filter(|(field, ..)| field != meant);
+        let has_all = others.map(|(.., place)| place).all(|place| self.registry.defaults.contains_key(place));
+        let is_clear = is_last && has_all && fitting.next().is_none();
         let Some(found) = self.diagnostics.last_mut() else { return };
         found.help = Some(format!("without names, this value is for `{first}`, so write the names of the fields"));
         let names = fields[..at].iter().map(|(field, ..)| field).chain([meant]);
@@ -350,39 +413,39 @@ impl<'a> FnChecker<'a> {
 
     /// The message for a function that is used as a value, where the type `wanted` has only the parameters without default
     /// values. Whoever calls the value can't know them.
-    pub(super) fn takes_fewer(&self, sig: &FnSig, wanted: &Type, own: &Type, span: Span) -> Option<Diagnostic> {
+    /// `at` is the place of the function, and `is_all` is true if that is all of it, without a type in front or brackets behind.
+    pub(super) fn takes_fewer(&self, sig: &FnSig, wanted: &Type, own: &Type, (at, is_all): (Span, bool)) -> Option<Diagnostic> {
         let given = wanted.as_fn()?.params.len();
         let left_out = sig.params.get(given..)?;
         if left_out.is_empty() || !left_out.iter().all(|(.., place)| self.registry.defaults.contains_key(place)) {
             return None;
         }
         let names: Vec<&str> = sig.params[..given].iter().map(|(name, ..)| name.trim_start_matches('_')).collect();
-        let (names, function) = (names.join(", "), short(&sig.name));
-        let found = Diagnostic::error(format!("type mismatch: expected `{wanted}`, found `{own}`"), span)
-            .with_code("type-mismatch")
-            .with_note("a function that is used as a value has no default values")
-            .with_help(format!("write a closure that calls it: `|{names}| {function}({names})`"));
-        Some(found)
+        let names = names.join(", ");
+        let found = Diagnostic::error(format!("type mismatch: expected `{wanted}`, found `{own}`"), at).with_code("type-mismatch");
+        Some(if is_all {
+            in_closure(found, &names, at)
+        } else {
+            found.with_note(NO_DEFAULTS).with_help(format!("write a closure that calls it: `|{names}| {}({names})`", sig.name))
+        })
     }
 
     /// Adds the closure to write if a method gives one item to `function`, and all other parameters have default values.
-    pub(super) fn or_in_closure(&self, found: Diagnostic, function: &str) -> Diagnostic {
+    pub(super) fn or_in_closure(&self, found: Diagnostic, function: &str, at: Span) -> Diagnostic {
         let Some([(first, ..), others @ ..]) = self.registry.functions.get(function).map(|sig| &sig.params[..]) else { return found };
         if others.is_empty() || !others.iter().all(|(.., place)| self.registry.defaults.contains_key(place)) {
             return found;
         }
-        let (first, function) = (first.trim_start_matches('_'), short(function));
-        found
-            .with_note("a function that is used as a value has no default values")
-            .with_help(format!("write a closure that calls it: `|{first}| {function}({first})`"))
+        in_closure(found, first.trim_start_matches('_'), at)
     }
 
     /// The first of `args` has the wrong type. If it fits a later parameter that has its default value, the name was
     /// forgotten: `connect("a", true)` for `connect("a", tls: true)`.
     pub(super) fn or_with_name(&mut self, params: &[(String, Type, Span)], args: &[CallArg], given: &Type) {
         let mut both = params.iter().zip(args);
-        let Some(((skipped, ..), arg)) = both.next() else { return };
-        if arg.name.is_some() || is_put_in(arg.value.span) {
+        let Some(((skipped, _, place), arg)) = both.next() else { return };
+        // One that has no default value can't be left out.
+        if arg.name.is_some() || is_put_in(arg.value.span) || !self.registry.defaults.contains_key(place) {
             return;
         }
         let fits = both.filter(|((_, ty, _), later)| is_put_in(later.value.span) && self.can_be(&arg.value, given, ty));
@@ -630,17 +693,16 @@ impl<'p> ProgramChecker<'p> {
     }
 
     /// The help for a value that can only be worked out in the function.
-    fn in_function(one: &Written, does: &str) -> String {
+    fn in_function(&self, one: &Written, does: &str) -> String {
         let name = &one.name.name;
         if one.is_field {
             return format!("leave out the default value, and {does} in a function that makes the struct, such as `new`");
         }
-        let ty = match one.ty.kind {
-            TypeKind::Optional(_) => text_of_type(one.ty),
-            _ => text_of_type(&TypeExpr { kind: TypeKind::Optional(Box::new(one.ty.clone())), span: one.ty.span }),
+        let first = match text_of_optional(one.ty, &self.registry) {
+            Some(ty) => format!("use an optional, `{name}: {ty} = none`"),
+            None => "use an optional with the default value `none`".to_string(),
         };
-        let value = text_of(one.value);
-        format!("use an optional, `{name}: {ty} = none`, and {does} in the function: `let {name} = {name} else {value}`")
+        format!("{first}, and {does} in the function: `let {name} = {name} else {}`", text_of(one.value))
     }
 
     /// Why `value`, a part of the default value `one`, can't be there. It has to be the same in every call, without any work.
@@ -652,13 +714,13 @@ impl<'p> ProgramChecker<'p> {
             ExprKind::Format(parts) if parts.iter().all(|part| matches!(part, FormatPart::Text(_))) => None,
             ExprKind::Ident(name) if !one.is_field && params.iter().any(|p| p.name == *name) => {
                 let found = wrong(format!("a default value can't use another parameter, here `{name}`"), value.span)?;
-                Some(found.with_help(Self::in_function(one, "work out the value")))
+                Some(found.with_help(self.in_function(one, "work out the value")))
             }
             // A mistake in a constant is reported where the constant is.
             ExprKind::Ident(name) if self.registry.consts.contains_key(name) || self.registry.wrong_consts.contains(name) => None,
             ExprKind::Ident(name) if one.is_field && params.iter().any(|field| field.name == *name) => {
                 let found = wrong(format!("a default value can't use another field, here `{name}`"), value.span)?;
-                Some(found.with_help(Self::in_function(one, "work out the value")))
+                Some(found.with_help(self.in_function(one, "work out the value")))
             }
             // `int.max`, or a variant without values.
             ExprKind::Field { object, .. } if matches!(&object.kind, ExprKind::Ident(name) if is_builtin_type(name) || self.is_enum(name)) => None,
@@ -673,7 +735,7 @@ impl<'p> ProgramChecker<'p> {
             ExprKind::Call { .. } => {
                 let found = wrong("a default value can't call a function".to_string(), value.span)?;
                 let why = "the call would run each time the value is left out, and nobody would see it there";
-                Some(found.with_note(why).with_help(Self::in_function(one, "call it")))
+                Some(found.with_note(why).with_help(self.in_function(one, "call it")))
             }
             _ => {
                 let found = wrong("this can't be a default value".to_string(), value.span)?;

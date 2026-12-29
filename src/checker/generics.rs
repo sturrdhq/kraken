@@ -1770,37 +1770,12 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// Puts the functions that changed while they were checked into the program, for the later stages.
+    /// Keeps the functions that changed while they were checked, for the later stages.
     /// This is for a program without anything generic and without an `impl`.
-    pub(super) fn finish_loops(&mut self, program: &Program, changed: Vec<FnDecl>) {
-        if changed.is_empty() || !self.diagnostics.is_empty() {
-            return;
+    pub(super) fn finish_loops(&mut self, changed: Vec<FnDecl>) {
+        if self.diagnostics.is_empty() {
+            self.registry.changed = changed.into_iter().map(|f| (f.key(), f)).collect();
         }
-        let mut changed: HashMap<String, FnDecl> = changed.into_iter().map(|f| (f.key(), f)).collect();
-        let mut program = program.clone();
-        let mut test_idx = 0usize;
-        for item in &mut program.items {
-            let functions = match item {
-                Item::Fn(f) => std::slice::from_mut(f),
-                Item::Struct(s) => &mut s.methods,
-                Item::Enum(e) => &mut e.methods,
-                Item::Const(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => continue,
-                Item::Test(t) => {
-                    let key = TestDecl::fn_key(test_idx);
-                    test_idx += 1;
-                    if let Some(new) = changed.remove(&key) {
-                        t.body = new.body;
-                    }
-                    continue;
-                }
-            };
-            for f in functions {
-                if let Some(new) = changed.remove(&f.key()) {
-                    *f = new;
-                }
-            }
-        }
-        self.registry.expanded = Some(program);
     }
 
     fn use_findings(&mut self, caller: &str, kind: BodyKind, findings: Findings) {
@@ -1941,7 +1916,15 @@ impl<'p> ProgramChecker<'p> {
             items,
             lengths: Vec::new(),
             file_starts: Vec::new(),
+            renamed: HashSet::new(),
         });
+    }
+
+    /// The versions of generic types that this body mentions.
+    pub(super) fn types_in(&self, body: &mut Block) -> Vec<Type> {
+        let mut found = TypesInUse { registry: &self.registry, names: BTreeSet::new() };
+        walk_block(body, &mut found);
+        found.names.into_iter().map(Type::Struct).collect()
     }
 
     /// The versions of generic types that the final program mentions, in a fixed order. While it works
@@ -3600,10 +3583,10 @@ impl<'a> FnChecker<'a> {
                     // Nobody expects a task from it, so it starts a function without a result.
                     None => Some(self.hidden_form(&format!("{}_only", name.name), name.span)),
                 };
-                return Some(self.function_value(sig.as_ref(), expected, name.span));
+                return Some(self.function_value(sig.as_ref(), expected, (name.span, true)));
             }
             let sig = self.version_as_value(&name.name, None, written, expected, name);
-            return Some(self.function_value(sig.as_ref(), expected, name.span));
+            return Some(self.function_value(sig.as_ref(), expected, (name.span, written.is_none())));
         }
         let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
         let is_built_in = is_builtin_function(&name.name) || [BUILTIN_ASSERT, REPLACE, SAME_PLACE].contains(&&*name.name);
@@ -3615,7 +3598,7 @@ impl<'a> FnChecker<'a> {
             } else if written.is_some() {
                 (not_generic(&name.name), "not-generic")
             } else {
-                return Some(self.function_value(Some(&sig), expected, name.span));
+                return Some(self.function_value(Some(&sig), expected, (name.span, true)));
             }
         } else if matches!(name.name.as_str(), "assert" | "replace" | "same_place") {
             (built_in(&name.name), "not-a-value")
@@ -3666,11 +3649,12 @@ impl<'a> FnChecker<'a> {
             }
             None => sig,
         };
-        Some(self.function_value(sig.as_ref(), expected, member.span))
+        Some(self.function_value(sig.as_ref(), expected, (member.span, false)))
     }
 
     /// A function as a value. It gets the type that is expected of it, if it fits that one.
-    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, span: Span) -> ExprInfo {
+    /// `is_all` is true if `span` is all of the expression, see `takes_fewer`.
+    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, (span, is_all): (Span, bool)) -> ExprInfo {
         let Some(sig) = sig else {
             return ExprInfo::error();
         };
@@ -3697,7 +3681,7 @@ impl<'a> FnChecker<'a> {
         while let Some(Type::Optional(inner)) = wanted {
             wanted = Some(inner);
         }
-        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, span)) {
+        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, (span, is_all))) {
             self.report(found);
             return ExprInfo::error();
         }

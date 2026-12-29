@@ -23,7 +23,9 @@ use crate::cache::{self, Needed};
 use crate::clang::{self, clang};
 use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
-use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
+use crate::codegen_c::{
+    self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_a_line_of_c, is_std_runtime_fn_name,
+};
 use crate::cpu::Cpu;
 use crate::diagnostics::{AT_LIMIT, Failure, NO_MEMORY, why};
 use crate::ir::IrModule;
@@ -49,13 +51,13 @@ pub struct BuildStats {
     pub runtime_cached: bool,
 }
 
-/// Counts user/library functions (excluding C-backed `std/os|clock|fs|exec|net|sqlite` wrappers).
+/// Counts user/library functions (excluding C-backed `std/os|clock|fs|exec|net|sqlite` wrappers, and the ones that are a line of C).
 pub fn non_runtime_fn_count(module: &IrModule) -> usize {
     module
         .functions
         .iter()
         .chain(module.tests.iter().map(|t| &t.func))
-        .filter(|f| !is_std_runtime_fn_name(&f.name))
+        .filter(|f| !is_std_runtime_fn_name(&f.name) && !is_a_line_of_c(&f.name))
         .count()
 }
 
@@ -1289,6 +1291,10 @@ KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
 KR_CALM extern KrParse kr_rt_parse_float(KrStrView s, double* out);
 KR_CALM extern double kr_rt_float_of_digits(uint64_t digits, size_t behind);
 KR_CALM extern KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out);
+KR_CALM extern size_t kr_rt_json_add_text(KrStrView s, size_t at, KrStr* b);
+KR_CALM extern void kr_rt_json_add_name(KrStr* b, uint8_t before, KrStrView name);
+KR_CALM extern size_t kr_rt_json_short(KrStrView s, size_t start, KrStr* out);
+KR_CALM extern size_t kr_rt_json_spaces_end(KrStrView s, size_t at);
 
 KR_CALM extern void kr_rt_stack_guard_start(void);
 KR_CALM extern void kr_rt_stack_guard_end(void);
@@ -1422,6 +1428,10 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #define kr_parse_float kr_rt_parse_float
 #define kr_float_of_digits kr_rt_float_of_digits
 #define kr_parse_digits kr_rt_parse_digits
+#define kr_json_add_text kr_rt_json_add_text
+#define kr_json_add_name kr_rt_json_add_name
+#define kr_json_short kr_rt_json_short
+#define kr_json_spaces_end kr_rt_json_spaces_end
 #define kr_stack_guard_start kr_rt_stack_guard_start
 #define kr_stack_guard_end kr_rt_stack_guard_end
 
@@ -2020,7 +2030,7 @@ void kr_rt_text_add_html(KrStr* b, KrStrView s) { kr_text_add_html(b, s); }
 #if defined(__APPLE__)
 void kr_rt_text_copy_few(uint8_t* to, const uint8_t* from, size_t len) { kr_text_copy_few(to, from, len); }
 #endif
-void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted(b, s); }
+void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted_here(b, s); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
 bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) { return kr_split_part(s, separator, at, part); }
 KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }
@@ -2029,6 +2039,10 @@ KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
 KrParse kr_rt_parse_float(KrStrView s, double* out) { return kr_parse_float(s, out); }
 double kr_rt_float_of_digits(uint64_t digits, size_t behind) { return kr_float_of_digits(digits, behind); }
 KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out) { return kr_parse_digits(at, n, negative, out); }
+size_t kr_rt_json_add_text(KrStrView s, size_t at, KrStr* b) { return kr_json_add_text(s, at, b); }
+void kr_rt_json_add_name(KrStr* b, uint8_t before, KrStrView name) { kr_json_add_name(b, before, name); }
+size_t kr_rt_json_short(KrStrView s, size_t start, KrStr* out) { return kr_json_short(s, start, out); }
+size_t kr_rt_json_spaces_end(KrStrView s, size_t at) { return kr_json_spaces_end(s, at); }
 
 void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }
 void kr_rt_stack_guard_end(void) { kr_stack_guard_end(); }
@@ -2054,6 +2068,19 @@ mod tests {
         KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
         KRAKEN_WRITER_H, sixteen_h,
     };
+
+    /// Clang has no work with these, so a small program that reads a `Json` stays in one file. In several, it can be slower.
+    #[test]
+    fn functions_that_are_a_line_of_c_do_not_count() {
+        let names =
+            ["std/json::add_name", "std/json::put", "std/json::taken", "std/json::give_back[std/json::Member]", "std/csv::next_of"];
+        for name in names {
+            assert!(is_a_line_of_c(name), "{name}");
+        }
+        for name in ["std/json::value_at", "std/json::give_back_more", "put", "give_back[int]", "add_name", "main"] {
+            assert!(!is_a_line_of_c(name), "{name}");
+        }
+    }
 
     /// The parts take and free small blocks with the lists of the runtime, see `kr_short_xmalloc`.
     #[test]
@@ -2189,6 +2216,7 @@ mod tests {
             "kr_shown_here",
             "kr_show_is_open",
             "kr_crash",
+            "kr_text_add_quoted_here",
         ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.
@@ -2802,10 +2830,21 @@ fn main() {
         }
     }
 
-    /// `never_inline` in `codegen_c.rs` knows this function by its name.
+    /// `never_inline` in `codegen_c.rs` knows these functions by their names.
     #[test]
-    fn the_multiplication_that_stays_a_call_is_in_the_library() {
+    fn the_functions_that_stay_a_call_are_in_the_library() {
         assert!(include_str!("../stdlib/crypto/ed25519.kr").contains("\nfn fe_times("));
+        for name in ["any_value", "open_value", "single_value"] {
+            assert!(include_str!("../stdlib/json/tree.kr").contains(&format!("\nfn {name}(")), "{name}");
+        }
+    }
+
+    /// `kr_json_add_name` calls it too. With only a call in the function for the other files, each text that is written would take a
+    /// jump more.
+    #[test]
+    fn the_function_that_writes_a_text_in_quotes_has_its_own_code() {
+        let c = build_runtime_c(false, false, false);
+        assert!(c.contains("\nvoid kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted_here(b, s); }\n"));
     }
 
     #[test]

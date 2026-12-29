@@ -24,5 +24,9 @@ RUN mkdir /tmp/libraries \
         /tmp/libraries/kraken/sqlite3-*.o /tmp/libraries/kraken/libawslc-*.a \
         /tmp/libraries/kraken/libdeflate-*.o \
     && rm -r /tmp/libraries
-RUN clang -std=c11 -O2 -Wall -Wextra -Werror -o /usr/local/bin/sandbox /opt/sandbox/sandbox.c
+RUN clang -std=c11 -O2 -Wall -Wextra -Werror -o /usr/local/bin/sandbox /opt/sandbox/sandbox.c \
+    && for name in launcher ask-launcher; do \
+        clang -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now \
+            -o /usr/local/bin/$name /opt/sandbox/$name.c || exit 1; \
+    done
 CMD ["/opt/sandbox/test.sh"]

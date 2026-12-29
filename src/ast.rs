@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::{self, Write};
 use std::sync::{Arc, OnceLock};
 
@@ -13,6 +14,9 @@ pub struct Program {
     pub lengths: Vec<Arc<ConstLen>>,
     /// Where each file starts, for a program that is put together from all its files.
     pub file_starts: Vec<usize>,
+    /// Where a name ends that is another one because of an `as`: `Settings` with `import { Opts as Settings }`, and
+    /// `web.Opts` with `import "net" as web`.
+    pub renamed: HashSet<usize>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or

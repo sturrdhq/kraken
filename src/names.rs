@@ -75,6 +75,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
         items: Vec::new(),
         lengths: Vec::new(),
         file_starts: project.files.iter().map(|file| file.start).collect(),
+        renamed: HashSet::new(),
     };
     let mut errors = Vec::new();
     let mut opened = BTreeMap::new();
@@ -96,6 +97,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
             in_length: false,
             lengths: Vec::new(),
             opened: BTreeMap::new(),
+            renamed: HashSet::new(),
             noted: noted.is_some().then(Vec::new),
             errors: Vec::new(),
         };
@@ -135,6 +137,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
         }
         errors.append(&mut names.errors);
         program.lengths.append(&mut names.lengths);
+        program.renamed.extend(names.renamed);
         opened.append(&mut names.opened);
     }
     open_traits(&mut program, opened);
@@ -674,6 +677,8 @@ struct Names<'a> {
     lengths: Vec<Arc<ConstLen>>,
     /// The types that stand in the brackets of `From`, each with the name of the trait for it.
     opened: BTreeMap<String, TypeExpr>,
+    /// See `Program::renamed`.
+    renamed: HashSet<usize>,
     /// The names in the item that is being read, if somebody wants to know them.
     noted: Option<Vec<(String, Span)>>,
     errors: Vec<Diagnostic>,
@@ -976,6 +981,9 @@ impl Names<'_> {
                     self.wrong_kind(name, span, item, place);
                     return REPORTED.to_string();
                 }
+                if full.rsplit("::").next() != Some(name) {
+                    self.renamed.insert(span.end);
+                }
                 full
             }
             Some((Imported::Module(_), import)) => {
@@ -1044,6 +1052,9 @@ impl Names<'_> {
             }
             Some((full, _)) => {
                 self.note(&full, name.span);
+                if module_of(&full).rsplit('/').next() != Some(module) {
+                    self.renamed.insert(name.span.end);
+                }
                 full
             }
             None => REPORTED.to_string(),

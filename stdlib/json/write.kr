@@ -8,7 +8,7 @@
 pub fn stringify[T](value: &T) -> str {
     let mut out = with_room(room_for(value))
     write_value(&mut out, value, 0)
-    give_back(&mut out)
+    fit_text(&mut out)
     return out
 }
 
@@ -16,7 +16,7 @@ pub fn stringify[T](value: &T) -> str {
 pub fn pretty[T](value: &T) -> str {
     let mut out = with_room(room_for(value))
     pretty_value(&mut out, value, 0)
-    give_back(&mut out)
+    fit_text(&mut out)
     return out
 }
 
@@ -75,10 +75,11 @@ struct Open {
 fn write(value: &Json, pretty: bool) -> str {
     let mut out = with_room(room_of(value))
     if pretty { write_pretty(&mut out, value, 0) } else { write_compact(&mut out, value, 0) }
-    give_back(&mut out)
+    fit_text(&mut out)
     return out
 }
 
+/// Writes a value without spaces. `depth` is how many are around it.
 fn write_compact(out: &mut str, value: &Json, depth: int) {
     if depth >= 64 {
         write_deep(out, value, false, depth as usize)
@@ -112,21 +113,20 @@ fn write_compact(out: &mut str, value: &Json, depth: int) {
                 out.push_str("{}")
                 return
             }
-            out.push('{')
-            write_text(out, &members[0].name)
-            out.push(':')
+            add_name(out, 123u8, &members[0].name)
             let next = depth + 1
             write_compact(out, &members[0].value, next)
             for i in 1..len {
-                out.push(',')
-                write_text(out, &members[i].name)
-                out.push(':')
+                add_name(out, 44u8, &members[i].name)
                 write_compact(out, &members[i].value, next)
             }
             out.push('}')
         }
     }
 }
+
+/// Adds a name in quotes, with the byte `before` in front of it and a colon after it. The body is C code of the compiler.
+fn add_name(_out: &mut str, _before: u8, _name: &str) {}
 
 fn write_pretty(out: &mut str, value: &Json, depth: int) {
     if depth >= 64 {
@@ -280,7 +280,7 @@ fn write_num(out: &mut str, value: float) {
 fn with_room(_bytes: usize) -> str { return str("") }
 
 /// Gives back the memory that a finished text doesn't need, if that is more than after growing.
-fn give_back(_out: &mut str) {}
+fn fit_text(_out: &mut str) {}
 
 /// Writes text in quotes, with an escape for each `"`, `\` and control character.
 fn write_text(_out: &mut str, _text: &str) {}
