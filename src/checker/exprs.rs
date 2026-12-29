@@ -131,7 +131,7 @@ impl<'a> FnChecker<'a> {
                 ..ExprInfo::error()
             }
         } else if let Some(function) =
-            self.check_function_value(&Ident::new(name.to_string(), span), None, expected)
+            self.check_function_value(&Ident::new(name.to_string(), span), None, expected, span)
         {
             function
         } else {
@@ -293,13 +293,13 @@ impl<'a> FnChecker<'a> {
             }
 
             ExprKind::Index { object, index } => match self.split_value(expr) {
-                Some((function, types)) => self.check_function_with_types(function, &types, expected),
+                Some((function, types)) => self.check_function_with_types(function, &types, expected, expr.span),
                 None => self.check_index(object, index, expr.span),
             },
 
             ExprKind::TypeArgs { object, .. } => {
                 if let Some((function, types)) = self.split_value(expr) {
-                    return self.check_function_with_types(function, &types, expected);
+                    return self.check_function_with_types(function, &types, expected, expr.span);
                 }
                 if !self.unknown_name(object) {
                     let message = "these brackets hold types, so they can only follow something generic";
@@ -400,16 +400,22 @@ impl<'a> FnChecker<'a> {
 
     /// Checks `first[int]` or `Stack[int].map[str]` where a value goes.
     #[inline(never)]
-    fn check_function_with_types(&mut self, function: &Expr, types: &[TypeExpr], expected: Option<&Type>) -> ExprInfo {
+    fn check_function_with_types(
+        &mut self,
+        function: &Expr,
+        types: &[TypeExpr],
+        expected: Option<&Type>,
+        whole: Span,
+    ) -> ExprInfo {
         let found = match &function.kind {
             ExprKind::Ident(name) => {
-                self.check_function_value(&Ident::new(name.clone(), function.span), Some(types), expected)
+                self.check_function_value(&Ident::new(name.clone(), function.span), Some(types), expected, whole)
             }
             ExprKind::Field { object, field } => match self.named_type(object) {
-                Some(Named::Type(owner)) => self.check_member_value(&owner, field, Some(types), expected),
+                Some(Named::Type(owner)) => self.check_member_value(&owner, field, Some(types), expected, whole),
                 Some(Named::Generic(owner)) => {
                     let found = self.owner_from_type(&owner, field, expected, object.span).flatten();
-                    found.and_then(|owner| self.check_member_value(&owner, field, Some(types), expected))
+                    found.and_then(|owner| self.check_member_value(&owner, field, Some(types), expected, whole))
                 }
                 _ => None,
             },
@@ -2203,7 +2209,7 @@ impl<'a> FnChecker<'a> {
         }
         // `int.area`, from an `impl` for a built-in type
         if let Some(owner) = self.built_in_named(object).filter(|owner| !self.is_of_language(owner, field))
-            && let Some(function) = self.check_member_value(&owner, field, None, expected)
+            && let Some(function) = self.check_member_value(&owner, field, None, expected, span)
         {
             self.findings.names.insert(object.span, owner);
             return function;
@@ -2265,7 +2271,7 @@ impl<'a> FnChecker<'a> {
                     }
                     return ExprInfo::primitive(Type::Enum(type_name.clone()));
                 }
-                if let Some(function) = self.check_member_value(type_name, field, None, expected) {
+                if let Some(function) = self.check_member_value(type_name, field, None, expected, span) {
                     return function;
                 }
                 let found = self.no_variant(type_name, &field.name, field.span);
@@ -2273,7 +2279,7 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
             if self.registry.structs.contains_key(type_name) {
-                if let Some(function) = self.check_member_value(type_name, field, None, expected) {
+                if let Some(function) = self.check_member_value(type_name, field, None, expected, span) {
                     return function;
                 }
                 let found = self.no_function(type_name, field);

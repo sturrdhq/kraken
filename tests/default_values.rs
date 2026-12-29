@@ -47,8 +47,8 @@ fn the_help_shows_the_right_line() {
 /// The help has the names that the program uses: with the module in front, or the one after `as`.
 #[test]
 fn the_help_knows_the_names_of_other_modules() {
-    let net = "pub enum Kind { Plain, Safe }\n\npub struct Box[T] { pub item: T }\n\npub struct Opts { pub port: int = 1, pub host: str }\n\npub fn connect(host: &str, port: int = 8080) -> int { return port + host.len() as int }\n";
-    let imports = "import \"net\"\nimport \"net\" as web\nimport { connect, connect as dial, connect as contact, Opts, Opts as Settings, Opts as Conf } from \"net\"\n\n";
+    let net = "pub enum Kind { Plain, Safe }\n\npub struct Box[T] { pub item: T }\n\npub struct Opts { pub port: int = 1, pub host: str }\n\npub struct Door {\n    pub id: int\n\n    pub fn open(id: int, wide: bool = true) -> Door { return Door(id: id) }\n\n    pub fn width(&self, scale: int = 1) -> int { return self.id * scale }\n\n    pub fn first[T](item: T, wide: bool = true) -> T { return item }\n}\n\npub fn one[T](item: T, it: int = 1) -> T { return item }\n\npub fn connect(host: &str, port: int = 8080) -> int { return port + host.len() as int }\n";
+    let imports = "import \"net\"\nimport \"net\" as web\nimport { connect, connect as dial, connect as contact, Opts, Opts as Settings, Opts as Conf, Door, Door as Gate, one } from \"net\"\n\n";
     let check = |code: &str, command: &str| {
         let source = Source::new("the_help_knows_the_names", &format!("{imports}{code}\n"));
         std::fs::write(source.0.join("net.kr"), net).expect("the module");
@@ -62,6 +62,26 @@ fn the_help_knows_the_names_of_other_modules() {
         let found = check(wrong, "check").1;
         assert!(found.lines().any(|line| line.trim() == right), "{right}\n{found}");
         assert_eq!(check(right, "run"), ("[8081]\n".to_string(), String::new()));
+    }
+    // The line is around the name as it is written, with the type in front of it and the brackets behind.
+    let takes = "fn door(run: fn(int) -> Door) { print(run(3).id) }\n\nfn wide(run: fn(&Door) -> int) { print(run(&Door(id: 3))) }\n\nfn number(run: fn(int) -> int) { print(run(3)) }\n\n";
+    for (wrong, right) in [
+        ("door(Door.open)", "door(|id| Door.open(id))"),
+        ("door(Gate.open)", "door(|id| Gate.open(id))"),
+        ("door(net.Door.open)", "door(|id| net.Door.open(id))"),
+        ("door(web.Door.open)", "door(|id| web.Door.open(id))"),
+        ("wide(Door.width)", "wide(|it| it.width())"),
+        ("wide(web.Door.width)", "wide(|it| it.width())"),
+        ("number(one)", "number(|item| one(item))"),
+        ("number(one[int])", "number(|item| one[int](item))"),
+        ("number(net.one[int])", "number(|item| net.one[int](item))"),
+        ("number(Gate.first)", "number(|item| Gate.first(item))"),
+        ("number(web.Door.first[int])", "number(|item| web.Door.first[int](item))"),
+    ] {
+        let [wrong, right] = [wrong, right].map(|line| format!("fn main() {{ {line} }}"));
+        let found = check(&format!("{takes}{wrong}"), "check").1;
+        assert!(found.lines().any(|line| line.trim() == right), "{right}\n{found}");
+        assert_eq!(check(&format!("{takes}{right}"), "run"), ("3\n".to_string(), String::new()), "{right}");
     }
     for (wrong, help) in [
         ("fn work() { print(net.Opts(port: 2)) }", "write it too: `net.Opts(port: 2, host: ...)`"),

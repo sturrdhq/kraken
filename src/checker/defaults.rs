@@ -413,21 +413,22 @@ impl<'a> FnChecker<'a> {
 
     /// The message for a function that is used as a value, where the type `wanted` has only the parameters without default
     /// values. Whoever calls the value can't know them.
-    /// `at` is the place of the function, and `is_all` is true if that is all of it, without a type in front or brackets behind.
-    pub(super) fn takes_fewer(&self, sig: &FnSig, wanted: &Type, own: &Type, (at, is_all): (Span, bool)) -> Option<Diagnostic> {
+    /// `at` is the place of its name, and `whole` also has a type in front and brackets behind.
+    pub(super) fn takes_fewer(&self, sig: &FnSig, wanted: &Type, own: &Type, (at, whole): (Span, Span)) -> Option<Diagnostic> {
         let given = wanted.as_fn()?.params.len();
         let left_out = sig.params.get(given..)?;
         if left_out.is_empty() || !left_out.iter().all(|(.., place)| self.registry.defaults.contains_key(place)) {
             return None;
         }
         let names: Vec<&str> = sig.params[..given].iter().map(|(name, ..)| name.trim_start_matches('_')).collect();
-        let names = names.join(", ");
         let found = Diagnostic::error(format!("type mismatch: expected `{wanted}`, found `{own}`"), at).with_code("type-mismatch");
-        Some(if is_all {
-            in_closure(found, &names, at)
-        } else {
-            found.with_note(NO_DEFAULTS).with_help(format!("write a closure that calls it: `|{names}| {}({names})`", sig.name))
-        })
+        let ["self", others @ ..] = &names[..] else { return Some(in_closure(found, &names.join(", "), whole)) };
+        // `Door.width` with a door is `door.width()`.
+        let door = if others.contains(&"it") { "value" } else { "it" };
+        let mut found = in_closure(found, &others.join(", "), whole);
+        let names: Vec<&str> = [door].iter().chain(others).copied().collect();
+        found.change[0] = (Span::new(whole.start, at.start), format!("|{}| {door}.", names.join(", ")));
+        Some(found)
     }
 
     /// Adds the closure to write if a method gives one item to `function`, and all other parameters have default values.

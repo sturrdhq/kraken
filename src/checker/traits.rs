@@ -1053,7 +1053,8 @@ impl<'a> FnChecker<'a> {
         self.findings.names.insert(object.span, owner.clone());
         self.findings.names.insert(member.span, stored.clone());
         let stored = Ident::new(stored, member.span);
-        self.check_member_value(&owner, &stored, None, expected).unwrap_or_else(ExprInfo::error)
+        let whole = Span::new(object.span.start, member.span.end);
+        self.check_member_value(&owner, &stored, None, expected, whole).unwrap_or_else(ExprInfo::error)
     }
 
     /// True if the trait is `Debug` and the type has it without an `impl`.
