@@ -226,6 +226,13 @@ fn main() {
 }
 //> type mismatch in constant `SIZE`: expected `int`, found `&str`
 
+=== a_text_for_one_of_two_parameters
+fn add(k: int = 1, s: &str = "s", t: &str = "t") {}
+
+fn main() { add("x") }
+//> type mismatch: expected `int`, found `&str`
+//> to leave out `k`, write the name of the one that it is for: `s` or `t`
+
 === a_text_for_a_later_parameter
 fn add(k: float, n: int = 1, s: str = "s") {}
 
