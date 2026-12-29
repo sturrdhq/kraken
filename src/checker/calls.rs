@@ -70,6 +70,7 @@ impl<'a> FnChecker<'a> {
     // Calls, constructors, built-ins, and methods
     // -------------------------------------------------------------------------
 
+    #[inline(never)]
     pub(super) fn check_call(
         &mut self,
         callee: &'a Expr,
@@ -606,6 +607,7 @@ impl<'a> FnChecker<'a> {
 
     /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
     /// to it where a `&str` is wanted: `log(f"...")` is short for `log(&f"...")`.
+    #[inline(never)]
     pub(super) fn check_format(&mut self, parts: &'a [FormatPart], expected: Option<&Type>, all: Span) -> ExprInfo {
         let lock_start = self.held();
         for part in parts {

@@ -209,6 +209,9 @@ impl<'a> FnChecker<'a> {
         self.report(Diagnostic::error(format!("cannot cast `{from}` to `{to}`"), span).with_code("cannot-cast"));
     }
 
+    /// Checks any expression. A sum with 1,000 parts is in here 1,000 times at once, so this function has to need little stack.
+    /// That is why each kind of expression has a function of its own with `#[inline(never)]`. Without it, the compiler puts some
+    /// of them in here, and then every step takes the stack of the largest one.
     pub(super) fn check_expr_full(
         &mut self,
         expr: &'a Expr,
@@ -392,6 +395,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks `first[int]` or `Stack[int].map[str]` where a value goes.
+    #[inline(never)]
     fn check_function_with_types(&mut self, function: &Expr, types: &[TypeExpr], expected: Option<&Type>) -> ExprInfo {
         let found = match &function.kind {
             ExprKind::Ident(name) => {
@@ -410,6 +414,7 @@ impl<'a> FnChecker<'a> {
         found.unwrap_or_else(ExprInfo::error)
     }
 
+    #[inline(never)]
     pub(super) fn check_literal(
         &mut self,
         lit: &Literal,
@@ -497,6 +502,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_list_literal(
         &mut self,
         elems: &'a [Expr],
@@ -623,6 +629,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_array_repeat(
         &mut self,
         value: &'a Expr,
@@ -677,6 +684,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_map_literal(
         &mut self,
         entries: &'a [(Expr, Expr)],
@@ -766,6 +774,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_unary(
         &mut self,
         op: UnaryOp,
@@ -1026,6 +1035,7 @@ impl<'a> FnChecker<'a> {
         owner.is_some_and(|owner| self.registry.has_equals(owner)) && is_param(left) && is_param(right)
     }
 
+    #[inline(never)]
     pub(super) fn check_binary(
         &mut self,
         left: &'a Expr,
@@ -1039,8 +1049,7 @@ impl<'a> FnChecker<'a> {
             && right.span.start.saturating_sub(left.span.end) <= 2
             && self.is_plain_number(times)
         {
-            let error = self.no_power(left, times, span);
-            self.report(error);
+            self.report_made(|this| this.no_power(left, times, span));
             return ExprInfo::error();
         }
         let is_arith_or_bit = matches!(
@@ -1104,16 +1113,29 @@ impl<'a> FnChecker<'a> {
             self.unlock_to(lock_start);
             (l, r)
         };
-        self.needs_value(&mut l, left);
-        self.needs_value(&mut r, right);
+        self.check_operands(op, (left, &mut l), (right, &mut r), span)
+    }
+
+    /// The value of `left op right`, after both sides were checked. This is apart from `check_binary`, which calls itself for
+    /// every part of a long sum.
+    #[inline(never)]
+    fn check_operands(
+        &mut self,
+        op: BinaryOp,
+        (left, l): (&'a Expr, &mut ExprInfo),
+        (right, r): (&'a Expr, &mut ExprInfo),
+        span: Span,
+    ) -> ExprInfo {
+        self.needs_value(l, left);
+        self.needs_value(r, right);
 
         if l.ty.is_error() || r.ty.is_error() {
             return ExprInfo::error();
         }
-        self.fit_numbers(left, &mut l, &r.ty);
+        self.fit_numbers(left, l, &r.ty);
         // `"GET" == line[..3]`
         if r.ty == bytes_view() && matches!(left.kind, ExprKind::Literal(Literal::Str(_))) {
-            l = self.check_quoted(Some(&r.ty), left.span);
+            *l = self.check_quoted(Some(&r.ty), left.span);
         }
 
         match op {
@@ -1122,14 +1144,14 @@ impl<'a> FnChecker<'a> {
                     self.report(self.cannot_apply(op, (&l.ty, left), (&r.ty, right), span));
                     return ExprInfo::error();
                 }
-                ExprInfo::primitive(l.ty)
+                ExprInfo::primitive(l.ty.clone())
             }
             BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
                 if !l.ty.is_int() || l.ty != r.ty {
                     self.report(self.cannot_apply(op, (&l.ty, left), (&r.ty, right), span));
                     return ExprInfo::error();
                 }
-                ExprInfo::primitive(l.ty)
+                ExprInfo::primitive(l.ty.clone())
             }
             BinaryOp::Eq | BinaryOp::NotEq => {
                 if matches!(
@@ -1222,6 +1244,7 @@ impl<'a> FnChecker<'a> {
         )
     }
 
+    #[inline(never)]
     pub(super) fn check_if_expr(
         &mut self,
         cond: &'a Expr,
@@ -1383,6 +1406,7 @@ impl<'a> FnChecker<'a> {
         (info.leave_block(first_var), diverges)
     }
 
+    #[inline(never)]
     pub(super) fn check_when_expr(
         &mut self,
         scrutinee: &'a Expr,
@@ -2139,6 +2163,7 @@ impl<'a> FnChecker<'a> {
         out
     }
 
+    #[inline(never)]
     pub(super) fn check_field_access(
         &mut self,
         object: &'a Expr,
@@ -2477,6 +2502,7 @@ impl<'a> FnChecker<'a> {
         self.check_expr(index, Some(&Type::Int(IntType::Usize)))
     }
 
+    #[inline(never)]
     pub(super) fn check_index(&mut self, object: &'a Expr, index: &'a Expr, span: Span) -> ExprInfo {
         let mut obj = self.check_place_no_lock(object);
         self.needs_value(&mut obj, object);
@@ -2688,6 +2714,7 @@ impl<'a> FnChecker<'a> {
         result
     }
 
+    #[inline(never)]
     pub(super) fn check_try_expr(&mut self, inner: &'a Expr, expected: Option<&Type>, span: Span) -> ExprInfo {
         let mut info = self.check_before_else(inner, expected, None);
         if info.ty.is_error() {
@@ -2785,6 +2812,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     pub(super) fn check_else_value(
         &mut self,
         inner: &'a Expr,
@@ -2836,6 +2864,7 @@ impl<'a> FnChecker<'a> {
 
     /// Checks `inner else err { .. }`. The block leaves, or it goes on: then its last line gives the value, unless nobody
     /// needs one.
+    #[inline(never)]
     pub(super) fn check_else_block(
         &mut self,
         inner: &'a Expr,
