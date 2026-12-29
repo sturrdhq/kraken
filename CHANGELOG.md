@@ -10,7 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ## 0.6.1
 
-This version changes one rule from 0.6.0 and repairs two mistakes. The rule breaks programs, although only the last number goes up, so that not many programs are written with the old one.
+This version changes one rule from 0.6.0 and repairs two mistakes. The rule breaks programs that copy texts without showing it, and `kraken lint --fix` puts the `.copy()` in.
 
 ### Changes that break programs
 
