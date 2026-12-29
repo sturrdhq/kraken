@@ -16,11 +16,6 @@ The language works, and this website runs on it. It can still change, so a new v
 | Libraries | [Code that several programs share](libraries.md), in a folder or from git, and a list of [what each of them may reach](tool-reach.md) |
 | Memory safety | Checked by the compiler, with [proven rules](safety-and-proofs.md) |
 
-## Being built
-
-- **Shorter JSON**: a list or a map as you write it, such as `["ok": true]`, becomes [JSON](std-json.md) by itself.
-- **Lighter tasks**: a [task](concurrency.md) that waits needs less memory.
-
 ## Not there yet
 
 - Windows.
@@ -29,6 +24,8 @@ The language works, and this website runs on it. It can still change, so a new v
 - Some parts of C, such as [a function in a field of a struct](ref-c-structs.md#not-there-yet).
 - Some parts of [traits](ref-traits.md#not-there-yet), such as one that changes `<`.
 - `select`, to wait for several channels at once.
+- Shorter [JSON](std-json.md): a list or a map as you write it, such as `["ok": true]`, that becomes JSON by itself.
+- [Tasks](concurrency.md) that need less memory while they wait.
 
 ## What you can use until then
 
