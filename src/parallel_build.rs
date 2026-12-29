@@ -1742,45 +1742,102 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
 #define KR_ONE_BY_ONE
 #define KR_FIRST(n) ((n) & 1)
 #endif
-/* `xs.min()` and `xs.max()` for floats, with at least one item: the same as `x.min(y)` for one item after the other.
- * ARM has that as one instruction, and clang makes a fast loop of it. x86-64 needs several, so it uses `x < m ? x : m`
- * there, which is one instruction and keeps `m` if `x` is a nan. In a long list, `k` items go side by side, and the last
- * `k` items can be in it twice. It can't tell -0.0 from 0.0, and `worst` is also what is left if all are nan, so these go
- * the simple way again. */
+/* `KR_IF_SHORT(max, i32, 4)` goes in front of that loop, for numbers of 32 and 64 bits. In a short list, clang takes one item
+ * after the other. ARM is faster with 4 or 2 side by side there too: the last ones of the list first, then all from the start
+ * on, so some can be in it twice. */
 #if defined(__aarch64__)
-#define KR_SIDE_BY_SIDE false
-#else
-#define KR_SIDE_BY_SIDE true
-#endif
-#define KR_MIN_MAX_OF(name, type, k, sign, worst, one)                        \
-    KR_UNUSED static type name(const type* xs, size_t n) {                    \
-        if (KR_SIDE_BY_SIDE) {                                                \
-            type m[k];                                                        \
-            if (n < 2 * k) {                                                  \
-                m[0] = worst;                                                 \
-                for (size_t i = 0; i < n; i++) m[0] = xs[i] sign m[0] ? xs[i] : m[0]; \
-            } else {                                                          \
-                for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
-                for (size_t i = k; i < n; i += k) {                           \
-                    const type* x = xs + (n - i >= k ? i : n - k);            \
-                    for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
-                }                                                             \
-                for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0]; \
-            }                                                                 \
-            if (m[0] != 0 && m[0] != worst) return m[0];                      \
+#define KR_IF_SHORT(op, name, lanes) if (_n >= lanes && _n < 8 * lanes) _best = kr_short_##op##_##name((const void*)_xs, _n); else
+#define KR_SHORT_OF(name, type, lanes, op)                                    \
+    KR_UNUSED static inline type name(const type* xs, size_t n) {             \
+        typedef type V __attribute__((vector_size(16)));                      \
+        V best, x;                                                            \
+        memcpy(&best, xs + (n - lanes), sizeof(V));                           \
+        _Pragma("clang loop vectorize(disable) interleave(disable) unroll(disable)") \
+        for (size_t i = 0; i + lanes < n; i += lanes) {                       \
+            memcpy(&x, xs + i, sizeof(V));                                    \
+            best = __builtin_elementwise_##op(best, x);                       \
         }                                                                     \
-        type best = xs[0];                                                    \
-        for (size_t i = KR_FIRST(n); i < n; i++) best = one(best, xs[i]);     \
-        return best;                                                          \
+        return __builtin_reduce_##op(best);                                   \
     }
+KR_SHORT_OF(kr_short_min_i32, int32_t, 4, min)
+KR_SHORT_OF(kr_short_max_i32, int32_t, 4, max)
+KR_SHORT_OF(kr_short_min_u32, uint32_t, 4, min)
+KR_SHORT_OF(kr_short_max_u32, uint32_t, 4, max)
+KR_SHORT_OF(kr_short_min_i64, int64_t, 2, min)
+KR_SHORT_OF(kr_short_max_i64, int64_t, 2, max)
+KR_SHORT_OF(kr_short_min_u64, uint64_t, 2, min)
+KR_SHORT_OF(kr_short_max_u64, uint64_t, 2, max)
+#else
+#define KR_IF_SHORT(op, name, lanes)
+#endif
 KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
 KR_MIN_MAX(kr_max_f32, float, uint32_t, &, fmaxf)
 KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
 KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
+/* `xs.min()` and `xs.max()` for floats, with at least one item: the same as `x.min(y)` for one item after the other. In a
+ * long list, several items go side by side, and the last ones can be in it twice. */
+#if defined(__aarch64__)
+/* ARM has that as one instruction. It is written by hand for two reasons: up to clang 18, a loop with `fmax` takes one item
+ * at a time, which takes 2.5 to 5 times as long, and if clang knows the numbers, it gives the wrong zero (see above). */
+#define KR_MIN_MAX_OF(name, type, lanes, v, s, op, across)                    \
+    KR_UNUSED static type name(const type* xs, size_t n) {                    \
+        typedef type V __attribute__((vector_size(16)));                      \
+        type best = xs[0];                                                    \
+        if (lanes == 4 && n >= 4 && n < 16) {                                 \
+            V last, one;                                                      \
+            memcpy(&last, xs + (n - 4), sizeof(V));                           \
+            for (size_t i = 0; i + 4 < n; i += 4) {                           \
+                memcpy(&one, xs + i, sizeof(V));                              \
+                __asm__(op " %0." v ", %0." v ", %1." v : "+w"(last) : "w"(one)); \
+            }                                                                 \
+            __asm__(across " %" s "0, %1." v : "=w"(best) : "w"(last));       \
+            return best;                                                      \
+        }                                                                     \
+        if (n < 4 * lanes) {                                                  \
+            for (size_t i = 1; i < n; i++) __asm__(op " %" s "0, %" s "0, %" s "1" : "+w"(best) : "w"(xs[i])); \
+            return best;                                                      \
+        }                                                                     \
+        V m[4], x[4];                                                         \
+        memcpy(m, xs, sizeof(m));                                             \
+        for (size_t i = 4 * lanes; i < n; i += 4 * lanes) {                   \
+            memcpy(x, xs + (n - i >= 4 * lanes ? i : n - 4 * lanes), sizeof(x)); \
+            for (size_t j = 0; j < 4; j++) __asm__(op " %0." v ", %0." v ", %1." v : "+w"(m[j]) : "w"(x[j])); \
+        }                                                                     \
+        for (size_t j = 1; j < 4; j++) __asm__(op " %0." v ", %0." v ", %1." v : "+w"(m[0]) : "w"(m[j])); \
+        __asm__(across " %" s "0, %1." v : "=w"(best) : "w"(m[0]));           \
+        return best;                                                          \
+    }
+KR_MIN_MAX_OF(kr_min_of_f32, float, 4, "4s", "s", "fminnm", "fminnmv")
+KR_MIN_MAX_OF(kr_max_of_f32, float, 4, "4s", "s", "fmaxnm", "fmaxnmv")
+KR_MIN_MAX_OF(kr_min_of_f64, double, 2, "2d", "d", "fminnm", "fminnmp")
+KR_MIN_MAX_OF(kr_max_of_f64, double, 2, "2d", "d", "fmaxnm", "fmaxnmp")
+#else
+/* x86-64 needs several instructions for it, so it uses `x < m ? x : m`, which is one and keeps `m` if `x` is a nan. It can't
+ * tell -0.0 from 0.0, and `worst` is also what is left if all are nan, so these go the simple way again. */
+#define KR_MIN_MAX_OF(name, type, k, sign, worst, one)                        \
+    KR_UNUSED static type name(const type* xs, size_t n) {                    \
+        type m[k];                                                            \
+        if (n < 2 * k) {                                                      \
+            m[0] = worst;                                                     \
+            for (size_t i = 0; i < n; i++) m[0] = xs[i] sign m[0] ? xs[i] : m[0]; \
+        } else {                                                              \
+            for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
+            for (size_t i = k; i < n; i += k) {                               \
+                const type* x = xs + (n - i >= k ? i : n - k);                \
+                for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
+            }                                                                 \
+            for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0]; \
+        }                                                                     \
+        if (m[0] != 0 && m[0] != worst) return m[0];                          \
+        type best = xs[0];                                                    \
+        for (size_t i = KR_FIRST(n); i < n; i++) best = one(best, xs[i]);     \
+        return best;                                                          \
+    }
 KR_MIN_MAX_OF(kr_min_of_f32, float, 16, <, INFINITY, kr_min_f32)
 KR_MIN_MAX_OF(kr_max_of_f32, float, 16, >, -INFINITY, kr_max_f32)
 KR_MIN_MAX_OF(kr_min_of_f64, double, 8, <, INFINITY, kr_min_f64)
 KR_MIN_MAX_OF(kr_max_of_f64, double, 8, >, -INFINITY, kr_max_f64)
+#endif
 KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
     if (v >= 0) return kr_fmt_u64((uint64_t)v, out);
     out[0] = '-';
@@ -2075,7 +2132,7 @@ mod tests {
     }
 
     /// The functions in C code, by name, as words and signs without comments. `KR_MIN_MAX(kr_min_f32, ..)` and
-    /// `KR_MIN_MAX_OF(..)` make one too.
+    /// `KR_MIN_MAX_OF(..)` and `KR_SHORT_OF(..)` make one too.
     fn c_functions(c: &str) -> HashMap<String, Vec<String>> {
         let mut code = String::new();
         let mut rest = c;
@@ -2104,7 +2161,7 @@ mod tests {
         for line in code.split_inclusive('\n') {
             let start = at;
             at += line.len();
-            let args = ["KR_MIN_MAX(", "KR_MIN_MAX_OF("].iter().find_map(|name| line.strip_prefix(name));
+            let args = ["KR_MIN_MAX(", "KR_MIN_MAX_OF(", "KR_SHORT_OF("].iter().find_map(|name| line.strip_prefix(name));
             if let Some(name) = args.and_then(|args| args.split(',').next()) {
                 found.insert(name.to_string(), words(line));
                 continue;
@@ -2130,8 +2187,8 @@ mod tests {
     /// The header for the parts of a large program is written by hand. It needs each function of the runtime that
     /// the generated code can call, and its copies have to do the same as the ones in small programs.
     ///
-    /// This doesn't see a function that is made by another macro than `KR_MIN_MAX` and `KR_MIN_MAX_OF`, a new `#define` that the generated
-    /// code writes, and names that begin with a piece, such as `kr_{op}_f64`.
+    /// This doesn't see a function that is made by another macro than these three, a new `#define` that the generated
+    /// code writes, and names that begin with a piece, such as `kr_{op}_f64` or `kr_short_##op`.
     #[test]
     fn the_shared_header_has_what_large_programs_need() {
         let runtime = c_functions(&[KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, SHOW_HELPERS].concat());
@@ -2143,7 +2200,7 @@ mod tests {
         assert_eq!(different, ["kr_short_free", "kr_short_xmalloc"], "not the same as in the runtime");
         let min_and_max = |c: &'static str| {
             let start = c.find("#if defined(__aarch64__)\n#define KR_IS_KNOWN_MINUS_ZERO").expect("the start of the macro");
-            let end = c[start..].find("\nKR_MIN_MAX(").expect("its first use");
+            let end = c[start..].find("\nKR_MIN_MAX_OF(kr_max_of_f64, double, 8").expect("the last use");
             &c[start..start + end]
         };
         assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));

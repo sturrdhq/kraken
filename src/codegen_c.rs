@@ -3543,7 +3543,14 @@ impl<'a> CGenerator<'a> {
                 let next = format!("_best = _xs[_i] {sign} _best ? _xs[_i] : _best;");
                 let some = self.put_some(&opt, &place, "_best");
                 let one_by_one = if ct == "int64_t" || ct == "uint64_t" || ct == "size_t" { "KR_ONE_BY_ONE " } else { "" };
-                (format!("{ct} _best = _xs[0]; {one_by_one}for (size_t _i = KR_FIRST(_n); _i < _n; _i++) {next}"), some)
+                let short = match &*ct {
+                    "int32_t" => format!("KR_IF_SHORT({name}, i32, 4) "),
+                    "uint32_t" => format!("KR_IF_SHORT({name}, u32, 4) "),
+                    "int64_t" => format!("KR_IF_SHORT({name}, i64, 2) "),
+                    "uint64_t" | "size_t" => format!("KR_IF_SHORT({name}, u64, 2) "),
+                    _ => String::new(),
+                };
+                (format!("{ct} _best = _xs[0]; {short}{one_by_one}for (size_t _i = KR_FIRST(_n); _i < _n; _i++) {next}"), some)
             }
         };
         let none = match &opt {

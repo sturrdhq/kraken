@@ -8,7 +8,7 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- **`sum()`, `min()` and `max()` for lists**, parts of lists and fixed arrays: `print(prices.sum(), prices.max() else 0)`. `sum()` adds up numbers with `+`, and is 0 for an empty list. `min()` and `max()` also work for `char` and text, and give `none` for an empty list. For numbers and `char` they give the value itself, for text a pointer into the list, as `first()` does. A `nan` doesn't count, as in `a.max(b)`. `users.map(|u| u.age).sum()` makes no list in between. For 1,000 `float`, `max()` takes about 80% less time than a loop by hand on an AMD EPYC, and about 85% less on a Mac with an M1 Pro. For 1,000 `int`, it takes about 80% less on the AMD EPYC, and as long as the loop on the Mac. `sum()` takes as long as the loop.
+- **`sum()`, `min()` and `max()` for lists**, parts of lists and fixed arrays: `print(prices.sum(), prices.max() else 0)`. `sum()` adds up numbers with `+`, and is 0 for an empty list. `min()` and `max()` also work for `char` and text, and give `none` for an empty list. For numbers and `char` they give the value itself, for text a pointer into the list, as `first()` does. A `nan` doesn't count, as in `a.max(b)`. `users.map(|u| u.age).sum()` makes no list in between. For 1,000 `float`, `max()` takes about 80% less time than a loop by hand on an AMD EPYC, and more than 90% less on a Mac with an M1 Pro. For 1,000 `int`, it takes about 80% less on the AMD EPYC, and as long as the loop on the Mac. `sum()` takes as long as the loop.
 
 ## 0.7.0
 

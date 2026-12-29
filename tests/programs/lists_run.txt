@@ -1123,6 +1123,80 @@ fn main() {
 //> 4294967295 0 4294967295
 //> -0.25 -2.25 1.5
 //> 'a' 'é'
+=== the_largest_number_of_lists_of_every_length
+// ARM has a form of its own for short lists, where some items are looked at twice.
+fn wrong(xs: &[int]) -> int {
+    let mut most = xs.first().copy() else 0
+    let mut least = most
+    for x in xs {
+        if x > most { most = x }
+        if x < least { least = x }
+    }
+    let mut wrong = 0
+    if (xs.max() else 0) != most || (xs.min() else 0) != least { wrong += 1 }
+    let mut a: [i32] = []
+    let mut b: [u32] = []
+    let mut c: [u64] = []
+    let mut d: [usize] = []
+    let mut e: [i64] = []
+    for x in xs {
+        a.push(x as i32)
+        b.push((x + 1000) as u32)
+        c.push((x + 1000) as u64)
+        d.push((x + 1000) as usize)
+        e.push(x * 5000000000)
+    }
+    if (a.max() else 0) != most as i32 || (a.min() else 0) != least as i32 { wrong += 1 }
+    if (b.max() else 0) != (most + 1000) as u32 || (b.min() else 0) != (least + 1000) as u32 {
+        wrong += 1
+    }
+    if (c.max() else 0) != (most + 1000) as u64 || (c.min() else 0) != (least + 1000) as u64 {
+        wrong += 1
+    }
+    if (d.max() else 0) != (most + 1000) as usize || (d.min() else 0) != (least + 1000) as usize {
+        wrong += 1
+    }
+    if (e.max() else 0) != most * 5000000000 || (e.min() else 0) != least * 5000000000 {
+        wrong += 1
+    }
+    return wrong
+}
+
+fn main() {
+    let mut all = 0
+    let mut tried = 0
+    let mut seed = 1
+    for len in 1..40 {
+        // The largest and the smallest one stand at every place once.
+        for at in 0..len {
+            let mut xs: [int] = []
+            for _ in 0..len {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                xs.push(seed / 65536 % 1000 - 500)
+            }
+            xs[at] = 700
+            all += wrong(&xs)
+            xs[at] = -700
+            all += wrong(&xs)
+            tried += 2
+        }
+    }
+    print(tried, all)
+    // Above the largest number with a sign.
+    let big: [u32] = [1, 4000000000, 3, 2, 5]
+    let large: [u64] = [1, 18446744073709551615, 3]
+    print(
+        big.max(),
+        big.min(),
+        large.max(),
+        large.min(),
+        ['c', 'a', 'é', 'b', 'd'].max(),
+        ['c', 'a', 'é', 'b', 'd'].min(),
+    )
+}
+//> 1560 0
+//> 4000000000 1 18446744073709551615 1 'é' 'a'
+
 === the_largest_float_of_lists_of_every_length
 fn by_hand(xs: &[f64], most: bool) -> f64? {
     let mut best = xs.first().copy() else { return none }
