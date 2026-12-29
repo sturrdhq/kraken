@@ -397,7 +397,7 @@ mod tests {
             let calls = calls.replace("; greet(user.name)", "");
             let after = after.trim_end_matches("; greet(&user.name)");
             let function = |ty: &str, body: &str| format!("fn greet(text: {ty}) {{ {body} }}");
-            check(&function("str", body), &calls, (&function("&str", &body.replace("&text", "text")), &after));
+            check(&function("str", body), &calls, (&function("&str", &body.replace("&text", "text")), after));
         }
         // Also if only a closure reads it.
         check(
