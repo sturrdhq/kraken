@@ -39,7 +39,7 @@ def div(x,y):
     if y==0: raise Panic('division by zero')
     return abs(x)//abs(y)*(1 if (x<0)==(y<0) else -1)
 def at(l,i):
-    if not 0<=i<len(l): raise Panic(f'index {i%2**64}, len {len(l)}')
+    if not 0<=i<len(l): raise Panic(f'index {i}, len {len(l)}')
     return i
 def shown(x):
     if x is None: return 'none'

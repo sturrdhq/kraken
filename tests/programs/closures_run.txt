@@ -436,11 +436,11 @@ fn main() {
     let mut l = [str("a")]
     use(|| {
         l.push(f"b{l.len()}")
-        &l[l.len() - 1]
+        return &l[l.len() - 1]
     })
     let first = last(|| {
         l.push(str("c"))
-        &l[0]
+        return &l[0]
     })
     print(first, l.len())
 }

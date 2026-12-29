@@ -1,0 +1,104 @@
+// Default values of fields in JSON: a field that is missing in the text gets its default value.
+
+import { Codable, Field } from "std/json"
+import "std/json"
+
+const USUAL_PORT: int = 8080
+
+struct Options {
+    host: str
+    port: int = USUAL_PORT
+    tls: bool = false
+    tags: [str] = ["new"]
+    limit: int? = 10
+    retry: Retry = Retry(wait: 1.5)
+    names: [str: int] = ["a": 1]
+}
+
+struct Retry { times: int = 3, wait: float }
+
+struct Post {
+    title: str
+    tags: [str] = ["new"]
+    limit: int? = 10
+    secret: str = "none"
+    plain: [str] = ["x"]
+}
+
+impl Codable for Post {
+    fn fields() -> [&str: [Field]] {
+        return ["tags": [Field.OmitEmpty], "limit": [Field.OmitNone], "secret": [Field.Omit]]
+    }
+}
+
+struct Box[T] { item: T, more: [T] = [], other: T? = none }
+
+const level: int = 4
+
+// lint: allow(naming)
+enum state { start, end }
+
+// lint: allow(naming)
+struct parser { w: int = level }
+
+/// The code for JSON has variables with the same names.
+struct Same { f0: int = level, seen0: parser = parser(), v1: state = state.end }
+
+fn read[T](text: &str) {
+    let value: T = json.parse(text) else err {
+        print("!", err.to_text())
+        return
+    }
+    print(value)
+}
+
+/// Writes a value, and reads that again.
+fn there_and_back[T](made: &T) {
+    let text = json.stringify(made)
+    let back: T = json.parse(&text) else err {
+        print("!", err.to_text())
+        return
+    }
+    print(text, json.stringify(&back) == text)
+}
+
+fn main() {
+    read[Options]("{\"host\":\"a\"}")
+    read[Options](
+        "{\"host\":\"a\",\"port\":1,\"tls\":true,\"tags\":[],\"limit\":null,\"retry\":{\"wait\":2.5},\"names\":{}}",
+    )
+    read[Options]("{\"limit\":5,\"host\":\"a\"}")
+    read[Options]("{\"port\":1}")
+    read[Options]("{\"host\":\"a\",\"port\":null}")
+    read[Options]("{\"host\":\"a\",\"port\":\"1\"}")
+    read[Options]("{\"host\":\"a\",\"retry\":{}}")
+    // What `fields()` leaves out comes back as it was, and not as the default value.
+    read[Post]("{\"title\":\"a\"}")
+    read[Post]("{\"title\":\"a\",\"tags\":[\"b\"],\"limit\":null,\"secret\":\"c\",\"plain\":[]}")
+    print(Post(title: "in code"))
+    there_and_back(&Post(title: "a"))
+    there_and_back(&Post(title: "a", tags: [], limit: none, plain: []))
+    there_and_back(&Options(host: "a", limit: none, tags: []))
+    read[Same]("{}")
+    read[Same]("{\"v1\":\"start\",\"seen0\":{},\"f0\":1}")
+    read[Box[int]]("{\"item\":1}")
+    read[[Box[str]]]("[{\"item\":\"a\",\"more\":[\"b\"]},{\"item\":\"c\",\"other\":\"d\"}]")
+}
+
+//> Options(host: "a", port: 8080, tls: false, tags: ["new"], limit: 10, retry: Retry(times: 3, wait: 1.5), names: {"a": 1})
+//> Options(host: "a", port: 1, tls: true, tags: [], limit: none, retry: Retry(times: 3, wait: 2.5), names: {})
+//> Options(host: "a", port: 8080, tls: false, tags: ["new"], limit: 5, retry: Retry(times: 3, wait: 1.5), names: {"a": 1})
+//> ! line 1, column 1: `host` is missing
+//> ! port: expected a number, found null (line 1, column 20)
+//> ! port: expected a number, found "1" (line 1, column 20)
+//> ! retry: `wait` is missing (line 1, column 21)
+//> Post(title: "a", tags: [], limit: none, secret: "none", plain: ["x"])
+//> Post(title: "a", tags: ["b"], limit: none, secret: "c", plain: [])
+//> Post(title: "in code", tags: ["new"], limit: 10, secret: "none", plain: ["x"])
+//> {"title":"a","tags":["new"],"limit":10,"plain":["x"]} true
+//> {"title":"a","plain":[]} true
+//> {"host":"a","port":8080,"tls":false,"tags":[],"limit":null,"retry":{"times":3,"wait":1.5},"names":{"a":1}} true
+//> Same(f0: 4, seen0: parser(w: 4), v1: end)
+//> Same(f0: 1, seen0: parser(w: 4), v1: start)
+//> Box(item: 1, more: [], other: none)
+//> [Box(item: "a", more: ["b"], other: none), Box(item: "c", more: [], other: "d")]

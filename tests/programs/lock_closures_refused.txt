@@ -490,7 +490,7 @@ fn main() {
     m.update(|xs| {
         let n = [1, 2].map(|i| {
             xs.push(name)
-            i
+            return i
         })
     })
 }
@@ -576,7 +576,7 @@ fn main() {
     let m = sync.mutex([[1], [2]])
     let one = m.with_lock_with(0, |all, i| {
         if all.len() > 5 { fail &all[1] }
-        &all[i]
+        return &all[i]
     }) else err {
         print(err)
         return
@@ -594,7 +594,7 @@ fn main() {
     let m = sync.mutex(["a".copy()])
     let n = m.with_lock(|all| {
         if all.len() == 1 { fail Held(names: all) }
-        5
+        return 5
     }) else err {
         err.names.push("b")
         return
@@ -609,7 +609,7 @@ import "std/sync"
 fn go(m: &sync.Mutex[int]) -> int fails str {
     return try m.with_lock(|n| {
         if *n == 1 { fail 5 }
-        *n
+        return *n
     })
 }
 
@@ -627,7 +627,7 @@ fn main() {
     let n = m.with_lock(|n| {
         if *n == 1 { fail 1 }
         if *n == 2 { fail "two" }
-        *n
+        return *n
     }) else 0
     print(n)
 }

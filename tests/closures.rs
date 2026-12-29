@@ -216,7 +216,7 @@ fn mapping(bad: int) -> int {
     let from = [0, 1, 2, 3]
     let made = from.map(|x| {
         check(x, bad)
-        note(x)
+        return note(x)
     })
     return made.len() as int
 }
@@ -226,7 +226,7 @@ fn keeping(bad: int) -> int {
     let mut asked = 0
     all.retain(|n| {
         asked += 1
-        check(asked, bad) && n.id % 2 == 0
+        return check(asked, bad) && n.id % 2 == 0
     })
     return all.len() as int
 }
@@ -236,7 +236,7 @@ fn sorting(bad: int) -> int {
     let mut asked = 0
     all.sort_by(|a, b| {
         asked += 1
-        check(asked, bad) && a.id < b.id
+        return check(asked, bad) && a.id < b.id
     })
     return all[0].id
 }
@@ -247,7 +247,7 @@ fn sorting_many(bad: int) -> int {
     let mut asked = 0
     all.sort_by(|a, b| {
         asked += 1
-        check(asked, bad) && a < b
+        return check(asked, bad) && a < b
     })
     return all.len() as int
 }
@@ -402,7 +402,7 @@ fn sort_in_task(xs: [int]) {
     let task = sync.spawn(|| {
         let mut own = xs
         own.sort_by(|a, b| part(a) < part(b))
-        own
+        return own
     })
     print(task.wait())
 }
@@ -411,7 +411,7 @@ fn retain_in_catch(xs: [int]) {
     let kept = sync.catch_panic(|| {
         let mut items = xs.map(|x| Item(n: x))
         items.retain(|i| part(i.n) > 2)
-        items.len()
+        return items.len()
     })
     print(kept.is_none())
 }

@@ -4,6 +4,31 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.7.1
+
+A loop can read a channel to its end, a program that stops says more clearly why, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.
+
+### New
+
+- **More lines that start with an operator get the message about the line before.** That is also the case after a line that starts with `-`, `*`, `&` or `||` itself. A line with `?` and the line with `:` after it give one message and not two, and so does a line that goes on in brackets over more lines. And `* b` after `let y = a` says that the line does nothing, and no longer that `b` isn't a pointer.
+- **`for x in c.receiver` reads a channel to its end.** The loop ends when all senders are closed and everything is read, as `while true` with `recv() else { break }` does. The receiver can still be used after the loop.
+  - `kraken lint` says so if such a loop waits forever, because the same function still has a sender itself, and shows the line that closes it. It only does if that is certain.
+
+### Easier to write
+
+- **A program that stops says more clearly why.** `xs[i]` with an `i` of -1 now says `index -1` and not `index 18446744073709551615`. A part of a text says whether it is out of bounds, the wrong way round, or cuts a character in two, with its numbers: "text part 0..2 ends in the middle of `é` (bytes 1..3)". `xs[2..1]` says that it starts at 2, but ends at 1. And `assert(a > 3)` shows its condition: `assertion failed: a > 3`. A part with `..=` is shown as you wrote it, as in `0..=-1`. For a part of a text with `..=`, a release build leaves the numbers out, because they would make the loop around it slower. Everything else costs nothing while a program runs right, except for parts of texts with `..`: a loop on a Mac that does little else takes about 4% more time.
+- **`kraken lint` finds a function that always calls itself**, as in `fn len(&self) -> usize { return self.len() }`. Such a function never returns, and a release build could run forever without a word.
+
+### Faster, and with less memory
+
+- **A map literal gets the table for all its entries at once**, so `["a": 1, "b": 2]` doesn't grow while it is filled. On Linux with x86-64, one with 8 or more entries takes about 40 to 60% less time. One with two entries takes up to 25% less time and about 25 to 40% less memory, and with three or four entries, a literal with texts as keys takes about 15% less time if it is given back right away. What got worse: a literal with 3 entries that stays in memory takes up to 7% more time.
+- **Small maps take less time, and maps with two entries also less memory.** A map grows from one entry to two now, and not to four at once. If most maps with entries of the same size grow in a program, new ones begin with more room. On Linux with x86-64, building maps with two to four entries takes about 20 to 35% less time with numbers as keys, and about 5 to 30% less with texts. Maps with two entries take about 30% less memory, and trees whose nodes have two entries are looked up in up to 70% less time. What got worse: if most maps in a program have three entries and the others one, they take about 8 to 10% more memory, and about 10% less time. On Linux with x86-64, looking up trees with two or three entries in each node backwards takes about 10% more time. On a Mac, maps with one entry take about 6 to 10% more time in a program where other maps have grown, and in larger programs, copied maps that grow and maps that grow on another thread take about 4 to 7% more. On Linux with x86-64, maps with one entry take about 2 to 7% less. On Linux with ARM, maps that grow on another thread take about 5% more in small programs.
+- **Freed memory is also used for values of another size.** The first time that many small maps grow in step, a program takes about 35 to 45% less memory for them. If it throws away many texts and then makes new ones of another length, it takes up to about 70% less memory.
+
+### Repaired
+
+- **JSON with an enum called `parser`, `level` or `name`:** the compiler stopped with a bug message, because the code that the library makes for JSON uses these names too. Now every name works.
+
 ## 0.7.0
 
 Two pointers are equal if their values are, a line that does nothing is an error, and a channel says why nothing came. A type can say when two of its values are equal, and what counts when it is a key. Error messages say why, and show the line to write. Loops over tables, tasks that wait for others, `kraken check`, small maps and base64 are faster. A few programs need a small change: the first part says which.

@@ -209,7 +209,41 @@ fn small_NAME() {
     }
     print("small NAME", entries)
 }
+
+/// A map literal makes the table for all its entries at once. The map has to be the same as one that grew.
+fn same_NAME(from: [KEY: VAL], keys: &[int]) -> usize {
+    let mut m = from
+    let mut pairs: [Pair_NAME] = []
+    for i in 0..keys.len() + 9 {
+        let n = if i < keys.len() { keys[i] } else { 20 + i as int }
+        if i >= keys.len() { m[key_NAME(n)] = val_NAME(i as int) }
+        let pair = Pair_NAME(k: key_NAME(n), v: val_NAME(i as int))
+        let at = find_NAME(&pairs, &key_NAME(n))
+        if at.is_some() { pairs[at else 0] = pair } else { pairs.push(pair) }
+        if i + 1 >= keys.len() { check_NAME(&m, &pairs) }
+    }
+    return m.len()
+}
+
+fn literals_NAME() {
+    let mut entries = 0usize
+LITERALS    print("literals NAME", entries)
+}
 "#;
+
+/// Literals of many lengths, one of each without a key that comes twice, and one with some.
+fn literals(name: &str) -> String {
+    let mut lines = String::new();
+    for len in [1, 2, 3, 4, 5, 7, 8, 9, 14, 15, 17, 28, 29, 40] {
+        for different in [len, len / 2 + 1] {
+            let keys: Vec<String> = (0..len).map(|i| (i % different).to_string()).collect();
+            let pairs: Vec<String> =
+                keys.iter().enumerate().map(|(i, n)| format!("key_{name}({n}): val_{name}({i})")).collect();
+            lines += &format!("    entries += same_{name}([{}], &[{}])\n", pairs.join(", "), keys.join(", "));
+        }
+    }
+    lines
+}
 
 #[test]
 fn maps_do_the_same_as_a_plain_list() {
@@ -231,6 +265,7 @@ fn maps_do_the_same_as_a_plain_list() {
         program += &KIND
             .replace("MAKE_KEY", make_key)
             .replace("MAKE_VAL", make_val)
+            .replace("LITERALS", &literals(name))
             .replace("NAME", name)
             .replace("KEY", key)
             .replace("VSTAR", if val_is_small { "" } else { "*" })
@@ -239,7 +274,7 @@ fn maps_do_the_same_as_a_plain_list() {
             .replace("KCOPY", if key_is_text { "k.copy()" } else { "k" })
             .replace("VCOPY", if val_is_small { "v" } else { "v.copy()" })
             .replace("AMP", if key_is_text { "&" } else { "" });
-        main += &format!("    test_{name}({keys})\n    small_{name}()\n");
+        main += &format!("    test_{name}({keys})\n    small_{name}()\n    literals_{name}()\n");
     }
     let dir = TempDir::new("list");
     let code = c_code(&dir.0, &(program + &main + "}\n"));
@@ -247,7 +282,7 @@ fn maps_do_the_same_as_a_plain_list() {
     // These maps are small. In the second program, all tables with 16 slots or more have a salt, as large ones do.
     for code in [&code, &with_salts_from(&code, "16")] {
         let out = run_checked(&build(&dir.0, "checked", code, &checks));
-        assert_eq!(out.lines().count(), kinds.len() * 2, "{out}");
+        assert_eq!(out.lines().count(), kinds.len() * 3, "{out}");
     }
 }
 
@@ -427,13 +462,82 @@ fn the_first_parts_of_several_maps_make_a_new_one_quickly() {
     assert!(bad > 40.0, "only {bad:.1}");
 }
 
+const FIRST_OF_SMALL: &str = r#"import "std/os"
+
+fn begin() { print("begin") }
+
+fn main() {
+    let args = os.args()
+    let from = args[1].parse_int() else 0
+    let to = args[2].parse_int() else 0
+    let wanted = to * 3 / 4
+    let mut next = 0
+    let mut keys: [int] = []
+    // The first ones of many maps with `from` slots. They are close to each other there.
+    while (keys.len() as int) < wanted {
+        let mut m: [int: int] = [:]
+        for _ in 0..from * 5 / 8 {
+            next += 1
+            m[next] = next
+        }
+        let mut left = from / 16
+        for k, _ in m {
+            if left == 0 || keys.len() as int == wanted { break }
+            keys.push(k)
+            left -= 1
+        }
+    }
+    begin()
+    let mut m: [int: int] = [:]
+    m.reserve(keys.len())
+    for k in keys { m[k] = k }
+    assert(m.len() == keys.len())
+}
+"#;
+
+/// The most groups that a new key reads, in the middle of five runs, for two different sizes below 1024 slots.
+fn most_for_two_sizes(program: &Path) -> f64 {
+    let sizes = [16, 32, 64, 128, 256, 512];
+    let pairs = sizes.iter().flat_map(|from| sizes.iter().map(move |to| (from, to))).filter(|(from, to)| from != to);
+    let middle = |(from, to): (&i32, &i32)| {
+        let mut groups: Vec<f64> = (0..5)
+            .map(|_| {
+                let out = run(program, &[&from.to_string(), &to.to_string()]);
+                out.split_whitespace().nth(1).and_then(|n| n.parse().ok()).expect("a number")
+            })
+            .collect();
+        groups.sort_by(f64::total_cmp);
+        groups[2] / f64::from(to * 3 / 4)
+    };
+    pairs.map(middle).fold(0.0, f64::max)
+}
+
+/// Tables with less than 1024 slots have no secret salt. So from 16 slots on, each size needs another one than the others.
+/// This sees two sizes with the same salt from 64 slots on. With 16 and 32 slots, a table has only 2 and 4 groups, and then
+/// the same order costs too little to tell it from chance.
+#[test]
+fn small_tables_of_two_sizes_have_another_order() {
+    let dir = TempDir::new("small");
+    let code = counted(&c_code(&dir.0, FIRST_OF_SMALL));
+    let (start, salt) = ("static void kr_fn_begin(void) {\n", "return cap >> 4;");
+    assert_eq!((code.matches(start).count(), code.matches(salt).count()), (1, 1));
+    let code = code.replace(start, &format!("{start}    kr_groups = 0;\n"));
+    let good = most_for_two_sizes(&build(&dir.0, "good", &code, &["-O2"]));
+    // The weakest mistake that this has to see: 64 slots have the salt of 32. With larger sizes it is 6 to 10 groups.
+    let same = code.replace(salt, "return cap == 64u ? 2u : cap >> 4;");
+    let bad = most_for_two_sizes(&build(&dir.0, "same", &same, &["-O2"]));
+    println!("small tables: {good:.2}, with the same salt for two sizes {bad:.2}");
+    assert!(good < 3.2, "{good:.2} groups for each key");
+    assert!(bad > 3.2, "only {bad:.2}");
+}
+
 #[test]
 fn a_map_takes_one_byte_for_each_slot() {
     let dir = TempDir::new("memory");
     let program = build(&dir.0, "counted", &counted(&c_code(&dir.0, COUNTED)), &["-O2"]);
     // Up to 7 of 8 slots can be full, and all of a table with fewer. Each has a key and a value of 8 bytes, and its mark.
     // 8 marks are the fewest.
-    for (n, slots) in [(1, 1), (2, 4), (4, 4), (5, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
+    for (n, slots) in [(1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
         let out = run(&program, &["nothing", &n.to_string()]);
         // A large table also has a number of 8 bytes.
         let bytes = slots * 16 + slots.max(8) + if slots < 1024 { 0 } else { 8 };
@@ -581,4 +685,201 @@ fn loops_and_next_key_stay_inside_the_table() {
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
     assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), "right\n");
     assert_eq!(run(&build(&dir.0, "fast", &code, &["-O3"]), &[]), "right\n");
+}
+
+const FEW: &str = r#"
+fn numbers(maps: int, entries: int) {
+    for _ in 0..maps {
+        let mut m: [int: int] = [:]
+        for i in 0..entries { m[i] = i }
+        for i in 0..entries { assert(m[i] == i) }
+    }
+}
+
+fn texts(entries: int) {
+    let mut m: [str: int] = [:]
+    for i in 0..entries { m[f"{i}"] = i }
+    for i in 0..entries { assert(m[&f"{i}"] == i) }
+}
+
+fn small(entries: int) {
+    let mut m: [i32: i32] = [:]
+    for i in 0..entries { m[i as i32] = 1 }
+    assert(m.len() as int == entries)
+}
+
+fn main() {
+    numbers(2, 2)
+    numbers(2, 3)
+    numbers(1, 2)
+    texts(2)
+    texts(5)
+    texts(2)
+    small(5)
+}
+"#;
+
+/// Maps with two entries have a table with 2 slots, until one with entries of the same size gets a third one. Then the table
+/// after the first one has 4 slots at once, so that maps with more entries don't need one more table each.
+#[test]
+fn a_table_with_two_slots_is_only_for_maps_that_stay_small() {
+    let dir = TempDir::new("few");
+    let old = "    uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));\n    uint64_t marks = ~0ULL;\n";
+    let first = "    uint8_t* entries = (uint8_t*)kr_xmalloc_on(st, kr_map_bytes(cap, entry));\n";
+    let mut code = c_code(&dir.0, FEW);
+    for place in [first, old] {
+        assert_eq!(code.matches(place).count(), 1);
+        code = code.replace(place, &format!("    printf(\"%zu \", cap);\n{place}"));
+    }
+    let slots = "1 2 1 2 1 2 4 1 4 1 4 1 2 1 2 4 8 1 4 4 8 ";
+    let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+    assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), slots);
+}
+
+const LEARNS: &str = r#"
+fn numbers(maps: int, entries: int) {
+    for n in 0..maps {
+        let mut m: [int: int] = [:]
+        for i in 0..entries { m[n + i] = i }
+        assert(m.len() as int == entries)
+        for i in 0..entries { assert(m[n + i] == i) }
+    }
+}
+
+/// `large` of 10 maps have 3 entries, the others 1.
+fn some(maps: int, large: int) {
+    for n in 0..maps { numbers(1, if n * 7 % 10 < large { 3 } else { 1 }) }
+}
+
+/// Copies that grow, next to maps with 1 entry.
+fn copies(maps: int) {
+    let first: [int: int] = [0: 0]
+    for n in 0..maps {
+        let mut m = first.copy()
+        for i in 1..3 { m[i] = i }
+        for i in 0..3 { assert(m[i] == i) }
+        numbers(1, 1)
+    }
+}
+
+/// Copies keep all entries, and one with 1 entry has 1 slot.
+fn small_copies(maps: int) {
+    for n in 0..maps {
+        let mut m: [int: int] = [:]
+        m[n] = 1
+        let mut one = m.copy()
+        assert(one.len() == 1 && one[n] == 1)
+        one[n + 1] = 2
+        let two = one.copy()
+        assert(two.len() == 2 && two[n] == 1 && two[n + 1] == 2 && m.len() == 1)
+    }
+}
+
+fn main() {
+    numbers(2000, 1)
+    numbers(60000, 2)
+    numbers(60000, 1)
+    numbers(60000, 3)
+    some(60000, 5)
+    some(60000, 8)
+    numbers(60000, 1)
+    copies(60000)
+    numbers(60000, 3)
+    small_copies(3000)
+}
+"#;
+
+/// If most maps with entries of one size grow, new ones begin with more slots. About every 128th still begins with 1 slot, so
+/// that this ends when the maps stay small again. Copies that grow don't count, as nobody counted when they began.
+#[test]
+fn new_maps_begin_with_as_many_slots_as_the_last_ones_needed() {
+    let dir = TempDir::new("learns");
+    let code = c_code(&dir.0, LEARNS);
+    let first = "    uint8_t* entries = (uint8_t*)kr_xmalloc_on(st, kr_map_bytes(cap, entry));\n";
+    let copy = "    out.cap = kr_map_copy_cap(marks, v.cap, v.len, sizeof(KrMapEntry_i64__i64));\n";
+    assert_eq!((code.matches(first).count(), code.matches(copy).count()), (1, 1));
+    let code = code.replace(first, &format!("{first}    printf(\"%zu \", cap);\n"));
+    let code = code.replace(copy, &format!("{copy}    printf(\"c%zu \", out.cap);\n"));
+    let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+    let out = run_checked(&build(&dir.0, "checked", &code, &checks));
+    // Each map has one first table, so they tell which step is which. Copies have a `c` in front.
+    let (copies, first): (Vec<&str>, Vec<&str>) = out.split_whitespace().partition(|slots| slots.starts_with('c'));
+    let mut next = 0;
+    // How many of the last 20,000 maps of a step begin with so many slots.
+    let mut share = |maps: usize, slots: &str| {
+        next += maps;
+        first[next - maps.min(20_000)..next].iter().filter(|n| **n == slots).count()
+    };
+    assert_eq!(share(2_000, "1"), 2_000);
+    let two = share(60_000, "2");
+    assert_eq!(share(60_000, "1"), 20_000);
+    let three = share(60_000, "4");
+    assert_eq!(share(60_000, "1"), 20_000);
+    let most = share(60_000, "4");
+    assert_eq!(share(60_000, "1"), 20_000);
+    assert_eq!(share(60_001, "1"), 20_000);
+    let last = share(60_000, "4");
+    for larger in [two, three, most, last] {
+        assert!((19_700..19_950).contains(&larger), "{two} {three} {most} {last}");
+    }
+    assert_eq!(first.len(), next + 3_000);
+    let small = &copies[60_000..];
+    let copies = |slots: &str| small.iter().filter(|n| **n == slots).count();
+    assert_eq!((copies("c1"), copies("c4"), copies("c2")), (3000, 3000, 0));
+}
+
+/// A program with 60 functions or more is built in parts, and those have a header of their own. It doesn't have the
+/// allocator, so `map.h` must not need more than it shows. The same goes for `malloc` and for the sanitizers.
+#[test]
+fn maps_work_however_the_program_is_built() {
+    let dir = TempDir::new("ways");
+    let more: String = (0..70).map(|i| format!("fn more{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    sum += more{i}(1)\n")).collect();
+    let end = "    small_copies(3000)\n}\n";
+    let done = "    small_copies(3000)\n    print(\"done\")\n}\n";
+    assert_eq!(LEARNS.matches(end).count(), 1);
+    let small = LEARNS.replace(end, done);
+    let large = small.replace(done, &format!("    let mut sum = 0\n{calls}    print(sum)\n{done}")) + &more;
+    let tasks = "    small_copies(3000)\n    for _ in 0..4 { waiting.push(sync.spawn(|| counted(20000))) }\n    \
+                 for _ in sync.wait_each(waiting) {}\n";
+    let first = "    let mut waiting: [sync.Task[int]] = []\n";
+    let counted = "fn counted(maps: int) -> int {\n    numbers(maps, 3)\n    return maps\n}\n";
+    let with_tasks = format!("import \"std/sync\"\n{large}{counted}")
+        .replace("fn main() {\n", &format!("fn main() {{\n{first}"))
+        .replacen("    small_copies(3000)\n", tasks, 1);
+    let code = &c_code(&dir.0, &small);
+
+    std::thread::scope(|s| {
+        for (name, program) in [("large", &large), ("tasks", &with_tasks)] {
+            for mode in ["--debug", "--release"] {
+                let dir = dir.0.join(format!("{name}{mode}"));
+                s.spawn(move || {
+                    fs::create_dir_all(&dir).expect("create the folder");
+                    let (file, bin, cache) = (dir.join("maps.kr"), dir.join("maps"), dir.join("cache"));
+                    fs::write(&file, program).expect("write the program");
+                    let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+                    let out = kraken.args(["build", mode]).arg(&file).arg("-o").arg(&bin).env("XDG_CACHE_HOME", &cache).output();
+                    let out = out.expect("run kraken");
+                    assert!(out.status.success(), "{name} {mode}: {}", String::from_utf8_lossy(&out.stderr));
+                    assert_eq!(run(&bin, &[]), "2485\ndone\n", "{name} {mode}");
+                    let parts = fs::read_dir(cache.join("kraken/shards")).expect("the parts").count();
+                    assert!(parts > 1, "{name} {mode} was built in one part");
+                });
+            }
+        }
+        for (name, flags) in [
+            ("plain", ["-O2", "-DKR_PLAIN_MALLOC"]),
+            ("sizes", ["-O1", "-DKR_CHECK_ALLOC_SIZE"]),
+            ("address", ["-O1", "-fsanitize=address,undefined"]),
+            ("threads", ["-O1", "-fsanitize=thread"]),
+            ("usual", ["-O2", "-DKR_FAST_ALLOC"]),
+        ] {
+            let dir = &dir.0;
+            s.spawn(move || {
+                // `build` has `-w`, and these come after it.
+                let flags = [&flags[..], &["-Wunused-variable", "-Werror"]].concat();
+                assert_eq!(run(&build(dir, name, code, &flags), &[]), "done\n", "{name}");
+            });
+        }
+    });
 }

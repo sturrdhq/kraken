@@ -863,7 +863,8 @@ impl<'a> FnChecker<'a> {
         let is_new = next.span != span && next.span != start;
         let found = if is_new { found.with_label(next.span, STILL_USED) } else { found };
         if next.next_round {
-            return found.with_some_help(other);
+            let shared = if action == "mutably borrow" { self.share_for_loop(id) } else { None };
+            return found.with_some_help(other.or(shared));
         }
         let var = &self.vars[id];
         let found = match needs_more_room(action) {
@@ -882,6 +883,23 @@ impl<'a> FnChecker<'a> {
         let copied = copied.or_else(|| call.map(|_| format!(", or keep copies in `{}` instead of pointers", var.name)));
         let or = copied.or(other.map(|other| format!(", or {other}"))).unwrap_or_default();
         found.with_help(format!("finish using `{}` before {before}{or}", var.name))
+    }
+
+    /// The help for `for job in self.jobs { self.work(job) }`, if `holder` is the variable that has the receiver of
+    /// such a loop.
+    fn share_for_loop(&self, holder: VarId) -> Option<String> {
+        let VarInfo { name, decl_span, .. } = &*self.vars[holder];
+        if name != generics::RECEIVER_HELD {
+            return None;
+        }
+        let over = generics::as_written(self.first_values.get(decl_span)?);
+        let over = over.behind_ref().unwrap_or(over).short_text()?;
+        let mut scopes = self.remaining_scopes.iter().rev();
+        let names = scopes.find_map(|scope| generics::names_of_loop(scope.remaining.first()?, *decl_span))?;
+        Some(format!(
+            "the loop keeps `{over}` borrowed until it ends. Give it a receiver of its own:\n\
+             for {names} in {over}.share() {{ .. }}"
+        ))
     }
 
     /// The function that gave the borrow `entry` could say that it comes from somewhere else than `label`, a place in `target`.
@@ -1342,7 +1360,8 @@ impl<'a> FnChecker<'a> {
         if self.findings.given_keys.contains_key(&moved_at) {
             return self.unless_copied(found, moved_at);
         }
-        if let Some(help) = self.help_after_closure(name, ty, moved_at, span) {
+        let help = self.help_after_closure(name, ty, moved_at, span).or_else(|| self.number_before(name, ty, moved_at));
+        if let Some(help) = help {
             return found.with_help(help);
         }
         let found = found.with_note(format!("each `{ty}` has one owner at a time, and since then that isn't `{name}` any more"));

@@ -26,7 +26,7 @@ impl Debug for ParseError {
 /// It follows RFC 8259, so there are no comments and no comma after the last value. If a name is there twice, a
 /// `Json` has both, and in a map that is an error. For a struct:
 /// - Names have to be the same as those of the fields. Other names are skipped.
-/// - A field that is missing is an error, unless it is a `T?`. Then it is `none`, and so is `null`.
+/// - A field that is missing gets its default value. Without one, it is an error, or `none` for a `T?`. `null` is `none` too.
 /// - A field that is there twice is an error.
 /// - A number has to fit the type of the field. `7.0` is a whole number, and `7.5` is not.
 ///

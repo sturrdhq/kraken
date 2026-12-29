@@ -5700,7 +5700,7 @@ def crashing_pages(program):
     bad = []
     error = server_answer("500 Internal Server Error", b"500 Internal Server Error\n", False)
     # The message of each, and how many visitors see it.
-    ways = {"index": "index 3, len 3", "zero": "by zero", "text": "slice out of bounds", "assert": "a wrong count", "later": "index 3, len 3", "deep": "slice out of bounds"}
+    ways = {"index": "index 3, len 3", "zero": "by zero", "text": "text part out of bounds: 0..", "assert": "a wrong count", "later": "index 3, len 3", "deep": "text part out of bounds: 0.."}
 
     def ask(way, method):
         body = b"" if method == "GET" else b"content-length: 0\r\n"

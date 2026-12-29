@@ -421,7 +421,7 @@ fn is_right(n: int, values: int) -> bool {
     let mut compared = 0
     cards.sort_by(|a, b| {
         compared += 1
-        a.value < b.value
+        return a.value < b.value
     })
     for i in 1..cards.len() {
         let a = &cards[i - 1]
@@ -448,7 +448,7 @@ fn main() {
     let mut calls = 0
     xs.sort_by(|_a, _b| {
         calls += 1
-        calls % 3 == 0
+        return calls % 3 == 0
     })
     xs.sort_by(|_a, _b| true)
     // The order can be any, but each item is still there once.
@@ -475,7 +475,7 @@ fn main() {
     notes.retain(|n| {
         asked += 1
         print("asked", n.id)
-        n.id % 2 == 0
+        return n.id % 2 == 0
     })
     print("left", notes.len(), "of", asked)
 }
@@ -609,7 +609,7 @@ fn main() {
         sorted.sort_by(|a, b| a < b)
         firsts.push(sorted.len() > 0 ? sorted[0] : 0)
         firsts.sort_by(|a, b| b < a)
-        row.len() != 1
+        return row.len() != 1
     })
     print(rows, firsts)
     let mut parts = rows.filter(|row| row.len() > 0)
@@ -645,7 +645,7 @@ fn main() {
     nothing.sort_by(|_a, _b| false)
     nothing.retain(|_n| {
         asked += 1
-        asked % 2 == 0
+        return asked % 2 == 0
     })
     print(nothing.len(), asked)
     let mut floats = [2.5, 1.0, -3.0]

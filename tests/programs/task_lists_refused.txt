@@ -46,7 +46,7 @@ fn main() {
     let mut n = 0
     let task = sync.spawn(|| xs.map(|x| {
         n += 1
-        x
+        return x
     }))
     print(task.wait(), n)
 }
@@ -72,7 +72,7 @@ fn main() {
     let mut n = 0
     let ys = sync.catch_panic(|| xs.map(|x| {
         n += 1
-        x
+        return x
     })) else []
     print(ys, n)
 }
@@ -116,7 +116,7 @@ fn main() {
         for x in xs.filter(|x| x > 0) {
             xs.push(x)
         }
-        xs.len()
+        return xs.len()
     })
     print(task.wait())
 }

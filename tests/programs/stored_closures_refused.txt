@@ -257,7 +257,7 @@ fn main() {
     let mut n = 0
     let f = |x: int| {
         n += 1
-        x > 1
+        return x > 1
     }
     print([1, 2].filter(f), n)
 }

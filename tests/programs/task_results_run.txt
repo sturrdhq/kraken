@@ -264,7 +264,7 @@ fn main() {
     let go = c.receiver
     let late = sync.spawn(|| {
         go.recv() else false
-        note("slow result")
+        return note("slow result")
     })
     late.close()
     print("late is left alone")
@@ -675,12 +675,12 @@ fn half() -> int fails str { fail "half" }
 fn main() {
     // What a closure gives is no statement, so it is the task.
     print(call(|| sync.spawn(seven)).wait())
-    let task = call(|| { sync.spawn(seven) })
+    let task = call(|| { return sync.spawn(seven) })
     print(task.wait())
     call(|| sync.spawn(nothing)).wait()
     print(call(|| {
         let tasks = [sync.spawn(seven), sync.spawn(seven)]
-        sync.wait_each(tasks).len()
+        return sync.wait_each(tasks).len()
     }))
     // Here nobody can wait, and nothing is lost.
     only(|| sync.spawn(nothing))
@@ -705,3 +705,254 @@ fn main() {
 //> failed: half
 //> 0
 //> 5
+
+=== loops_over_a_receiver
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+
+struct Pool {
+    jobs: Receiver[str]
+    done: int
+}
+
+struct Loud {
+    name: str
+
+    auto fn close(self) { print("closes", self.name) }
+}
+
+struct Entry {
+    key: str
+    value: int
+}
+
+fn fill(out: Sender[int]) { for i in 1..=5 { out.send(i) } }
+
+fn length(jobs: &Receiver[str]) -> int {
+    let mut n = 0
+    for job in jobs { n += job.len() as int }
+    return n
+}
+
+fn ended(jobs: &mut Receiver[str]) -> bool {
+    for job in jobs { print("got", job) }
+    return jobs.has_ended()
+}
+
+fn first_long(pool: &Pool) -> str? {
+    for job in pool.jobs { if job.len() > 3 { return job } }
+    return none
+}
+
+fn show_all[T: Debug](from: Receiver[T]) { for x in from { print(x) } }
+
+fn until_bad(from: &Receiver[int]) -> int fails str {
+    let mut sum = 0
+    for x in from {
+        if x < 0 { fail f"bad: {x}" }
+        sum += x
+    }
+    return sum
+}
+
+fn three_texts() -> Receiver[str] {
+    let c = sync.channel[str](4)
+    for text in ["a", "long", "bc"] { c.sender.send(str(text)) }
+    return c.receiver
+}
+
+fn main() {
+    // Another task sends, and its sender is gone when it ends.
+    let c = sync.channel[int](2)
+    sync.spawn1(fill, c.sender)
+    let mut sum = 0
+    for x in c.receiver { sum += x }
+    print(sum, c.receiver.has_ended())
+    for x in c.receiver { print("never", x) }
+
+    // What is not read after a `break` is still there.
+    let d = sync.channel[int](8)
+    for i in 0..6 { d.sender.send(i) }
+    d.sender.close()
+    for x in d.receiver { if x == 1 { break } }
+    for i, x in d.receiver {
+        print(i, x, d.receiver.recv() else -1)
+    }
+
+    print(length(&three_texts()))
+    let mut texts = three_texts()
+    print(ended(&mut texts))
+    let pool = Pool(jobs: three_texts(), done: 0)
+    print(first_long(&pool) else "none", length(&pool.jobs), pool.done)
+
+    // A `none` that was sent is a value.
+    let e = sync.channel[int?](4)
+    e.sender.send(1)
+    e.sender.send(none)
+    e.sender.send(2)
+    e.sender.close()
+    for x in e.receiver { print(x) }
+    show_all(three_texts())
+
+    let f = sync.channel[int](4)
+    for x in [4, 5, -1, 6] { f.sender.send(x) }
+    f.sender.close()
+    print(
+        until_bad(&f.receiver) else err {
+            print(err)
+            0
+        },
+    )
+    print(until_bad(&f.receiver) else 0)
+
+    // Each value is closed at the end of its round, and those that nobody took with the last receiver.
+    let g = sync.channel[Loud](4)
+    for name in ["one", "two", "three"] { g.sender.send(Loud(name: str(name))) }
+    g.sender.close()
+    for loud in g.receiver.share() {
+        print("has", loud.name)
+        if loud.name == "two" { break }
+    }
+    print("after the loop")
+    g.receiver.close()
+
+    // Two tasks loop over one channel, and each value goes to one of them.
+    let h = sync.channel[int](3)
+    let from = h.receiver.share()
+    let one = sync.spawn(|| {
+        let mut n = 0
+        for x in from { n += x }
+        return n
+    })
+    let other = h.receiver.share()
+    let two = sync.spawn(|| {
+        let mut n = 0
+        for x in other { n += x }
+        return n
+    })
+    for i in 0..=1000 { h.sender.send(i) }
+    h.sender.close()
+    print(one.wait() + two.wait())
+
+    // A task that takes only one field along, and a closure that runs twice.
+    let own = Pool(jobs: three_texts(), done: 0)
+    let first = sync.spawn(|| {
+        for i, job in own.jobs { if i == 1 { return job } }
+        return str("")
+    })
+    print(first.wait(), own.done)
+    let rest = three_texts()
+    let found = [1, 2].map(|_| {
+        for job in rest { return job }
+        return str("")
+    })
+    print(found, length(&rest))
+
+    let k = sync.channel[Entry](1)
+    k.sender.send(Entry(key: str("k"), value: 7))
+    k.sender.close()
+    for entry in k.receiver { print(entry.key, entry.value) }
+}
+//> 15 true
+//> 0 2 3
+//> 1 4 5
+//> 7
+//> got a
+//> got long
+//> got bc
+//> true
+//> long 2 0
+//> 1
+//> none
+//> 2
+//> a
+//> long
+//> bc
+//> bad: -1
+//> 0
+//> 6
+//> has one
+//> closes one
+//> has two
+//> closes two
+//> after the loop
+//> closes three
+//> 500500
+//> long 0
+//> ["a", "long"] 2
+//> k 7
+
+=== loops_over_receivers_in_other_values
+import "std/sync"
+import { Channel, Receiver } from "std/sync"
+
+struct Work {
+    lines: Receiver[int]
+    name: str
+}
+
+struct Pool {
+    jobs: Receiver[int]
+    done: int
+
+    fn count(&mut self) -> int {
+        for job in self.jobs { self.done += job }
+        return self.done
+    }
+
+    fn add(&mut self, job: int) { self.done += job }
+
+    // With a receiver of its own, the loop leaves `self` free.
+    fn add_all(&mut self, last: int) -> int {
+        for job in self.jobs.share() {
+            self.add(job)
+            if job == last { break }
+        }
+        return self.done
+    }
+}
+
+fn start(n: int) -> Channel[int] {
+    let c = sync.channel[int](8)
+    for i in 1..=n { c.sender.send(i) }
+    return c
+}
+
+fn work(n: int) -> Work { return Work(lines: start(n).receiver, name: f"work {n}") }
+
+struct Day { work: Work }
+
+fn day(n: int) -> Day { return Day(work: work(n)) }
+
+fn pool_of(pool: &Pool) -> &Pool { return pool }
+
+fn main() {
+    // No variable has these, so the loop keeps the receiver.
+    for x in work(2).lines { print("line", x) }
+    for i, x in work(2).lines { print(i, x) }
+    for x in start(1).receiver { print("got", x) }
+    for x in day(1).work.lines { print("day", x) }
+
+    let mut pool = Pool(jobs: start(3).receiver, done: 0)
+    for x in pool_of(&pool).jobs { if x == 1 { break } }
+    print(pool.count())
+    let mut other = Pool(jobs: start(4).receiver, done: 0)
+    print(other.add_all(2))
+    print(other.add_all(0))
+
+    for a in start(2).receiver {
+        for b in start(a).receiver { print(a, b) }
+    }
+}
+//> line 1
+//> line 2
+//> 0 1
+//> 1 2
+//> got 1
+//> day 1
+//> 5
+//> 3
+//> 10
+//> 1 1
+//> 2 1
+//> 2 2

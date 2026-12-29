@@ -65,10 +65,7 @@ fn endless(_to: &Sender[str], _request: &Request) -> Response {
 /// A queue of the program. It ends when the server is gone, because nobody can send any more.
 fn work_on(jobs: &Receiver[str]) -> [str] {
     let mut done: [str] = []
-    while true {
-        let job = jobs.recv() else { break }
-        done.push(slowly(&job, 300))
-    }
+    for job in jobs { done.push(slowly(&job, 300)) }
     return done
 }
 
