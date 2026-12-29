@@ -4,20 +4,25 @@
  * Needs KRAKEN_RUNTIME_H before it. Only programs with a map get it. The functions
  * that know the types of a key and a value are in codegen_c.rs.
  *
- * The table of a map has `cap` slots: 0, or a power of two from 4 on. The entries
+ * The table of a map has `cap` slots: 0, or a power of two. The entries
  * come first, and after them one byte for each slot, its mark:
  *   0xFF       empty
  *   0x80       removed: a search has to go on after it
  *   0 to 127   full, and this is the top of the hash of its key
  * Marks are read 8 at a time, so a slot belongs to a group of 8. The hash also says
- * in which group a search starts. It ends at the first group with an empty slot. At
- * most 7 of 8 slots are full or removed, so there always is one. `left` says how many
- * empty slots can still be filled before the table has to grow.
+ * in which group a search starts. It ends at the first group with an empty mark. From 8
+ * slots on, at most 7 of 8 are full or removed, so there always is one. `left` says how
+ * many empty slots can still be filled before the table has to grow.
  *
- * A table with 4 slots has 8 marks too. The upper 4 have no slot and are always
- * "removed": they don't stop a search, no key is there, and a loop passes over them. A
- * new entry never goes there either, because it takes the lowest place that isn't full,
- * and at most 3 of the 4 slots are full.
+ * A table with 1, 2 or 4 slots has 8 marks too, and all its slots can be full. The upper
+ * marks have no slot and are always "empty": every search ends there, and a loop passes
+ * over them. A new entry takes the lowest slot that is free, so it only gets to an upper
+ * mark if the table is full. Then `left` is 0, and the table grows. A slot is never
+ * "removed" there, because the group always has an empty mark.
+ *
+ * Most maps in a tree have one entry, so a table with large entries starts with 1 slot and
+ * goes on with 4. Up to 8 slots, all tables have the same salt and one group. So when such
+ * a table grows, every entry keeps its slot and its mark, and no key is hashed again.
  *
  * The keys of two tables must not lie in the same order. If they do, a loop that puts the
  * entries of a large map into a small one fills one end of the small one first, and takes
@@ -25,14 +30,13 @@
  * of a server, knows which keys are close to each other in the next one, and can send only
  * those. So each table has a number that goes into all its hashes, its salt. A table with
  * KR_MAP_SALTED slots or more has a secret one, in 8 bytes after the marks. For a smaller
- * one the salt is just `cap`, so small tables of the same size do share their order. The
+ * one the salt is just `cap`, or 8, so small tables of the same size do share their order. The
  * worst that chosen keys can do there: to fill a table with 512 slots took 28 microseconds
  * and not 6.
  * ============================================================================ */
 #ifndef KR_MAP
 #define KR_MAP
 
-#define KR_MAP_FIRST_CAP ((size_t)4)
 #define KR_MAP_SALTED ((size_t)1024)
 #define KR_MAP_EMPTY 0xFFu
 #define KR_MAP_REMOVED 0x80u
@@ -40,7 +44,7 @@
 #define KR_MAP_NOWHERE SIZE_MAX
 
 /* How many entries fit before the table grows. */
-KR_UNUSED static inline size_t kr_map_room(size_t cap) { return cap - (cap < 8u ? 1u : cap / 8u); }
+KR_UNUSED static inline size_t kr_map_room(size_t cap) { return cap - cap / 8u; }
 
 /* What each map looks like, for the functions that don't know the type of an entry. */
 typedef struct KrMapAny {
@@ -81,7 +85,7 @@ KR_UNUSED static inline size_t kr_map_marks(size_t cap) {
 }
 
 KR_UNUSED static inline uint64_t kr_map_salt(const void* marks, size_t cap) {
-    if (KR_LIKELY(cap < KR_MAP_SALTED)) return cap;
+    if (KR_LIKELY(cap < KR_MAP_SALTED)) return cap < 8u ? 8u : cap;
     uint64_t salt;
     memcpy(&salt, (const uint8_t*)marks + cap, 8u);
     return salt;
@@ -98,8 +102,9 @@ KR_UNUSED KR_NOINLINE static uint64_t kr_map_new_salt(void) {
 KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + kr_map_marks(cap); }
 
 /* How many slots the next table gets. If many slots are only removed and not full, the same number is enough. */
-KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len) {
-    if (cap == 0) return KR_MAP_FIRST_CAP;
+KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len, size_t entry) {
+    /* With small entries, 4 slots need hardly more memory than 1. */
+    if (cap < 4u) return cap == 0 && entry >= 16u ? 1u : 4u;
     return len >= kr_map_room(cap) / 2u ? cap * 2u : cap;
 }
 
@@ -107,7 +112,7 @@ KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len) {
 KR_UNUSED KR_NOINLINE static size_t kr_map_cap_for(const KrMapAny* m, size_t entry, size_t more, const KrAt* at) {
     size_t most = SIZE_MAX / 8u / (entry + 1u);
     if (m->len <= most && more <= most - m->len) {
-        size_t cap = m->cap == 0 ? KR_MAP_FIRST_CAP : m->cap;
+        size_t cap = m->cap == 0 ? 1u : m->cap;
         while (kr_map_room(cap) < m->len + more) cap *= 2u;
         /* There are enough slots, but too many are only removed. With as many slots again, a map that is nearly full
          * would move all its entries at each small call. */
@@ -121,8 +126,7 @@ KR_UNUSED KR_NOINLINE static size_t kr_map_cap_for(const KrMapAny* m, size_t ent
 KR_UNUSED KR_NOINLINE static void* kr_map_table(size_t cap, size_t entry) {
     uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));
     uint8_t* marks = entries + cap * entry;
-    memset(marks, KR_MAP_REMOVED, 8u);
-    memset(marks, KR_MAP_EMPTY, cap);
+    memset(marks, KR_MAP_EMPTY, kr_map_marks(cap));
     if (cap >= KR_MAP_SALTED) {
         uint64_t salt = kr_map_new_salt();
         memcpy(marks + cap, &salt, 8u);
@@ -225,6 +229,25 @@ KR_UNUSED static inline void kr_map_move(uint8_t* to, const uint8_t* from, size_
         at += 2u;
     }
     if ((entry & 1u) != 0) to[at] = from[at];
+}
+
+/* A larger table for one with less than 8 slots, with up to 8 of them. Every entry keeps its slot. With `add`, `len`
+ * already counts one more entry. The table was full then, or there was none, so the next slot is the new entry's. */
+KR_UNUSED KR_NOINLINE static uint8_t* kr_map_widen(void* map, size_t entry, size_t cap, bool add) {
+    KrMapAny m = kr_map_read(map);
+    uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));
+    uint64_t marks = ~0ULL;
+    if (m.cap != 0) {
+        memcpy(&marks, (const uint8_t*)m.entries + m.cap * entry, 8u);
+        kr_map_move(entries, (const uint8_t*)m.entries, m.cap * entry);
+        kr_map_free(m.entries, m.cap, entry);
+    }
+    memcpy(entries + cap * entry, &marks, 8u);
+    kr_map_write(map, offsetof(KrMapAny, cap), cap);
+    kr_map_write(map, offsetof(KrMapAny, len), m.len + add);
+    kr_map_write(map, offsetof(KrMapAny, left), kr_map_room(cap) - m.len - add);
+    memcpy(map, &entries, sizeof(entries));
+    return entries + cap * entry;
 }
 
 /* The full slots of a group, as 8 bits, in the order in which this run goes through a group.
