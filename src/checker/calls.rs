@@ -2677,11 +2677,9 @@ impl<'a> FnChecker<'a> {
             self.copies_item(&recv.ty, object.span);
             let is_whole = self.findings.open_sites.contains(&object.span);
             let out_ty = if is_whole { recv.ty.clone() } else { recv.ty.copied() };
-            // `copy_text_if_needed` makes a `str` of it.
-            if matches!(recv.ty, Type::Ref { mutable: true, .. }) && points_to_text(&recv.ty) && expected.is_some_and(|ty| *ty.in_sum() == Type::Str) {
-                return ExprInfo::primitive(Type::StrView);
-            }
-            if !self.registry.can_explicit_copy(&out_ty) {
+            let is_mut = matches!(recv.ty, Type::Ref { mutable: true, .. });
+            let gives_str = is_mut && points_to_text(&recv.ty) && expected.is_some_and(|ty| *ty.in_sum() == Type::Str);
+            if !gives_str && !self.registry.can_explicit_copy(&out_ty) {
                 let found = self.cannot_copy(&out_ty, &recv.ty, span);
                 let behind = object.short_text().filter(|_| matches!(&recv.ty, Type::Ref { mutable: true, inner }
                     if self.registry.can_explicit_copy(inner)));
@@ -2693,6 +2691,10 @@ impl<'a> FnChecker<'a> {
 
             if let Some(p) = &recv.place {
                 self.check_place_not_locked(p, false, "copy", object.span);
+            }
+            if gives_str {
+                // `copy_text_if_needed` makes a `str` of it.
+                return ExprInfo::primitive(Type::StrView);
             }
 
             if out_ty != recv.ty || matches!(recv.ty, Type::Ref { .. }) && !is_whole {
