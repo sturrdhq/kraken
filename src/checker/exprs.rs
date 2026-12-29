@@ -89,7 +89,8 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let path_goes_on = std::mem::take(&mut self.path_goes_on);
         let only_reads = std::mem::take(&mut self.only_reads) || as_place;
-        let expr = copied_by(expr).filter(|_| self.is_late_copy(&expr.span)).unwrap_or(expr);
+        let written = expr.span;
+        let expr = copied_by(expr).filter(|_| self.is_late_copy(&written)).unwrap_or(expr);
         let mut info = match &expr.kind {
             ExprKind::Format(parts) => self.check_format(parts, expected, expr.span),
 
@@ -311,6 +312,9 @@ impl<'a> FnChecker<'a> {
             self.read_place(&mut info, expr.span);
         }
         self.open_temp(&mut info, as_place);
+        if written != expr.span {
+            self.check_late_copy(written, &info);
+        }
         self.copy_text_if_needed(&mut info, expected.filter(|_| !only_reads), expr);
         // A place isn't a value yet: these are the borrows on the way to it.
         if !as_place {

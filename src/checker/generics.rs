@@ -15,6 +15,7 @@ use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
 use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
+use super::quoted::Late;
 use super::stmts::is_assignable;
 use super::taken::TakenAlong;
 use super::traits::type_named;
@@ -182,7 +183,7 @@ pub(super) struct Findings {
     /// needed there.
     pub(super) text_copies: HashSet<Span>,
     /// Every `word.copy()` as a key for `get_or_insert`, and whether the map can make it itself, only if the key is new.
-    pub(super) late_copies: HashMap<Span, bool>,
+    pub(super) late_copies: HashMap<Span, Late>,
     /// Every `str` that is given away as the key in `m.get_or_insert(name, 0)`, and how to write `name.copy()` instead.
     pub(super) given_keys: HashMap<Span, Edits>,
     /// Every `p.a` that moves the field out of `p`.
@@ -1621,7 +1622,7 @@ impl<'p> ProgramChecker<'p> {
                 self.registry.c_arms.append(&mut findings.c_arms);
                 self.registry.union_changes.append(&mut findings.union_changes);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
-                let late = findings.late_copies.iter().filter(|(_, is_late)| **is_late).map(|(copy, _)| *copy);
+                let late = findings.late_copies.iter().filter(|(_, late)| **late != Late::No).map(|(copy, _)| *copy);
                 self.registry.late_copies.insert(f.key(), late.collect());
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if kind != BodyKind::Alone {

@@ -78,6 +78,16 @@ impl<'e> Values<'e> {
     }
 }
 
+/// Whether the map makes the copy in `m.get_or_insert(word.copy(), 0)` itself.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Late {
+    No,
+    /// The copy is the whole key.
+    Key,
+    /// It is in a branch of the key: `yes ? word.copy() : "none"`.
+    Branch,
+}
+
 /// The `word` in `word.copy()`.
 pub(crate) fn copied_by(expr: &Expr) -> Option<&Expr> {
     match &expr.kind {
@@ -260,13 +270,14 @@ impl<'a> FnChecker<'a> {
         let copies = args.first().map_or_else(Vec::new, |key| only_copies(&key.value));
         let known = &self.findings.late_copies;
         // Each one is only tried until it was wrong once. Otherwise, calls inside of calls take twice as long at each level.
-        if !copies.is_empty() && copies.iter().all(|copy| known.get(copy) != Some(&false)) {
-            self.findings.late_copies.extend(copies.iter().map(|copy| (*copy, true)));
+        if !copies.is_empty() && copies.iter().all(|copy| known.get(copy) != Some(&Late::No)) {
+            let late = if copied_by(&args[0].value).is_some() { Late::Key } else { Late::Branch };
+            self.findings.late_copies.extend(copies.iter().map(|copy| (*copy, late)));
             let call = |me: &mut Self| me.check_user_fn_call(sig, Some((object, map.clone())), args, span);
             if let Some(found) = self.unless_wrong(call) {
                 return found;
             }
-            self.findings.late_copies.extend(copies.iter().map(|copy| (*copy, false)));
+            self.findings.late_copies.extend(copies.iter().map(|copy| (*copy, Late::No)));
             // Without its copy, a `user.name` in a branch was given away.
             for copy in args.iter().take(1).flat_map(|key| Values::of([&key.value]).others) {
                 copied_by(copy).map(|text| self.findings.moved_fields.remove(&text.span));
@@ -299,7 +310,15 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn is_late_copy(&self, copy: &Span) -> bool {
-        self.findings.late_copies.get(copy) == Some(&true)
+        self.findings.late_copies.get(copy).is_some_and(|late| *late != Late::No)
+    }
+
+    /// `info` is the value of `word` for a `word.copy()` that the map makes itself. In `yes ? own.copy() : view.copy()`, `own`
+    /// would be given away without its copy, and so would a `&mut str`. This mistake only tells `check_get_or_insert` so.
+    pub(super) fn check_late_copy(&mut self, copy: Span, info: &ExprInfo) {
+        if self.findings.late_copies.get(&copy) == Some(&Late::Branch) && !self.registry.is_auto_copy(&info.ty) {
+            self.mistake("missing-copy", "this branch needs its own copy", copy);
+        }
     }
 
     /// Makes the values from `before` a `str` if the one after them is a `str`, as in `known ? "none" : name` and
