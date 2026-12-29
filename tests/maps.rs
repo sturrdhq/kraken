@@ -478,6 +478,8 @@ fn most_for_two_sizes(program: &Path) -> f64 {
 }
 
 /// Tables with less than 1024 slots have no secret salt. So from 16 slots on, each size needs another one than the others.
+/// This sees two sizes with the same salt from 64 slots on. With 16 and 32 slots, a table has only 2 and 4 groups, and then
+/// the same order costs too little to tell it from chance.
 #[test]
 fn small_tables_of_two_sizes_have_another_order() {
     let dir = TempDir::new("small");
@@ -486,12 +488,12 @@ fn small_tables_of_two_sizes_have_another_order() {
     assert_eq!((code.matches(start).count(), code.matches(salt).count()), (1, 1));
     let code = code.replace(start, &format!("{start}    kr_groups = 0;\n"));
     let good = most_for_two_sizes(&build(&dir.0, "good", &code, &["-O2"]));
-    // Only two of the sizes have the same salt.
-    let same = code.replace(salt, "return cap == 512u ? 16u : cap >> 4;");
+    // The weakest mistake that this has to see: 64 slots have the salt of 32. With larger sizes it is 6 to 10 groups.
+    let same = code.replace(salt, "return cap == 64u ? 2u : cap >> 4;");
     let bad = most_for_two_sizes(&build(&dir.0, "same", &same, &["-O2"]));
-    println!("small tables: {good:.1}, with the same salt for two sizes {bad:.1}");
-    assert!(good < 4.0, "{good:.1} groups for each key");
-    assert!(bad > 6.0, "only {bad:.1}");
+    println!("small tables: {good:.2}, with the same salt for two sizes {bad:.2}");
+    assert!(good < 3.2, "{good:.2} groups for each key");
+    assert!(bad > 3.2, "only {bad:.2}");
 }
 
 #[test]
