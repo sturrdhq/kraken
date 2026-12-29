@@ -1,6 +1,7 @@
 //! The built-in methods that change a list, and what they have in common with those of maps and arrays.
 
 use super::calls::all_args;
+use super::wording::simple_place;
 use super::*;
 
 impl<'a> FnChecker<'a> {
@@ -208,6 +209,32 @@ impl<'a> FnChecker<'a> {
         self.unlock_to(before);
         let part = self.part_of(xs, place, item, span);
         ExprInfo { ty: Type::Optional(Box::new(part.ty.clone())), ..part }
+    }
+
+    /// What `get`, `first` and `last` give: a `&` to an item of `recv`, or `none`.
+    pub(super) fn item_or_none(&mut self, recv: &ExprInfo, place: &Option<PlaceInfo>, item: Type, span: Span) -> ExprInfo {
+        let is_flat = !self.contains_borrow(&item);
+        let (value_depth, borrowed_vars) = self.receiver_borrow_info(recv, place, is_flat, span);
+        ExprInfo {
+            ty: Type::Optional(Box::new(Type::make_ref(false, item))),
+            beyond_depth: place.is_none().then_some(recv.value_depth),
+            value_depth,
+            borrowed_vars,
+            ..ExprInfo::error()
+        }
+    }
+
+    /// `xs[-1]`, which counts from the end in other languages. True if `index` is such a number.
+    pub(super) fn refuse_negative_position(&mut self, object: &Expr, index: &Expr) -> bool {
+        let ExprKind::Unary { op: UnaryOp::Neg, expr } = &index.kind else { return false };
+        let ExprKind::Literal(Literal::Int { value: back @ 1.., .. }) = expr.kind else { return false };
+        let found = Diagnostic::error("a position can't be negative, it counts from the start", index.span);
+        let help = simple_place(object).map(|xs| match back {
+            1 => format!("`{xs}.last()` is the last item, or `none` if there is none; to change it, write `{xs}[{xs}.len() - 1]`"),
+            _ => format!("to count from the end, write `{xs}[{xs}.len() - {back}]`"),
+        });
+        self.report(found.with_code("out-of-range").with_some_help(help));
+        true
     }
 
     /// Checks the position of an item, which can be any integer. True if it is one.
