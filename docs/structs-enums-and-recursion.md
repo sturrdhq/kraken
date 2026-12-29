@@ -26,6 +26,7 @@ fn main() {
 - To make a value, write the name of the struct and its values in `( )`.
 - `==` compares all fields.
 - `print` shows a struct with all of its fields.
+- A field can have a value to start with, as in `port: int = 8080`. Then you can [leave it out](ref-structs.md#default-values).
 
 Functions that belong to a struct go inside it. See [Methods](methods-iterators-and-closing.md).
 

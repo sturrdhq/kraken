@@ -283,8 +283,10 @@ def stop(r):
     pre=r.choice([f'let xs: [int] = {lit}',f'let xs: [int; {n}] = {lit}',f'let ys: [int] = {lit}\nlet xs = ys[..]',f'let ys: [int] = [1, {", ".join("5"*n+"1")}]\nlet xs = ys[1..{n+1}]'])
     if a==0 and b in(None,n): b=n+1
     use=r.choice([f'let v = xs[a..{"" if b is None else "b"}]\nprint(v.len())',f'print(xs[a..{"" if b is None else "b"}].len())',f'for x in xs[a..{"" if b is None else "b"}] {{ print(x) }}'])
-    seen=lambda x: x%2**64   # a number below 0 is shown as a very large one
-    return f'fn main() {{\n{pre}\nlet a: int = {a}\nlet b: int = {b or 0}\nprint(xs.len())\n{use}\nprint("went on")\n}}\n',str(n),f'out of bounds: {seen(a)}..{n if b is None else seen(b)}, len {n}'
+    is_inside=0<=a<=n and (b is None or 0<=b<=n); end,dots=n if b is None else b,'..'
+    if b is not None and r.random()<.4: b=end=b-1; dots='..='; is_inside=is_inside and b>=0; use=use.replace('..b]','..=b]')
+    why=f'list part starts at {a}, but ends at {end}' if is_inside else f'list part out of bounds: {a}{dots}{end}, len {n}'
+    return f'fn main() {{\n{pre}\nlet a: int = {a}\nlet b: int = {b or 0}\nprint(xs.len())\n{use}\nprint("went on")\n}}\n',str(n),why
 
 def built(b,name,text,flags):
     """Compile a program and run it. Gives the result and what is wrong."""

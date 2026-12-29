@@ -192,8 +192,8 @@ fn main() {
         ("for i in 0..=n { print(xs[i]) }", "usize.max", "10\n20\n30\n", "list index out of bounds: index 3, len 3"),
         ("for i in 1..=n { print(xs[i - 1]) }", "4", "10\n20\n30\n", "list index out of bounds: index 3, len 3"),
         ("for i in 2..=n { print(xs[i - 2 + 1]) }", "4", "20\n30\n", "list index out of bounds: index 3, len 3"),
-        ("print(xs[1..=n])", "3", "", "list part out of bounds: 1..4, len 3"),
-        ("print(xs[1..=n])", "usize.max", "", "list part out of bounds: 1..18446744073709551615, len 3"),
+        ("print(xs[1..=n])", "3", "", "list part out of bounds: 1..=3, len 3"),
+        ("print(xs[1..=n])", "usize.max", "", "list part out of bounds: 1..=18446744073709551615, len 3"),
     ] {
         let program = |n: &str| {
             format!("fn print_n(xs: &[int], n: usize) {{\n    {loop_}\n}}\nfn main() {{\n    let xs = [10, 20, 30]\n    print_n(&xs, {n})\n}}\n")

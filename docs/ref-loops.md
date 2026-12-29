@@ -24,6 +24,7 @@ for name in ["Ada", "Grace"] {
 | `for key, value in &mut map` | The key, and a `&mut V` |
 | `for c in &text`, `for c in "abc"` | The next character, a `char` |
 | `for x in walk`, `for x in &mut walk` | What `walk.next()` gives, see [Iterators](ref-iterators.md) |
+| [`for x in c.receiver`](#over-a-channel) | The next value of a [channel](std-sync.md#channel), until all senders are gone |
 
 `_` leaves a name out: `for _, value in &map`, or `for _ in 0..3`.
 
@@ -71,7 +72,7 @@ for i, line in "one\ntwo".lines() { print(i + 1, line) }
 //> 2 two
 ```
 
-- It works for lists, arrays, [parts of a list](ref-list-parts.md), the parts of a text from `lines` and `split`, and [iterators](ref-iterators.md).
+- It works for lists, arrays, [parts of a list](ref-list-parts.md), the parts of a text from `lines` and `split`, [iterators](ref-iterators.md), and [channels](#over-a-channel).
 - `i` is a `usize`, as `len()` is. For an `int`, write `i as int`.
 - It counts every item, also after a `continue`. It costs nothing.
 - For a map, the first name is the key.
@@ -112,6 +113,34 @@ error: cannot push into `xs` while it is borrowed
 - **Maps** give their entries in a random order. See [Maps](ref-maps.md#go-over-a-map).
 - **Keys and characters can't be changed** in a loop.
 - **The pointers of a `&mut` loop can be kept,** because each round gives another item: `for x in &mut xs { kept.push(x) }`. `xs` stays borrowed for as long as `kept` is used.
+
+## Over a channel
+
+`for x in c.receiver` reads a [channel](concurrency.md#send-values-through-a-channel). It waits for each value, and ends when all senders are gone and everything is read:
+
+```kraken
+import "std/sync"
+
+fn main() {
+    let lines = sync.channel[str](8)
+    let sender = lines.sender
+    sync.spawn(|| {
+        for word in ["one", "two"] { let _ = sender.send(word.copy()) }
+    })
+    for i, line in lines.receiver { print(i, line) }
+}
+//> 0 one
+//> 1 two
+```
+
+- It does the same as `while true` with `let x = c.receiver.recv() else { break }`, and costs the same.
+- After a `break`, what wasn't read stays in the channel. The receiver still works after the loop.
+- Several tasks can loop over the same channel, each with its own `share()`. Each value goes to one of them.
+- In a `Channel[int?]`, a `none` that was sent is a value like any other. It doesn't end the loop.
+- **A sender that stays open keeps the loop waiting.** If the function with the loop has one itself, write `c.sender.close()` before the loop. [`kraken lint`](tool-lint.md#waits-forever) finds this mistake.
+- The receiver is borrowed during the loop, as a list is. If a method with `&mut self` is called in a loop over `self.jobs`, write `for job in self.jobs.share()`.
+
+For a single value, or to do something else at the end, use [`recv`](std-sync.md#receiverrecv). To wait only for some time, use [`recv_timeout`](concurrency.md#send-values-through-a-channel).
 
 ## while
 

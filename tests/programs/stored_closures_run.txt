@@ -915,7 +915,7 @@ fn main() {
     let mut calls = 0
     sorted(&mut fs, |a, b| {
         calls += 1
-        a(1) > b(1)
+        return a(1) > b(1)
     })
     print(fs.map(|f| f(1)), calls > 1)
     fs.retain(large)
@@ -942,7 +942,7 @@ fn main() {
     let words = [str("a"), str("bc")]
     let sizes: [fn() -> usize] = words.map(|w| {
         let own = w.copy()
-        || own.len()
+        return || own.len()
     })
     print(sizes.map(|f| f()))
     let picked: [fn(int) -> int] = numbers.map(|n| n > 1 ? adders[0] : adders[1])
@@ -1029,18 +1029,18 @@ fn main() {
     }
     print(xs.map(|x| {
         f = make(x)
-        f(10)
+        return f(10)
     }))
     let mut slot = make(1)
     app.fs.retain(|g| {
         slot = g
-        false
+        return false
     })
     print(app.fs.len(), slot(2))
     let mut fs = [make(1), make(2)]
     fs.sort_by(|a, b| {
         slot = b
-        a(1) > b(1)
+        return a(1) > b(1)
     })
     fs.retain(|g| false)
     print(slot(1) > 0)

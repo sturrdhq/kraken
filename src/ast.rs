@@ -234,6 +234,9 @@ pub struct Field {
     pub is_pub: bool,
     pub name: Ident,
     pub ty: TypeExpr,
+    /// `port: int = 8080`: what this is if nobody says it where the struct is made.
+    pub default: Option<Box<Expr>>,
+    /// Without the default value.
     pub span: Span,
 }
 
@@ -353,6 +356,9 @@ pub struct Param {
     pub ty: TypeExpr,
     /// `out: &mut [&str] from a`: the parameters whose borrows this function may store in `out`.
     pub from: Vec<FromPath>,
+    /// `port: int = 8080`: what this is in a call that leaves it out.
+    pub default: Option<Box<Expr>>,
+    /// Without the default value.
     pub span: Span,
 }
 
@@ -477,27 +483,29 @@ impl fmt::Display for ArrayLen {
 
 /// `SIZE * 2`, with `...` for what is rare in a length.
 pub fn fmt_len(expr: &Expr) -> String {
-    let strength = |op: BinaryOp| match op {
-        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 2,
-        BinaryOp::Add | BinaryOp::Sub => 1,
-        _ => 0,
-    };
     match &expr.kind {
         ExprKind::Literal(Literal::Int { value, .. }) => value.to_string(),
         ExprKind::Ident(name) => name.clone(),
         ExprKind::Field { object, field } => format!("{}.{}", fmt_len(object), field.name),
         ExprKind::Index { object, index } => format!("{}[{}]", fmt_len(object), fmt_len(index)),
-        ExprKind::Binary { op, left, right } => {
-            // With brackets around a part, unless it is clear that it comes first.
-            let part = |part: &Expr, least: i32| match part.kind {
-                ExprKind::Binary { op, .. } if strength(op) < least.max(1) => format!("({})", fmt_len(part)),
-                _ => fmt_len(part),
-            };
-            let own = strength(*op);
-            format!("{} {} {}", part(left, own), op.as_str(), part(right, own + 1))
-        }
+        ExprKind::Binary { op, left, right } => fmt_binary(*op, left, right, fmt_len),
         _ => "...".to_string(),
     }
+}
+
+/// `left op right`, with brackets around a part unless it is clear that it comes first.
+fn fmt_binary(op: BinaryOp, left: &Expr, right: &Expr, show: fn(&Expr) -> String) -> String {
+    let strength = |op: BinaryOp| match op {
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 2,
+        BinaryOp::Add | BinaryOp::Sub => 1,
+        _ => 0,
+    };
+    let part = |part: &Expr, least: i32| match part.kind {
+        ExprKind::Binary { op, .. } if strength(op) < least.max(1) => format!("({})", show(part)),
+        _ => show(part),
+    };
+    let own = strength(op);
+    format!("{} {} {}", part(left, own), op.as_str(), part(right, own + 1))
 }
 
 /// `fn(names: &[str], key: &str) -> &str from names`. What follows the `)` always belongs to the
@@ -797,6 +805,51 @@ impl Expr {
             ExprKind::Literal(Literal::Str(text)) => plain_text(text).map(|text| format!("\"{text}\"")),
             _ => None,
         }
+    }
+}
+
+/// How a default value is written: `8080` or `Retry(times: 3)`. `...` for a part that can't be in one, which is reported.
+pub fn value_text(value: &Expr) -> String {
+    let all = |items: &[Expr]| items.iter().map(value_text).collect::<Vec<_>>().join(", ");
+    match &value.kind {
+        ExprKind::Literal(literal) => fmt_literal(literal),
+        ExprKind::Format(parts) => match &parts[..] {
+            [] => "\"\"".to_string(),
+            [FormatPart::Text(text)] => format!("{text:?}"),
+            _ => "...".to_string(),
+        },
+        ExprKind::Ident(name) => name.rsplit("::").next().unwrap_or(name).to_string(),
+        ExprKind::List(items) => format!("[{}]", all(items)),
+        ExprKind::ArrayRepeat { value, len } => {
+            let len = match len {
+                ArrayLen::Number(len) => len.to_string(),
+                ArrayLen::Constant(len) => fmt_len(&len.expr),
+            };
+            format!("[{}; {len}]", value_text(value))
+        }
+        ExprKind::Map(entries) if entries.is_empty() => "[:]".to_string(),
+        ExprKind::Map(entries) => {
+            let entry = |(key, value): &(Expr, Expr)| format!("{}: {}", value_text(key), value_text(value));
+            format!("[{}]", entries.iter().map(entry).collect::<Vec<_>>().join(", "))
+        }
+        ExprKind::Unary { op, expr } => match expr.kind {
+            ExprKind::Binary { .. } => format!("{}({})", op.as_str(), value_text(expr)),
+            _ => format!("{}{}", op.as_str(), value_text(expr)),
+        },
+        ExprKind::Binary { left, op, right } => fmt_binary(*op, left, right, value_text),
+        ExprKind::Field { object, field } => format!("{}.{}", value_text(object), field.name),
+        ExprKind::Index { object, index } => format!("{}[{}]", value_text(object), value_text(index)),
+        ExprKind::TypeArgs { object, args } => {
+            format!("{}[{}]", value_text(object), args.iter().map(fmt_type).collect::<Vec<_>>().join(", "))
+        }
+        ExprKind::Call { callee, args } => {
+            let arg = |arg: &CallArg| match &arg.name {
+                Some(name) => format!("{}: {}", name.name, value_text(&arg.value)),
+                None => value_text(&arg.value),
+            };
+            format!("{}({})", value_text(callee), args.iter().map(arg).collect::<Vec<_>>().join(", "))
+        }
+        _ => "...".to_string(),
     }
 }
 

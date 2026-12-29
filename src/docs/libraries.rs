@@ -1,9 +1,10 @@
 //! Pages about the libraries of a project, from their public names and the `///` comments above them. They are written
 //! like the reference of a module in `std/`.
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use crate::ast::{FnDecl, Item};
+use crate::ast::{ExprKind, Field, FnDecl, Item};
 use crate::diagnostics::shown;
 use crate::lexer::lex_with_recovery;
 use crate::lsp::comment_at_the_start;
@@ -42,15 +43,29 @@ fn page(name: &str, files: &[&LoadedFile]) -> String {
     let about = abouts.into_iter().find(|text| !text.is_empty()).unwrap_or_default();
     // A type has its methods below it, so everything without any comes first.
     let (mut plain, mut types) = (String::new(), String::new());
+    // Nobody else can look up a private constant, so a default value shows what it is.
+    let mut private = HashMap::new();
     for file in files {
-        let text = Text(file);
+        for item in &file.program.items {
+            if let Item::Const(c) = item
+                && let (false, Some(value)) = (c.is_pub, &c.value)
+            {
+                let shown = Text(file, &HashMap::new()).code(value.span);
+                // `= PART * 2` stays right if `PART` is a sum.
+                let is_sum = matches!(value.kind, ExprKind::Binary { .. });
+                private.insert(c.name.name.as_str(), if is_sum { format!("({shown})") } else { shown });
+            }
+        }
+    }
+    for file in files {
+        let text = Text(file, &private);
         for item in &file.program.items {
             match item {
                 Item::Const(c) if c.is_pub => plain.push_str(&entry("###", &c.name.name, &text.code(c.span), &text.comment(c.span))),
                 Item::Fn(f) if f.is_pub => plain.push_str(&text.function(f, None)),
                 Item::Struct(s) if s.is_pub => {
                     types.push_str(&entry("##", &s.name.name, &text.head(s.span), &text.comment(s.span)));
-                    let fields = s.fields.iter().filter(|field| field.is_pub).map(|field| field.span);
+                    let fields = s.fields.iter().filter(|field| field.is_pub).map(whole);
                     types.push_str(&text.table("Field", fields));
                     types.extend(s.methods.iter().filter(|f| f.is_pub).map(|f| text.function(f, Some(&s.name.name))));
                 }
@@ -78,8 +93,13 @@ fn entry(level: &str, name: &str, code: &str, about: &str) -> String {
     format!("{level} {name}\n\n```api\n{code}\n```\n\n{about}{gap}")
 }
 
-/// The text of a file, for what stands at a place in the program.
-struct Text<'p>(&'p LoadedFile);
+/// The place of a field with its default value.
+fn whole(field: &Field) -> Span {
+    field.default.as_ref().map_or(field.span, |value| field.span.merge(value.span))
+}
+
+/// The text of a file, for what stands at a place in the program, and the values of the private constants of its module.
+struct Text<'p>(&'p LoadedFile, &'p HashMap<&'p str, String>);
 
 impl Text<'_> {
     fn function(&self, f: &FnDecl, owner: Option<&str>) -> String {
@@ -91,7 +111,7 @@ impl Text<'_> {
     /// The code at a place in one line, without its `pub` and without comments. What is in quotes stays as it is.
     fn code(&self, span: Span) -> String {
         let code = &self.0.source.src[span.start - self.0.start..span.end - self.0.start];
-        let (mut out, mut end) = (String::new(), 0);
+        let (mut out, mut end, mut is_default) = (String::new(), 0, false);
         for Token { kind, span } in lex_with_recovery(code).0 {
             if matches!(kind, TokenKind::Newline | TokenKind::Eof) {
                 continue;
@@ -103,6 +123,13 @@ impl Text<'_> {
                 TokenKind::Comma => {}
                 _ if out.is_empty() || out.ends_with(['(', '[']) => {}
                 _ => out.push(' '),
+            }
+            if let (true, TokenKind::Ident(name)) = (std::mem::replace(&mut is_default, kind == TokenKind::Eq), &kind)
+                && let Some(value) = self.1.get(name.as_str())
+            {
+                out.push_str(value);
+                end = span.end;
+                continue;
             }
             // Of a text over several lines, the first one is enough.
             let (first, rest) = text.split_once('\n').unwrap_or((text, ""));

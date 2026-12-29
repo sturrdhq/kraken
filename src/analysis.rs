@@ -1339,9 +1339,39 @@ impl Ty {
         })
     }
 
-    /// Whether this is the type of a `&str` that becomes a `str`, because the value after it is one: `known ? "none" : name`.
-    fn is_view_before(&self, next: &Ty) -> bool {
-        *self == Ty::view() && next.is_own_text()
+    /// The type that this one becomes before a value of the type `next`: a `&str` becomes a `str` in `known ? "none" : name`, and
+    /// a `&int` an `int` in `[n, 1]`. This follows `follow_next` in the checker.
+    fn before(&self, next: &Ty) -> Option<Ty> {
+        if *self == Ty::view() {
+            return next.is_own_text().then(|| next.clone());
+        }
+        let number = self.number_behind().filter(|_| !matches!(self, Ty::Ref { mutable: true, .. }))?;
+        let mut value = next;
+        while let Ty::Opt(inner) = value {
+            value = inner;
+        }
+        match value.is_literal_of(number) {
+            true => Some(number.clone()),
+            false => (value == number).then(|| next.clone()),
+        }
+    }
+
+    /// The number, `bool` or `char` that this pointer leads to.
+    fn number_behind(&self) -> Option<&Ty> {
+        let is_number = |ty: &Ty| matches!(ty, Ty::Named(name) if name != "str" && PRIMITIVES.contains(&name.as_str()));
+        Some(self.target()).filter(|ty| matches!(self, Ty::Ref { .. }) && is_number(ty))
+    }
+
+    /// What this is where a number is needed, as in `n + 1`: the number itself, if this is a pointer to one.
+    fn read(self) -> Ty {
+        self.number_behind().cloned().unwrap_or(self)
+    }
+
+    /// Whether this is the type of a literal such as `1` or `1.5` that can be a `number`.
+    fn is_literal_of(&self, number: &Ty) -> bool {
+        let is_float = matches!(number, Ty::Named(name) if matches!(name.as_str(), "float" | "f32" | "f64"));
+        let is_other = matches!(number, Ty::Named(name) if matches!(name.as_str(), "bool" | "char"));
+        *self == Ty::AnyFloat && is_float || *self == Ty::AnyInt && !is_float && !is_other
     }
 
     /// `str` or `str?`.
@@ -1352,9 +1382,15 @@ impl Ty {
         }
     }
 
-    /// Whether an `actual` can go where this type is wanted, or becomes a `str` there.
+    /// Whether an `actual` can go where this type is wanted, or becomes a `str` or a number there.
     fn takes(&self, actual: &Ty) -> bool {
-        self.accepts(actual) || self.is_own_text() && *actual.target() == Ty::named("str")
+        let mut value = self;
+        while let Ty::Opt(inner) = value {
+            value = inner;
+        }
+        self.accepts(actual)
+            || self.is_own_text() && *actual.target() == Ty::named("str")
+            || actual.number_behind() == Some(value)
     }
 
     /// True once every part of a type is known. An empty list `[]` isn't.
@@ -1732,6 +1768,8 @@ pub struct Symbol {
     pub type_params: Vec<String>,
     /// The `Json` in `parse[T = Json]`, by the name of the type parameter.
     type_defaults: Types,
+    /// `8080` for a field or a parameter `port: int = 8080`.
+    pub default: Option<String>,
     /// Field types of a variant, or parameter types of a function, with their names. The `self` of
     /// a method isn't one of them.
     pub params: Vec<(Option<String>, Ty)>,
@@ -1776,6 +1814,11 @@ pub struct Symbol {
 }
 
 impl Symbol {
+    /// ` = 8080` for `port: int = 8080`, and nothing without a default value.
+    pub fn with_default(&self) -> String {
+        self.default.as_ref().map_or(String::new(), |value| format!(" = {value}"))
+    }
+
     /// True for an imported name that is written after `as`.
     pub fn has_alias(&self) -> bool {
         let origin = self.origin.as_ref();
@@ -1890,12 +1933,17 @@ pub struct Analysis {
     pub unresolved: Vec<Ident>,
     /// The same for names of arguments, with a parameter that each one could mean.
     pub unresolved_args: Vec<(SymbolId, Ident)>,
-    /// Each `next` that a loop calls by itself, and what that loop goes over. None if it can be any
-    /// `next`, because the type isn't known.
+    /// Each `next` that a loop calls by itself, or `recv` for a receiver, and what that loop goes over. None if it can
+    /// be any `next`, because the type isn't known.
     pub loops: Vec<(Option<SymbolId>, Span)>,
     /// Each call of a function from the program, and where its name is written. There is no name when a
     /// loop calls `next` or `==` calls `equals`. Then it's what the loop goes over, or the comparison.
     pub called: Vec<(SymbolId, Span)>,
+    /// The functions that may end the program as far as this analysis can tell: `os.exit`, each function of C, the ones that
+    /// only a trait declares, and the ones of other files whose code isn't read. No other function of the library does it.
+    pub may_end: HashSet<SymbolId>,
+    /// Each call of a function value that could be any function.
+    pub any_called: Vec<Span>,
     /// The function that a variable stands for, if it can't be another one.
     pub held: HashMap<SymbolId, SymbolId>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
@@ -1993,6 +2041,7 @@ impl Analysis {
             walker.report_unused_imports(&open.program.imports);
         }
         walker.lints.sort_by_key(|l| (l.span.start, l.span.end));
+        let may_end = walker.may_end(files);
         Analysis {
             symbols: walker.symbols,
             lints: walker.lints,
@@ -2001,6 +2050,8 @@ impl Analysis {
             unresolved_args: walker.unresolved_args,
             loops: walker.loops,
             called: walker.called,
+            may_end,
+            any_called: walker.any_called,
             held: walker.held,
             filled: walker.filled,
             taken_over: walker.taken_over,
@@ -2441,13 +2492,13 @@ impl Analysis {
                     format!("{parent}.{}({fields})", s.name)
                 }
             }
-            Kind::Field => typed(public),
+            Kind::Field => typed(public) + &s.with_default(),
             Kind::Fn | Kind::Method => format!("{public}{}", s.header),
             Kind::Const => match s.ty {
                 Ty::Unknown => format!("{public}const {}", s.name),
                 _ => format!("{public}const {}: {}", s.name, s.ty),
             },
-            Kind::Param | Kind::Binding => typed(""),
+            Kind::Param | Kind::Binding => typed("") + &s.with_default(),
             Kind::Let { mutable: true } => typed("let mut "),
             Kind::Let { mutable: false } => typed("let "),
         }
@@ -2580,6 +2631,12 @@ impl Arg {
             && !self.says_nothing(param)
     }
 
+    /// True if the type parameter `param` is a part of the type of this argument, as in `&[T]`.
+    fn has_inside(&self, param: &str) -> bool {
+        let is_unknown = |ty: &Ty| matches!(ty, Ty::Named(name) if name == param).then_some(Ty::Unknown);
+        !matches!(self.written, Ty::Named(_)) && self.written.map(&is_unknown) != self.written
+    }
+
     /// True if this is a function that says that the type parameter `param` is nothing: it never fails, or gives nothing. A
     /// list of functions says it too. This follows `nothing` in the checker.
     fn says_nothing(&self, param: &str) -> bool {
@@ -2703,12 +2760,27 @@ impl GenericCall {
             arg.written.fit(&arg.actual, &self.params, &mut found);
         }
         let guessed = found.len() > before;
+        self.numbers_are_values(known, &mut found);
         for arg in &self.args {
             if self.params.iter().any(|p| !found.contains_key(p)) {
                 arg.fit_function(&self.params, &self.all(&found), &mut found);
             }
         }
         (found, guessed)
+    }
+
+    /// In `first(n, 1)` with `n: &int`, `T` is `int`. This follows the function with the same name in the checker.
+    fn numbers_are_values(&self, known: &Types, found: &mut Types) {
+        for arg in &self.args {
+            let Ty::Named(name) = &arg.written else { continue };
+            if !self.params.contains(name) || known.contains_key(name) || self.args.iter().any(|arg| arg.has_inside(name)) {
+                continue;
+            }
+            let number = found.get(name).and_then(Ty::number_behind).cloned();
+            if let Some(number) = number.filter(|number| arg.actual == *number || arg.actual.is_literal_of(number)) {
+                found.insert(name.clone(), number);
+            }
+        }
     }
 
     /// For a function as a value: if the type `expected` gives nothing or can't fail, the type parameter in that place is
@@ -2881,6 +2953,7 @@ struct Walker {
     unresolved_args: Vec<(SymbolId, Ident)>,
     loops: Vec<(Option<SymbolId>, Span)>,
     called: Vec<(SymbolId, Span)>,
+    any_called: Vec<Span>,
     held: HashMap<SymbolId, SymbolId>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
@@ -3000,6 +3073,7 @@ impl Walker {
             value: Ty::Unknown,
             type_params: Vec::new(),
             type_defaults: Types::new(),
+            default: None,
             is_pub: false,
             is_auto: false,
             is_for_json: false,
@@ -3805,6 +3879,19 @@ impl Walker {
         item.name == name && self.paths.get(item.module).is_some_and(|m| m == module)
     }
 
+    /// See `Analysis::may_end`.
+    fn may_end(&self, files: &[File]) -> HashSet<SymbolId> {
+        let is_library: Vec<bool> = self.paths.iter().map(|path| path.starts_with("std/")).collect();
+        let ends = |&id: &SymbolId| {
+            let function = &self.symbols[id];
+            let is_unread = !files.get(function.file).is_some_and(|file| file.has_bodies)
+                && !is_library.get(function.module).is_some_and(|&is_library| is_library);
+            let of_trait = function.parent.is_some_and(|parent| self.symbols[parent].kind == Kind::Trait);
+            function.is_function() && (function.is_c || is_unread || of_trait || self.is_from(id, "std/os", "exit"))
+        };
+        (0..self.symbols.len()).filter(ends).collect()
+    }
+
     /// The function that a call really runs. If the first argument of `sync.catch_panic` is a function
     /// without a result, the compiler takes another one, which returns a `bool`.
     fn really_called(&self, id: SymbolId, actual: &[(Ty, bool)]) -> SymbolId {
@@ -3942,6 +4029,7 @@ impl Walker {
             let ty = self.ty(&param.ty);
             let param_id = self.add(&param.name, Kind::Param, param.span, ty);
             self.symbols[param_id].parent = Some(id);
+            self.symbols[param_id].default = param.default.as_deref().map(value_text);
             self.check_case(param_id, false);
             let place = (self.file, param.name.span.start);
             self.params_at.insert(place, param_id);
@@ -3987,6 +4075,7 @@ impl Walker {
                     let ty = self.ty(&field.ty);
                     let id = self.declare_member(&field.name, Kind::Field, field.span, ty, parent);
                     self.symbols[id].is_pub = field.is_pub || s.c.is_some();
+                    self.symbols[id].default = field.default.as_deref().map(value_text);
                 }
             }
             Item::Enum(e) => {
@@ -4090,7 +4179,12 @@ impl Walker {
 
     fn parts(&mut self, item: &Item) {
         match item {
-            Item::Struct(s) => s.fields.iter().for_each(|f| self.type_expr(&f.ty)),
+            Item::Struct(s) => {
+                for field in &s.fields {
+                    self.type_expr(&field.ty);
+                    self.default_value(field.default.as_deref(), &field.ty);
+                }
+            }
             Item::Enum(e) => {
                 for field in e.variants.iter().flat_map(|v| &v.fields) {
                     self.type_expr(&field.ty);
@@ -4201,8 +4295,26 @@ impl Walker {
         });
     }
 
+    /// The names in the default value of a parameter or a field with this type.
+    fn default_value(&mut self, value: Option<&Expr>, ty: &TypeExpr) {
+        if let Some(value) = value {
+            self.expr(value);
+            let ty = self.ty(ty);
+            self.expect(value, &ty);
+        }
+    }
+
     /// The names and types in the first line of a function. Its parameters go into the scope around.
     fn signature(&mut self, f: &FnDecl) {
+        // A default value can't use the parameters, so it comes before they are in the scope.
+        for param in &f.params {
+            self.default_value(param.default.as_deref(), &param.ty);
+            let place = (self.file, param.name.span.start);
+            if let (Some(value), Some(&id)) = (&param.default, self.params_at.get(&place)) {
+                let is_ascii = self.is_ascii(value);
+                *self.given_ascii.entry(id).or_insert(true) &= is_ascii;
+            }
+        }
         f.type_defaults.iter().for_each(|(_, ty)| self.type_expr(ty));
         for (i, param) in f.params.iter().enumerate() {
             // `&self` has the type it's written in, but doesn't spell its name. In a declaration for C, a type can name a
@@ -4608,6 +4720,18 @@ impl Walker {
             let all = self.symbols.iter_mut().filter(|s| s.is_next());
             all.for_each(|s| s.reads += 1);
             self.loops.push((None, iter.span));
+        }
+        // A loop over the receiver of a channel calls `recv`.
+        if let Some(id) = self.method_of(ty, "recv")
+            && self.symbols[id].parent.is_some_and(|owner| self.is_from(owner, "std/sync", "Receiver"))
+        {
+            self.symbols[id].reads += 1;
+            self.loops.push((Some(id), iter.span));
+            self.called.push((id, iter.span));
+            return match &self.symbols[id].ty {
+                Ty::Opt(item) => item.fill(&self.types_in(ty)),
+                _ => Ty::Unknown,
+            };
         }
         let Some(id) = self.method_of(ty, "next") else {
             return Ty::Unknown;
@@ -5422,8 +5546,8 @@ impl Walker {
                     types.push(ty);
                 }
                 // The first item decides.
-                let own = types.iter().position(|ty| types[0].is_view_before(ty)).unwrap_or(0);
-                let ty = types.into_iter().nth(own).unwrap_or(Ty::Unknown);
+                let own = types.iter().find_map(|ty| types[0].before(ty));
+                let ty = own.or_else(|| types.into_iter().next()).unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
             ExprKind::ArrayRepeat { value, len } => {
@@ -5437,12 +5561,8 @@ impl Walker {
                     let (k, v) = first.clone().unwrap_or((Ty::Void, Ty::Void));
                     let found = (self.expr_like(key, &k), self.expr_like(value, &v));
                     let (k, v) = first.get_or_insert_with(|| found.clone());
-                    if k.is_view_before(&found.0) {
-                        *k = found.0;
-                    }
-                    if v.is_view_before(&found.1) {
-                        *v = found.1;
-                    }
+                    *k = k.before(&found.0).unwrap_or_else(|| k.clone());
+                    *v = v.before(&found.1).unwrap_or_else(|| v.clone());
                 }
                 let (key, value) = first.unwrap_or((Ty::Unknown, Ty::Unknown));
                 Ty::Map(Box::new(key), Box::new(value))
@@ -5455,10 +5575,10 @@ impl Walker {
                 self.ty(ty)
             }
             ExprKind::Range { start: first, end, .. } => {
-                let start = first.as_ref().map(|start| self.expr(start));
+                let start = first.as_ref().map(|start| self.expr(start).read());
                 let end = end.as_ref().map(|end| match &start {
-                    Some(start) => self.expr_like(end, start),
-                    None => self.expr(end),
+                    Some(start) => self.expr_like(end, start).read(),
+                    None => self.expr(end).read(),
                 });
                 let ty = match (start, end) {
                     (Some(Ty::AnyInt), Some(end)) => end,
@@ -6110,7 +6230,7 @@ impl Walker {
     fn unary(&mut self, op: UnaryOp, inner: &Expr) -> Ty {
         let ty = self.expr(inner);
         match op {
-            UnaryOp::Neg | UnaryOp::BitNot => ty,
+            UnaryOp::Neg | UnaryOp::BitNot => ty.read(),
             UnaryOp::Not => Ty::named("bool"),
             UnaryOp::Deref => match ty {
                 Ty::Ref { inner, .. } => *inner,
@@ -6135,8 +6255,11 @@ impl Walker {
     }
 
     fn binary(&mut self, whole: &Expr, left: &Expr, op: BinaryOp, right: &Expr) -> Ty {
-        let a = self.expr(left);
-        let b = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+        let given = self.expr(left);
+        // `n == &3` compares two pointers, and there `n` stays one.
+        let stays = matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && (is_lent(left) || is_lent(right));
+        let a = if stays { given.clone() } else { given.clone().read() };
+        let other = if matches!(op, BinaryOp::And | BinaryOp::Or) {
             self.expr_like(right, &Ty::named("bool"))
         } else {
             let ty = self.expr(right);
@@ -6145,6 +6268,7 @@ impl Walker {
             }
             ty
         };
+        let b = if stays { other.clone() } else { other.clone().read() };
         let a = match &left.kind {
             // `'a' <= b`, where the letter is a `u8`.
             ExprKind::Literal(_) if is_letter(left) && b == Ty::named("u8") => b.clone(),
@@ -6172,8 +6296,13 @@ impl Walker {
             // `a == none` only looks at whether there is a value.
             let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
             if !is_none(left) && !is_none(right) {
-                let sides = [&a, &b].into_iter().all(is_place).then_some([left.span, right.span]);
-                self.compare(op.as_str(), whole.span, sides, if a.decides() { &a } else { &b });
+                // Before Kraken 0.7, two pointers to numbers were compared by their place in memory too.
+                let (given, other) = match [&given, &other].into_iter().all(is_place) {
+                    true => (&given, &other),
+                    false => (&a, &b),
+                };
+                let sides = [given, other].into_iter().all(is_place).then_some([left.span, right.span]);
+                self.compare(op.as_str(), whole.span, sides, if given.decides() { given } else { other });
                 let mut types = [&a, &b].into_iter().filter_map(compared);
                 let equals = types.find_map(|ty| self.method_of(ty, "equals"));
                 self.called.extend(equals.map(|id| (id, whole.span)));
@@ -6412,7 +6541,7 @@ impl Walker {
         self.keep_the_error(id, &mut actual);
         let symbol = self.symbols[id].clone();
         let (params, known) = self.params_of_call(id, owner, given);
-        let written = symbol.params.into_iter().map(|(_, ty)| ty);
+        let written = self.written_for(id, values);
         let call = GenericCall {
             params,
             known,
@@ -6476,9 +6605,9 @@ impl Walker {
             return;
         }
         let own = Ty::named("str");
-        let params = self.symbols[function].params.iter().map(|(_, ty)| ty);
-        for (index, ((param, value), (ty, _))) in params.zip(values).zip(actual).enumerate() {
-            if *param != own {
+        let params = self.written_for(function, values).into_iter().zip(self.places_of(function, values));
+        for (((param, index), value), (ty, _)) in params.zip(values).zip(actual) {
+            if param != own {
                 continue;
             }
             let given = if has_only_quoted(&value.value) {
@@ -7056,8 +7185,10 @@ impl Walker {
     /// The type of a call to a function value, such as `f(2)`, `route.handler(&req)` or
     /// `handlers[0](2)`. The arguments have been read already.
     fn value_call(&mut self, callee: &Expr, ty: &Ty, args: &[CallArg]) -> Ty {
-        let function = self.function_in(callee);
-        self.called.extend(function.map(|id| (id, callee.span)));
+        match self.function_in(callee) {
+            Some(id) => self.called.push((id, callee.span)),
+            None => self.any_called.push(callee.span),
+        }
         self.check_aliases(args);
         self.check_handled(callee, ty);
         let Ty::Fn(function) = ty.target() else {
@@ -7102,10 +7233,30 @@ impl Walker {
         function.result()
     }
 
+    /// Which parameter of the function or variant `id` each argument is for. A name can leave out some with a default value:
+    /// `connect("a", tls: true)`.
+    fn places_of(&self, id: SymbolId, args: &[CallArg]) -> Vec<usize> {
+        let params = &self.symbols[id].params;
+        let mut next = 0;
+        let place = |arg: &CallArg| {
+            let is_it = |name: &Ident| params.iter().position(|(param, _)| param.as_ref().is_some_and(|param| is_name_of(&name.name, param)));
+            let at = arg.name.as_ref().and_then(is_it).unwrap_or(next);
+            next = at + 1;
+            at
+        };
+        args.iter().map(place).collect()
+    }
+
+    /// The type that is written for the parameter of each argument, up to the first argument without one.
+    fn written_for(&self, id: SymbolId, args: &[CallArg]) -> Vec<Ty> {
+        let params = &self.symbols[id].params;
+        self.places_of(id, args).into_iter().map_while(|at| params.get(at).map(|(_, ty)| ty.clone())).collect()
+    }
+
     /// Remembers the names in `add(a: 1, b: 2)` as uses of the parameters they stand for.
     fn name_args(&mut self, id: SymbolId, args: &[CallArg]) {
-        for (i, arg) in args.iter().enumerate() {
-            if let Some(&param) = self.params_of.get(&id).and_then(|params| params.get(i)) {
+        for (arg, at) in args.iter().zip(self.places_of(id, args)) {
+            if let Some(&param) = self.params_of.get(&id).and_then(|params| params.get(at)) {
                 let is_ascii = self.is_ascii(&arg.value);
                 *self.given_ascii.entry(param).or_insert(true) &= is_ascii;
             }
@@ -7113,7 +7264,7 @@ impl Walker {
                 continue;
             };
             if self.symbols[id].kind != Kind::Variant {
-                if let Some(param) = self.param_called(id, i, name) {
+                if let Some(param) = self.param_called(id, name) {
                     self.symbols[param].uses.push(name.span);
                 }
             } else if let Some(field) = self.member(id, &name.name) {
@@ -7122,10 +7273,10 @@ impl Walker {
         }
     }
 
-    /// The parameter at this place of a function, if it has this name.
-    fn param_called(&self, function: SymbolId, i: usize, name: &Ident) -> Option<SymbolId> {
-        let id = *self.params_of.get(&function)?.get(i)?;
-        is_name_of(&name.name, &self.symbols[id].name).then_some(id)
+    /// The parameter of a function that has this name.
+    fn param_called(&self, function: SymbolId, name: &Ident) -> Option<SymbolId> {
+        let mut params = self.params_of.get(&function)?.iter().copied();
+        params.find(|&id| is_name_of(&name.name, &self.symbols[id].name))
     }
 
     fn check_count(&mut self, id: SymbolId, args: &[CallArg], span: Span) {
@@ -7133,6 +7284,13 @@ impl Walker {
         if symbol.params.len() == args.len() {
             return;
         }
+        let given = self.places_of(id, args);
+        let params = self.params_of.get(&id).map_or(&[][..], |params| params);
+        let has_default = |at: usize| params.get(at).is_some_and(|&param| self.symbols[param].default.is_some());
+        if args.len() < symbol.params.len() && (0..symbol.params.len()).all(|at| given.contains(&at) || has_default(at)) {
+            return;
+        }
+        let params = params.to_vec();
         self.error(
             "wrong-arguments",
             format!(
@@ -7143,11 +7301,10 @@ impl Walker {
             ),
             span,
         );
-        self.help(format!(
-            "it is declared as `{}({})`",
-            symbol.name,
-            params_text(&symbol.params)
-        ));
+        let default = |at: usize| params.get(at).map_or(String::new(), |&param| self.symbols[param].with_default());
+        let params = symbol.params.iter().enumerate();
+        let params: Vec<String> = params.map(|(at, param)| params_text(std::slice::from_ref(param)) + &default(at)).collect();
+        self.help(format!("it is declared as `{}({})`", symbol.name, params.join(", ")));
     }
 
     /// The type of each argument, and whether that is only a guess because of a literal.
@@ -7243,11 +7400,7 @@ impl Walker {
         if self.is_from(id, "std/sync", "catch_panic") {
             args.iter().take(1).for_each(|arg| self.lends(arg));
         }
-        let written = self.symbols[id]
-            .params
-            .iter()
-            .map(|(_, ty)| ty.clone())
-            .collect();
+        let written = self.written_for(id, args);
         self.args_for(written, self.params_of_call(id, owner, given.clone()), args)
     }
 
@@ -7280,8 +7433,10 @@ impl Walker {
         // The rest is zero, in a struct of C. What such a struct needs otherwise is for the checker to say.
         let has_rest = args.last().is_some_and(CallArg::is_rest);
         let args = &args[..args.len() - usize::from(has_rest)];
+        let has_default = |f: &SymbolId| self.symbols[*f].default.is_some();
         if args.iter().any(|a| a.name.is_none()) {
-            if args.len() != fields.len() {
+            let can_end_here = fields.get(args.len()..).is_some_and(|rest| rest.iter().all(has_default));
+            if !can_end_here {
                 self.error(
                     "wrong-arguments",
                     format!(
@@ -7311,6 +7466,7 @@ impl Walker {
         }
         let missing: Vec<String> = fields
             .iter()
+            .filter(|&&f| self.symbols[f].default.is_none())
             .map(|&f| self.symbols[f].name.clone())
             .filter(|f| !seen.contains(&f.as_str()))
             .collect();
@@ -7479,12 +7635,9 @@ impl Walker {
                 if s.kind == Kind::Method && s.name == method.name {
                     s.reads += 1;
                     self.use_trait_of(id);
-                    for (i, arg) in args.iter().enumerate() {
-                        if let Some(name) = &arg.name
-                            && let Some(param) = self.param_called(id, i, name)
-                        {
-                            self.unresolved_args.push((param, name.clone()));
-                        }
+                    for name in args.iter().filter_map(|a| a.name.as_ref()) {
+                        let param = self.param_called(id, name);
+                        self.unresolved_args.extend(param.map(|param| (param, name.clone())));
                     }
                 }
             }
@@ -8484,7 +8637,8 @@ fn fn_header(
                 _ if f.is_c => format!("{}: {}", p.name.name, fmt_type(&p.ty)),
                 _ => format!("{}: {}", p.name.name, to_type(&p.ty)),
             };
-            format!("{what}{}", from_text(&p.from))
+            let default = p.default.as_deref().map(|value| format!(" = {}", value_text(value)));
+            format!("{what}{}{}", from_text(&p.from), default.unwrap_or_default())
         })
         .collect();
     let results = results(
@@ -8572,6 +8726,9 @@ fn is_comparison(op: BinaryOp) -> bool {
 /// The type of a value that comes from one of two branches. This follows `merge_branch_expr_infos`
 /// in the checker.
 fn either(a: Ty, b: Ty) -> Ty {
+    if let Some(ty) = a.before(&b) {
+        return ty;
+    }
     match (a, b) {
         // A branch that ends with `return` has no value.
         (Ty::Void, ty) | (ty, Ty::Void) => ty,
@@ -8579,7 +8736,6 @@ fn either(a: Ty, b: Ty) -> Ty {
         (Ty::None, ty @ (Ty::None | Ty::Opt(_))) | (ty @ Ty::Opt(_), Ty::None) => ty,
         (Ty::None, ty) | (ty, Ty::None) => Ty::opt(ty),
         (a, b) if b == Ty::opt(a.settled()) => b,
-        (a, b) if a.is_view_before(&b) => b,
         (Ty::AnyInt | Ty::AnyFloat, b @ (Ty::Named(_) | Ty::Opt(_))) => b,
         // Inside the second branch, a literal took the type of the first.
         (a, Ty::Opt(_)) if !matches!(a, Ty::Opt(_)) => Ty::opt(a),
@@ -8603,6 +8759,11 @@ fn either(a: Ty, b: Ty) -> Ty {
         }
         (a, _) => a,
     }
+}
+
+/// Whether `expr` is written with a `&` or `&mut` in front.
+fn is_lent(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, .. })
 }
 
 fn is_mut_reference(expr: &Expr) -> bool {
@@ -9519,6 +9680,8 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9821,6 +9984,8 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10387,6 +10552,20 @@ fn up() -> Up { return Up(n: 1) }
                 None => {}
             }
         }
+        // It knows a `Receiver` by its name, too. So a loop over one is written with `recv()`.
+        let is_recv = |id: &Option<SymbolId>| id.is_some_and(|id| symbols[id].name == "recv");
+        for at in analysis.loops.iter().filter(|(id, _)| is_recv(id)).map(|(_, at)| *at) {
+            let is_here =
+                |file: &&modules::LoadedFile| (file.start..=file.start + file.source.src.len()).contains(&at.start);
+            let file = project.files.iter().find(is_here).expect("a loop is in a file");
+            let (before, after) = (&file.source.src[..at.start - file.start], &file.source.src[at.end - file.start..]);
+            let start = before.rfind("for ").expect("a loop has a `for`");
+            let name = before[start + 4..].trim_end().strip_suffix(" in").expect("a name, and `in`");
+            assert!(!name.contains(','), "a loop that counts the values of a channel can't be put in one text yet");
+            let body = after.find('{').expect("a loop has a body");
+            edits.push((Span::new(file.start + start, at.start), format!("while true {{ let {name} = (")));
+            edits.push((Span::new(at.end, at.end + body + 1), ").recv() else { break }\n".to_string()));
+        }
         // In one text, nothing is from the library any more, so the old name of a function means nothing.
         let renamed = symbols.iter().filter(|s| s.old_name.is_some());
         edits.extend(renamed.flat_map(|s| s.uses.iter().map(|at| (*at, s.name.clone()))));
@@ -10625,6 +10804,8 @@ fn main() {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10843,15 +11024,15 @@ fn main() {
                 }
             }
         }
-        // 6 of them are like `when n { 0 { view() } 1 { f"a{n}" } _ { own() } }`. 0.6.0 refused them without saying what to
-        // write, and now the compiler asks for the `.copy()` that makes them right.
-        assert_eq!(checked, 1552);
+        // Also 24 like `when n { 0 { view() } 1 { f"a{n}" } _ { own() } }`: formatted text at the end of a block is a `str`, so the
+        // compiler asks for the `.copy()` of the others that makes them right.
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
             wrong.len(),
             wrong.join("\n")
         );
+        assert_eq!(checked, 1570);
     }
 
     /// Functions as values: every way to get one, and to call one.
@@ -11052,6 +11233,8 @@ fn main() {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
+            include_str!("../tests/programs/numbers_read_run.txt"),
+            include_str!("../tests/programs/defaults_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),

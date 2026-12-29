@@ -774,14 +774,25 @@ struct OfFunction<'a> {
     const_ints: HashMap<LocalId, (u128, bool, IntType)>,
 }
 
+/// A check that can stop the program, for the table with the places of all checks.
+#[derive(Clone, Copy)]
+struct Check {
+    /// Which one it is in its function.
+    number: usize,
+    /// Which of its numbers can be negative, as `below` in `KrAt`.
+    below: u8,
+    /// It is a part with `..=`.
+    with_last: bool,
+}
+
 struct CGenerator<'a> {
     module: &'a IrModule,
     registry: &'a TypeRegistry,
-    /// The checks in the function that is being written, each with its number, and what that function is called in C.
-    checks: RefCell<HashMap<Span, usize>>,
+    /// The checks in the function that is being written, and what that function is called in C.
+    checks: RefCell<HashMap<Span, Check>>,
     checks_of: String,
     /// The checks of the functions that are done.
-    all_checks: Vec<(String, Vec<Span>)>,
+    all_checks: Vec<(String, Vec<(Span, Check)>)>,
     /// The calls in the function that is being written, and the functions that are done, with theirs.
     calls: RefCell<Vec<Span>>,
     callers: Vec<Caller>,
@@ -4348,8 +4359,8 @@ impl<'a> CGenerator<'a> {
              \x20           uint64_t salt = kr_map_salt(NULL, cap);\n\
              \x20           hash = {hash};\n\
              \x20       }}\n\
-             \x20       uint8_t* marks = kr_map_widen(map, entry, cap, add);\n\
-             \x20       if (add) marks[m.len] = (uint8_t)(hash >> 57);\n\
+             \x20       uint8_t* marks = cap == 0 ? kr_map_begin(map, entry) : kr_map_widen(map, entry, cap, add);\n\
+             \x20       if (add) kr_map_mark(marks, cap, m.len, hash);\n\
              \x20       return m.len;\n\
              \x20   }}\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
@@ -6119,11 +6130,13 @@ impl<'a> CGenerator<'a> {
                     "{indent}if ({src_ptr}->len == 0) {{\n\
                      {indent}    {dst_ptr}->entries = NULL; {dst_ptr}->len = 0; {dst_ptr}->cap = 0; {dst_ptr}->left = 0;\n\
                      {indent}}} else {{\n\
-                     {indent}    {dst_ptr}->entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes({src_ptr}->cap, sizeof({entry_ct})));\n\
-                     {indent}    memcpy({dst_ptr}->entries + {src_ptr}->cap, {src_ptr}->entries + {src_ptr}->cap, kr_map_marks({src_ptr}->cap));\n\
+                     {indent}    const uint8_t* _marks = (const uint8_t*)({src_ptr}->entries + {src_ptr}->cap);\n\
+                     {indent}    size_t _cap = kr_map_copy_cap(_marks, {src_ptr}->cap, {src_ptr}->len, sizeof({entry_ct}));\n\
+                     {indent}    {dst_ptr}->entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(_cap, sizeof({entry_ct})));\n\
+                     {indent}    kr_map_copy_marks((uint8_t*)({dst_ptr}->entries + _cap), _marks, _cap);\n\
                      {indent}    {dst_ptr}->len = {src_ptr}->len;\n\
-                     {indent}    {dst_ptr}->cap = {src_ptr}->cap;\n\
-                     {indent}    {dst_ptr}->left = {src_ptr}->left;\n\
+                     {indent}    {dst_ptr}->cap = _cap;\n\
+                     {indent}    {dst_ptr}->left = {src_ptr}->left + _cap - {src_ptr}->cap;\n\
                      {indent}    kr_cstk{scc_id}_push_map(stk, {tag}u, {src_ptr}->entries, {dst_ptr}->entries, 0, {src_ptr}->cap);\n\
                      {indent}}}"
                 )
@@ -7009,12 +7022,19 @@ impl<'a> CGenerator<'a> {
                     self.out,
                     "    if (v.len == 0) return kr_map_{km}__{vm}_new();\n\
                      \x20   {ct} out = v;\n\
-                     \x20   out.entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(v.cap, sizeof({entry_ct})));"
+                     \x20   const uint8_t* marks = (const uint8_t*)(v.entries + v.cap);\n\
+                     \x20   out.cap = kr_map_copy_cap(marks, v.cap, v.len, sizeof({entry_ct}));\n\
+                     \x20   out.left = v.left + out.cap - v.cap;\n\
+                     \x20   out.entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(out.cap, sizeof({entry_ct})));\n\
+                     \x20   kr_map_copy_marks((uint8_t*)(out.entries + out.cap), marks, out.cap);"
                 )
                 .unwrap();
                 if self.is_bits(k) && (self.is_bits(v) || self.has_nothing(v)) {
-                    writeln!(self.out, "    memcpy(out.entries, v.entries, kr_map_bytes(v.cap, sizeof({entry_ct})));")
-                        .unwrap();
+                    writeln!(
+                        self.out,
+                        "    memcpy(out.entries, v.entries, (out.cap < v.cap ? out.cap : v.cap) * sizeof({entry_ct}));"
+                    )
+                    .unwrap();
                 } else {
                     let ck = self.emit_clone_expr(k, "v.entries[i].key");
                     let set_val = if self.has_nothing(v) {
@@ -7024,8 +7044,7 @@ impl<'a> CGenerator<'a> {
                     };
                     writeln!(
                         self.out,
-                        "    memcpy(out.entries + v.cap, v.entries + v.cap, kr_map_marks(v.cap));\n\
-                         \x20   KrMapLoop loop = {{ 0, 0 }};\n\
+                        "    KrMapLoop loop = {{ 0, 0 }};\n\
                          \x20   while (kr_map_go(v.entries, sizeof({entry_ct}), v.cap, &loop)) {{\n\
                          \x20       size_t i = kr_map_at(loop);\n\
                          \x20       out.entries[i].key = {ck};\n\
@@ -7978,9 +7997,44 @@ impl<'a> CGenerator<'a> {
             return "NULL".into();
         }
         let mut checks = self.checks.borrow_mut();
-        let next = checks.len();
-        let number = *checks.entry(at).or_insert(next);
+        let next = Check { number: checks.len(), below: 0, with_last: false };
+        let number = checks.entry(at).or_insert(next).number;
         format!("&kr_at_{}[{number}]", self.checks_of)
+    }
+
+    /// The same for the check of an index, or of the start and the end of a part. The table also gets which of these numbers
+    /// can be negative, so that the message shows `-1` and not a very large number.
+    fn at_index(&self, at: Span, numbers: &[LocalId]) -> String {
+        let place = self.at(at);
+        if let Some(check) = self.checks.borrow_mut().get_mut(&at) {
+            for (i, number) in numbers.iter().enumerate() {
+                check.below |= u8::from(can_be_negative(self.local_type(*number))) << i;
+            }
+        }
+        place
+    }
+
+    /// The same for a part that can have a `..=`, with the type of its last position.
+    fn at_part(&self, at: Span, numbers: &[LocalId], last: Option<IntType>) -> String {
+        let place = self.at_index(at, numbers);
+        if let (Some(last), Some(check)) = (last, self.checks.borrow_mut().get_mut(&at)) {
+            check.with_last = true;
+            check.below |= u8::from(can_be_negative(&Type::Int(last))) << 1;
+        }
+        place
+    }
+
+    /// The condition of an `assert`, as the program has it, for its message. One in several lines becomes one line, and one
+    /// with a comment in it isn't shown.
+    fn condition(&self, at: Span) -> Option<String> {
+        // In `assert(on)` with `on: &bool`, the checker has put a `*` in front.
+        let at = at.shown();
+        let sources = &self.module.sources;
+        let (file, start) = sources.get(sources.partition_point(|(_, start)| *start <= at.start).checked_sub(1)?)?;
+        let is_in_the_file = at != Span::default() && at.end - start <= file.src.len();
+        let text = is_in_the_file.then(|| file.slice(Span::new(at.start - start, at.end - start)))?;
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        (lines.len() == 1 || !text.contains("//")).then(|| lines.join(" "))
     }
 
     /// Goes in front of a call, for the list of functions that a crash shows. `calls.rs` reads it.
@@ -7997,7 +8051,7 @@ impl<'a> CGenerator<'a> {
         let sources = &self.module.sources;
         for (name, checks) in &self.all_checks {
             writeln!(self.out, "const KrAt kr_at_{name}[] KR_HIDDEN = {{").unwrap();
-            for at in checks {
+            for (at, check) in checks {
                 let (file, start) = &sources[sources.partition_point(|(_, start)| *start <= at.start) - 1];
                 let text = file.slice(Span::new(at.start - start, at.end - start));
                 // The text between two values can start with a space, a `)` or a comment.
@@ -8006,7 +8060,7 @@ impl<'a> CGenerator<'a> {
                     rest = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
                 }
                 let (line, col) = file.line_col(at.start - start + text.len() - rest.len());
-                writeln!(self.out, "    {{\"{}\", {line}, {col}}},", escape_c_str(&file.name)).unwrap();
+                writeln!(self.out, "    {{\"{}\", {line}, {col}, {}, {}}},", escape_c_str(&file.name), check.below, u8::from(check.with_last)).unwrap();
             }
             self.out.push_str("};\n");
         }
@@ -8984,11 +9038,11 @@ impl<'a> CGenerator<'a> {
         }
 
         let name = calls::shown_name(&f.name, |test| self.module.tests.get(test).map(|test| &test.name[..]));
-        let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
+        let mut checks: Vec<(Span, Check)> = self.checks.take().into_iter().collect();
         self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take(), uses: HashSet::new() });
         if !checks.is_empty() {
-            checks.sort_by_key(|(_, number)| *number);
-            self.all_checks.push((cname, checks.into_iter().map(|(at, _)| at).collect()));
+            checks.sort_by_key(|(_, check)| check.number);
+            self.all_checks.push((cname, checks));
         }
     }
 
@@ -9338,14 +9392,14 @@ impl<'a> CGenerator<'a> {
                             };
                             return format!(
                                 "(*{fn_name}({}, {}, {idx_expr}, {}))",
-                                hb.ptr_name, hb.len_name, self.at(*at)
+                                hb.ptr_name, hb.len_name, self.at_index(*at, &[*index])
                             );
                         }
                         if let Some(view) = self.view_of(base, *auto_deref_count, mutable) {
                             return match bounds_elided {
                                 true => format!("{view}.data[{idx_expr}]"),
                                 false => {
-                                    let (m, at) = (self.mangle(elem_ty), self.at(*at));
+                                    let (m, at) = (self.mangle(elem_ty), self.at_index(*at, &[*index]));
                                     format!("(*kr_view_{m}_at({view}, {idx_expr}, {at}))")
                                 }
                             };
@@ -9366,7 +9420,7 @@ impl<'a> CGenerator<'a> {
                             } else {
                                 format!("kr_list_{m}_idx_const")
                             };
-                            format!("(*{fn_name}(&({container_expr}), {idx_expr}, {}))", self.at(*at))
+                            format!("(*{fn_name}(&({container_expr}), {idx_expr}, {}))", self.at_index(*at, &[*index]))
                         }
                     }
                     Type::Array(_, len) => {
@@ -9387,7 +9441,7 @@ impl<'a> CGenerator<'a> {
                             } else {
                                 format!("kr_arr_{m}_idx_const")
                             };
-                            format!("(*{fn_name}(&({container_expr}), {idx_expr}, {}))", self.at(*at))
+                            format!("(*{fn_name}(&({container_expr}), {idx_expr}, {}))", self.at_index(*at, &[*index]))
                         }
                     }
                     Type::Map(k, v) => {
@@ -9473,7 +9527,7 @@ impl<'a> CGenerator<'a> {
         if bounds_elided {
             return format!("{start} + {idx}");
         }
-        let below = matches!(ty, Type::Int(int) if int.is_signed() && int.bits() <= 64);
+        let below = can_be_negative(ty);
         format!("kr_bytes_at({start}, {len}, {}, {idx}, {below}, \"{of}\", {})", op.bytes(), self.at(at))
     }
 
@@ -9983,12 +10037,12 @@ impl<'a> CGenerator<'a> {
                 let lp = self.emit_place_container_ptr(list, *auto_deref);
                 let position = |i: usize| emit_index_to_size_t(&f.locals[args[i]].ty, args[i]);
                 let call = match op {
-                    ListOp::Insert => format!("insert({lp}, {}, v{}, {})", position(0), args[1], self.at(*at)),
+                    ListOp::Insert => format!("insert({lp}, {}, v{}, {})", position(0), args[1], self.at_index(*at, &args[..1])),
                     ListOp::Remove => format!("remove({lp}, {})", position(0)),
                     ListOp::Append => format!("append({lp}, v{})", args[0]),
                     ListOp::Extend => format!("extend({lp}, v{})", args[0]),
                     ListOp::Truncate => format!("truncate({lp}, {})", position(0)),
-                    ListOp::RemoveRange => format!("remove_range({lp}, {}, {}, {})", position(0), position(1), self.at(*at)),
+                    ListOp::RemoveRange => format!("remove_range({lp}, {}, {}, {})", position(0), position(1), self.at_index(*at, args)),
                     ListOp::Clear => format!("truncate({lp}, 0)"),
                     ListOp::Reverse => format!("reverse({lp})"),
                 };
@@ -10103,7 +10157,7 @@ impl<'a> CGenerator<'a> {
                 elem_ty,
                 at,
             } => {
-                let at = format!("{}, {}", self.at(at[0]), self.at(at[1]));
+                let at = format!("{}, {}", self.at_index(at[0], &[*i]), self.at_index(at[1], &[*j]));
                 let m = self.mangle(elem_ty);
                 let ie = emit_index_to_size_t(&f.locals[*i].ty, *i);
                 let je = emit_index_to_size_t(&f.locals[*j].ty, *j);
@@ -10224,7 +10278,7 @@ impl<'a> CGenerator<'a> {
                 len,
                 at,
             } => {
-                let at = format!("{}, {}", self.at(at[0]), self.at(at[1]));
+                let at = format!("{}, {}", self.at_index(at[0], &[*i]), self.at_index(at[1], &[*j]));
                 let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
                 let ap = self.emit_place_container_ptr(arr, *auto_deref);
                 let ie = emit_index_to_size_t(&f.locals[*i].ty, *i);
@@ -10235,10 +10289,13 @@ impl<'a> CGenerator<'a> {
                 dst,
                 key_ty,
                 val_ty,
+                entries,
             } => {
-                let km = self.mangle(key_ty);
-                let vm = self.mangle(val_ty);
-                writeln!(self.out, "    v{dst} = kr_map_{km}__{vm}_new();").unwrap();
+                let map = self.map_names(key_ty, val_ty);
+                writeln!(self.out, "    v{dst} = {}_new();", map.prefix).unwrap();
+                if *entries > 1 {
+                    writeln!(self.out, "    kr_map_with_room(&v{dst}, sizeof({}), {entries}u);", map.entry).unwrap();
+                }
             }
             IrInst::MapSet {
                 map,
@@ -10371,8 +10428,8 @@ impl<'a> CGenerator<'a> {
                 let separator = separator.map_or(String::new(), |separator| format!(", v{separator}"));
                 let call = match index {
                     Some(index) => {
-                        let index = emit_index_to_size_t(self.local_type(*index), *index);
-                        format!("kr_{kind}_at(v{text}{separator}, {index}, {})", self.at(*at))
+                        let position = emit_index_to_size_t(self.local_type(*index), *index);
+                        format!("kr_{kind}_at(v{text}{separator}, {position}, {})", self.at_index(*at, &[*index]))
                     }
                     None => format!("kr_{kind}_len(v{text}{separator})"),
                 };
@@ -10478,21 +10535,24 @@ impl<'a> CGenerator<'a> {
                 is_ref,
                 start,
                 end,
+                last,
                 checked_opt,
                 at,
             } => {
                 let vw = str_to_view_expr(*s, *is_owned, *is_ref);
                 let fn_name = if *checked_opt {
                     "kr_strview_slice_opt"
+                } else if last.is_some() {
+                    "kr_strview_slice_last"
                 } else {
                     "kr_strview_slice_checked"
                 };
                 let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
                 let to = emit_index_to_size_t(&f.locals[*end].ty, *end);
-                let at = if *checked_opt { String::new() } else { format!(", {}", self.at(*at)) };
+                let at = if *checked_opt { String::new() } else { format!(", {}", self.at_part(*at, &[*start, *end], *last)) };
                 writeln!(self.out, "    v{dst} = {fn_name}({vw}, {from}, {to}{at});").unwrap();
             }
-            IrInst::ListSlice { dst, list, start, end, checked_opt, at } => {
+            IrInst::ListSlice { dst, list, start, end, last, checked_opt, at } => {
                 let m = self.mangle(item_of(behind_refs(self.local_type(*list))));
                 let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
                 let to = match end {
@@ -10506,7 +10566,8 @@ impl<'a> CGenerator<'a> {
                     let (some, none) = (self.put_some(opt, &place, &part), self.put_none(opt, &place));
                     format!("if ({fits}) {{ {some} }} else {{ {none} }}")
                 } else {
-                    let at = self.at(*at);
+                    let numbers: Vec<LocalId> = [Some(*start), *end].into_iter().flatten().collect();
+                    let at = self.at_part(*at, &numbers, *last);
                     format!("if (KR_UNLIKELY(!({fits}))) kr_panic_part(_from, _to, v{list}.len, {at}); v{dst} = {part};")
                 };
                 writeln!(self.out, "    {{ size_t _from = {from}; size_t _to = {to}; {make} }}").unwrap();
@@ -10668,7 +10729,10 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::AssertFail { msg, at } => match (msg, self.at(*at)) {
                 (Some(m), at) => writeln!(self.out, "    kr_panic_assert(v{m}, {at});").unwrap(),
-                (None, at) => writeln!(self.out, "    kr_panic_at(\"assertion failed\", {at});").unwrap(),
+                (None, place) => {
+                    let condition = self.condition(*at).map_or(String::new(), |text| format!(": {}", escape_c_str(&text)));
+                    writeln!(self.out, "    kr_panic_at(\"assertion failed{condition}\", {place});").unwrap();
+                }
             },
             IrInst::MakeClosure { dst, function, captured } => {
                 writeln!(self.out, "    k{dst}.head.code = {};", c_fn_name(function)).unwrap();
@@ -15252,6 +15316,11 @@ fn is_wide(ty: &Type) -> bool {
     matches!(ty, Type::Int(IntType::I128 | IntType::U128))
 }
 
+/// Numbers that can be negative, and that a `size_t` still shows then. Of a wider one, only the lower half is left.
+fn can_be_negative(ty: &Type) -> bool {
+    matches!(ty, Type::Int(int) if int.is_signed() && int.bits() <= 64)
+}
+
 fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
     match is_wide(ty) {
         // A negative number also has something in its upper half. This one question is faster than two comparisons.
@@ -18378,7 +18447,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
         let c_src = emit_c(&module, reg);
         let mut clang = Command::new("clang")
-            .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", "-"])
+            .args(["-std=c11", "-fwrapv", "-fexceptions", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", "-"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -18710,6 +18779,7 @@ fn main() {
             ("\"a,b\".split(\",\")[i]", "index 5, len 2"),
             ("\"a\\nb\\nc\".lines()[i]", "index 5, len 3"),
             ("\"\".lines()[0]", "index 0, len 0"),
+            // Without the file of the program there are no places, and only these say that a number was negative.
             ("\"a\".split(\",\")[i - 6]", "index 18446744073709551615, len 1"),
         ] {
             let out = build_and_run(&format!("fn main() {{\n    let i = 5\n    print(i)\n    print({part})\n}}"), None);
@@ -18805,14 +18875,16 @@ fn main() {
         };
         let lines = [
             ("xs.insert(3, 5)", "index 3, len 2"),
+            // Without the file of the program there are no places, and only these say that a number was negative.
             ("xs.insert(before, 5)", "index 18446744073709551615, len 2"),
             ("xs.remove(0)", "index 1, len 0"),
             ("xs.clear()", "index 0, len 0"),
             ("xs.truncate(1)", "index 1, len 1"),
             ("xs.remove_range(0, 1)", "index 1, len 0"),
             ("xs.remove_range(0, 3)", "list part out of bounds: 0..3, len 2"),
-            ("xs.remove_range(2, 1)", "list part out of bounds: 2..1, len 2"),
+            ("xs.remove_range(2, 1)", "list part starts at 2, but ends at 1"),
             ("xs.remove_range(before, 1)", "list part out of bounds: 18446744073709551615..1, len 2"),
+            ("xs.remove_range(1, before)", "list part out of bounds: 1..18446744073709551615, len 2"),
             ("xs.remove_range(3, 3)", "list part out of bounds: 3..3, len 2"),
             ("replace(&mut xs, [])", "index 0, len 0"),
         ];
@@ -19119,7 +19191,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
     }
 
     /// A `Json` is written and copied in four parts of 8 bytes. When clang wrote the first one in smaller pieces, a program that read
-    /// it at once waited for that, and reading only `[]` took up to 40 % longer.
+    /// it at once waited for that, and reading only `{}` took up to 40 % longer.
     #[test]
     fn a_json_goes_from_place_to_place_in_whole_parts() {
         let src = "--- main.kr\nimport \"std/json\"\nfn main() {\n let x: json.Json = json.parse(\"[1.5]\") else _ { return }\n print(x)\n}\n";

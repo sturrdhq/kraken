@@ -1398,14 +1398,15 @@ pub enum NotReceived {
     NoSender
 }
 
-/// The end of a channel that values come out of. Several tasks can have one, and each value goes to one of
-/// them. When the last one is gone, nothing can be sent any more, and the values that are left are dropped.
+/// The end of a channel that values come out of. A loop `for x in c.receiver` reads all of them. Several tasks can
+/// have one, and each value goes to one of them. When the last one is gone, nothing can be sent any more, and the
+/// values that are left are dropped.
 pub struct Receiver[T] {
     raw: usize
     _t: [T; 0]
 
-    /// Takes the next value, waiting if there is none. Returns `none` when all senders are gone and nothing is
-    /// left.
+    /// Takes the next value, waiting if there is none. Returns `none` when all senders are gone and nothing is left.
+    /// To read everything, write `for x in c.receiver`.
     pub fn recv(&self) -> T? {
         return none
     }

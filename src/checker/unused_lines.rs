@@ -75,7 +75,7 @@ fn ends_with_block(expr: &Expr) -> bool {
 
 /// What a line that is only this value makes, if it does nothing else. A call does something, also with `try`, `else`
 /// or `? :` around it, and so do `if`, `when` and a block, whose own lines are checked one by one.
-fn useless(expr: &Expr) -> Option<&'static str> {
+pub(super) fn useless(expr: &Expr) -> Option<&'static str> {
     let does_something = |e: &Expr| useless(e).is_none();
     let what = match &expr.kind {
         ExprKind::Call { .. }
@@ -208,6 +208,34 @@ impl<'a> FnChecker<'a> {
             last_lines(body, &mut lines);
         }
         lines.contains(&expr.span)
+    }
+
+    /// Where the operator is if the line `expr` starts with one and gets the error that it does nothing, as the end of
+    /// the line before. The same as in `reject_unused_value`, as far as it is known before the line is checked.
+    pub(super) fn line_operator(&self, expr: &Expr, line: Line) -> Option<usize> {
+        let can_join = matches!(line, Line::Later { join, .. } if join != Join::No);
+        let is_reported = useless(expr).is_some() && self.else_value_end != Some(expr.span) && !expr.span.is_hidden();
+        let kept = !line.has_left() && self.is_end_of_function(expr);
+        let (_, at, _) = starts_with_operator(expr)?;
+        (can_join && is_reported && !kept).then_some(at)
+    }
+
+    /// The closure of `let ok = a` and then `|| b` on a line of its own, which gets the error that it does nothing:
+    /// what it can't take along doesn't count, because it was meant as the end of a condition. The rest of its body is
+    /// checked as usual.
+    pub(super) fn check_closure_of_line(&mut self, closure: &'a Closure, expected: Option<&Type>, at: Span) -> ExprInfo {
+        let before = self.diagnostics.len();
+        let info = self.check_kept_closure(closure, expected, at);
+        let new = self.diagnostics.split_off(before);
+        let is_kept = |found: &Diagnostic| {
+            matches!(found.code, Some("borrow-in-task" | "move-through-pointer" | "closure-moves" | "closure-gives" | "closure-changes-copy"))
+        };
+        self.diagnostics.extend(new.into_iter().filter(|found| !is_kept(found)));
+        if !info.ty.is_error() || self.diagnostics.len() > before {
+            return info;
+        }
+        // Something that the line does nothing with.
+        ExprInfo { ty: Type::Void, ..ExprInfo::error() }
     }
 
     /// Reports a line that is only a value which nobody uses, and says if it did. `line` says whether another line of

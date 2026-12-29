@@ -14,7 +14,7 @@ fn main() {
         .map(|u| {
             let name = u.name.copy()
             let age = u.age
-            sync.spawn(|| f"{name} {age}")
+            return sync.spawn(|| f"{name} {age}")
         })
     print(sync.wait_each(tasks), users.len())
 }
@@ -33,7 +33,7 @@ fn main() {
         own.sort_by(|a, b| a < b)
         own.retain(|x| x != limit)
         let first = xs.find(|x| x > limit) else 0
-        f"{own} {first} {xs.any(|x| x > 3)} {xs.all(|x| x > limit)} {xs.count(is_even)} {xs.filter(is_even).len()}"
+        return f"{own} {first} {xs.any(|x| x > 3)} {xs.all(|x| x > limit)} {xs.count(is_even)} {xs.filter(is_even).len()}"
     })
     print(task.wait())
 }
@@ -50,7 +50,7 @@ fn main() {
             if n.len() == 2 { continue }
             sum += n.len()
         }
-        sum
+        return sum
     })
     print(task.wait())
 }
@@ -111,7 +111,7 @@ fn main() {
     let task = sync.spawn(|| {
         let ys = xs.map(|x| x * k)
         let inner = sync.spawn(|| ys.filter(|y| y > k).map(|y| y + k))
-        inner.wait()
+        return inner.wait()
     })
     print(task.wait())
 }
@@ -147,7 +147,7 @@ fn main() {
     let task = sync.spawn(|| {
         let good = texts.count(|t| (read(t) else 0) == 1)
         let last = try read(&texts[texts.len() - 1])
-        good as int + last
+        return good as int + last
     })
     let sum = task.wait() else err {
         print(err)
@@ -164,7 +164,7 @@ fn main() {
     let xs = [1, 2]
     let task = sync.spawn(|| {
         if xs.len() > 5 { return [] }
-        xs.map(|x| x + 1)
+        return xs.map(|x| x + 1)
     })
     print(task.wait())
 }
@@ -271,7 +271,7 @@ fn main() {
     let task = sync.spawn(|| {
         let y = x
         let xs = xs.map(|x| x * y)
-        xs.map(|y| y + x)
+        return xs.map(|y| y + x)
     })
     print(task.wait(), x)
 }
