@@ -87,7 +87,44 @@ fn main() {
 | Not wait at all | [`try_send`](std-sync.md#sendertry_send) | [`try_recv`](std-sync.md#receivertry_recv) |
 | Wait for some time | [`send_timeout`](std-sync.md#sendersend_timeout) | [`recv_timeout`](std-sync.md#receiverrecv_timeout) |
 
-After a `none` from `try_recv` or `recv_timeout`, [`has_ended`](std-sync.md#receiverhas_ended) says whether another value can still come.
+The functions in the last two rows can [fail](ref-errors.md), and the error says why:
+
+| | [`NotSent`](std-sync.md#notsent) | [`NotReceived`](std-sync.md#notreceived) |
+| :--- | :--- | :--- |
+| Right now | `Full`: there is no room | `Empty`: nothing is there |
+| The time is over | `TimedOut` | `TimedOut` |
+| Never again | `NoReceiver`: all receivers are gone | `NoSender`: all senders are gone, and nothing is left |
+
+A loop that waits with a time limit should only end after `NoSender`. With `else { break }`, it would already end at the first pause, and miss what comes later:
+
+```kraken
+import "std/sync"
+
+fn main() {
+    let news = sync.channel[str](8)
+    let sender = news.sender
+    sync.spawn(|| {
+        let _ = sender.send("first")
+        sync.sleep_ms(300)
+        let _ = sender.send("second")
+    })
+
+    let mut pauses = 0
+    while true {
+        let line = news.receiver.recv_timeout(100) else err {
+            when err {
+                NoSender { break }
+                _ { pauses += 1; continue }
+            }
+        }
+        print(line)
+    }
+    print("had to wait:", pauses > 0)
+}
+//> first
+//> second
+//> had to wait: true
+```
 
 ## Share work between tasks
 
