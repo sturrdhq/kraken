@@ -6813,6 +6813,12 @@ fn return_it() {}
         let reply = ask(src, "rename", vec![("newName", "WIDE".into())]);
         let changes = reply.get("result").get("changes").get(URI).clone();
         assert_eq!(edited(src, &changes), src.replace("SI|ZE", "WIDE").replace("SIZE", "WIDE"));
+        // The names in a call that leaves out what comes before.
+        let src = "fn go(a: int = 1, wi|de: bool = false) { print(a, wide) }\nstruct S {\n    fn go(&self, a: int = 1, wide: bool = false) { print(a, wide) }\n}\nfn main() { go(wide: true); S().go(wide: true) }";
+        let reply = ask(src, "rename", vec![("newName", "far".into())]);
+        let changes = reply.get("result").get("changes").get(URI).clone();
+        let want = src.replacen("wi|de", "far", 1).replacen("print(a, wide)", "print(a, far)", 1).replacen("main() { go(wide", "main() { go(far", 1);
+        assert_eq!(edited(src, &changes), want);
     }
 
     /// A trait with an `impl` for a struct, for a type that has the function itself, and for `int`.

@@ -87,7 +87,7 @@ fn main() {
     print(best)
 }
 //> type mismatch: expected `&int`, found `int`
-//> `best` only points at a value. For a value of its own, make it with `let mut best: int = xs[0]`
+//> `best` only points at a value. For a value of its own, give `best` the type `int`:
 === a_pointer_that_should_count
 fn main() {
     let xs = [3, 1, 2]
@@ -96,7 +96,7 @@ fn main() {
     print(best)
 }
 //> cannot apply `+=` to `&int` and `int`
-//> `best` only points at a value. For a value of its own, make it with `let mut best: int = xs[0]`
+//> `best` only points at a value. For a value of its own, give `best` the type `int`:
 === a_pointer_or_a_number
 fn main() {
     let xs = [3, 1, 2]
@@ -107,7 +107,7 @@ fn main() {
     print(best)
 }
 //> type mismatch: expected `&int`, found `int`
-//> to let `best` point at `x`, write `&x`. For a number of its own, make it with `let mut best: int = xs[0]`
+//> to let `best` point at `x`, write `&x`. For a value of its own, give `best` the type `int`:
 === the_number_from_before
 fn next(n: &mut int) -> int {
     let old = n
@@ -172,3 +172,61 @@ fn up(r: &int) -> int {
 fn main() { print(up(&4)) }
 //> type mismatch: expected `&int`, found `int`
 //> `r` only points at a value. For a value of its own, write `let mut r: int = r` first
+=== one_sign_too_many
+fn takes(x: int) -> int { return x }
+
+fn main() {
+    let a = 1
+    let r = &a
+    print(takes(&r))
+}
+//> type mismatch: expected `int`, found `&&int`
+//> the `int` itself is needed here, and not a pointer to it, so leave out the `&`:
+=== a_sign_and_another_number
+fn main() {
+    let a = 1
+    let r = &a
+    let b: float = &r
+    print(b)
+}
+//> type mismatch: expected `float`, found `&&int`
+//> numbers of different types never mix by themselves, so convert it with `as float`:
+=== a_pointer_out_of_a_call_that_should_count
+fn main() {
+    let xs = [3, 1]
+    let mut best = xs.get(0) else { return }
+    best += 1
+    print(best)
+}
+//> cannot apply `+=` to `&int` and `int`
+//> `best` only points at a value. For a value of its own, give `best` the type `int`:
+=== a_pointer_that_changes_before_a_number
+fn show(n: &mut int) { print([n, 0]) }
+
+fn main() {
+    let mut a = 1
+    show(&mut a)
+}
+//> type mismatch: expected `int`, found `&mut int`
+//> read the number with a `*`:
+=== a_pointer_that_changes_in_a_map
+fn show(n: &mut int) { print(["a": n, "b": 0]) }
+
+fn main() {
+    let mut a = 1
+    show(&mut a)
+}
+//> type mismatch: expected `int`, found `&mut int`
+//> read the number with a `*`:
+=== a_pointer_that_changes_in_a_branch
+fn show(n: &mut int, on: bool) {
+    let a = if on { n } else { 0 }
+    print(a)
+}
+
+fn main() {
+    let mut a = 1
+    show(&mut a, true)
+}
+//> type mismatch: expected `int`, found `&mut int`
+//> read the number with a `*`:

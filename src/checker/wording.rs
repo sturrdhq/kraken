@@ -4,7 +4,7 @@
 use super::fitting::plain_text;
 use super::json::{self, Way, is_json};
 use super::lending::pointed_at;
-use super::numbers::number_behind;
+use super::numbers::{becomes_number, is_lent, number_behind, without_signs};
 use super::stmts::is_assignable;
 use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
 use super::*;
@@ -1022,7 +1022,7 @@ impl<'a> FnChecker<'a> {
         }
         let value = self.first_values.get(decl_span).filter(|value| !value.span.is_hidden() && value.let_else_block().is_none());
         // `let user: User? = find(1)` would need another type too.
-        let is_short = self.return_type == Type::Void && !self.in_closure() && self.env.is_empty() && !self.with_type.contains(decl_span);
+        let is_short = self.return_type == Type::Void && !self.in_closure() && self.env.is_empty() && !self.with_type.contains_key(decl_span);
         match value.filter(|_| is_short) {
             Some(value) => {
                 let end = Span::new(value.span.end, value.span.end);
@@ -1338,6 +1338,16 @@ impl<'a> FnChecker<'a> {
         if let (Some(inner), Some(value), true) = (behind, value, matches!(expected, Type::StrView | Type::Ref { mutable: false, .. })) {
             return with(found, ("leave out the `&`".to_string(), with_sign(value.span, inner, "")));
         }
+        // `&r` with a `r: &int`. Without the `&`, the number is read.
+        if let (Some(value), Type::Ref { inner, .. }) = (value, &actual.ty)
+            && is_lent(value)
+            && **inner != *expected
+            && becomes_number(expected, &actual.ty)
+        {
+            let sign = if value.behind_ref().is_some() { "&" } else { "&mut" };
+            let help = format!("the `{expected}` itself is needed here, and not a pointer to it, so leave out the `{sign}`");
+            return with(found, (help, with_sign(value.span, without_signs(value), "")));
+        }
         if let (Some(value), Type::Ref { inner: behind, mutable }) = (value, &actual.ty)
             && **behind == *expected
         {
@@ -1372,12 +1382,27 @@ impl<'a> FnChecker<'a> {
             return with(found, fit);
         }
         // In generic code, other versions have other types.
-        let given = number_behind(&actual.ty).unwrap_or(&actual.ty);
+        let number = number_behind(&actual.ty);
+        let given = number.unwrap_or(&actual.ty);
         // In `ages.get("ada") else 0`, both sides can be numbers.
         let expected = if matches!(wanted, Wanted::Else(_)) { number_behind(expected).unwrap_or(expected) } else { expected };
-        let convert = || (expected.is_numeric() && given.is_numeric()).then(|| format!("convert it with `as {expected}`"));
-        match value.and_then(|value| self.to_fit(expected, given, value, wanted)) {
-            Some(fit) => fit.on(found),
+        let convert = || {
+            let can_convert = expected.is_numeric() && given.is_numeric() && given != expected;
+            can_convert.then(|| format!("convert it with `as {expected}`"))
+        };
+        // `r as float` reads the number, and `&r as float` is a mistake.
+        let bare = value.map(|value| if number.is_some() { without_signs(value) } else { value });
+        match bare.and_then(|value| self.to_fit(expected, given, value, wanted)) {
+            Some(fit) => {
+                let mut found = fit.on(found);
+                if let (Some(value), Some(bare)) = (value, bare)
+                    && value.span != bare.span
+                    && !found.change.is_empty()
+                {
+                    found.change.extend(with_sign(value.span, bare, ""));
+                }
+                found
+            }
             None => found.with_some_help(convert()),
         }
     }

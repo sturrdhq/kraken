@@ -4285,7 +4285,14 @@ impl Walker {
     /// The names and types in the first line of a function. Its parameters go into the scope around.
     fn signature(&mut self, f: &FnDecl) {
         // A default value can't use the parameters, so it comes before they are in the scope.
-        f.params.iter().for_each(|param| self.default_value(param.default.as_deref(), &param.ty));
+        for param in &f.params {
+            self.default_value(param.default.as_deref(), &param.ty);
+            let place = (self.file, param.name.span.start);
+            if let (Some(value), Some(&id)) = (&param.default, self.params_at.get(&place)) {
+                let is_ascii = self.is_ascii(value);
+                *self.given_ascii.entry(id).or_insert(true) &= is_ascii;
+            }
+        }
         f.type_defaults.iter().for_each(|(_, ty)| self.type_expr(ty));
         for (i, param) in f.params.iter().enumerate() {
             // `&self` has the type it's written in, but doesn't spell its name. In a declaration for C, a type can name a
@@ -6500,7 +6507,7 @@ impl Walker {
         self.keep_the_error(id, &mut actual);
         let symbol = self.symbols[id].clone();
         let (params, known) = self.params_of_call(id, owner, given);
-        let written = symbol.params.into_iter().map(|(_, ty)| ty);
+        let written = self.written_for(id, values);
         let call = GenericCall {
             params,
             known,
@@ -6564,9 +6571,9 @@ impl Walker {
             return;
         }
         let own = Ty::named("str");
-        let params = self.symbols[function].params.iter().map(|(_, ty)| ty);
-        for (index, ((param, value), (ty, _))) in params.zip(values).zip(actual).enumerate() {
-            if *param != own {
+        let params = self.written_for(function, values).into_iter().zip(self.places_of(function, values));
+        for (((param, index), value), (ty, _)) in params.zip(values).zip(actual) {
+            if param != own {
                 continue;
             }
             let given = if has_only_quoted(&value.value) {
@@ -7190,10 +7197,30 @@ impl Walker {
         function.result()
     }
 
+    /// Which parameter of the function or variant `id` each argument is for. A name can leave out some with a default value:
+    /// `connect("a", tls: true)`.
+    fn places_of(&self, id: SymbolId, args: &[CallArg]) -> Vec<usize> {
+        let params = &self.symbols[id].params;
+        let mut next = 0;
+        let place = |arg: &CallArg| {
+            let is_it = |name: &Ident| params.iter().position(|(param, _)| param.as_ref().is_some_and(|param| is_name_of(&name.name, param)));
+            let at = arg.name.as_ref().and_then(is_it).unwrap_or(next);
+            next = at + 1;
+            at
+        };
+        args.iter().map(place).collect()
+    }
+
+    /// The type that is written for the parameter of each argument, up to the first argument without one.
+    fn written_for(&self, id: SymbolId, args: &[CallArg]) -> Vec<Ty> {
+        let params = &self.symbols[id].params;
+        self.places_of(id, args).into_iter().map_while(|at| params.get(at).map(|(_, ty)| ty.clone())).collect()
+    }
+
     /// Remembers the names in `add(a: 1, b: 2)` as uses of the parameters they stand for.
     fn name_args(&mut self, id: SymbolId, args: &[CallArg]) {
-        for (i, arg) in args.iter().enumerate() {
-            if let Some(&param) = self.params_of.get(&id).and_then(|params| params.get(i)) {
+        for (arg, at) in args.iter().zip(self.places_of(id, args)) {
+            if let Some(&param) = self.params_of.get(&id).and_then(|params| params.get(at)) {
                 let is_ascii = self.is_ascii(&arg.value);
                 *self.given_ascii.entry(param).or_insert(true) &= is_ascii;
             }
@@ -7201,7 +7228,7 @@ impl Walker {
                 continue;
             };
             if self.symbols[id].kind != Kind::Variant {
-                if let Some(param) = self.param_called(id, i, name) {
+                if let Some(param) = self.param_called(id, name) {
                     self.symbols[param].uses.push(name.span);
                 }
             } else if let Some(field) = self.member(id, &name.name) {
@@ -7210,15 +7237,21 @@ impl Walker {
         }
     }
 
-    /// The parameter at this place of a function, if it has this name.
-    fn param_called(&self, function: SymbolId, i: usize, name: &Ident) -> Option<SymbolId> {
-        let id = *self.params_of.get(&function)?.get(i)?;
-        is_name_of(&name.name, &self.symbols[id].name).then_some(id)
+    /// The parameter of a function that has this name.
+    fn param_called(&self, function: SymbolId, name: &Ident) -> Option<SymbolId> {
+        let mut params = self.params_of.get(&function)?.iter().copied();
+        params.find(|&id| is_name_of(&name.name, &self.symbols[id].name))
     }
 
     fn check_count(&mut self, id: SymbolId, args: &[CallArg], span: Span) {
         let symbol = self.symbols[id].clone();
         if symbol.params.len() == args.len() {
+            return;
+        }
+        let given = self.places_of(id, args);
+        let params = self.params_of.get(&id).map_or(&[][..], |params| params);
+        let has_default = |at: usize| params.get(at).is_some_and(|&param| self.symbols[param].default.is_some());
+        if args.len() < symbol.params.len() && (0..symbol.params.len()).all(|at| given.contains(&at) || has_default(at)) {
             return;
         }
         self.error(
@@ -7331,11 +7364,7 @@ impl Walker {
         if self.is_from(id, "std/sync", "catch_panic") {
             args.iter().take(1).for_each(|arg| self.lends(arg));
         }
-        let written = self.symbols[id]
-            .params
-            .iter()
-            .map(|(_, ty)| ty.clone())
-            .collect();
+        let written = self.written_for(id, args);
         self.args_for(written, self.params_of_call(id, owner, given.clone()), args)
     }
 
@@ -7567,12 +7596,9 @@ impl Walker {
                 if s.kind == Kind::Method && s.name == method.name {
                     s.reads += 1;
                     self.use_trait_of(id);
-                    for (i, arg) in args.iter().enumerate() {
-                        if let Some(name) = &arg.name
-                            && let Some(param) = self.param_called(id, i, name)
-                        {
-                            self.unresolved_args.push((param, name.clone()));
-                        }
+                    for name in args.iter().filter_map(|a| a.name.as_ref()) {
+                        let param = self.param_called(id, name);
+                        self.unresolved_args.extend(param.map(|param| (param, name.clone())));
                     }
                 }
             }
