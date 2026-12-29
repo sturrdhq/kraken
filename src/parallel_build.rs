@@ -2780,7 +2780,9 @@ fn main() {
     #[test]
     fn the_functions_that_stay_a_call_are_in_the_library() {
         assert!(include_str!("../stdlib/crypto/ed25519.kr").contains("\nfn fe_times("));
-        assert!(include_str!("../stdlib/json/tree.kr").contains("\nfn any_value("));
+        for name in ["any_value", "open_value", "single_value"] {
+            assert!(include_str!("../stdlib/json/tree.kr").contains(&format!("\nfn {name}(")), "{name}");
+        }
     }
 
     /// `kr_json_add_name` calls it too. With only a call in the function for the other files, each text that is written would take a

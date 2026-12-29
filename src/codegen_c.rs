@@ -2666,8 +2666,11 @@ impl<'a> CGenerator<'a> {
     /// for a `try`: without it, every `try` would have a copy.
     fn never_inline(&self, name: &str) -> &'static str {
         // Without this, it would depend on the cuts between the parts whether each point of the curve gets a copy of it. And
-        // the entry of the JSON reader would move to its only caller, and take the room of functions that run more often.
-        if self.sharded && matches!(name, "std/crypto::fe_times" | "std/json::any_value") {
+        // the entry of the JSON reader would move to its only caller, and take the room of functions that run more often. It has to
+        // be short, because `true` would wait for all that a list prepares, so what it calls stays a call too.
+        let stays_a_call =
+            ["std/crypto::fe_times", "std/json::any_value", "std/json::open_value", "std/json::single_value"].contains(&name);
+        if self.sharded && stays_a_call {
             return "KR_NOINLINE ";
         }
         match self.registry.written_from.get(name).map(String::as_str) {
@@ -12303,9 +12306,22 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             return true;
         }
         if template == "std/json::put" {
+            // In whole parts, as in `taken`: what reads the value next would wait for pieces of another size.
             // On x86-64, the function gets the address of a value that is this large. See `param`.
             let value = if self.is_given_by_address(&f.params[1].2) { format!("*p{}", p(1)) } else { format!("v{}", p(1)) };
-            writeln!(self.out, "{} {{ *v{} = {value}; }}\n", self.fn_sig_string(f), p(0)).unwrap();
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   uint64_t part[4];\n\
+                 \x20   _Static_assert(sizeof({value}) == sizeof(part), \"four parts\");\n\
+                 \x20   memcpy(part, &{value}, sizeof(part));\n\
+                 \x20   __asm__(\"\" : \"+r\"(part[0]), \"+r\"(part[1]), \"+r\"(part[2]), \"+r\"(part[3]));\n\
+                 \x20   memcpy(v{}, part, sizeof(part));\n\
+                 }}\n",
+                self.fn_sig_string(f),
+                p(0)
+            )
+            .unwrap();
             return true;
         }
         if template == "std/json::taken" {
@@ -19078,8 +19094,8 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         }
     }
 
-    /// What clang puts inside of what when it reads JSON. `never_inline` and `fn_sig_string` know two functions of the library by
-    /// their names, and without these marks reading took up to 10 % longer.
+    /// What clang puts inside of what when it reads JSON. `never_inline` and `fn_sig_string` know these functions of the library by
+    /// their names, and without the marks reading took up to 10 % longer.
     #[test]
     fn the_reader_of_a_json_has_its_marks() {
         let src = "--- main.kr\nimport \"std/json\"\nfn main() {\n let x: json.Json = json.parse(\"[1.5]\") else _ { return }\n print(x)\n}\n";
@@ -19092,11 +19108,30 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             let line = c.lines().find(has_name).unwrap_or_else(|| panic!("no {name}"));
             (line.contains("KR_NOINLINE"), line.contains("always_inline"))
         };
-        let (entry, number) = ("kr_g_std_Fjson_K_Kany__value", "kr_g_std_Fjson_K_KParser_Mrest__of__float");
+        let entries = ["any__value", "open__value", "single__value"].map(|name| format!("kr_g_std_Fjson_K_K{name}"));
+        let number = "kr_g_std_Fjson_K_KParser_Mrest__of__float";
         let one = emit_c(&module, &registry);
-        assert_eq!([marks(&one, entry), marks(&one, number)], [(false, false), (false, true)]);
         let several = parts.std_main_shard.iter().chain(&parts.user_shards).cloned().collect::<String>();
-        assert_eq!([marks(&several, entry), marks(&several, number)], [(true, false), (false, false)]);
+        for entry in &entries {
+            assert_eq!([marks(&one, entry), marks(&several, entry)], [(false, false), (true, false)], "{entry}");
+        }
+        assert_eq!([marks(&one, number), marks(&several, number)], [(false, true), (false, false)]);
+    }
+
+    /// A `Json` is written and copied in four parts of 8 bytes. When clang wrote the first one in smaller pieces, a program that read
+    /// it at once waited for that, and reading only `[]` took up to 40 % longer.
+    #[test]
+    fn a_json_goes_from_place_to_place_in_whole_parts() {
+        let src = "--- main.kr\nimport \"std/json\"\nfn main() {\n let x: json.Json = json.parse(\"[1.5]\") else _ { return }\n print(x)\n}\n";
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let c = emit_c(&ir::lower(&program, &registry), &registry);
+        for name in ["put", "taken"] {
+            let start = c.lines().position(|line| line.ends_with('{') && line.contains(&format!(" kr_g_std_Fjson_K_K{name}(")));
+            let body: Vec<&str> = c.lines().skip(start.expect(name)).take_while(|line| *line != "}").collect();
+            assert!(body.iter().any(|line| line.contains("uint64_t part[4];")), "{body:?}");
+            assert!(body.iter().any(|line| line.contains("__asm__(\"\" : \"+r\"(part[0])")), "{body:?}");
+        }
     }
 
     /// Base64 and hex take 16 bytes at a time in every program, also in one that is compiled in parts. Without what they need

@@ -6,44 +6,65 @@
 /// Reads a value and the spaces before it. `level` is how many arrays and objects are around it.
 // lint: allow(unused-function)
 fn any_value(parser: &mut Parser, level: int) -> Json? {
-    let at = next_at(parser, parser.at)
-    let b = parser.text.byte(at) else 0u8
-    // Not with `value_at`: that function is large, and a text that is only one value would wait for all that it prepares.
-    if b != 91u8 && b != 123u8 { return single_value(parser, at, b) }
-    // The same for an empty list or object. Its end is two after its start in ASCII: `[` and `]`, `{` and `}`.
+    let text = parser.text
+    let mut at = parser.at
+    let mut b = text.byte(at) else 0u8
+    while b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+        at += 1
+        b = text.byte(at) else 0u8
+    }
+    parser.at = at
+    // A word needs nothing of what the other values prepare, so it doesn't wait for that.
+    when b {
+        116u8 {
+            if parser.word4(114u8, 117u8, 101u8) { return taken(Json.Bool(true)) }
+            return none
+        }
+        102u8 {
+            if parser.word_false() { return taken(Json.Bool(false)) }
+            return none
+        }
+        110u8 {
+            if parser.word4(117u8, 108u8, 108u8) { return taken(Json.Null) }
+            return none
+        }
+        34u8 {
+            // Not with `text_at`: that has a quick way for texts in a list or an object, which takes a step more here.
+            let text = parser.quoted() else { return none }
+            return taken(Json.Str(text))
+        }
+        91u8 | 123u8 { return open_value(parser, at, b, level) }
+        _ { return single_value(parser, at, b) }
+    }
+}
+
+/// Reads a list or an object. `b` is its first byte.
+fn open_value(parser: &mut Parser, at: usize, b: u8, level: int) -> Json? {
+    // Not with `value_at` if it is empty: that would prepare for more. The end is two after the start in ASCII: `[` and `]`, `{` and `}`.
     if level < 128 && (parser.text.byte(at + 1) else 0u8) == b + 2 {
         parser.at = at + 2
-        return b == 91u8 ? Json.Array([]) : Json.Object([])
+        if b == 91u8 { return taken(Json.Array([])) }
+        return taken(Json.Object([]))
     }
     let mut out = Json.Null
-    let end = value_at(parser, at, level, 0, &mut out)
+    let mut end = 0usize
+    if b == 91u8 {
+        end = items_at(parser, at, level + 1, &mut out)
+    } else {
+        end = members_at(parser, at, level + 1, 0, &mut out)
+    }
     if end == 0 { return none }
     parser.at = end
     return taken(out)
 }
 
-/// Reads a value that is no array and no object. `b` is its first byte.
+/// Reads a number. `b` is its first byte.
 fn single_value(parser: &mut Parser, at: usize, b: u8) -> Json? {
-    parser.at = at
-    when b {
-        34u8 {
-            let mut text = str("")
-            let end = text_at(parser, at, &mut text)
-            if end == 0 { return none }
-            parser.at = end
-            return Json.Str(text)
-        }
-        116u8 { return parser.word4(114u8, 117u8, 101u8) ? Json.Bool(true) : none }
-        102u8 { return parser.word_false() ? Json.Bool(false) : none }
-        110u8 { return parser.word4(117u8, 108u8, 108u8) ? Json.Null : none }
-        _ {
-            if b != 45u8 && (b < 48u8 || b > 57u8) {
-                parser.record_error(at, 2u8)
-                return none
-            }
-            return single_number(parser, at, b)
-        }
+    if b != 45u8 && (b < 48u8 || b > 57u8) {
+        parser.record_error(at, 2u8)
+        return none
     }
+    return single_number(parser, at, b)
 }
 
 /// The same as `number_at`, but it returns the number. If a number that is the whole text went through a place in memory, the processor
@@ -277,8 +298,9 @@ fn text_at(parser: &mut Parser, quote: usize, out: &mut str) -> usize {
     let text = parser.text
     let start = quote + 1
     let short = short_text(text, start, out)
-    if short > 0 { return short }
-    let end = plain_end(text, start)
+    if short > 1 { return short }
+    // It has looked at 16 bytes of a longer text already.
+    let end = plain_end(text, short == 1 ? start + 16 : start)
     let b = text.byte(end) else {
         parser.record_error(end, 14u8)
         return 0

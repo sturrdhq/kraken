@@ -126,12 +126,13 @@ KR_UNUSED KR_NOINLINE static void kr_json_add_name(KrStr* b, uint8_t before, KrS
 }
 
 /* Reads a text without escapes that ends in the 16 bytes from `start` on, into `out`, which is empty. Returns the place after its
- * quote, or 0 if this is no such text. It always copies 16 bytes, and a block is never smaller than that. */
+ * quote, or 0 if this is no such text, or 1 if the text is longer and has nothing special in these 16 bytes. The place after a quote is
+ * never 1. It always copies 16 bytes, and a block is never smaller than that. */
 KR_UNUSED static size_t kr_json_short(KrStrView s, size_t start, KrStr* out) {
     if (KR_UNLIKELY(s.len < 16u || start > s.len - 16u)) return 0;
     KrSixteen bytes = kr_text_16(s.ptr + start);
     uint64_t marks = kr_text_special_marks(bytes);
-    if (marks == 0) return 0;
+    if (marks == 0) return 1u;
     size_t len = (size_t)__builtin_ctzll(marks) >> KR_TEXT_SHIFT;
     if (s.ptr[start + len] != '"') return 0;
     if (len > 0) {
