@@ -18,7 +18,7 @@ fn the_program_is_the_same_as_with_the_values_written_out() {
 
 #[test]
 fn mistakes_with_default_values_say_what_to_write() {
-    must_be_refused(include_str!("programs/defaults_refused.txt"), 20);
+    must_be_refused(include_str!("programs/defaults_refused.txt"), 24);
 }
 
 /// The line below the help has to be a program that works.
@@ -28,6 +28,7 @@ fn the_help_shows_the_right_line() {
     let host = "const HOST: &str = \"a.org\"\n\n";
     for (before, wrong, right, after, printed) in [
         (connect, "fn main() { connect(\"a\", true) }", "fn main() { connect(\"a\", tls: true) }", "", "a 8080 true\n"),
+        ("fn add(k: float, n: int = 1, s: str = \"s\") { print(k, n, s) }\n\n", "fn main() { add(1.5, \"x\") }", "fn main() { add(1.5, s: \"x\") }", "", "1.5 1 x\n"),
         ("", "fn show(name: str = 4) { print(name) }", "fn show(name: str = \"4\") { print(name) }", "fn main() { show() }", "4\n"),
         (host, "fn show(name: str = HOST) { print(name) }", "fn show(name: str = HOST.copy()) { print(name) }", "fn main() { show() }", "a.org\n"),
     ] {

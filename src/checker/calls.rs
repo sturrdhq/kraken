@@ -921,6 +921,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let can_edit = !sig.name.contains('[') && module_of(&sig.name) == module_of(&self.fn_name);
+        let leaves_out = args.iter().any(|arg| is_put_in(arg.value.span));
         for (arg, (pname, pty, pspan)) in args.iter().zip(&sig.params[self_count..]) {
             if let Some(n) = &arg.name
                 && !is_name_of(&n.name, pname)
@@ -945,9 +946,11 @@ impl<'a> FnChecker<'a> {
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
             let errors = self.diagnostics.len();
+            // After a mistake, `info` has no type any more.
+            let given = leaves_out.then(|| info.ty.clone());
             self.check_type_for(pty, &mut info, &arg.value, Wanted::Param(*pspan));
-            if self.diagnostics.len() > errors {
-                self.or_with_name(&sig.params[arg_infos.len()..], &args[arg_infos.len() - self_count..], &info.ty);
+            if let Some(given) = given.filter(|_| self.diagnostics.len() > errors) {
+                self.or_with_name(&sig.params[arg_infos.len()..], &args[arg_infos.len() - self_count..], &given);
             }
 
             // Reborrow `&mut T` arguments when passed to a `&mut T` or `&T` (or `&str`) parameter,

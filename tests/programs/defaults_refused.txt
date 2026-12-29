@@ -5,14 +5,14 @@ fn wait(until: int = now()) {}
 
 fn main() { wait() }
 //> a default value can't call a function
-//> use an optional with `= none`, and call it in the function: `let now = now else time.now()`
+//> use an optional, `until: int? = none`, and call it in the function: `let until = until else now()`
 
 === another_parameter
 fn read(size: int, limit: int = size * 2) {}
 
 fn main() { read(1) }
 //> a default value can't use another parameter, here `size`
-//> use an optional with `= none`, and give it its value in the function: `let limit = limit else size * 2`
+//> use an optional, `limit: int? = none`, and work out the value in the function: `let limit = limit else size * 2`
 
 === one_that_changes
 fn fill(out: &mut [int] = [1]) {}
@@ -85,7 +85,7 @@ fn connect(host: &str, port: int = 8080, tls: bool = false) {}
 
 fn main() { connect("a", tls: true, port: 1) }
 //> `port` comes before `tls`
-//> the arguments have the same order as the parameters: `connect(..., port: ..., tls: ...)`
+//> the arguments have the same order as the parameters: `connect("a", port: 1, tls: true)`
 
 === after_a_name_that_skips
 fn connect(host: &str = "a", port: int = 8080, tls: bool = false) {}
@@ -162,3 +162,33 @@ fn main() {
     show()
 }
 //> type mismatch in constant `SIZE`: expected `int`, found `&str`
+
+=== a_text_for_a_later_parameter
+fn add(k: float, n: int = 1, s: str = "s") {}
+
+fn main() { add(1.5, "x") }
+//> type mismatch: expected `int`, found `&str`
+//> to leave out `n`, write the name of the other one:
+
+=== a_value_that_fits_no_parameter
+struct Place { x: int }
+
+fn add(k: float, s: str = "s", n: bool = true) {}
+
+fn main() { add(1.5, Place(x: 1)) }
+//> type mismatch: expected `str`, found `Place`
+
+=== a_function_that_gets_one_item
+fn connect(host: &str, port: int = 8080) -> int { return port }
+
+fn main() { print(["a"].map(connect)) }
+//> this function has 2 parameters, but it gets 1 item
+//> write a closure that calls it: `|host| connect(host)`
+
+=== a_closure_has_none
+fn main() {
+    let add = |x: int = 1| x + 1
+    print(add(2))
+}
+//> a parameter of a closure can't have a default value
+//> only the parameters of a function and the fields of a struct can have one

@@ -2178,6 +2178,11 @@ impl<'a> Parser<'a> {
             while !matches!(self.peek_kind(), TokenKind::Pipe | TokenKind::Eof) {
                 let name = self.expect_ident("parameter name")?;
                 let ty = if self.eat(&TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+                if *self.peek_kind() == TokenKind::Eq {
+                    let help = "only the parameters of a function and the fields of a struct can have one";
+                    self.error_with_help("a parameter of a closure can't have a default value", self.peek().span, help);
+                    return Err(());
+                }
                 params.push(ClosureParam { name, ty });
                 if !self.eat(&TokenKind::Comma) {
                     break;
