@@ -11207,8 +11207,9 @@ impl<'a> CGenerator<'a> {
             Type::Int(_) => ("u64", INT_MOST),
             Type::Float(FloatType::F32) => ("f32", MOST),
             Type::Float(FloatType::F64) => ("f64", MOST),
-            Type::Bool => ("bool", INT_MOST),
-            Type::Char => ("char", INT_MOST),
+            // It always writes all 5 bytes of `false`.
+            Type::Bool => ("bool", "false".len()),
+            Type::Char => ("char", 4),
             other => panic!("compiler bug: `{other}` in formatted text"),
         };
         Some((format!("kr_fmt_{name}({value}, "), most))
