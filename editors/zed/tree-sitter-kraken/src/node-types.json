@@ -1267,6 +1267,16 @@
           }
         ]
       },
+      "error": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
       "otherwise": {
         "multiple": false,
         "required": false,

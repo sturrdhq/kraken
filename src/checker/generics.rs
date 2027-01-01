@@ -364,7 +364,7 @@ pub(super) fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
             walk_block(then_branch, r);
             match else_branch.as_deref_mut() {
                 Some(ElseBranch::If(e)) => walk_expr(e, r),
-                Some(ElseBranch::Block(b)) => walk_block(b, r),
+                Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => walk_block(b, r),
                 None => {}
             }
         }

@@ -91,6 +91,7 @@ JSON, a web server, HTTPS and SQLite are in the [library](std-overview.md), so y
 | `fail "why"` | End with an error | [Errors](ref-errors.md#fail) |
 | `try f()` | Pass the error on, also [as another type](ref-errors.md#to-another-type-of-error) | [Errors](ref-errors.md#try) |
 | `f() else err { ... }` | Handle the error | [Errors](ref-errors.md#else) |
+| `if let x = f() { } else err { }` | One block for the result, one for the error | [If](ref-if.md#if-let-with-a-call-that-can-fail) |
 | `assert(a, "why")` | Stop the program if `a` is false | [assert](ref-built-in-functions.md#assert) |
 
 ## Memory

@@ -423,6 +423,8 @@ def text_of(functions, in_kraken, way):
             go = f'go_{f.number}({k})'
             if way == 'crash': go = f'sync.catch_panic(go_{f.number}, {k})' if in_kraken else f'let _ = catch_unwind(|| go_{f.number}({k}))'
             calls += f'    {say}("@{f.number} {k}"){end}\n    {go}{end}\n'
+    # `spawn_os(..).wait()` goes on before the thread has freed its last block, and at the end of the program that block would count as lost.
+    if way == 'tasks' and in_kraken: calls += '    let _ = sync.wait_all(10000)\n'
     return out + 'fn main() {\n' + calls + f'    {say}("@end"){end}\n}}\n', starts
 
 

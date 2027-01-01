@@ -1063,6 +1063,11 @@ fn main() {
         n += 5
     } else if let y = g(); y > 3 { 1 }
     let k = if let x = f(1) else 2 { x } else { 0 }
+    if let job = jobs.try_recv() { run(job) } else _ {}
+    if let x = load() { print(x) }
+    else err {
+        print(err)
+    }
 }
 
 --------------------------------------------------------------------------------
@@ -1125,7 +1130,44 @@ fn main() {
               (identifier)))
           (block
             (expression_statement
-              (number))))))))
+              (number)))))
+      (expression_statement
+        (if
+          (let
+            (identifier)
+            (call
+              (member
+                (identifier)
+                (identifier))
+              (arguments)))
+          (block
+            (expression_statement
+              (call
+                (identifier)
+                (arguments
+                  (identifier)))))
+          (identifier)
+          (block)))
+      (expression_statement
+        (if
+          (let
+            (identifier)
+            (call
+              (identifier)
+              (arguments)))
+          (block
+            (expression_statement
+              (call
+                (identifier)
+                (arguments
+                  (identifier)))))
+          (identifier)
+          (block
+            (expression_statement
+              (call
+                (identifier)
+                (arguments
+                  (identifier))))))))))
 
 ================================================================================
 Lengths made of constants

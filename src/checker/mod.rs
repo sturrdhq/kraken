@@ -27,6 +27,7 @@ mod defaults;
 mod exprs;
 mod generics;
 mod hashable;
+mod if_errors;
 mod json;
 mod json_fields;
 mod json_own;
@@ -969,6 +970,8 @@ struct FnChecker<'a> {
     open_temps: Vec<OpenTemp>,
     /// The block of the `let .. else` that is being checked, and the first temporary value of its statement.
     let_else: Option<(Span, usize)>,
+    /// The `if` in `if let x = f(); x > 5 { .. }`, if nothing handles the error of `f`, and that has been reported.
+    failed_condition: Option<Span>,
     /// The variable that a closure is for, while that is checked: the `f` of `let f = |x: int| ..`.
     named_closure: Option<String>,
     /// How many of those there have been.
@@ -1128,6 +1131,7 @@ impl<'a> FnChecker<'a> {
             next_lock: 0,
             open_temps: Vec::new(),
             let_else: None,
+            failed_condition: None,
             named_closure: None,
             temp_count: 0,
             waiting: Vec::new(),
