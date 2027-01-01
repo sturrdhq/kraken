@@ -1,0 +1,368 @@
+// Lists that are written with fixed values, each with what the program prints after `//>`. Every function runs more than
+// once, so that a list shows it if another call changed it.
+// The name of a program starts with `kept` if its lists stay in the program, and with `own` if each call needs a new one.
+
+=== kept_lists_in_a_list
+fn wins(b: &[u8; 9], who: u8) -> bool {
+    let lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]]
+    for line in lines { if b[line[0]] == who && b[line[1]] == who && b[line[2]] == who { return true } }
+    return false
+}
+
+fn main() {
+    let won: [u8; 9] = [1, 2, 0, 2, 1, 0, 0, 0, 1]
+    let open: [u8; 9] = [1, 2, 1, 2, 1, 2, 2, 1, 2]
+    for _ in 0..2 { print(wins(&won, 1), wins(&won, 2), wins(&open, 1), wins(&open, 2)) }
+}
+//> true false false false
+//> true false false false
+
+=== kept_every_way_to_read
+struct Point { x: int, y: int }
+
+fn sum(xs: &[int]) -> int {
+    let mut n = 0
+    for x in xs { n += x }
+    return n
+}
+
+fn read(i: usize) {
+    let xs = [5, -3, 8]
+    let names = ["a", "bé", ""]
+    let points = [Point(x: 1, y: 2), Point(x: 3, y: 4)]
+    print(xs[i], xs.len(), xs.first(), xs.last(), xs.contains(8), xs.index_of(&-3), sum(&xs), sum(xs[1..]))
+    print(names.join("-"), names[i].len(), names, f"{names[1]} {xs}")
+    print(points[i].y, points, xs == [5, -3, 8], xs != [5])
+    for p in &points { print(p.x) }
+    let twice = |x: int| x * xs[0]
+    print(twice(2))
+}
+
+fn main() {
+    read(0)
+    read(1)
+}
+//> 5 3 5 8 true 1 10 5
+//> a-bé- 1 ["a", "bé", ""] bé [5, -3, 8]
+//> 2 [Point(x: 1, y: 2), Point(x: 3, y: 4)] true true
+//> 1
+//> 3
+//> 10
+//> -3 3 5 8 true 1 10 5
+//> a-bé- 3 ["a", "bé", ""] bé [5, -3, 8]
+//> 4 [Point(x: 1, y: 2), Point(x: 3, y: 4)] true true
+//> 1
+//> 3
+//> 10
+
+=== kept_what_counts_as_fixed
+const TWO = 2
+const PAIR: [int; 2] = [5, 6]
+struct Rule { name: &str, limit: int, tags: [&str], on: bool }
+
+fn numbers(i: usize) -> int { let xs = [-1, 2 as int, 1 + 2, TWO, TWO * 3 - 1]; return xs[i] }
+fn arrays(i: usize) -> int { let xs = [PAIR, [7, 8]]; return xs[i][1] }
+fn chosen(i: usize) -> int { let xs = if i == 0 { [1, 2] } else { [3, 4] }; return xs[i] }
+fn renamed(i: usize) -> int { let xs = [1, 2]; let ys = xs; return ys[i] }
+fn rules(i: usize) -> int {
+    let all = [Rule(name: "a", limit: 1, tags: ["x", "y"], on: true), Rule(name: "bc", limit: 20, tags: [], on: false)]
+    return all[i].limit + all[i].tags.len() as int + all[i].name.len() as int
+}
+fn one_struct(i: usize) -> int { let r = Rule(name: "a", limit: 1, tags: ["x", "yz"], on: true); return r.tags[i].len() as int }
+
+fn main() {
+    for _ in 0..2 { print(numbers(0), numbers(1), numbers(2), numbers(3), numbers(4), arrays(0), arrays(1), chosen(0), chosen(1), renamed(1), rules(0), rules(1), one_struct(1)) }
+}
+//> -1 2 3 2 5 6 8 1 4 2 4 22 2
+//> -1 2 3 2 5 6 8 1 4 2 4 22 2
+
+=== kept_values_at_the_edge
+fn floats() {
+    let xs = [-0.0, 0.0, float.inf, -float.inf, float.nan, 1e308, 5e-324, 0.1]
+    print(xs, 1.0 / xs[0], xs[4] == xs[4])
+    let small: [f32] = [-0.0, 0.1, f32.max]
+    print(small, 1.0 / small[0])
+}
+
+fn others() {
+    let chars = ['a', '\0', '\u{1F600}', '\u{10FFFF}', '"', '\\']
+    print(chars[2], chars[3] as u32, chars[4], chars[5], chars.len())
+    let whole = [int.min, int.max, -9223372036854775808]
+    print(whole)
+    let large: [u128] = [0, 340282366920938463463374607431768211455]
+    print(large)
+    let bytes: [u8] = [0, 255]
+    print(bytes[1], bytes)
+    let texts = ["a\"b", "tab\t", "nul\0end", "ä€😀", "??/"]
+    print(texts[2].len(), texts[3], texts[0], texts[4])
+}
+
+fn main() {
+    for _ in 0..2 {
+        floats()
+        others()
+    }
+}
+//> [-0, 0, inf, -inf, nan, 1e+308, 5e-324, 0.1] -inf false
+//> [-0, 0.1, 3.4028235e+38] -inf
+//> 😀 1114111 " \ 6
+//> [-9223372036854775808, 9223372036854775807, -9223372036854775808]
+//> [0, 340282366920938463463374607431768211455]
+//> 255 [0, 255]
+//> 7 ä€😀 a"b ??/
+//> [-0, 0, inf, -inf, nan, 1e+308, 5e-324, 0.1] -inf false
+//> [-0, 0.1, 3.4028235e+38] -inf
+//> 😀 1114111 " \ 6
+//> [-9223372036854775808, 9223372036854775807, -9223372036854775808]
+//> [0, 340282366920938463463374607431768211455]
+//> 255 [0, 255]
+//> 7 ä€😀 a"b ??/
+
+=== kept_an_empty_list_with_a_full_one
+fn tags(i: usize) -> usize {
+    let all: [[&str]] = [[], ["a"], [], ["b", "c"]]
+    let mut n: usize = 0
+    for t in all { n += t.len() * (i + 1) }
+    return n + all[i].len()
+}
+
+fn main() { print(tags(0), tags(1), tags(3)) }
+//> 3 7 14
+
+=== kept_a_copy_is_a_new_list
+fn row(i: usize) -> [int] {
+    let rows = [[1, 2], [3]]
+    let mut mine = rows[i].copy()
+    mine.push(9)
+    return mine
+}
+
+fn main() { print(row(0), row(0), row(1), row(1)) }
+//> [1, 2, 9] [1, 2, 9] [3, 9] [3, 9]
+
+=== kept_for_each_type
+fn at[T](i: usize, x: T) -> T {
+    let other = [3, 4]
+    return other[i] == 4 ? x : x
+}
+
+fn main() { print(at(0, 1.5), at(1, "a"), at(1, true)) }
+//> 1.5 a true
+
+=== kept_after_a_panic
+import "std/sync"
+
+fn pick(i: usize) -> int {
+    let xs = [1, 2, 3]
+    let rows = [[1], [2]]
+    return xs[i] + rows[0][0]
+}
+
+fn main() {
+    for _ in 0..2 {
+        let is_fine = sync.catch_panic(|| { print(pick(7)) })
+        print(is_fine, pick(1))
+    }
+}
+//> false 3
+//> false 3
+
+=== kept_what_it_divides_by
+fn both(n: int) -> int {
+    let by = [2, 5, 10]
+    let mut sum = 0
+    for d in by { sum += n / d }
+    for d in by { if d < n { sum += d } }
+    return sum
+}
+
+fn left(n: int) -> int {
+    let mut n = n
+    for d in [2, 3, 5] { n /= d }
+    return n
+}
+
+fn count(n: int) -> int {
+    let mut found = 0
+    for d in [2, 3, 5] { if n % d == 0 { found += 1 } }
+    return found
+}
+
+fn small(n: u8) -> u8 {
+    let by: [u8] = [2, 3, 5]
+    let mut sum: u8 = 0
+    for d in by { sum = sum ^ (n / d) }
+    return sum
+}
+
+fn wide(n: i128) -> i128 {
+    let by: [i128] = [2, 3, 5]
+    let mut sum: i128 = 0
+    for d in by { sum += n / d }
+    return sum
+}
+
+struct Rule { by: int, text: &str }
+
+fn fizz(n: int) -> &str {
+    for one in [Rule(by: 15, text: "FizzBuzz"), Rule(by: 3, text: "Fizz"), Rule(by: 5, text: "Buzz")] {
+        if n % one.by == 0 { return one.text }
+    }
+    return "-"
+}
+
+fn single(n: int, i: usize) -> int { return n / [2, 3, 5][i] - n % [7, 11, 13][i] }
+
+fn halves(n: float) -> float {
+    let mut sum = 0.0
+    for d in [2.0, 4.0] { sum += n / d }
+    return sum
+}
+
+fn main() {
+    print(both(1000), both(-7), left(1000), left(-1000), count(30), count(7), small(200), wide(1000))
+    print(fizz(30), fizz(9), fizz(10), fizz(7), single(100, 0), single(-100, 2), halves(10.0))
+}
+//> 817 -4 33 -33 3 0 14 1033
+//> FizzBuzz Fizz Buzz - 48 -11 7.5
+
+=== kept_a_division_by_zero_is_found
+import "std/sync"
+
+fn parts(n: int, count: usize) -> int {
+    let by = [2, 1, 0]
+    let mut sum = 0
+    for i in 0..count { sum += n / by[i] }
+    return sum
+}
+
+fn main() {
+    let is_fine = sync.catch_panic(|| { print(parts(10, 3)) })
+    print(is_fine, parts(10, 2))
+}
+//> false 15
+
+=== own_what_is_changed
+struct Rule { name: &str, limit: int }
+
+fn pushed(n: int) -> int { let mut xs = [1, 2]; xs.push(n); let mut s = 0; for x in xs { s += x }; return s }
+fn set(i: usize) -> [int] { let mut xs = [1, 2]; xs[i] += 10; return xs }
+fn renamed(i: usize) -> int { let xs = [1, 2]; let mut ys = xs; ys[i] += 10; return ys[i] }
+fn swapped(i: usize) -> int { let mut a = [1, 2]; let mut b = [3, 4]; if i == 1 { let c = a; a = b; b = c; a[0] += 1 }; return a[0] * 10 + b[0] }
+fn through(i: usize) -> int { let mut rules = [Rule(name: "a", limit: 1), Rule(name: "b", limit: 2)]; for r in &mut rules { r.limit += 1 }; return rules[i].limit }
+fn inner(i: usize) -> usize { let mut lines = [[1, 2], [3, 4]]; lines[i].push(9); return lines[i].len() }
+fn sorted(i: usize) -> int { let mut xs = [3, 1, 2]; xs.sort_by(|a, b| a < b); return xs[i] }
+fn reversed(i: usize) -> int { let mut xs = [3, 1, 2]; xs.reverse(); return xs[i] }
+fn add(xs: &mut [int]) { xs[0] += 1 }
+fn by_pointer() -> int { let mut xs = [1, 2]; add(&mut xs); return xs[0] }
+fn twice(f: &mut fn()) { f(); f() }
+fn by_closure() -> int { let mut xs = [1, 2]; twice(|| { xs[0] += 1 }); return xs[0] }
+fn emptied() -> usize { let mut xs = [1, 2]; let last = xs.pop(); return xs.len() + ((last else 0) == 2 ? 10 : 0) }
+fn changed_before(i: usize) -> int { let mut inner = [1, 2]; inner[0] = 5; let rows = [inner, [3]]; return rows[i][0] }
+fn changed_point(i: usize) -> int { let mut p = Rule(name: "a", limit: 1); p.limit += i as int; let rules = [p.copy(), p]; return rules[1].limit }
+
+fn main() {
+    for _ in 0..2 {
+        print(pushed(3), set(0), set(1), renamed(1), swapped(0), swapped(1), through(0), through(1), inner(1))
+        print(sorted(0), reversed(0), by_pointer(), by_closure(), emptied(), changed_before(0), changed_point(3))
+    }
+}
+//> 6 [11, 2] [1, 12] 12 13 41 2 3 3
+//> 1 2 2 3 11 5 4
+//> 6 [11, 2] [1, 12] 12 13 41 2 3 3
+//> 1 2 2 3 11 5 4
+
+=== own_what_is_taken_over
+struct Shape { sides: [int] }
+
+fn given() -> [int] { return [1, 2] }
+fn sometimes(i: usize) -> [int] { let xs = [1, 2, 3]; if i > 5 { return xs }; return [xs[i]] }
+fn total(row: [int]) -> int { let mut row = row; row.push(5); let mut s = 0; for x in row { s += x }; return s }
+fn taken() -> int { let xs = [1, 2]; return total(xs) }
+fn stored() -> Shape { let sides = [3, 4, 5]; return Shape(sides: sides) }
+fn kept() -> fn(usize) -> int { let xs = [7, 8]; return |i| xs[i] }
+fn in_a_map() -> [&str: [int]] { let xs = [1, 2]; return ["a": xs] }
+fn maybe(i: int) -> [int]? { let xs = [1, 2]; if i == 0 { return none }; return xs }
+fn pushed_in() -> [[int]] { let mut all: [[int]] = []; let xs = [1, 2]; all.push(xs); return all }
+
+fn main() {
+    for _ in 0..2 {
+        let mut a = given()
+        let mut s = sometimes(6)
+        a.push(3)
+        s.push(4)
+        let mut shape = stored()
+        shape.sides.push(6)
+        let mut map = in_a_map()
+        map["b"] = [3]
+        let mut all = pushed_in()
+        all[0].push(3)
+        print(a, s, sometimes(0), taken(), shape.sides, kept()(1), map["a"], maybe(1), maybe(0), all)
+    }
+}
+//> [1, 2, 3] [1, 2, 3, 4] [1] 8 [3, 4, 5, 6] 8 [1, 2] [1, 2] none [[1, 2, 3]]
+//> [1, 2, 3] [1, 2, 3, 4] [1] 8 [3, 4, 5, 6] 8 [1, 2] [1, 2] none [[1, 2, 3]]
+
+=== own_what_closes_itself
+struct Door {
+    n: int
+    auto fn close(self) { print("closes", self.n) }
+}
+struct House { name: &str, doors: [Door] }
+
+fn first(i: usize) -> int {
+    let doors = [Door(n: 1), Door(n: 2)]
+    return doors[i].n
+}
+
+fn in_a_house() -> usize {
+    let houses = [House(name: "a", doors: [Door(n: 3)]), House(name: "b", doors: [])]
+    return houses.len()
+}
+
+fn main() { print(first(0), first(1), in_a_house()) }
+//> closes 1
+//> closes 2
+//> closes 1
+//> closes 2
+//> closes 3
+//> 1 2 2
+
+=== own_a_value_that_is_not_fixed
+fn mixed(a: int) -> int { let xs = [a, 2, 3]; return xs[0] + xs[1] }
+fn one_row(a: int) -> int { let rows = [[1, 2], [a, 4]]; return rows[1][0] + rows[0][1] }
+fn text(a: int) -> usize { let xs = [f"{a}", str("b")]; return xs[0].len() }
+fn chosen(a: int) -> int { let xs = [a > 1 ? 1 : 2, 3]; return xs[0] }
+
+fn main() { print(mixed(1), mixed(2), one_row(5), one_row(6), text(10), text(100), chosen(1), chosen(2)) }
+//> 3 4 7 8 2 3 2 1
+
+=== own_what_another_function_divides_by
+fn part(n: int, d: int) -> int { return n / d }
+fn part_plus_one(n: int, d: int) -> int { return part(n, d) + 1 }
+
+fn rests(n: int, by: &[int]) -> int {
+    let mut sum = 0
+    for d in by { sum += n % d }
+    return sum
+}
+
+fn item(n: int) -> int {
+    let mut sum = 0
+    for d in [2, 3, 5] { sum += part_plus_one(n, d) }
+    return sum
+}
+
+fn whole(n: int) -> int {
+    let by = [3, 7, 11]
+    return rests(n, &by)
+}
+
+fn in_closure(n: int) -> int {
+    let by = [3, 7, 13]
+    let f = |i: usize| n / by[i]
+    return f(0) + f(1) + f(2)
+}
+
+fn main() { print(item(100), whole(100), in_closure(100)) }
+//> 106 4 54

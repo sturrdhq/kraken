@@ -316,49 +316,48 @@ fn main() {
 }
 "#;
 
-    let (out, c_src) = run_all_modes("all_scalar_types", source);
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(
-        lines,
-        [
-            "true true -42 0 true",
-            "true true true",
-            "true true -42 true",
-            "true true -42 true",
-            "true true",
-            "0 1 255 true",
-            "1000 true",
-            "42 true",
-            "42 true true",
-            "7 true",
-            "true 0 true",
-            "1 true true",
-            "true -1.5 3.25 true true true true true",
-            "true true true true true true true true",
-            "true false true false",
-            "a true true true λ",
-            "0 hello 31 top-level café",
-            "1 255 true true",
-            "77 -1 999 1",
-        ]
-    );
+    // A list that is only read is a table in the program. Once something changes it, it is filled from a constant array.
+    let last = "shadowed[0], shadowed[1])\n";
+    let names = source.lines().filter_map(|line| line.strip_prefix("    let v_")?.split(':').next());
+    let clears: String = names.map(|name| format!("    v_{name}.clear()\n")).collect();
+    assert_eq!(clears.lines().count(), 17);
+    let changed = source.replace("let v_", "let mut v_").replace(last, &format!("{last}{clears}"));
 
-    let main_body = c_src
-        .split("static void kr_fn_main(void) {")
-        .nth(1)
-        .expect("kr_fn_main body");
-    assert!(main_body.contains("static const int8_t _kr_lconst_"));
-    assert!(main_body.contains("static const uint8_t _kr_lconst_"));
-    assert!(main_body.contains("static const kr_i128 _kr_lconst_"));
-    assert!(main_body.contains("static const kr_u128 _kr_lconst_"));
-    assert!(main_body.contains("static const KrStrView _kr_lconst_"));
-    assert!(main_body.contains("static const float _kr_lconst_"));
-    assert!(main_body.contains("static const double _kr_lconst_"));
-    // None of the constant lists in `main` should invoke `kr_list_*_push`.
-    assert!(!main_body.contains("kr_list_i8_push("));
-    assert!(!main_body.contains("kr_list_i128_push("));
-    assert!(!main_body.contains("kr_list_strview_push("));
-    assert!(!main_body.contains("kr_list_i64_push("));
+    let expected = [
+        "true true -42 0 true",
+        "true true true",
+        "true true -42 true",
+        "true true -42 true",
+        "true true",
+        "0 1 255 true",
+        "1000 true",
+        "42 true",
+        "42 true true",
+        "7 true",
+        "true 0 true",
+        "1 true true",
+        "true -1.5 3.25 true true true true true",
+        "true true true true true true true true",
+        "true false true false",
+        "a true true true λ",
+        "0 hello 31 top-level café",
+        "1 255 true true",
+        "77 -1 999 1",
+    ];
+    for (label, source, array) in
+        [("all_scalar_types", source, "_kr_table_"), ("all_scalar_types_changed", changed.as_str(), "_kr_lconst_")]
+    {
+        let (out, c_src) = run_all_modes(label, source);
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{label}");
+        let main_body = c_src.split("static void kr_fn_main(void) {").nth(1).expect("kr_fn_main body");
+        for ty in ["int8_t", "uint8_t", "kr_i128", "kr_u128", "KrStrView", "float", "double"] {
+            assert!(main_body.contains(&format!("static const {ty} {array}")), "{label}: {ty}");
+        }
+        // None of the constant lists in `main` should invoke `kr_list_*_push`.
+        for ty in ["i8", "i128", "strview", "i64"] {
+            assert!(!main_body.contains(&format!("kr_list_{ty}_push(")), "{label}: {ty}");
+        }
+    }
 }
 
 #[test]

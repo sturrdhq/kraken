@@ -196,6 +196,7 @@ mod tests {
             with_next: false,
             declared_at: None,
             starts: None,
+            in_registers: Default::default(),
         };
         write_straight(&mut f, |name| name == "turn");
         format!("{:?}", f.blocks[0].insts)

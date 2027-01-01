@@ -135,7 +135,7 @@ impl<'a> ReachesC<'a> {
 }
 
 /// The place that `inst` reads, changes or points at.
-fn place_of(inst: &IrInst) -> Option<&IrPlace> {
+pub fn place_of(inst: &IrInst) -> Option<&IrPlace> {
     match inst {
         IrInst::AddrOf { place, .. }
         | IrInst::LoadPlace { place, .. }

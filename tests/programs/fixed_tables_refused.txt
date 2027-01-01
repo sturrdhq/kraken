@@ -1,0 +1,30 @@
+// A list of fixed values ends with its function, wherever it is in memory. Each program has the error after `//>`.
+
+=== the_list_itself
+fn first() -> &[int] { let xs = [1, 2]; return &xs }
+
+fn main() { print(first()) }
+//> cannot return a borrow of local variable `xs`
+
+=== a_list_in_it
+fn row(i: usize) -> &[int] {
+    let rows = [[1, 2], [3]]
+    return &rows[i]
+}
+
+fn main() { print(row(1)) }
+//> cannot return a borrow of local variable `rows`
+
+=== longer_than_the_block
+struct Holder { xs: &[int] }
+
+fn main() {
+    let empty: [int] = []
+    let mut h = Holder(xs: &empty)
+    for _ in 0..2 {
+        let xs = [1, 2]
+        h.xs = &xs
+    }
+    print(h.xs)
+}
+//> cannot assign a shorter-lived borrow into `h`

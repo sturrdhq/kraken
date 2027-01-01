@@ -63,6 +63,20 @@ fn mutual(count: usize) -> String {
 }
 
 /// Pointers to pointers that go around in two loops. The checker didn't come to an end with this, and it has mistakes that it should find.
+/// Divisions that each need the results of all before them, also by the numbers of a fixed list and in another function.
+fn divisions(count: usize) -> String {
+    let mut s = "fn part(n: int, d: int) -> int { return n / d }\n\n".to_string();
+    s += "fn run(n: int) -> int {\n    let by = [2, 3, 5]\n    let mut a = 1\n";
+    for i in 0..count {
+        let place = i % 3;
+        writeln!(s, "    a = n / (a * a + {})", i + 1).unwrap();
+        writeln!(s, "    a = n / (a * a + by[{place}]) + a % by[{place}]").unwrap();
+        writeln!(s, "    a = part(n, a * a + {})", i + 1).unwrap();
+        writeln!(s, "    a = a / by[(n + {i}) as usize % 3] + 1000").unwrap();
+    }
+    s + "    return a\n}\n\nfn main() { print(run(7)) }\n"
+}
+
 const POINTERS_IN_LOOPS: &str = r#"
 struct P { a: [int], b: int }
 struct M { a: &mut [int], b: &mut [int] }
@@ -100,12 +114,14 @@ fn large_functions_and_nested_types_need_little() {
     let dir = std::env::temp_dir().join(format!("kraken_cost_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     // The first one needed 315 MB, and 35 MB now. The second one took three times as long with each level, 16 billion
-    // instructions for 12 of them, and takes 30 million now. The third one took more than 50 seconds with 12 structs.
+    // instructions for 12 of them, and takes 30 million now. The third one took more than 50 seconds with 12 structs. The
+    // time for the last one grew with the square of its length, to more than 77 seconds.
     let programs = [
         ("values", many_values(1000), true, 15.0),
         ("nested", nested(14), true, 15.0),
         ("mutual", mutual(15), true, 1.0),
         ("pointers", POINTERS_IN_LOOPS.to_string(), false, 1.0),
+        ("divisions", divisions(1500), true, 15.0),
     ];
     for (name, source, is_right, limit) in programs {
         let file = dir.join(format!("{name}.kr"));

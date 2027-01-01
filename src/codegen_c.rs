@@ -723,6 +723,8 @@ struct OfFunction<'a> {
     skipped_alias_defs: HashSet<LocalId>,
     /// The locals that say where a loop over a map is.
     map_loops: HashSet<LocalId>,
+    /// How many tables it has so far. They are counted for each function, so its code doesn't depend on those before it.
+    tables: usize,
     kept_branches: HashSet<BlockId>,
     /// The blocks of memory that the function uses twice.
     kept: Kept,
@@ -9171,6 +9173,13 @@ impl<'a> CGenerator<'a> {
             } else {
                 self.emit_inst(f, inst);
             }
+            if let IrInst::Binary { dst: id, .. } = inst
+                && f.in_registers.contains(id)
+            {
+                // This has no instruction. clang only can't have the value in a vector register here.
+                let line = format!("__asm__(\"\" : \"+r\"(v{id}));");
+                writeln!(self.out, "#if defined(__aarch64__)\n    {line}\n#endif").unwrap();
+            }
             if self.func.comes_back.contains(&(bb.id, idx)) {
                 self.out.push_str("    KR_COMES_BACK;\n");
             }
@@ -9952,10 +9961,19 @@ impl<'a> CGenerator<'a> {
                 let m = self.mangle(elem_ty);
                 writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
             }
+            IrInst::ListConst { dst, elem_ty, values, fixed: true } => {
+                let name = format!("_kr_table_{}", self.func.tables);
+                self.func.tables += 1;
+                self.out.push_str("    {\n");
+                let list = self.emit_table(&name, elem_ty, values);
+                let m = self.mangle(elem_ty);
+                writeln!(self.out, "        v{dst} = (KrList_{m}){list};\n    }}").unwrap();
+            }
             IrInst::ListConst {
                 dst,
                 elem_ty,
                 values,
+                fixed: false,
             } => {
                 if values.is_empty() {
                     let m = self.mangle(elem_ty);
@@ -10947,6 +10965,50 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// Writes the items of a list that stays in the program, and gives the value of the list itself. The lists inside of it
+    /// come first, each with a name of its own.
+    fn emit_table(&mut self, name: &str, elem_ty: &Type, values: &[IrConst]) -> String {
+        if values.is_empty() {
+            return "{ 0 }".into();
+        }
+        let mut count = 0;
+        let items: Vec<String> = values.iter().map(|value| self.table_value(name, &mut count, elem_ty, value)).collect();
+        let ct = self.c_type(elem_ty);
+        let len = items.len();
+        write!(self.out, "        static const {ct} {name}[{len}] = {{\n        ").unwrap();
+        for (i, line) in items.chunks(16).enumerate() {
+            let comma = if i > 0 { ",\n        " } else { "" };
+            write!(self.out, "{comma}{}", line.join(", ")).unwrap();
+        }
+        self.out.push_str("\n        };\n");
+        // Nothing writes through this pointer, or the list would have memory of its own.
+        format!("{{ ({ct}*){name}, {len}u, {len}u }}")
+    }
+
+    /// The start value of an item in the table `name`. `count` is the number of lists in the table so far.
+    fn table_value(&mut self, name: &str, count: &mut usize, ty: &Type, value: &IrConst) -> String {
+        match (value, ty) {
+            (IrConst::List(values), Type::List(elem_ty)) => {
+                *count += 1;
+                self.emit_table(&format!("{name}_{count}"), elem_ty, values)
+            }
+            (IrConst::Array(values), Type::Array(elem_ty, _)) if !values.is_empty() => {
+                let items: Vec<String> =
+                    values.iter().map(|value| self.table_value(name, count, elem_ty, value)).collect();
+                format!("{{ {{ {} }} }}", items.join(", "))
+            }
+            (IrConst::Struct(values), Type::Struct(struct_name)) if !values.is_empty() => {
+                let fields = &self.structs_by_name[struct_name.as_str()].fields;
+                let items = fields.iter().zip(values).map(|((field, ty), value)| {
+                    format!(".f_{field} = {}", self.table_value(name, count, ty, value))
+                });
+                format!("{{ {} }}", items.collect::<Vec<_>>().join(", "))
+            }
+            (IrConst::Array(_) | IrConst::Struct(_), _) => "{ 0 }".into(),
+            _ => self.emit_static_const_elem(value),
+        }
+    }
+
     fn emit_static_const_items(&mut self, values: &[IrConst]) {
         for (i, v) in values.iter().enumerate() {
             if i > 0 {
@@ -10981,6 +11043,7 @@ impl<'a> CGenerator<'a> {
             IrConst::Function(name) if is_way_from_c(name) => format!("(void*){}", c_fn_name(name)),
             IrConst::Function(name) => c_fn_name(name),
             IrConst::StrViewPlace(_) => unreachable!("`emit_inst` writes the text first"),
+            IrConst::List(_) | IrConst::Array(_) | IrConst::Struct(_) => unreachable!("`table_value` writes them"),
             IrConst::NumericMin(ty) => match ty {
                 Type::Int(IntType::I8) => "INT8_MIN".into(),
                 Type::Int(IntType::I16) => "INT16_MIN".into(),
@@ -18196,6 +18259,8 @@ fn analyze_fn_folding(
                 continue;
             }
             let candidate: Option<(LocalId, Vec<LocalId>)> = match inst {
+                // It has to stay in a variable of its own.
+                IrInst::Binary { dst, .. } if f.in_registers.contains(dst) => None,
                 IrInst::Const { dst, value }
                     if !matches!(value, IrConst::StrView(_) | IrConst::StrViewPlace(_))
                         && is_foldable_scalar(&f.locals[*dst].ty) =>

@@ -867,6 +867,7 @@ mod tests {
             with_next: false,
             declared_at: None,
             starts: None,
+            in_registers: Default::default(),
         }
     }
 
