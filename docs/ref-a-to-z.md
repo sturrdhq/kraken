@@ -837,6 +837,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.strip_prefix`](ref-text.md#strip_prefix) | The rest after text, or none if it doesn't begin with text. |
 | [`.strip_suffix`](ref-text.md#strip_suffix) | The part before text, or none if it doesn't end with text. |
 | [`struct`](ref-structs.md) | `struct`. |
+| [`.sum`](ref-lists.md#sum) | All items added up, for a list of numbers. |
 | [`.swap`](ref-lists.md#swap) | Swaps two items. |
 | [`symlink`](std-fs.md#symlink) | `std/fs` · Creates a symbolic link at `path` pointing to `target` (`target` does not need to exist). |
 | [`symlink_metadata`](std-fs.md#symlink_metadata) | `std/fs` · Returns metadata for `path` without following a final symbolic link. |

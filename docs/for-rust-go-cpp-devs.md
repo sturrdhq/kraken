@@ -22,6 +22,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `if let Ok(x) = f() {} else {}`, `match` with `Ok` and `Err` | [`if let x = f() {} else err {}`](ref-if.md#if-let-with-a-call-that-can-fail) |
 | `b'a'`, `b"GET"` | [`'a'`](ref-bool-and-char.md#a-letter-as-a-byte) and [`"GET"`](ref-bytes.md#text-in-quotes), where bytes are needed |
 | `str::from_utf8(&data)` | [`data.text()`](ref-bytes.md#text-1) |
+| `xs.iter().sum::<i64>()`, `xs.iter().max()` | [`xs.sum()`, `xs.max()`](ref-lists.md#sum) |
 | `match` | `when` |
 | `.clone()` | `.copy()` |
 | `impl Default` and `..Default::default()`, or a builder | [Default values](ref-structs.md#default-values) for fields and [parameters](ref-functions.md#default-values): `port: int = 8080` |
@@ -135,6 +136,7 @@ fn main() {
 | `operator<<` for a type | [`impl Debug`](ref-traits.md#debug) |
 | A class with virtual functions | A [trait](ref-traits.md), or an [enum](ref-enums.md) for different types in one list |
 | `static_cast<int>(x)` | `x as int` |
+| `std::accumulate`, `std::max_element` | [`xs.sum()`, `xs.max()`](ref-lists.md#sum) |
 | `void serve(std::string_view host, int port = 8080)` | `fn serve(host: &str, port: int = 8080)`. A call can [leave out one in the middle](ref-functions.md#default-values): `serve("a", tls: true)` |
 
 **Values move by default.** You can't use the old variable after that. The compiler says so.

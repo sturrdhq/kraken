@@ -3115,6 +3115,10 @@ impl<'a> FnChecker<'a> {
                     }
                     self.item_or_none(&recv, &deref_place, *elem_ty, span)
                 }
+                name if TotalOp::method(name).is_some() => {
+                    let op = TotalOp::method(name).expect("asked just now");
+                    self.check_total((op, method.span), (object, &recv), &deref_place, *elem_ty, args, span)
+                }
                 _ => {
                     self.has_no_method(&recv, object, method)
                 }
@@ -3184,6 +3188,10 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
                     self.item_or_none(&recv, &deref_place, *elem_ty, span)
+                }
+                name if TotalOp::method(name).is_some() => {
+                    let op = TotalOp::method(name).expect("asked just now");
+                    self.check_total((op, method.span), (object, &recv), &deref_place, *elem_ty, args, span)
                 }
                 _ => {
                     let resizes = ListOp::method(&method.name).is_some_and(|op| op != ListOp::Reverse);

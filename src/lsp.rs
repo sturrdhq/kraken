@@ -9062,7 +9062,7 @@ fn main() {
         const START: &str = "struct User {\n    name: str\n    tags: [str]\n}\n\nfn f(xs: &mut [int], fixed: [int; 3], us: &[User], s: &str, n: usize) {\n    let mut own = [1]\n    ";
         let main = |line: &str| format!("{START}{line}\n}}\n");
         let read = [
-            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first",
+            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "sum", "min", "max", "contains", "index_of", "get", "first",
             "last", "slice", "copy", "string",
         ];
         for value in [
@@ -9198,11 +9198,11 @@ fn main() {
             (
                 "[int]",
                 &[
-                    "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first", "last",
+                    "len", "is_empty", "filter", "map", "find", "any", "all", "count", "sum", "min", "max", "contains", "index_of", "get", "first", "last",
                     "slice",
                 ],
                 &[
-                    "len", "is_empty", "filter", "map", "find", "any", "all", "count", "retain", "sort_by",
+                    "len", "is_empty", "filter", "map", "find", "any", "all", "count", "sum", "min", "max", "retain", "sort_by",
                     "contains", "index_of", "push", "pop", "get", "first", "last", "slice", "swap", "insert", "remove", "append",
                     "extend", "truncate", "remove_range", "reserve", "clear", "reverse",
                 ],
@@ -9210,23 +9210,23 @@ fn main() {
             (
                 "[int; 2]",
                 &[
-                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get", "first", "last",
+                    "filter", "map", "find", "any", "all", "count", "sum", "min", "max", "len", "is_empty", "contains", "index_of", "get", "first", "last",
                     "slice",
                 ],
                 &[
-                    "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
+                    "filter", "map", "find", "any", "all", "count", "sum", "min", "max", "sort_by", "len", "is_empty", "contains", "index_of",
                     "get", "first", "last", "slice", "swap",
                 ],
             ),
             (
                 "[u8; 4]",
                 &[
-                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get", "first", "last",
+                    "filter", "map", "find", "any", "all", "count", "sum", "min", "max", "len", "is_empty", "contains", "index_of", "get", "first", "last",
                     "slice", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le",
                     "read_u64_be",
                 ],
                 &[
-                    "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
+                    "filter", "map", "find", "any", "all", "count", "sum", "min", "max", "sort_by", "len", "is_empty", "contains", "index_of",
                     "get", "first", "last", "slice", "swap", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be",
                     "read_u64_le", "read_u64_be", "write_u16_le", "write_u16_be", "write_u32_le", "write_u32_be", "write_u64_le",
                     "write_u64_be",
@@ -9345,7 +9345,7 @@ fn main() {
             );
         }
         let shared = [
-            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "contains", "index_of", "get", "first",
+            "len", "is_empty", "filter", "map", "find", "any", "all", "count", "sum", "min", "max", "contains", "index_of", "get", "first",
             "last", "slice",
         ];
         for (ty, value) in [

@@ -13,7 +13,7 @@ use crate::ir::{
     Printed,
 };
 use crate::names::module_of;
-use crate::types::{ListOp, StructDef, Type, TypeRegistry};
+use crate::types::{ListOp, StructDef, TotalOp, Type, TypeRegistry};
 
 /// Modules of the library whose functions are written in C. Their bodies in Kraken are empty.
 const IN_C: [&str; 9] = ["clock", "compress", "exec", "fs", "net", "os", "sqlite", "sync", "tls"];
@@ -294,6 +294,7 @@ fn can_be_seen(inst: &IrInst) -> bool {
         | IrInst::ListLen { .. }
         | IrInst::ListGet { .. }
         | IrInst::ListEnd { .. }
+        | IrInst::ListTotal { .. }
         | IrInst::ListContains { .. }
         | IrInst::ListJoin { .. }
         | IrInst::ListSwap { .. }
@@ -545,6 +546,7 @@ impl<'a> Crashes<'a> {
                 BinaryOp::Eq | BinaryOp::NotEq => own_equals(ty(left)),
                 _ => false,
             },
+            IrInst::ListTotal { op, elem_ty, .. } => *op == TotalOp::Sum && self.check_overflow && matches!(elem_ty, Type::Int(_)),
             IrInst::EqBehind { ty, .. } => own_equals(ty),
             // If the disk is full, for example.
             IrInst::Print { .. } | IrInst::AddFormat { printed: Printed::Yes | Printed::If(_), .. } => true,

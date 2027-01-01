@@ -194,6 +194,29 @@ fn a_loop_to_the_largest_number_does_not_overflow() {
     let _ = (fs::remove_file(&good), fs::remove_file(&bad));
 }
 
+/// `xs.sum()` is the same as `+` for one item after the other, for each type, and also behind a `map`.
+#[test]
+fn a_sum_that_is_too_large() {
+    let types = ["i8", "i16", "i32", "int", "i128", "u8", "u16", "u32", "u64", "usize", "u128"];
+    let main = |ty: &str, sum: &str| {
+        write_temp_kr(&format!("sum_{ty}"), &format!("fn main() {{\n    let xs: [{ty}] = [{ty}.max, 2]\n    print(\"start\")\n    print(({sum}) == {ty}.min + 1)\n}}\n"))
+    };
+    for (i, ty) in types.into_iter().enumerate() {
+        let file = main(ty, if i % 2 == 0 { "xs.sum()" } else { "xs.map(|x| x).sum()" });
+        for mode in [&["--debug"][..], &["--release"], &["--release", "--overflow=check"]] {
+            let out = Command::new(kraken_bin()).arg("run").args(mode).arg(&file).output().expect("kraken starts");
+            let (text, wrong) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            if mode == ["--release"] {
+                assert_eq!(text, "start\ntrue\n", "{ty}: {wrong}");
+            } else {
+                assert_eq!(text, "start\n", "{ty} {mode:?}");
+                assert!(wrong.contains("integer overflow") && wrong.contains(":4:"), "{ty} {mode:?}: {wrong}");
+            }
+        }
+        let _ = fs::remove_file(&file);
+    }
+}
+
 #[test]
 fn cli_run_readable_print_end_to_end() {
     let src = write_temp_kr(
