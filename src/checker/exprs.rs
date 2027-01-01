@@ -225,10 +225,6 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let path_goes_on = std::mem::take(&mut self.path_goes_on);
         let only_reads = std::mem::take(&mut self.only_reads) || as_place;
-        // It can have been checked with another type before, to find out which version of a function to call.
-        if !self.findings.json.is_empty() {
-            self.findings.json.remove(&expr.span);
-        }
         let needs_number = std::mem::take(&mut self.needs_number);
         let written = expr.span;
         let expr = copied_by(expr).filter(|_| self.is_late_copy(&written)).unwrap_or(expr);

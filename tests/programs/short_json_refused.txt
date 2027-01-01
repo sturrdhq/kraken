@@ -1,0 +1,140 @@
+Mistakes in a value that stands where a `Json` is needed.
+
+=== a_text_from_a_variable
+import { Json } from "std/json"
+
+fn answer(name: &str) -> Json { return ["name": name] }
+
+fn main() { print(answer("a").to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&str`
+//> a `Json` has a text of its own, and a `&str` only points to one
+//> fn answer(name: &str) -> Json { return ["name": name.copy()] }
+
+=== a_text_behind_a_pointer
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn answer(user: &User) -> Json { return [user.name] }
+
+fn main() { print(answer(&User(name: "a")).to_text()) }
+//> cannot move `str` through a pointer
+//> copy it with `.copy()`
+
+=== a_text_that_is_used_twice
+import { Json } from "std/json"
+
+fn answer(name: str) -> Json { return ["a": name, "b": name] }
+
+fn main() { print(answer("a").to_text()) }
+//> `name` was already moved
+//> fn answer(name: str) -> Json { return ["a": name.copy(), "b": name] }
+
+=== one_arm_needs_a_copy
+import { Json } from "std/json"
+
+fn answer(yes: bool, name: &str) -> Json { return yes ? "a" : name }
+
+fn main() { print(answer(true, "a").to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&str`
+//> fn answer(yes: bool, name: &str) -> Json { return yes ? "a" : name.copy() }
+
+=== what_a_map_has_needs_a_copy
+import { Json } from "std/json"
+
+fn answer(names: &[str: str]) -> Json { return ["a": names.get("a") else none] }
+
+fn main() { print(answer(&["a": "b"]).to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&str`
+//> fn answer(names: &[str: str]) -> Json { return ["a": names.get("a").copy() else none] }
+
+=== a_json_behind_a_pointer
+import { Json } from "std/json"
+
+fn answer(data: &Json) -> Json { return ["inner": data] }
+
+fn main() { print(answer(&[1]).to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&std/json.Json`
+//> fn answer(data: &Json) -> Json { return ["inner": data.copy()] }
+
+=== the_same_name_twice
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = ["a": 1, "b": ["a": 2], "a": 3]
+    print(data.to_text())
+}
+//> this object already has the name "a"
+//> the first one
+//> leave out one of them, or give it another name
+
+=== a_name_without_quotes
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = [ok: true, "b": 1]
+    print(data.to_text())
+}
+//> cannot find variable `ok`
+//> the name of a value in an object stands in quotes
+//> let data: Json = ["ok": true, "b": 1]
+
+=== a_name_from_a_variable
+import { Json } from "std/json"
+
+fn answer(key: &str) -> Json { return [key: 1] }
+
+fn main() { print(answer("a").to_text()) }
+//> type mismatch: expected `str`, found `&str`
+//> fn answer(key: &str) -> Json { return [key.copy(): 1] }
+
+=== a_function_is_no_json
+import { Json } from "std/json"
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn main() {
+    let data: Json = ["a": [1, twice]]
+    print(data.to_text())
+}
+//> type mismatch: expected `std/json.Json`, found `fn(int) -> int`
+
+=== a_variable_behind_a_pointer_to_a_json
+import { Json } from "std/json"
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() {
+    let n = 5
+    show(&n)
+}
+//> type mismatch: expected `&std/json.Json`, found `&int`
+
+=== no_type_says_that_it_is_json
+fn main() {
+    let data = ["a": 1, "b": "c"]
+    print(data.len())
+}
+//> type mismatch: expected `int`, found `&str`
+
+=== a_mistake_deep_inside_is_marked_there
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = ["a": [1, ["b": missing]]]
+    print(data.to_text())
+}
+//> cannot find variable `missing`
+//> main.kr:4:38
+
+=== both_sides_of_an_else_with_a_type_that_does_not_fit
+import { Json } from "std/json"
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn main() {
+    let f = [twice]
+    let data: Json = f.get(0) else none
+    print(data.to_text())
+}
+//> type mismatch: expected `std/json.Json`

@@ -1,0 +1,489 @@
+What stands where a `Json` is needed becomes one.
+
+=== each kind of value
+import { Json } from "std/json"
+
+fn main() {
+    let all: Json = ["text": "a \"b\"", "new": f"{1 + 1}!", "int": 1, "low": -5, "float": 2.5, "yes": true, "no": !true, "letter": 'x', "none": none]
+    print(all.to_text())
+    let list: Json = ["a", f"{2}", 3, -4, 5.0, false, 'y', none]
+    print(list.to_text())
+    let sum: Json = 1 + 2 * 3
+    let text: Json = "alone"
+    let null: Json = none
+    print(sum.to_text(), text.to_text(), null.to_text(), null.is_null())
+}
+//> {"text":"a \"b\"","new":"2!","int":1,"low":-5,"float":2.5,"yes":true,"no":false,"letter":"x","none":null}
+//> ["a","2",3,-4,5,false,"y",null]
+//> 7 "alone" null true
+
+=== empty ones, and one inside of another
+import { Json } from "std/json"
+
+fn main() {
+    let a: Json = []
+    let b: Json = [:]
+    let c: Json = [[], [:], [[]], ["a": [:], "b": []], [["c": [none]]]]
+    print(a.to_text(), b.to_text(), c.to_text())
+}
+//> [] {} [[],{},[[]],{"a":{},"b":[]},[{"c":[null]}]]
+
+=== the names keep their order
+import { Json } from "std/json"
+
+fn main() {
+    let a: Json = ["z": 1, "b": 2, "a": 3, "y": ["k": 1, "c": 2, "j": 3]]
+    print(a.to_text())
+}
+//> {"z":1,"b":2,"a":3,"y":{"k":1,"c":2,"j":3}}
+
+=== every size of number, with all of its digits
+import { Json, parse } from "std/json"
+
+fn main() {
+    let list: Json = [1i8, -2i16, 3i32, 4i64, 5u8, 6u16, 7u32, 8u64, 9i128, 10u128, 11usize, 12isize]
+    print(list.to_text())
+    let ends: Json = [int.max, int.min, u64.max, i128.max, i128.min, u128.max, u32.max, i8.min]
+    print(ends.to_text())
+    print(parse(&ends.to_text()) else { return } == ends)
+    let written: Json = [9223372036854775807, 9223372036854775808, 18446744073709551615, 18446744073709551616, -9223372036854775808, -9223372036854775809, 340282366920938463463374607431768211455]
+    print(written.to_text())
+    print(parse(&written.to_text()) else { return } == written)
+    let small: Json = [u64.max - u64.max, 5u128]
+    print(small == (parse("[0, 5]") else { return }))
+}
+//> [1,-2,3,4,5,6,7,8,9,10,11,12]
+//> [9223372036854775807,-9223372036854775808,18446744073709551615,170141183460469231731687303715884105727,-170141183460469231731687303715884105728,340282366920938463463374607431768211455,4294967295,-128]
+//> true
+//> [9223372036854775807,9223372036854775808,18446744073709551615,18446744073709551616,-9223372036854775808,-9223372036854775809,340282366920938463463374607431768211455]
+//> true
+//> true
+
+=== floats
+import { Json } from "std/json"
+
+fn main() {
+    let single = 0.1f32
+    let list: Json = [0.1, single, 16777216.0f32, 3.4e38f32, 1e300, -0.0, float.nan, float.inf, f32.nan, -f32.inf]
+    print(list.to_text())
+    let zero = list.at(1) else { return }
+    print(zero.as_num() else 0.0)
+}
+//> [0.1,0.1,16777216,3.4e+38,1e+300,-0,null,null,null,null]
+//> 0.1
+
+=== values from variables, and behind pointers
+import { Json } from "std/json"
+
+struct User { name: str, age: int, tall: bool, mark: char, size: f32 }
+
+fn show(user: &User, n: &int, m: &mut int) -> Json {
+    return ["name": user.name.copy(), "age": user.age, "tall": user.tall, "mark": user.mark, "size": user.size, "n": n, "m": m, "both": n + 1]
+}
+
+fn main() {
+    let user = User(name: "Kai", age: 30, tall: true, mark: 'k', size: 1.5)
+    let n = 1
+    let mut m = 2
+    print(show(&user, &n, &mut m).to_text())
+    for word in &["a", "b"] {
+        let one: Json = [word.copy()]
+        print(one.to_text())
+    }
+    for count in &[1, 2] {
+        let one: Json = ["count": count]
+        print(one.to_text())
+    }
+    let gone: Json = user.name
+    print(gone.to_text())
+}
+//> {"name":"Kai","age":30,"tall":true,"mark":"k","size":1.5,"n":1,"m":2,"both":2}
+//> ["a"]
+//> ["b"]
+//> {"count":1}
+//> {"count":2}
+//> "Kai"
+
+=== a Json inside
+import { Json } from "std/json"
+
+fn inner(n: int) -> Json { return ["n": n] }
+
+fn main() {
+    let one = inner(1)
+    let kept = inner(2)
+    let all: Json = [one, kept.copy(), inner(3), ["in": inner(4)], Json.Int(5), Json.Null]
+    print(all.to_text(), kept.to_text())
+}
+//> [{"n":1},{"n":2},{"n":3},{"in":{"n":4}},5,null] {"n":2}
+
+=== a name in a variable, and the same name from two of them
+import { Json } from "std/json"
+
+const KIND: &str = "kind"
+
+fn named(key: &str, own: str) -> Json { return [key.copy(): 1, own: 2, f"{key}!": 3, KIND.copy(): 4] }
+
+fn main() {
+    print(named("a", "b").to_text())
+    let twice = named("a", "a")
+    print(twice.to_text())
+    print(twice.get("a") else { return } == (named("x", "a").get("a") else { return }))
+}
+//> {"a":1,"b":2,"a!":3,"kind":4}
+//> {"a":1,"a":2,"a!":3,"kind":4}
+//> true
+
+=== arguments, fields, lists and maps
+import { Json } from "std/json"
+
+struct Reply { code: int, body: Json, extra: Json? = none }
+
+struct Log {
+    lines: [Json]
+
+    fn add(&mut self, line: Json) { self.lines.push(line) }
+
+    fn show(&self, more: &Json) { print(self.lines.len(), more.to_text()) }
+}
+
+fn text(data: Json) -> str { return data.to_text() }
+
+fn read(data: &Json) -> str { return data.to_text() }
+
+fn both(first: &Json, second: Json? = none) -> bool { return second == none }
+
+fn main() {
+    print(text(["ok": true]), text(5), text("a"), text(none), text([]))
+    print(read(&["ok": true]), read(&[1, none]), read(&[:]))
+    print(both(&[1]), both(&[1], [2]), both(&[1], second: 2), both(&[1], none))
+    let mut reply = Reply(code: 200, body: ["a": 1])
+    print(reply.body.to_text(), reply.extra == none)
+    reply.body = none
+    reply.extra = ["b": 2]
+    print(reply.body.to_text(), reply.extra == none)
+    let mut log = Log(lines: [1, "a", none])
+    log.add(["x": 1])
+    log.add(2.5)
+    log.lines.push("last")
+    log.lines.insert(0, ["first"])
+    log.lines[1] = false
+    log.show(&["more": log.lines.len()])
+    for line in &log.lines { print(line.to_text()) }
+    let mut named: [str: Json] = ["a": 1, "b": none]
+    named["c"] = ["d": 1]
+    named["e"] = "text"
+    print(named.len(), named["c"].to_text(), named["e"].to_text())
+    let fixed: [Json; 3] = [1, "b", none]
+    print(fixed[1].to_text())
+}
+//> {"ok":true} 5 "a" null []
+//> {"ok":true} [1,null] {}
+//> true false false true
+//> {"a":1} true
+//> null false
+//> 7 {"more":7}
+//> ["first"]
+//> false
+//> "a"
+//> null
+//> {"x":1}
+//> 2.5
+//> "last"
+//> 4 {"d":1} "text"
+//> "b"
+
+=== each arm for itself
+import { Json } from "std/json"
+
+fn by_when(k: int) -> Json {
+    return when k { 0 { 1 } 1 { "two" } 2 { none } 3 { [1, "a"] } 4 { ["k": k] } _ { k > 9 ? (k > 99 ? 'c' : 2.5) : [:] } }
+}
+
+fn by_if(k: int, name: &str) -> Json {
+    let found: Json = if k == 0 { name.copy() } else if k == 1 { k } else if k == 2 { none } else {
+        let twice = k * 2
+        ["twice": twice]
+    }
+    return found
+}
+
+fn main() {
+    for k in [0, 1, 2, 3, 4, 5, 10, 100] { print(by_when(k).to_text()) }
+    for k in 0..4 { print(by_if(k, "Ada").to_text()) }
+    let yes = true
+    let all: Json = [yes ? 1 : "a", !yes ? 1 : "a", yes ? none : 1, if yes { "b" } else { 2 }]
+    print(all.to_text())
+}
+//> 1
+//> "two"
+//> null
+//> [1,"a"]
+//> {"k":4}
+//> {}
+//> 2.5
+//> "c"
+//> "Ada"
+//> 1
+//> null
+//> {"twice":6}
+//> [1,"a",null,"b"]
+
+=== both sides of an else
+import { Json } from "std/json"
+
+fn find(n: int) -> int? { return n > 0 ? n : none }
+
+fn name_of(n: int) -> str? { return n > 0 ? f"n{n}" : none }
+
+fn load(n: int) -> int fails str {
+    if n < 0 { fail f"{n} is below 0" }
+    return n
+}
+
+fn body(n: int) -> Json? { return n > 0 ? ["n": n] : none }
+
+fn first(n: int) -> Json {
+    let data: Json = find(n) else { return "left" }
+    return [data]
+}
+
+fn main() {
+    for n in 0..2 {
+        let all: Json = [
+            "null": find(n) else none,
+            "same": find(n) else 0,
+            "text": find(n) else "nothing",
+            "list": find(n) else [n],
+            "name": name_of(n) else none,
+            "other": name_of(n) else 5,
+            "body": body(n) else none,
+            "line": body(n) else ["no": n],
+        ]
+        print(all.to_text())
+        print(first(n).to_text())
+    }
+    for n in [-1, 1] {
+        let a: Json = load(n) else none
+        let b: Json = load(n) else err { ["error": err] }
+        let c: Json = load(n) else _ { "wrong" }
+        let d: Json = load(n) else err {
+            print(err)
+            0
+        }
+        print(a.to_text(), b.to_text(), c.to_text(), d.to_text())
+    }
+    let counts = ["a": 1]
+    let found: Json = [counts.get("a") else none, counts.get("b") else none, counts.get("b") else 0]
+    print(found.to_text())
+}
+//> {"null":null,"same":0,"text":"nothing","list":[0],"name":null,"other":5,"body":null,"line":{"no":0}}
+//> "left"
+//> {"null":1,"same":1,"text":1,"list":1,"name":"n1","other":"n1","body":{"n":1},"line":{"n":1}}
+//> [1]
+//> -1 is below 0
+//> null {"error":"-1 is below 0"} "wrong" 0
+//> 1 1 1 1
+//> [1,null,0]
+
+=== a Json that can be missing
+import { Json } from "std/json"
+
+fn maybe(k: int) -> Json? {
+    if k == 0 { return none }
+    if k == 1 { return ["k": k] }
+    return k == 2 ? "two" : none
+}
+
+fn main() {
+    for k in 0..4 {
+        if let data = maybe(k) { print(data.to_text()) } else { print("no value") }
+    }
+    let mut kept: Json? = 5
+    print(kept == none)
+    kept = none
+    print(kept == none)
+    kept = [1]
+    print(kept == none)
+    let list: [Json?] = [1, none, ["a": none]]
+    for one in &list { if let data = one { print(data.to_text()) } else { print("no value") } }
+}
+//> no value
+//> {"k":1}
+//> "two"
+//> no value
+//> false
+//> true
+//> false
+//> 1
+//> no value
+//> {"a":null}
+
+=== errors, closures, loops and generic functions
+import { Json } from "std/json"
+
+struct Box[T] { value: T }
+
+fn check(n: int) -> int fails Json {
+    if n < 0 { fail ["error": "below 0", "n": n] }
+    return n
+}
+
+fn keep[T](value: T, more: Json) -> Box[T] {
+    print(more.to_text())
+    return Box(value: value)
+}
+
+fn same[T](value: T) -> T { return value }
+
+fn main() {
+    let n = check(-1) else err {
+        print(err.to_text())
+        0
+    }
+    let make: fn(int) -> Json = |n| ["n": n]
+    print(make(n).to_text())
+    let rows: [Json] = [1, 2, 3].map(|n| ["n": n])
+    print(rows.len())
+    let box = keep(1, ["more": [1, 2]])
+    print(box.value)
+    let inside: Box[Json] = Box(value: ["a": 1])
+    print(inside.value.to_text())
+    let given: Json = same(["b": 2])
+    print(given.to_text())
+    let mut all: [Json] = []
+    for i in 0..3 {
+        if i == 1 { continue }
+        all.push(["i": i, "even": i % 2 == 0])
+    }
+    print(all.len(), all[1].to_text())
+}
+//> {"error":"below 0","n":-1}
+//> {"n":0}
+//> 3
+//> {"more":[1,2]}
+//> 1
+//> {"a":1}
+//> {"b":2}
+//> 2 {"i":2,"even":true}
+
+=== closures that keep what they use, tasks and loops over an own type
+import "std/sync"
+import { Json } from "std/json"
+
+struct Steps {
+    at: int
+
+    fn next(&mut self) -> int? {
+        if self.at == 3 { return none }
+        self.at += 1
+        return self.at
+    }
+}
+
+fn of(data: Json) -> Json { return data }
+
+fn keep(f: fn() -> Json) -> Json { return f() }
+
+fn many[T](items: &[T], more: int, id: fn(&T) -> int) -> Json {
+    let mut all: [Json] = []
+    for item in items { all.push(["id": id(item), "more": [more, [:]]]) }
+    return of(["all": all.len(), "first": all[0].copy()])
+}
+
+fn main() {
+    let base = 5
+    let text = str("own")
+    print(keep(|| of(["base": base, "in": [base, base + 1], "text": text.copy()])).to_text())
+    let task = sync.spawn(|| of(["from": "task", "n": base]))
+    print(task.wait().to_text())
+    for n in Steps(at: 0) {
+        let one: Json = ["n": n, "odd": n % 2 == 0 ? none : n]
+        print(one.to_text())
+    }
+    print(many(&["a", "b"], 3, |text| text.len() as int).to_text())
+    for one in &["x", "y"].map(|name| of([name.copy()])) { print(one.to_text()) }
+}
+//> {"base":5,"in":[5,6],"text":"own"}
+//> {"from":"task","n":5}
+//> {"n":1,"odd":1}
+//> {"n":2,"odd":null}
+//> {"n":3,"odd":3}
+//> {"all":2,"first":{"id":1,"more":[3,{}]}}
+//> ["x"]
+//> ["y"]
+
+=== default values
+import { Json } from "std/json"
+
+struct Options { data: Json = ["a": 1], list: [Json] = [1, "b"], empty: Json = none, maybe: Json? = none }
+
+fn send(body: Json = [:], code: int = 200) { print(code, body.to_text()) }
+
+fn main() {
+    send()
+    send(["x": 1])
+    send(code: 5)
+    let o = Options()
+    print(o.data.to_text(), o.list.len(), o.empty.to_text(), o.maybe == none)
+    let p = Options(data: none, maybe: 1)
+    print(p.data.to_text(), p.maybe == none)
+}
+//> 200 {}
+//> 200 {"x":1}
+//> 5 {}
+//> {"a":1} 2 null true
+//> null false
+
+=== without a type it stays what it was
+import { Json } from "std/json"
+
+fn same[T](value: T) -> T { return value }
+
+fn main() {
+    let map = ["a": 1]
+    let list = [1, 2]
+    print(map, list, same(["b": 2]), same([3]))
+    let data: Json = ["a": 1]
+    let yes = true
+    let maybe = yes ? none : data.copy()
+    print(maybe == none)
+    let other = if !yes { data.copy() } else if yes { none } else { none }
+    print(other == none)
+}
+//> {"a": 1} [1, 2] {"b": 2} [3]
+//> true
+//> true
+
+=== everything closes once, and in the usual order
+import { Json } from "std/json"
+
+struct Noisy {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+
+    fn text(&self) -> str { return f"<{self.name}>" }
+}
+
+fn make(name: &str) -> Noisy { return Noisy(name: name.copy()) }
+
+fn load(n: int) -> str fails str {
+    if n == 1 { fail "stop" }
+    return f"ok {n}"
+}
+
+fn all(n: int) -> Json fails str {
+    return ["first": make("a").text(), "second": try load(n), "third": [make("b").text()]]
+}
+
+fn main() {
+    print((all(0) else { return }).to_text())
+    let data = all(1) else err { ["error": err] }
+    print(data.to_text())
+}
+//> close b
+//> close a
+//> {"first":"<a>","second":"ok 0","third":["<b>"]}
+//> close a
+//> {"error":"stop"}

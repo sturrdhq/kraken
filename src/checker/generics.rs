@@ -225,8 +225,9 @@ pub(super) struct Findings {
     pub(super) nothing: Nothing,
     /// The calls that leave out something with a default value.
     pub(super) defaults: HashMap<Span, Vec<LeftOut>>,
-    /// What stands where a `Json` is needed and becomes one. See `short_json`.
-    pub(super) json: HashMap<Span, Part>,
+    /// What stands where a `Json` is needed and becomes one. See `short_json`. If a place is there more than once, the last
+    /// one counts. What is only tried out takes its own away again.
+    pub(super) json: Vec<(Span, Part)>,
 }
 
 // =============================================================================
@@ -1703,7 +1704,7 @@ impl<'p> ProgramChecker<'p> {
             self.answers = std::mem::take(&mut checker.answers);
             if !checker.findings.defaults.is_empty() || !checker.findings.json.is_empty() {
                 let calls = std::mem::take(&mut checker.findings.defaults);
-                let parts = std::mem::take(&mut checker.findings.json);
+                let parts = std::mem::take(&mut checker.findings.json).into_iter().collect();
                 let mut found = Defaults { calls, values: &self.registry.defaults, next: &mut next_copy };
                 let body = &mut decl.get_or_insert_with(|| f.clone()).body;
                 walk_block(body, &mut found);
@@ -2340,6 +2341,7 @@ struct State {
     reported: usize,
     locks: Held,
     temps: usize,
+    json: usize,
     /// How many states each loop around it has.
     frames: Vec<(usize, usize)>,
 }
@@ -2388,6 +2390,7 @@ impl<'a> FnChecker<'a> {
             reported: self.diagnostics.len(),
             locks: self.held(),
             temps: self.temp_count,
+            json: self.findings.json.len(),
             frames: self.loop_frames.iter().map(|f| (f.break_states.len(), f.continue_states.len())).collect(),
         }
     }
@@ -2397,6 +2400,7 @@ impl<'a> FnChecker<'a> {
         self.settled_loops = before.settled;
         self.take_errors_after(before.reported);
         self.unlock_to(before.locks);
+        self.findings.json.truncate(before.json);
         self.open_temps.retain(|t| t.id < before.temps);
         for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(before.frames) {
             frame.break_states.truncate(breaks);
@@ -2661,7 +2665,9 @@ impl<'a> FnChecker<'a> {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && is_read_as(expected, &ty))
+            ty.is_none_or(|ty| {
+                is_assignable(me.registry, expected, &ty) || copied && is_read_as(expected, &ty) || short_json::is_given(expected, &ty)
+            })
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
@@ -2695,7 +2701,7 @@ impl<'a> FnChecker<'a> {
                 let (actual, _) = self.type_of(arg);
                 let wanted = self.filled_in_call(written, params, &other);
                 wanted.is_none_or(|wanted| {
-                    if is_assignable(self.registry, &wanted, &actual) || quoted_fits(arg, &wanted) {
+                    if is_assignable(self.registry, &wanted, &actual) || quoted_fits(arg, &wanted) || short_json::is_given(&wanted, &actual) {
                         return true;
                     }
                     has_copies = true;

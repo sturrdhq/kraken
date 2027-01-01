@@ -12,7 +12,7 @@
 //! The checker decides that for each text. It writes down the texts in quotes that aren't a `&str` in
 //! `Findings::expr_types`. The IR reads it there, so the two always agree.
 
-use super::short_json::{is_json, wants_json};
+use super::short_json::{is_written_json, wants_json};
 use super::written::{Edits, copied, copy_without_sign};
 use super::*;
 
@@ -119,7 +119,7 @@ fn is_open(expr: &Expr) -> bool {
 /// if one of them is a `str`, they all are, as in `yes ? "a" : (no ? name : "b")`. For a `Json`, a `none` in a branch would
 /// become null, although nothing says that a `Json` is needed.
 pub(super) fn known_so_far<'t>(ty: &'t Type, next: Option<&Expr>) -> Option<&'t Type> {
-    Some(ty).filter(|ty| **ty != Type::StrView && !is_json(ty) || !next.is_some_and(is_open))
+    Some(ty).filter(|ty| **ty != Type::StrView && !wants_json(ty) || !next.is_some_and(is_open))
 }
 
 /// Whether `next` is formatted text at the end of a block and would be a `&str` because the values so far are a `ty`. It would
@@ -200,9 +200,11 @@ fn only_copies(expr: &Expr) -> Vec<Span> {
     others.iter().filter(|_| are_copies).map(|other| other.span).collect()
 }
 
-/// Whether `expr` can be a `wanted` if each text in quotes in it becomes a `str` where that needs one.
+/// Whether `expr` can be a `wanted` if each text in quotes in it becomes a `str` where that needs one. The same for what is
+/// written as a `Json`.
 pub(super) fn quoted_fits(expr: &Expr, wanted: &Type) -> bool {
     match (&expr.kind, wanted.in_sum()) {
+        (_, ty) if wants_json(ty) => is_written_json(expr),
         (ExprKind::Literal(Literal::Str(_)), ty) => matches!(ty, Type::Str | Type::StrView) || *ty == bytes_view(),
         (ExprKind::List(items), Type::List(item) | Type::Array(item, _)) => items.iter().all(|e| quoted_fits(e, item)),
         (ExprKind::Map(entries), Type::Map(k, v)) => entries.iter().all(|(a, b)| quoted_fits(a, k) && quoted_fits(b, v)),

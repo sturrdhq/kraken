@@ -51,13 +51,9 @@ pub(super) struct Given {
     stars: usize,
 }
 
-pub(super) fn is_json(ty: &Type) -> bool {
-    matches!(ty, Type::Enum(name) if name == JSON)
-}
-
-/// True for a `Json` and a `Json?`.
+/// True for a `Json` and a `Json?`, but not for a pointer to one.
 pub(super) fn wants_json(ty: &Type) -> bool {
-    is_json(ty.in_sum())
+    matches!(ty.in_sum(), Type::Enum(name) if name == JSON)
 }
 
 /// The type of a written number that is too large for an `int`. A `Json` keeps all of its digits.
@@ -70,9 +66,14 @@ fn json() -> Type {
     Type::Enum(JSON.to_string())
 }
 
-/// Whether `value` can only be meant as a `Json`, if the value before its `else` is something else.
-fn is_written_json(value: &Expr) -> bool {
-    matches!(value.kind, ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Literal(Literal::None))
+/// Whether `value` is written in a form that can be a `Json`, whatever is inside of it.
+pub(super) fn is_written_json(value: &Expr) -> bool {
+    matches!(value.kind, ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Literal(_) | ExprKind::Format(_))
+}
+
+/// Whether a number, a `bool`, a `char` or a `str` of the type `ty` is there where a `Json` is `wanted`.
+pub(super) fn is_given(wanted: &Type, ty: &Type) -> bool {
+    wants_json(wanted) && Given::of(ty).is_some()
 }
 
 impl Given {
@@ -141,7 +142,7 @@ impl<'a> FnChecker<'a> {
     }
 
     fn is_part(&mut self, span: Span, part: Part) -> ExprInfo {
-        self.findings.json.insert(span, part);
+        self.findings.json.push((span, part));
         ExprInfo::primitive(json())
     }
 
@@ -179,7 +180,8 @@ impl<'a> FnChecker<'a> {
     /// The type to expect of the `fallback` in `a else fallback`, if that is a `Json` although `a` gives a `found`.
     pub(super) fn json_after_else(&self, expected: Option<&Type>, found: &Type, fallback: Option<&Expr>) -> Option<Type> {
         let is_other = expected.is_some_and(wants_json) && !found.is_error() && !wants_json(found);
-        (is_other && fallback.is_some_and(is_written_json)).then(json)
+        let only_json = |value: &Expr| matches!(value.kind, ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Literal(Literal::None));
+        (is_other && fallback.is_some_and(only_json)).then(json)
     }
 
     /// Makes both sides of `a else b` a `Json`, if one is needed and they have different types. `found` is the value that
