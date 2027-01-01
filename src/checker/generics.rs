@@ -11,13 +11,14 @@ use super::closure_return::CLOSURE_RETURN;
 use super::*;
 use super::calls::results;
 use super::chains::{Chains, ListCall, Places, name_the_chains};
-use super::defaults::{self, Defaults, LeftOut, PutIn};
+use super::defaults::{self, Copies, Defaults, LeftOut, PutIn};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
 use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
 use super::quoted::Late;
+use super::short_json::{self, Part, ShortJson};
 use super::stmts::is_assignable;
 use super::numbers::{becomes_number, number_behind, with_stars};
 use super::taken::TakenAlong;
@@ -224,6 +225,8 @@ pub(super) struct Findings {
     pub(super) nothing: Nothing,
     /// The calls that leave out something with a default value.
     pub(super) defaults: HashMap<Span, Vec<LeftOut>>,
+    /// What stands where a `Json` is needed and becomes one. See `short_json`.
+    pub(super) json: HashMap<Span, Part>,
 }
 
 // =============================================================================
@@ -1688,6 +1691,7 @@ impl<'p> ProgramChecker<'p> {
         let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
         let mut places = Places::new();
         let mut next_copy = defaults::FIRST_PLACE;
+        let mut next_json = short_json::FIRST_PLACE;
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1697,10 +1701,13 @@ impl<'p> ProgramChecker<'p> {
             checker.answers = std::mem::take(&mut self.answers).for_types_in(&self.registry);
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             self.answers = std::mem::take(&mut checker.answers);
-            if !checker.findings.defaults.is_empty() {
+            if !checker.findings.defaults.is_empty() || !checker.findings.json.is_empty() {
                 let calls = std::mem::take(&mut checker.findings.defaults);
+                let parts = std::mem::take(&mut checker.findings.json);
                 let mut found = Defaults { calls, values: &self.registry.defaults, next: &mut next_copy };
-                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut found);
+                let body = &mut decl.get_or_insert_with(|| f.clone()).body;
+                walk_block(body, &mut found);
+                walk_block(body, &mut ShortJson { parts, places: Copies { next: &mut next_json } });
                 continue;
             }
             checker.findings.settled_sites.extend(settled_sites.drain());

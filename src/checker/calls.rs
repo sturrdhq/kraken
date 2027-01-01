@@ -3,6 +3,7 @@ use super::borrows::View;
 use super::defaults::is_put_in;
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
+use super::short_json;
 use super::*;
 use crate::names::{module_of, name_before};
 use crate::types::{GET_OR_INSERT, STRING};
@@ -947,7 +948,8 @@ impl<'a> FnChecker<'a> {
             let errors = self.diagnostics.len();
             // After a mistake, `info` has no type any more.
             let given = leaves_out.then(|| info.ty.clone());
-            self.check_type_for(pty, &mut info, &arg.value, Wanted::Param(*pspan));
+            let wanted = if short_json::is_written(span) { Wanted::Here } else { Wanted::Param(*pspan) };
+            self.check_type_for(pty, &mut info, &arg.value, wanted);
             if let Some(given) = given.filter(|_| self.diagnostics.len() > errors) {
                 self.or_with_name(&sig.params[arg_infos.len()..], &args[arg_infos.len() - self_count..], &given);
             }

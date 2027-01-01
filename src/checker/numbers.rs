@@ -66,7 +66,7 @@ pub(super) fn is_changing_number(ty: &Type) -> bool {
 }
 
 /// How many pointers are in front of the value.
-fn count_pointers(ty: &Type) -> usize {
+pub(super) fn count_pointers(ty: &Type) -> usize {
     match ty {
         Type::Ref { inner, .. } => 1 + count_pointers(inner),
         _ => 0,

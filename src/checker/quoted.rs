@@ -12,6 +12,7 @@
 //! The checker decides that for each text. It writes down the texts in quotes that aren't a `&str` in
 //! `Findings::expr_types`. The IR reads it there, so the two always agree.
 
+use super::short_json::{is_json, wants_json};
 use super::written::{Edits, copied, copy_without_sign};
 use super::*;
 
@@ -115,9 +116,10 @@ fn is_open(expr: &Expr) -> bool {
 }
 
 /// The type to expect of `next`, after values that are a `ty` so far. For a `&str` that is none if `next` has branches:
-/// if one of them is a `str`, they all are, as in `yes ? "a" : (no ? name : "b")`.
+/// if one of them is a `str`, they all are, as in `yes ? "a" : (no ? name : "b")`. For a `Json`, a `none` in a branch would
+/// become null, although nothing says that a `Json` is needed.
 pub(super) fn known_so_far<'t>(ty: &'t Type, next: Option<&Expr>) -> Option<&'t Type> {
-    Some(ty).filter(|ty| **ty != Type::StrView || !next.is_some_and(is_open))
+    Some(ty).filter(|ty| **ty != Type::StrView && !is_json(ty) || !next.is_some_and(is_open))
 }
 
 /// Whether `next` is formatted text at the end of a block and would be a `&str` because the values so far are a `ty`. It would
@@ -155,10 +157,11 @@ fn copy_of(expr: &Expr) -> Edits {
 }
 
 /// The mistake of an `actual` where a `wanted` is needed, which has a text of its own.
-fn needs_copy(wanted: &Type, actual: &Type, expr: &Expr) -> Diagnostic {
+pub(super) fn needs_copy(wanted: &Type, actual: &Type, expr: &Expr) -> Diagnostic {
+    let owner = if wants_json(wanted) { "Json" } else { "str" };
     let found = Diagnostic::error(format!("type mismatch: expected `{wanted}`, found `{actual}`"), expr.span)
         .with_code("missing-copy")
-        .with_note(format!("a `str` has a text of its own, and a `{actual}` only points to one"))
+        .with_note(format!("a `{owner}` has a text of its own, and a `{actual}` only points to one"))
         .with_help("copy the text");
     Diagnostic { change: copy_of(expr), ..found }
 }

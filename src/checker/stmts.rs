@@ -1,3 +1,4 @@
+use super::short_json::wants_json;
 use super::*;
 use crate::types::{CHANNEL, SENDER};
 
@@ -1559,6 +1560,9 @@ impl<'a> FnChecker<'a> {
             if *expected != actual.ty {
                 self.add_new_views(expected, &mut actual.borrowed_vars);
             }
+            return expected.clone();
+        }
+        if wants_json(expected) && value.is_some_and(|value| self.becomes_json(actual, value)) {
             return expected.clone();
         }
         let after = ExprInfo {

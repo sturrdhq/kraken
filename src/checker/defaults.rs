@@ -19,7 +19,7 @@ use super::stmts::is_assignable;
 use super::temporary::name_with_length;
 use super::traits::is_name_of;
 use super::wording::{count, or_similar, short};
-use super::{FnChecker, is_builtin_type, json};
+use super::{FnChecker, is_builtin_type, json, short_json};
 
 /// The hidden places of default values in a function have the numbers from here on. The others that the checker makes are
 /// smaller.
@@ -28,7 +28,7 @@ pub(super) const FIRST_PLACE: usize = 1 << 16;
 /// True for a part of a default value that was put into a call. It was checked where it is written, and what is private there
 /// can be used there.
 pub(super) fn is_put_in(span: Span) -> bool {
-    span.hidden_number().is_some_and(|n| n >= FIRST_PLACE)
+    span.hidden_number().is_some_and(|n| (FIRST_PLACE..short_json::FIRST_PLACE).contains(&n))
 }
 
 /// The same for the ones in the code that reads JSON. A struct in one of them can leave out something as well, and that has
@@ -51,12 +51,12 @@ pub(super) struct LeftOut {
 }
 
 /// Gives out hidden places. Each has a number of its own in this function.
-struct Copies<'n> {
-    next: &'n mut usize,
+pub(super) struct Copies<'n> {
+    pub(super) next: &'n mut usize,
 }
 
 impl Copies<'_> {
-    fn place(&mut self, call: Span) -> Span {
+    pub(super) fn place(&mut self, call: Span) -> Span {
         *self.next += 1;
         call.shown().hidden(*self.next - 1)
     }

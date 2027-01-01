@@ -1,0 +1,56 @@
+// A value that stands where a `Json` is needed becomes one: `let answer: Json = ["ok": true]`. The compiler writes the calls
+// of these functions, see `src/checker/short_json.rs`. So only this module knows what is inside a `Json`.
+
+// lint: allow(unused-function)
+fn object_of(members: [Member]) -> Json { return Json.Object(members) }
+
+// lint: allow(unused-function)
+fn member_of(name: str, value: Json) -> Member { return Member(name: name, value: value) }
+
+// lint: allow(unused-function)
+fn array_of(items: [Json]) -> Json { return Json.Array(items) }
+
+// lint: allow(unused-function)
+fn null_of() -> Json { return Json.Null }
+
+// lint: allow(unused-function)
+fn bool_of(value: bool) -> Json { return Json.Bool(value) }
+
+// lint: allow(unused-function)
+fn text_of(text: str) -> Json { return Json.Str(text) }
+
+// lint: allow(unused-function)
+fn letter_of(letter: char) -> Json { return Json.Str(f"{letter}") }
+
+// lint: allow(unused-function)
+fn int_of(value: int) -> Json { return Json.Int(value) }
+
+// The larger numbers keep all of their digits. `parse` reads them in the same way.
+
+// lint: allow(unused-function)
+fn u64_of(value: u64) -> Json {
+    if value <= int.max as u64 { return Json.Int(value as int) }
+    return Json.BigInt(BigInt(digits: f"{value}"))
+}
+
+// lint: allow(unused-function)
+fn i128_of(value: i128) -> Json {
+    if value >= int.min as i128 && value <= int.max as i128 { return Json.Int(value as int) }
+    return Json.BigInt(BigInt(digits: f"{value}"))
+}
+
+// lint: allow(unused-function)
+fn u128_of(value: u128) -> Json {
+    if value <= int.max as u128 { return Json.Int(value as int) }
+    return Json.BigInt(BigInt(digits: f"{value}"))
+}
+
+// lint: allow(unused-function)
+fn num_of(value: float) -> Json { return Json.Num(value) }
+
+/// 0.1 stays 0.1. As a `float`, it would be 0.10000000149011612.
+// lint: allow(unused-function)
+fn num32_of(value: f32) -> Json {
+    if !value.is_finite() { return Json.Num(value as float) }
+    return Json.Num(f"{value}".parse_float() else value as float)
+}
