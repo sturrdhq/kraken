@@ -24,7 +24,7 @@ const MOST_DB_PAGES: int = 262144
 /// A repository isn't asked again before this time is over, whoever wants it.
 const SECONDS_BETWEEN_READS: int = 60
 
-const DAY: int = 86400
+pub const DAY: int = 86400
 
 /// What came of an address that somebody has sent in.
 pub enum Sent {
@@ -495,9 +495,10 @@ pub struct Packages {
             &[Value.Text(key.copy()), Value.Int(now)],
         )
         if !is_gone { return }
+        // It can be a mistake of the other server, so for a week the question comes every day, and then once a week.
         try self.change(
-            "UPDATE packages SET gone_since = COALESCE(gone_since, ?2), next_at = ?3 WHERE key = ?1",
-            &[Value.Text(key), Value.Int(now), Value.Int(now + 7 * DAY)],
+            "UPDATE packages SET gone_since = COALESCE(gone_since, ?2), next_at = CASE WHEN gone_since < ?3 THEN ?4 ELSE next_at END WHERE key = ?1",
+            &[Value.Text(key), Value.Int(now), Value.Int(now - 7 * DAY), Value.Int(now + 7 * DAY)],
         )
     }
 

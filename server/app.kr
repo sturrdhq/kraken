@@ -1,6 +1,9 @@
 import { Config } from "config"
 import { MOST_FOR_ONE, MOST_SHARES, Store } from "db"
 import { Downloads } from "downloads"
+import { PackagePages } from "package_pages"
+import { Packages } from "packages"
+import { keep_reading } from "reader"
 import { Runner } from "runner"
 import "std/clock"
 import "std/fs"
@@ -19,14 +22,25 @@ import "std/net"
 import "std/os"
 import "std/path"
 import "std/sync"
-import { Formatted, Found, Hooks, Program, Ran, Snippet, Trouble, Website } from "website"
+import { Shared } from "std/sync"
+import {
+    Formatted,
+    Found,
+    Hooks,
+    Program,
+    Ran,
+    Snippet,
+    Trouble,
+    Website,
+    add_safety,
+} from "website"
 
 /// What the `Website` hooks need. Many requests use it at the same time.
 pub struct AppState {
     site_root: str
     docs_root: str
     store: Store
-    runner: Runner
+    runner: Shared[Runner]
     clock_override: int?
 }
 
@@ -34,13 +48,26 @@ pub struct AppState {
 struct App {
     website: Website[AppState]
     downloads: Downloads
+    // None without a database for them.
+    packages: PackagePages?
     state: AppState
     visitor_header: str
 
     /// Answers one request. The website has its own routes, and its own pages for errors.
     fn answer(&self, request: &Request) -> Response {
-        let download = self.downloads.answer(request)
-        return download else self.website.handle(&self.state, request, self.visitor(request))
+        if let download = self.downloads.answer(request) { return download }
+        if let packages = &self.packages {
+            if let page = packages.answer(
+                request,
+                self.visitor(request),
+                current_time_sec(&self.state),
+            ) {
+                let mut response = page
+                add_safety(&mut response)
+                return response
+            }
+        }
+        return self.website.handle(&self.state, request, self.visitor(request))
     }
 
     /// Who sent the request, for the limits of each visitor. Without a proxy, that is the other end of the
@@ -68,11 +95,12 @@ pub struct Server {
             site_root: try fs.real_path(&config.site_dir),
             docs_root: try fs.real_path(&config.docs_dir),
             store: try Store.open(&config.db_path),
-            runner: Runner.new(&config.kraken_bin, &config.sandbox_bin),
+            runner: sync.shared(Runner.new(&config.kraken_bin, &config.sandbox_bin)),
             clock_override: none,
         )
         let website = try Website[AppState].new(make_hooks(), &state, &config.github)
         let downloads = try Downloads.read(&config.download_dir)
+        let packages = try open_packages(config, &state)
         let indexed = try state.store.index_docs(&state.docs_root, website.docs())
         return Server(
             host: config.host.copy(),
@@ -80,6 +108,7 @@ pub struct Server {
             app: App(
                 website: website,
                 downloads: downloads,
+                packages: packages,
                 state: state,
                 visitor_header: config.visitor_header.to_lower(),
             ),
@@ -104,6 +133,22 @@ pub struct Server {
         try server.listen_on(listener)
         os.eprint("kraken-site stopped cleanly")
     }
+}
+
+/// Opens the package index, if there is a database for it, and starts to read packages.
+fn open_packages(config: &Config, state: &AppState) -> PackagePages? fails str {
+    if config.packages_db.is_empty() { return none }
+    let pages = try PackagePages.new(
+        try Packages.open(&config.packages_db),
+        try fs.read_file(&path.join(&state.site_root, "templates/package.html")),
+        try fs.read_file(&path.join(&state.site_root, "templates/packages.html")),
+        &config.github,
+        &config.home,
+    )
+    let own = try Packages.open(&config.packages_db)
+    let runner = state.runner.share()
+    sync.spawn_os(|| keep_reading(own, runner))
+    return pages
 }
 
 fn server_config() -> ServerConfig {
@@ -148,11 +193,11 @@ fn hook_read_file(state: &AppState, rel_path: &str) -> [u8]? {
 }
 
 fn hook_run(state: &AppState, program: &Program, visitor: &str) -> Ran fails Trouble {
-    return try state.runner.run_program(program, visitor)
+    return try state.runner.get().run_program(program, visitor)
 }
 
 fn hook_format(state: &AppState, program: &Program, visitor: &str) -> Formatted fails Trouble {
-    return try state.runner.format_program(program, visitor)
+    return try state.runner.get().format_program(program, visitor)
 }
 
 fn hook_search(state: &AppState, words: &str, _visitor: &str) -> [Found] fails Trouble {

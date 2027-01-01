@@ -1,0 +1,30 @@
+/* The package index: the list, the form for an address, and the page of a package. It comes after docs.css. */
+
+.package .tabs a[aria-current], .packages .tabs a[aria-current] { border-color: var(--coral); color: var(--ink); }
+.body h1 small { font-family: var(--mono); font-weight: 700; font-size: 20px; letter-spacing: 0; color: var(--grey); }
+.body .src { margin-left: 8px; font-family: var(--text); font-weight: 600; font-size: 14px; color: var(--grey); text-decoration: none; opacity: 0; }
+.body :is(h2, h3):hover .src, .body .src:focus-visible { opacity: 1; }
+@media (hover: none) { .body .src { opacity: 1; } }
+.body pre { overflow-wrap: normal; }
+.body pre:has(> .language-kraken) { padding-left: 18px; }   /* there are no numbers of lines here */
+.body a.btn { text-decoration: none; }
+
+/* What is wrong with a version */
+.body blockquote.bad { border-left: 4px solid var(--coral); }
+.body blockquote.bad::before { background: var(--coral); }
+.body blockquote pre { margin-top: 10px; padding: 10px 14px; }
+
+/* An address, and a button */
+.add { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+.add input[type="text"] { flex: 1 1 320px; min-width: 0; height: 48px; padding: 0 14px; border: 2px solid var(--line); border-radius: 8px; background: var(--ground); color: var(--ink); font-family: var(--mono); font-size: 16px; }
+.add input[type="text"]:focus { outline: 0; border-color: var(--ink); }
+.add .btn { height: 48px; cursor: pointer; font-family: var(--text); }
+.go { margin-top: 20px; }
+.packages .body > ul:not(.found) { border-top: 0; margin-top: 14px; }
+.packages .body > ul:not(.found) li { padding: 4px 0 4px 22px; border: 0; }
+.packages .body > ul:not(.found) li::before { content: ""; top: 15px; }
+.packages .body > ul:not(.found) li p { margin-top: 0; color: inherit; }
+
+/* A package in the list */
+.found small { margin-left: 6px; font-family: var(--mono); font-weight: 700; font-size: 14px; color: var(--grey); }
+.packages .found .at { margin-top: 4px; font-family: var(--mono); font-size: 14px; line-height: 22px; }

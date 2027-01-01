@@ -2,7 +2,7 @@ import { Request, Response, Status } from "http"
 import escape_html from "markdown"
 import { Values, fill } from "template"
 
-fn redirect(address: &str) -> Response {
+pub fn redirect(address: &str) -> Response {
     let mut response = Response.redirect(Status.Found, address) else _ {
         return Response.error(Status.InternalServerError)
     }
@@ -12,7 +12,7 @@ fn redirect(address: &str) -> Response {
 
 /// Headers for every response. The browser then only uses files from the website itself, and nobody can
 /// put a page into a frame.
-fn add_safety(response: &mut Response) {
+pub fn add_safety(response: &mut Response) {
     // The scripts and the docs set colours and places with `style="…"`, so that is allowed. It can't run
     // anything. `<style>` and scripts in a page stay forbidden.
     let rules = [
@@ -31,14 +31,14 @@ fn add_safety(response: &mut Response) {
     add_header(response, "referrer-policy", "same-origin")
 }
 
-fn html_answer(status: Status, html: &str) -> Response {
+pub fn html_answer(status: Status, html: &str) -> Response {
     let mut response = Response.html(status, html)
     add_header(&mut response, "cache-control", "no-store")
     return response
 }
 
 /// An error as a page, or as JSON for the addresses that scripts use.
-fn error_page(request: &Request, status: Status) -> Response {
+pub fn error_page(request: &Request, status: Status) -> Response {
     let reason = status.reason()
     if request.path.starts_with("/api/") { return api_error(status, reason) }
     let help = when status {

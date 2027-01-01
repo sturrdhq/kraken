@@ -86,12 +86,12 @@ fn trouble_status(trouble: Trouble) -> Status {
     }
 }
 
-fn api_answer(status: Status, members: [Member]) -> Response {
+pub fn api_answer(status: Status, members: [Member]) -> Response {
     let mut response = Response.json(status, &Json.Object(members).to_text())
     add_header(&mut response, "cache-control", "no-store")
     return response
 }
 
-fn api_error(status: Status, message: &str) -> Response {
+pub fn api_error(status: Status, message: &str) -> Response {
     return api_answer(status, [Member.new("error", Json.Str(str(message)))])
 }
