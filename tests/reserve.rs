@@ -369,6 +369,48 @@ fn main() {
 }
 "#;
 
+const WORDS: &str = r#"
+fn bool_last(t: &mut str, n: int) { t.push_str(f",{n > 3}") }
+
+fn char_last(t: &mut str, c: char) { t.push_str(f",{c}") }
+
+fn main() {
+    let filled = "................................"
+    let mut wrong = 0
+    for used in 0..32 {
+        for room in used..40 {
+            for n in [1, 9] {
+                let mut t = str("")
+                t.reserve(room)
+                t.push_str(filled[..used])
+                bool_last(&mut t, n)
+                let word = if n > 3 { "true" } else { "false" }
+                if t != f"{filled[..used]},{word}" { wrong += 1 }
+            }
+            for c in ['a', 'é', '€', '😀'] {
+                let mut t = str("")
+                t.reserve(room)
+                t.push_str(filled[..used])
+                char_last(&mut t, c)
+                if t != f"{filled[..used]},{c}" { wrong += 1 }
+            }
+        }
+    }
+    print(wrong)
+}
+"#;
+
+/// `true`, `false` and a letter go straight into a text that has only room for the longest of them.
+#[test]
+fn words_and_letters_are_added_with_any_room() {
+    let dir = TempDir::new("words");
+    for how in ["--debug", "--release"] {
+        let out = dir.kraken(&["run", how], WORDS);
+        assert!(out.status.success(), "{how}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n", "{how}");
+    }
+}
+
 /// Numbers go straight into a text that has room for the largest ones, and over the stack into one that hasn't. The result is
 /// the same with each amount of room.
 #[test]
