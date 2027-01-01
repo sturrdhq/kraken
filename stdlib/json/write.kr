@@ -289,6 +289,7 @@ fn with_room(_bytes: usize) -> str { return str("") }
 fn list_room(bytes: usize) -> usize { return bytes }
 
 /// Gives back the memory that a finished text doesn't need, if it is more than after growing.
+// lint: allow(unused-function)
 fn fit_text(_out: &mut str) {}
 
 /// The same for a value with a list or a map in it.
