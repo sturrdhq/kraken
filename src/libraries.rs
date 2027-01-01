@@ -2,21 +2,23 @@
 //! libraries name in turn.
 //!
 //! Nothing of a library runs here, and nothing outside of its folder is read. Its files follow rules that hold on every
-//! system: no links, no names that a Mac can't tell apart, and no C.
+//! system: no links, and no names that a Mac can't tell apart. Its C code is in folders of its own, and every file in them
+//! belongs to it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::{fs, io};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::ast::Item;
+use crate::c_code::Settings;
 use crate::diagnostics::why_unreadable;
 use crate::git::{Entry, Kind, MAX_ENTRIES};
 use crate::manifest::{self, Dependency, From, Manifest, Problem, SOURCES, in_file};
 use crate::reach;
-use crate::releases::{self, Asked, Built, Found};
-use crate::span::Diagnostic;
+use crate::releases::{self, Asked, Built, Found, WithC};
+use crate::span::{Diagnostic, Span};
 use crate::versions::{Chosen, Release};
 use crate::{lexer, parser};
 
@@ -45,6 +47,8 @@ pub struct Library {
     /// What it can reach outside of a program, as `kraken.lock` says.
     pub uses: Option<Vec<reach::Kind>>,
     pub texts: Arc<Texts>,
+    /// Its C code, which is built with these settings alone.
+    pub c: Settings,
 }
 
 /// The `.kr` files of a library by their paths below `src`. They were checked, so they are never read from the disk again.
@@ -152,6 +156,7 @@ fn join(folders: Folders, found: Option<Found>) -> (Words, Vec<Library>) {
                     uses: if let Id::Git(release) = &id { uses.remove(release) } else { None },
                     release: if let Id::Git(release) = id { Some(release) } else { None },
                     texts: Arc::new(texts),
+                    c: manifest.c,
                 });
                 new
             }
@@ -213,17 +218,31 @@ fn open(word: &str, folder: PathBuf) -> Result<(Manifest, Texts), Problem> {
     no_link(&folder.join(manifest::FILE))?;
     let main = folder.join(SOURCES).join("main.kr");
     let is_program = fs::symlink_metadata(&main).is_ok();
-    let manifest = manifest::load_library(folder.clone(), word).map_err(|problem| {
+    let mut manifest = manifest::load_library(folder.clone(), word).map_err(|problem| {
         // The `kraken.toml` of a program can miss what only a library needs.
         if is_program && !problem.is_newer_kraken() { is_a_program(&folder, &main) } else { problem }
     })?;
-    let texts = check(&manifest)?;
+    let (texts, c_files) = check(&manifest)?;
+    manifest.c.files = Some(c_files);
     Ok((manifest, texts))
+}
+
+/// The libraries in folders that a project needs and that have C code, each with its folder.
+pub fn folders_with_c(project: &Manifest) -> Result<BTreeMap<PathBuf, WithC>, Problem> {
+    let folders = folders(project).map_err(|(_, problem)| problem)?;
+    let has_c = |opened: &Opened| !opened.manifest.c.entries.is_empty() || opened.texts.values().any(|text| !headers_in(text).is_empty());
+    let with_c = |(id, opened): (&Id, &Opened)| {
+        let direct = folders.first.iter().find(|(_, other)| other == id).map(|(word, _)| word.clone());
+        let by = folders.opened.values().find(|by| by.needs.iter().any(|(_, other)| other == id)).map(|by| by.manifest.word());
+        let by = by.filter(|_| direct.is_none());
+        (opened.manifest.root.clone(), WithC { name: direct.unwrap_or_else(|| opened.manifest.word()), by, update: None })
+    };
+    Ok(folders.opened.iter().filter(|(_, opened)| has_c(opened)).map(with_c).collect())
 }
 
 /// The first file of a library, to open it with all others.
 pub fn first_file(library: &Manifest) -> Option<PathBuf> {
-    let entries = walk(library).ok()?;
+    let entries = walk(library, SOURCES).ok()?;
     let counts = |entry: &&Entry| matches!(entry.kind, Kind::File(_)) && entry.path.ends_with(".kr") && !is_hidden(&entry.path);
     let files = entries.iter().filter(counts);
     // The ones directly in `src` come first.
@@ -235,36 +254,65 @@ pub fn first_file(library: &Manifest) -> Option<PathBuf> {
 pub const MAX_FILES: usize = 2000;
 pub const MAX_BYTES: u64 = 20_000_000;
 
-/// Checks the files below `src` of a library in a folder, and returns their texts. This is also done in its own folder,
-/// so whoever writes it sees the mistakes first.
-pub fn check(library: &Manifest) -> Result<Texts, Problem> {
-    let sources = library.root.join(SOURCES);
-    let place = |path: &str| if path.is_empty() { sources.clone() } else { sources.join(path) };
+/// Checks the files below `src` of a library in a folder, and the ones with its C code. Returns the texts of the first, and
+/// the paths of the others. This is also done in its own folder, so whoever writes it sees the mistakes first.
+pub fn check(library: &Manifest) -> Result<(Texts, BTreeSet<PathBuf>), Problem> {
     // First only the names. No file is read before it is clear that all of them belong to the library.
-    let entries = walk(library)?;
-    let files = check_names(&library.root.display().to_string(), &entries).map_err(|(path, why)| {
-        problem("library-files", &place(&path), why.replace(SHOWN, &place(&path).display().to_string()))
-    })?;
+    let names = |folder: &str, which: Which| {
+        let top = library.root.join(folder);
+        let place = |path: &str| if path.is_empty() { top.clone() } else { top.join(path) };
+        let entries = walk(library, folder)?;
+        let files = check_names(&library.root.display().to_string(), folder, &entries, which).map_err(|(path, why)| {
+            problem("library-files", &place(&path), why.replace(SHOWN, &place(&path).display().to_string()))
+        })?;
+        Ok(files.into_iter().map(str::to_string).collect::<Vec<_>>())
+    };
+    let files = names(SOURCES, Which::Kraken)?;
+    let mut c_files = BTreeSet::new();
+    for folder in outermost(c_folders(library)) {
+        let inside = library.root.join(&folder);
+        c_files.extend(names(&folder, Which::All)?.iter().map(|file| inside.join(file)));
+    }
+    // A Mac also finds `c/names.c` if it is called `c/Names.c`, and Linux doesn't.
+    if let Some(source) = library.c.sources.iter().find(|source| !c_files.contains(*source)) {
+        let message = format!("the file `{}` in `sources` does not exist", source.display());
+        return Err(problem("wrong-value", &library.root.join(manifest::FILE), message));
+    }
     let mut texts = Texts::new();
     for file in files {
-        let path = place(file);
+        let path = library.root.join(SOURCES).join(&file);
         let text = fs::read_to_string(&path).map_err(|err| {
             problem("library-files", &path, format!("could not read `{}`: {}", path.display(), why_unreadable(&err)))
         })?;
-        refuse_c(&library.root, path, &text)?;
+        check_headers(&library.root, path, &text)?;
         texts.insert(PathBuf::from(file), text);
     }
-    Ok(texts)
+    Ok((texts, c_files))
 }
 
-/// Everything below `src` of a library in a folder, without what is in hidden folders.
-fn walk(library: &Manifest) -> Result<Vec<Entry>, Problem> {
-    let sources = library.root.join(SOURCES);
+/// The folders with the C code of a library, such as `c`.
+fn c_folders(library: &Manifest) -> BTreeSet<String> {
+    let folders = library.c.sources.iter().filter_map(|file| file.parent()).chain(library.c.include.iter().map(PathBuf::as_path));
+    folders.filter_map(|folder| Some(folder.strip_prefix(&library.root).ok()?.to_str()?.to_string())).collect()
+}
+
+/// These folders without the ones that are in another of them.
+pub fn outermost(folders: BTreeSet<String>) -> Vec<String> {
+    let is_in = |folder: &str, other: &str| folder.strip_prefix(other).is_some_and(|rest| rest.starts_with('/'));
+    folders.iter().filter(|folder| !folders.iter().any(|other| is_in(folder, other))).cloned().collect()
+}
+
+/// Everything below a folder of a library that isn't from git, such as `src`, without what is in hidden folders.
+fn walk(library: &Manifest, folder: &str) -> Result<Vec<Entry>, Problem> {
+    let sources = library.root.join(folder);
     no_link(&library.root.join(manifest::FILE))?;
-    no_link(&sources)?;
+    // Each folder on the way counts, such as `c` for `c/webgpu`.
+    for end in folder.match_indices('/').map(|(at, _)| at).chain([folder.len()]) {
+        no_link(&library.root.join(&folder[..end]))?;
+    }
     let about = fs::symlink_metadata(&sources);
     if !about.is_ok_and(|about| about.is_dir()) {
-        let message = format!("the library `{}` has no folder `{SOURCES}`", library.name);
+        let message = format!("the library `{}` has no folder `{folder}`", library.name);
         return Err(problem("library-files", &library.root.join(manifest::FILE), message));
     }
     let mut found: Vec<Entry> = Vec::new();
@@ -304,8 +352,18 @@ fn walk(library: &Manifest) -> Result<Vec<Entry>, Problem> {
 /// Stands for the place in a message of `check_names`.
 pub const SHOWN: &str = "\u{0}";
 
-/// Checks the names below `src`, and returns the `.kr` files. An error has the path, and a message with [`SHOWN`] for it.
-pub fn check_names<'a>(library: &str, entries: &'a [Entry]) -> Result<Vec<&'a str>, (String, String)> {
+/// Which files in a folder belong to a library.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Which {
+    /// The `.kr` files, in `src`.
+    Kraken,
+    /// All of them, in a folder with C code. Nobody knows which ones a C file includes.
+    All,
+}
+
+/// Checks the names below a folder of a library, and returns the files that belong to it. An error has the path, and a message
+/// with [`SHOWN`] for it.
+pub fn check_names<'a>(library: &str, top: &str, entries: &'a [Entry], which: Which) -> Result<Vec<&'a str>, (String, String)> {
     // What is in a hidden folder is never used, but the folder itself could be a link.
     let seen = entries.iter().filter(|entry| !entry.path.rsplit_once('/').is_some_and(|(folder, _)| is_hidden(folder)));
     let seen: Vec<&Entry> = seen.collect();
@@ -314,14 +372,15 @@ pub fn check_names<'a>(library: &str, entries: &'a [Entry]) -> Result<Vec<&'a st
         return Err((link.path.clone(), format!("`{SHOWN}` is a link, and a library can't have links")));
     }
     if let Some(other) = find(Kind::Submodule) {
-        return Err((other.path.clone(), format!("`{SHOWN}` is another repository (a submodule), and a library can't have one in `{SOURCES}`")));
+        return Err((other.path.clone(), format!("`{SHOWN}` is another repository (a submodule), and a library can't have one in `{top}`")));
     }
-    let counts = |entry: &&&Entry| !is_hidden(&entry.path) && (entry.kind == Kind::Folder || entry.path.ends_with(".kr"));
+    let belongs = |path: &str| which == Which::All || path.ends_with(".kr");
+    let counts = |entry: &&&Entry| !is_hidden(&entry.path) && (entry.kind == Kind::Folder || belongs(&entry.path));
     let (mut files, mut bytes) = (Vec::new(), 0);
     let mut folders: BTreeMap<&str, BTreeSet<(&str, bool)>> = BTreeMap::new();
     for entry in seen.iter().filter(counts) {
         match entry.kind {
-            _ if entry.path.rsplit('/').next() == Some("main.kr") => return Err((entry.path.clone(), is_no_library(library))),
+            _ if which == Which::Kraken && entry.path.rsplit('/').next() == Some("main.kr") => return Err((entry.path.clone(), is_no_library(library))),
             Kind::File(length) => {
                 files.push(&entry.path[..]);
                 bytes += length;
@@ -361,8 +420,7 @@ fn is_hidden(path: &str) -> bool {
 
 /// Looks for names in one folder that aren't the same on every system.
 pub fn wrong_names(mut names: Vec<String>) -> Option<String> {
-    let is_plain = |name: &&String| name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
-    if let Some(name) = names.iter().find(|name| !is_plain(name)) {
+    if let Some(name) = names.iter().find(|name| !manifest::is_plain(name)) {
         let name = name.escape_debug();
         return Some(format!("a library can't have the name `{name}`, only letters, digits, `_`, `-` and `.`,"));
     }
@@ -373,21 +431,25 @@ pub fn wrong_names(mut names: Vec<String>) -> Option<String> {
     Some(format!("a library can't have both `{}` and `{}`", same[0], same[1]))
 }
 
-/// Reports `extern "C"`, also in a file that nobody imports.
-pub fn refuse_c(root: &Path, file: PathBuf, text: &str) -> Result<(), Problem> {
+/// The headers after `extern "C" from` in a file, each with its place.
+fn headers_in(text: &str) -> Vec<(String, Span)> {
     if !text.contains("extern") {
-        return Ok(());
+        return Vec::new();
     }
     let (tokens, _) = lexer::lex_with_recovery(text);
     let (program, _) = parser::parse_with_recovery(&tokens);
-    let mut blocks = program.items.iter().filter_map(|item| match item {
-        Item::Extern(block) => Some(block.span),
-        _ => None,
-    });
-    let Some(span) = blocks.next() else { return Ok(()) };
-    let mistake = Diagnostic::error("a library can't use C yet", span).with_code("library-with-c");
-    let help = "move this file into the program, and give the library what it needs as an argument";
-    Err(in_file(root.to_path_buf(), file, text, vec![mistake.with_help(help)]))
+    let header = |item: Item| if let Item::Extern(block) = item { Some((block.header.name, block.header.span)) } else { None };
+    program.items.into_iter().filter_map(header).collect()
+}
+
+/// Reports a header that leads out of the library, also in a file that nobody imports.
+pub fn check_headers(root: &Path, file: PathBuf, text: &str) -> Result<(), Problem> {
+    let is_inside = |header: &str| Path::new(header).components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    let Some((header, span)) = headers_in(text).into_iter().find(|(header, _)| !is_inside(header)) else { return Ok(()) };
+    let message = format!("the C header \"{}\" can't be a part of a library", header.escape_debug());
+    let help = "name it from one of the folders in `include` in `[c]`, or from a folder of the system";
+    let mistake = Diagnostic::error(message, span).with_code("library-with-c").with_help(help);
+    Err(in_file(root.to_path_buf(), file, text, vec![mistake]))
 }
 
 fn is_a_program(root: &Path, main: &Path) -> Problem {

@@ -64,6 +64,10 @@ struct Symbol {
     weak: bool,
     /// How long it is, for a function in an ELF file. Everything else has a 0 here.
     len: u64,
+    /// Other object files can see it. In C, that is everything without `static`.
+    shared: bool,
+    /// A variable without a value that the linker makes, if no file has one: `int x;` with `-fcommon`.
+    common: bool,
 }
 
 /// A call in an object file that the linker has to complete, because the function can be in another file.
@@ -234,7 +238,10 @@ impl Binary {
                     let name = name.strip_prefix('_').unwrap_or(name).to_string();
                     // 0xe0: an entry for debuggers. 0x0e: it is in a section.
                     let defined = kind & 0xe0 == 0 && kind & 0x0e == 0x0e;
-                    symbols.push(Symbol { name, addr, defined, weak: more & 0x40 != 0, len: 0 });
+                    let shared = kind & 0xe0 == 0 && kind & 1 != 0;
+                    // Without a section, only a common one has an address, which is its size.
+                    let common = shared && kind & 0x0e == 0 && addr != 0;
+                    symbols.push(Symbol { name, addr, defined, weak: more & 0x40 != 0, len: 0, shared, common });
                 }
             }
             commands.at = start.checked_add(size)?;
@@ -326,13 +333,14 @@ impl Binary {
             while entries.at < bytes.end {
                 let name = texts.checked_add(entries.u32()? as usize)?;
                 let (kind, _, section) = (entries.u8()?, entries.u8()?, entries.u16()?);
-                let (weak, kind) = (kind >> 4 == 2, kind & 15);
+                let (weak, shared, kind) = (kind >> 4 == 2, kind >> 4 != 0, kind & 15);
                 let (value, len) = (entries.u64()?, entries.u64()?);
                 // From 0xff00 on, it isn't the number of a section.
                 let defined = section != 0 && section < 0xff00;
                 let start = if defined && is_object { sections.get(section as usize)?.addr } else { 0 };
                 let (name, addr) = (text_at(&data, name)?.to_string(), start.wrapping_add(value));
-                symbols.push(Symbol { name, addr, defined, weak, len: if kind == FUNCTION { len } else { 0 } });
+                let common = section == 0xfff2;
+                symbols.push(Symbol { name, addr, defined, weak, len: if kind == FUNCTION { len } else { 0 }, shared, common });
             }
         }
         // The addresses in an object file are only in these lists.
@@ -395,7 +403,12 @@ impl Binary {
 
     /// The names of what an object file needs from others.
     pub fn needed(&self) -> HashSet<&str> {
-        self.symbols.iter().filter(|symbol| !symbol.defined && !symbol.weak).map(|symbol| &symbol.name[..]).collect()
+        self.symbols.iter().filter(|symbol| !symbol.defined && !symbol.common && !symbol.weak).map(|symbol| &symbol.name[..]).collect()
+    }
+
+    /// The names of what an object file has for others.
+    pub fn given(&self) -> HashSet<&str> {
+        self.symbols.iter().filter(|symbol| symbol.shared && (symbol.defined || symbol.common)).map(|symbol| &symbol.name[..]).collect()
     }
 
     /// Where something is in the file and in memory.

@@ -947,6 +947,9 @@ fn compile_sharded_once(
     let (sqlite_path, compress_path) = (sqlite_path.into_inner(), compress_path.into_inner());
     [&sqlite_path, &tls_path, &compress_path].into_iter().flatten().for_each(|path| needed.add(path));
 
+    let all = shard_obj_paths.iter().chain([&rt_obj_path]).chain(&sqlite_path).chain(&compress_path);
+    c_parts.compare_with(&all.map(PathBuf::as_path).collect::<Vec<_>>())?;
+
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = clang();
     // If one of them can't be read, there is no list at all, because it would look complete.

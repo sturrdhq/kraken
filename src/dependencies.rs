@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::diagnostics::why_unreadable;
 use crate::git;
-use crate::libraries::problem;
+use crate::libraries::{self, problem};
 use crate::lock::{self, Locked};
 use crate::manifest::{self, Dependency, From, Manifest, Problem, edit};
 use crate::releases::{self, Allowed, Changes, Known};
@@ -236,6 +236,12 @@ fn change(
         let by_hand = || failed(format!("`[dependencies]` in `{}` is written in a way that this command can't change", file.display()), Some(by_hand));
         if is_changed { changed() } else { why.and_then(|why| why.without_a_place(&file)).unwrap_or_else(by_hand) }
     })?;
+    // A mistake in such a library is said when somebody builds the program.
+    if let Ok(mut with_c) = libraries::folders_with_c(&new) {
+        let before = libraries::folders_with_c(project).unwrap_or_default();
+        with_c.retain(|folder, _| !before.contains_key(folder));
+        allowed.accept_c(&with_c.into_values().collect::<Vec<_>>(), &file)?;
+    }
     let lock = releases::new_lock(&new, known, allowed)?;
     // A download can take a while.
     if read()? != before {

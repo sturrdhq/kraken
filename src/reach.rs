@@ -264,23 +264,36 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
             kinds.iter().for_each(|&kind| add(part, kind, through, span.start, item.is_test));
         }
     }
+    let settings_of = |part: Part| if let Part::Library(library) = part { &project.libraries[library].c } else { c };
+    // In a library, a path starts at its folder, and not at the place where this computer keeps it.
+    let shown = |part: Part, path: &str| match part {
+        Part::Library(library) => {
+            let folder = format!("{}/", project.libraries[library].folder.display());
+            path.strip_prefix(&folder).unwrap_or(path).to_string()
+        }
+        _ => path.to_string(),
+    };
     // The code in a header runs even if nothing calls it.
     for (file, part) in project.files.iter().zip(&parts) {
         let Some(part) = part else { continue };
         for item in &file.program.items {
             let Item::Extern(block) = item else { continue };
             let folder = file.path.parent().unwrap_or(&file.path);
-            let header = match c_code::header_file(&block.header.name, folder, c) {
-                Some(path) => path.display().to_string(),
+            let header = match c_code::header_file(&block.header.name, folder, settings_of(*part)) {
+                Some(path) => shown(*part, &path.display().to_string()),
                 None => format!("{} of the system", block.header.name),
             };
             add(*part, Kind::C, &header, block.header.span.start, false);
         }
     }
-    // This code is a part of the program too, even if no `extern "C"` block names it, so it belongs to the module that was
-    // opened. A library can't have any.
-    if let Some(list) = lists.first_mut().filter(|list| !matches!(list.part, Part::Library(_))) {
-        let entries = c.entries.iter().map(|(through, place)| (through.clone(), Some(place.clone())));
+    // This code is a part of the program too, even if no `extern "C"` block names it. So it belongs to the library whose
+    // `kraken.toml` has it, or to the module that was opened.
+    for (at, list) in lists.iter_mut().enumerate() {
+        let part = list.part;
+        if at > 0 && !matches!(part, Part::Library(_)) {
+            continue;
+        }
+        let entries = settings_of(part).entries.iter().map(|(through, place)| (shown(part, through), Some(shown(part, place))));
         let kind = Kind::C;
         list.reaches.extend(entries.map(|(through, entry)| Reached { kind, through, places: Vec::new(), entry, in_tests: false }));
     }

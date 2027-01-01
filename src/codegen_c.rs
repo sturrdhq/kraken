@@ -500,6 +500,7 @@ fn compile_c_once(
         // With `-O3`, the linker on macOS would put equal functions together, and the list could show the name of the
         // wrong one.
         cmd = clang();
+        c_parts.compare_with(&[&object])?;
         pieces = Pieces::read(&object, c_source);
         if let Some(pieces) = &pieces {
             let file = folder.0.join("calls");

@@ -110,13 +110,14 @@ impl Project {
     /// it was written, so somebody changed it by hand, or this Kraken finds more. Each comes with its place in `libraries`.
     fn reaches_more(&self, items: &[Named]) -> Vec<(usize, Diagnostic)> {
         let mut errors = Vec::new();
-        // Libraries have no C code.
         for list in reach::lists(self, items, &Settings::default()) {
             let Part::Library(library) = list.part else { continue };
             let Library { name, version, uses: Some(uses), .. } = &self.libraries[library] else { continue };
             for kind in list.kinds().into_iter().filter(|kind| !uses.contains(kind)) {
                 let Some(found) = list.reaches.iter().find(|found| found.kind == kind) else { continue };
-                let place = found.places.first().copied().unwrap_or_default();
+                // What only its `kraken.toml` names has no place in a file of the program.
+                let first = self.files.iter().find(|file| self.modules[file.module].library == Some(library));
+                let place = found.places.first().copied().or_else(|| Some(first?.start)).unwrap_or_default();
                 let place = Span::new(place, place);
                 let message = format!("`kraken.lock` doesn't say that `{name}` {version} can reach {}", kind.shown());
                 let note = "either somebody changed `kraken.lock`, or this Kraken finds more than the one that wrote it";

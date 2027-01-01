@@ -543,7 +543,8 @@ fn run_change(command: &str, args: &[String]) {
     if is_wrong {
         usage(command);
     }
-    let allowed = releases::Allowed { kinds, command: typed };
+    let is_there = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let allowed = releases::Allowed { kinds, command: typed, ask: is_there.then_some(ask) };
     let project = open_project(command, ErrorFormat::Human);
     print_changes(match (command, &names[..]) {
         ("add", [library, ..]) => dependencies::add(&project, library, word.as_deref(), &allowed),
@@ -552,6 +553,14 @@ fn run_change(command: &str, args: &[String]) {
         (_, []) => dependencies::news(&project),
         _ => dependencies::update(&project, &names, &allowed),
     });
+}
+
+/// Asks a question at the terminal. Everything except `y` and `yes` is a no.
+fn ask(question: &str) -> bool {
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    let _ = io::stdin().read_line(&mut answer);
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// What stands after `--allow`, such as `files,net`.
