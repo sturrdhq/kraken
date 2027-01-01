@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+## 0.8.0
+
+Parameters and fields can have default values, `if let` works with functions that can fail, lists have `sum()`, `min()` and `max()`, and JSON and fixed lists are faster. One change breaks programs: a closure with a body in `{ }` needs `return` for its value.
+
 ### Changes that break programs
 
 **A closure with a body in `{ }` needs `return` for its value**, as a function does. Until now, its last line was the value. Without the `{ }`, nothing changes: `|x| x * 2` still needs no `return`, and neither does `|x| if x > 0 { 1 } else { 2 }`. `kraken lint --fix` puts each missing `return` into your programs, so they do the same as before.

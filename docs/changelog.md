@@ -4,6 +4,60 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.8.0
+
+Parameters and fields can have default values, `if let` works with functions that can fail, lists have `sum()`, `min()` and `max()`, and JSON and fixed lists are faster. One change breaks programs: a closure with a body in `{ }` needs `return` for its value.
+
+### Changes that break programs
+
+**A closure with a body in `{ }` needs `return` for its value**, as a function does. Until now, its last line was the value. Without the `{ }`, nothing changes: `|x| x * 2` still needs no `return`, and neither does `|x| if x > 0 { 1 } else { 2 }`. `kraken lint --fix` puts each missing `return` into your programs, so they do the same as before.
+
+Before:
+
+```kraken old
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        double + 1
+    })
+    print(sums)
+}
+```
+
+Now:
+
+```kraken
+fn main() {
+    let sums = [1, 2].map(|x| {
+        let double = x * 2
+        return double + 1
+    })
+    print(sums)
+}
+```
+
+If the last line is a call such as `save(x)`, and something uses the call that the closure is for, as in `let task = spawn(|| { save(x) })`, the message shows both ways: `return` to give the result back, and `let _ =` if nobody needs it.
+
+### New
+
+- **`if let` works with functions that can fail.** `if let job = jobs.try_recv() { run(job) } else _ {}` runs the block if there is a value and does nothing if not, and `else err { print(err) }` gets the error. Without a name after `else`, the block has to leave, as after `let x = f() else { return }`. Before, the value had to be taken out in a line of its own.
+- **Default values**, for the parameters of a function and the fields of a struct: with `fn connect(host: &str, port: int = 8080, tls: bool = false)`, you can write `connect("a")`, or `connect("a", tls: true)` to leave out only `port`. With `struct Options { host: str, port: int = 8080 }`, `Options(host: "a")` is enough. The value can be a number, a text, a constant, `none`, or a list, a map or a struct made of these, but no call of a function. The program is the same as with the value written out, so it costs nothing. In JSON, a field that is missing in the text gets its default value; if `fields()` says `OmitEmpty` or `OmitNone` for it, a missing one is still empty or `none`.
+- **`sum()`, `min()` and `max()` for lists**, parts of lists and fixed arrays: `print(prices.sum(), prices.max() else 0)`. `sum()` adds up numbers with `+`, and is 0 for an empty list. `min()` and `max()` also work for `char` and text, and give `none` for an empty list. For numbers and `char` they give the value itself, for text a pointer into the list, as `first()` does. A `nan` doesn't count, as in `a.max(b)`. `users.map(|u| u.age).sum()` makes no list in between. For 1,000 `float`, `max()` takes about 80% less time than a loop by hand on an AMD EPYC, and more than 90% less on a Mac with an M1 Pro. For 1,000 `int`, it takes about 80% less on the AMD EPYC, and as long as the loop on the Mac. `sum()` takes as long as the loop.
+- **A pointer to a number is read where a number is needed**: with `r: &int`, you can write `r + 1`, `xs[r]`, `if r > 3` and `let n: int = r`, or give `r` to a function that takes an `int`. The same goes for all other numbers, `bool` and `char`. `*r + 1` still works, and the program is the same. Changing the number still needs the `*`, as in `*n += 1`, so everybody sees that it changes something outside. Two pointers beside each other, as in `a == b`, stay pointers.
+- **Formatted text in a branch is a `str` by itself**: `let made = if n == 0 { "none" } else { f"a{n}" }` was an error, because the text would have been gone after its block. The same goes for the arms of a `when`.
+- **A condition that goes on with an operator on the next line says that it ends on the line before.** That is the case for `if`, `while`, `when` and `for`, and the message shows both lines with the operator at the end of the first one. Before, it was "expected `{`". It still is if the next line can be the first line of the block, as `*m = 3` after `if a > 1`. And `|| name == "Ada"` after a line that can go on says that the line does nothing, and no longer that a closure can't take `name` along.
+
+### Faster
+
+- **A fixed list in a function is no longer built again at each call.** In `let lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]`, all values are written out. If the function only reads such a list, it is now a part of the program, as a `const` outside of the function is, and takes no memory while the program runs. That goes for numbers, `bool`, characters and texts in quotes, and for lists, arrays and structs of these. On a Mac with an M1 Pro, checking a board of tic-tac-toe with a table of its lines takes about 75% less time, finding a word in a list of 35 words about 60% less, and reading one of 128 numbers in a list about 95% less. A program with 10,000 numbers in lists of lists is about 55% smaller. With one plain list it has the same size as before.
+  - A list that the function changes, gives back, gives away or hands to a C function is built at each call, as before. The same goes for a list whose numbers another function divides by. So are lists with `str`, `none` or the cases of an enum in them.
+  - A function with very many such lists is also built much faster: with 3,333 of them, in about 98% less time.
+  - What got worse: on Linux with an AMD processor, a loop over a list of two to six small structs that does almost nothing else takes up to 15% longer, and a program that turns DNA text around about 3%.
+- **Reading JSON of an unknown shape into a `Json` is faster and can need less memory.** On Linux with an AMD processor, a short message takes about 20% less time if it is given back before the next one is read, and about 10% less if all of them stay in memory. Files read as a whole take about 25% less time with many small objects, 35% less with many numbers in small objects, and 20% less with long texts. With an ARM processor, short messages take 5 to 15% less time. A list whose objects all have the same names needs up to 55% less memory. Writing a `Json` with many names takes about 10 to 15% less time. What got worse: reading a list of nothing but short numbers takes up to 5% more time. The values and the messages for wrong texts are the same.
+- **Writing short values as JSON is faster.** The compiler works out from the type how long the text usually gets, so it rarely has to grow. This goes for `json.stringify` and `json.pretty`. On Linux with an AMD processor, a struct with 30 to 90 characters of JSON takes about 20 to 65% less time, `{"id":5}` about 50% less, a list of 3 to 10 whole numbers about 25 to 70% less, and a list of 5 to 30 `bool` about 15 to 25% less. Large files take the same time as before or a little less.
+  - A program that keeps many such texts needs about 10 to 35% less memory for many structs, and no more than before for the others.
+  - What got worse: a list with only two or three `bool` takes longer, up to 50% with two. And a program that writes many kinds of values as JSON gets larger: with 20 kinds, it was about 10 to 20%.
+
 ## 0.7.1
 
 A loop can read a channel to its end, a program that stops says more clearly why, small maps are faster again, and freed memory is used for more. Nothing in this version breaks a program.
