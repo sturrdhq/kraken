@@ -39,7 +39,7 @@ Then open <http://127.0.0.1:8080>.
 | `KRAKEN_SANDBOX` | `--sandbox` | *(empty)* | The path of `ask-launcher` from `docker/sandbox/`, which runs programs in the sandbox. Without it, programs run without a sandbox. That is only for your own computer |
 | `KRAKEN_DOWNLOAD_DIR` | `--download-dir` | *(empty)* | A folder with `install.sh` and the archives. The server keeps them in memory, for `/install.sh` and `/download/` |
 | `KRAKEN_VISITOR_HEADER` | | *(empty)* | The header in which a proxy says who the visitor is, for the limits of each visitor. Only set it if the proxy replaces what visitors send themselves. Pier does that with `x-forwarded-for` |
-| `KRAKEN_GITHUB` | `--github` | *(empty)* | The address of the repository, for `{{github}}` in the pages. Without it, the pages have no link to it |
+| `KRAKEN_GITHUB` | `--github` | `https://github.com/lenajeremy/kraken-lang` | The address of the repository, for `{{github}}` in the pages. With `--github ""`, they have no link to it |
 
 ## What visitors can do
 

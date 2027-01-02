@@ -1,6 +1,6 @@
 # Status and Roadmap
 
-Kraken is at version 0.7. The [changelog](changelog.md) says what is new.
+Kraken is at version 0.8. The [changelog](changelog.md) says what is new.
 
 The language works, and this website runs on it. It can still change, so a new version may need changes in your code. [`kraken lint --fix`](tool-lint.md) makes many of them for you, and the changelog shows the others.
 

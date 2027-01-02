@@ -463,6 +463,50 @@ KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
     }
 }
 
+/* An empty text with room for `bytes`, which is only a guess. Small blocks of memory have a multiple of 16 bytes anyway. A
+ * large text starts with nothing and grows, as every other text does: for it, the few steps cost nothing, and a guess that is
+ * much too large would cost memory. */
+KR_UNUSED static inline KrStr kr_text_with_room(size_t bytes) {
+    if (KR_UNLIKELY(bytes > 32768u)) return (KrStr){NULL, 0, 0};
+    size_t cap = bytes > 16u ? (bytes + 15u) & ~(size_t)15u : 16u;
+    return (KrStr){(uint8_t*)kr_xmalloc(cap), 0, cap};
+}
+
+/* The room for a value with a list or a map in it. Its text can get much longer than the guess. From a power of two it grows
+ * to the same sizes as a text that starts with nothing. */
+KR_UNUSED static inline size_t kr_text_power(size_t bytes) {
+    if (bytes <= 24u) return 16u;
+    return bytes > 32768u ? bytes : (size_t)1 << (64 - __builtin_clzll(bytes - 1u));
+}
+
+/* Leaves only the memory that a finished text needs. */
+KR_UNUSED KR_NOINLINE static void kr_text_shrink(KrStr* b) {
+    size_t cap = b->len > 16u ? (b->len + 15u) & ~(size_t)15u : 16u;
+    if (b->cap > 512u) {
+        b->ptr = (uint8_t*)kr_xrealloc(b->ptr, b->cap, cap);
+    } else {
+        uint8_t* p = (uint8_t*)kr_xmalloc(cap);
+        for (size_t i = 0; i < cap; i += 16u) {
+            memcpy(p + i, b->ptr + i, 16);
+            /* So that this stays a loop. For so few bytes, a call of `memcpy` takes longer. */
+            __asm__("" : "+r"(p));
+        }
+        kr_free(b->ptr, b->cap);
+        b->ptr = p;
+    }
+    b->cap = cap;
+}
+/* Does that if the text has more memory than it would have after growing, which is the next power of two. A block above 64 KB
+ * stays as it is: from 128 KB on, glibc remembers how large the freed blocks were. If they are smaller than what the next text
+ * asks for, it gets new pages from Linux for each text, and twitter.json took 50 % longer. */
+KR_UNUSED static inline void kr_text_fit(KrStr* b) {
+    if (b->cap > 16u && b->cap <= 65536u && b->len <= (size_t)1 << (63 - __builtin_clzll(b->cap - 1u))) kr_text_shrink(b);
+}
+/* The same for a value with a list or a map in it. If it has grown, it has the right size already. */
+KR_UNUSED static inline void kr_text_fit_open(KrStr* b) {
+    if (b->len <= b->cap / 2u && b->cap > 16u && b->cap <= 65536u && (b->cap & (b->cap - 1u)) == 0) kr_text_shrink(b);
+}
+
 #if defined(__APPLE__)
 /* Copies `len` bytes, 1 to 16. The first and the last ones may overlap, so there is no loop, and nothing outside is read or
  * written. It is a function of its own, because it stands behind every `push_str`: in each of those places, it would make a
@@ -547,7 +591,7 @@ KR_UNUSED static inline uint64_t kr_text_last(const uint8_t* end, size_t len, si
 }
 
 /* Adds a text as JSON: in quotes and with escapes. It is copied while the next byte that needs an escape is looked for. */
-KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) {
+KR_UNUSED KR_INLINE void kr_text_add_quoted_here(KrStr* b, KrStrView s) {
     /* There is always room for the rest of the text, one more byte, and 8 bytes that are written too much. */
     const size_t more = 9u;
     const uint8_t* y = s.ptr;
@@ -611,6 +655,9 @@ KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) {
     *at++ = '"';
     b->len = (size_t)(at - b->ptr);
 }
+
+/* The same as a function. In a program of several files, the others have one with the code inside, see `kr_rt_text_add_quoted`. */
+KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted_here(b, s); }
 
 /* What comes in place of a byte, at most 6 bytes. */
 typedef struct {
@@ -783,8 +830,9 @@ KR_UNUSED KR_NOINLINE static void kr_text_add_doubled(KrStr* b, KrStrView s) {
 /* ---- Values at the end of a text ----
  *
  * If there is room for the longest one, the value is written into its place at once. Otherwise the text would
- * have to grow for bytes that it probably doesn't need. */
-#define KR_TEXT_ADD(name, type)                                               \
+ * have to grow for bytes that it probably doesn't need. A whole number that `is_short` writes 8 bytes at most, see
+ * `kr_fmt_short`. */
+#define KR_TEXT_ADD(name, type, is_short)                                     \
     static void kr_text_add_grow_##name(KrStr* b, type v);                    \
     KR_UNUSED static void kr_text_add_##name(KrStr* b, type v) {              \
         if (KR_LIKELY(b->cap - b->len >= KR_FMT_MOST)) {                      \
@@ -794,17 +842,21 @@ KR_UNUSED KR_NOINLINE static void kr_text_add_doubled(KrStr* b, KrStrView s) {
         }                                                                     \
     }                                                                         \
     KR_UNUSED KR_NOINLINE static void kr_text_add_grow_##name(KrStr* b, type v) { \
+        if ((is_short) && b->cap - b->len >= 8u) {                            \
+            b->len += kr_fmt_##name(v, b->ptr + b->len);                      \
+            return;                                                           \
+        }                                                                     \
         uint8_t text[KR_FMT_MOST];                                            \
         KrStr made = {text, 0, KR_FMT_MOST};                                  \
         kr_text_add_##name(&made, v);                                         \
         kr_text_add(b, (KrStrView){text, made.len});                          \
     }
-KR_TEXT_ADD(i64, int64_t)
-KR_TEXT_ADD(u64, uint64_t)
-KR_TEXT_ADD(i128, kr_i128)
-KR_TEXT_ADD(u128, kr_u128)
-KR_TEXT_ADD(f32, float)
-KR_TEXT_ADD(f64, double)
+KR_TEXT_ADD(i64, int64_t, (uint64_t)v < 100000000u)
+KR_TEXT_ADD(u64, uint64_t, v < 100000000u)
+KR_TEXT_ADD(i128, kr_i128, false)
+KR_TEXT_ADD(u128, kr_u128, false)
+KR_TEXT_ADD(f32, float, false)
+KR_TEXT_ADD(f64, double, false)
 
 KR_UNUSED static inline void kr_text_add_bool(KrStr* b, bool v) {
     kr_text_add(b, v ? (KrStrView){(const uint8_t*)"true", 4} : (KrStrView){(const uint8_t*)"false", 5});

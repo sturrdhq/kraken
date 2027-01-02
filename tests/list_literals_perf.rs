@@ -288,6 +288,7 @@ fn main() {
     // Inferred element types from first element suffix / literal
     let inf_u8 = [1u8, 2, 3, 255]
     let inf_f32 = [-1.25f32, 0.5, 2.75]
+    let inf_f64 = [-1.25, 0.5, 2.75]
     let from_consts = [TOP_I64, -1, 0, TOP_I64]
 
     // Local variable shadowing top-level const MUST NOT be folded as TOP_I64
@@ -311,12 +312,12 @@ fn main() {
     print(v_bool[0], v_bool[1], v_bool[2], v_bool[3])
     print(v_char[0], v_char[1] == '\n', v_char[2] == '\'', v_char[3] == '\\', v_char[4])
     print(v_str[0].len(), v_str[1], v_str[2].len(), v_str[3], v_str[4])
-    print(inf_u8[0], inf_u8[3], inf_f32[0] == -1.25f32, inf_f32[2] == 2.75f32)
+    print(inf_u8[0], inf_u8[3], inf_f32[0] == -1.25f32, inf_f32[2] == 2.75f32, inf_f64[0], inf_f64[2])
     print(from_consts[0], from_consts[1], shadowed[0], shadowed[1])
 }
 "#;
 
-    // A list that is only read is a table in the program. Once something changes it, it is filled from a constant array.
+    // A list that is only read is a table in the program, except with a `-0.0` in it, as in `v_f64` and `v_f32`. Once something changes it, it is filled from a constant array.
     let last = "shadowed[0], shadowed[1])\n";
     let names = source.lines().filter_map(|line| line.strip_prefix("    let v_")?.split(':').next());
     let clears: String = names.map(|name| format!("    v_{name}.clear()\n")).collect();
@@ -341,7 +342,7 @@ fn main() {
         "true false true false",
         "a true true true λ",
         "0 hello 31 top-level café",
-        "1 255 true true",
+        "1 255 true true -1.25 2.75",
         "77 -1 999 1",
     ];
     for (label, source, array) in
