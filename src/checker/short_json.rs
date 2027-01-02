@@ -26,7 +26,8 @@ use super::*;
 pub(super) const FIRST_PLACE: usize = 1 << 21;
 
 /// The code of the mistake in `Response.json(status, body)` with a finished text.
-const FINISHED_JSON: &str = "finished-json";
+/// A text where a function takes a `Json` now.
+pub const FINISHED_JSON: &str = "finished-json";
 
 /// The variable with the value before an `else`. No other name has this sign.
 const FOUND: &str = "#found";

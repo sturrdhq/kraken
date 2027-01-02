@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Ident, Import, Item, Program};
-use crate::checker::{self, closure_return::CLOSURE_RETURN};
+use crate::checker::{self, closure_return::CLOSURE_RETURN, short_json::FINISHED_JSON};
 use crate::diagnostics::{Failure, to_json, why};
 use crate::format::{Comment, comments, format_source};
 use crate::json::Json;
@@ -210,7 +210,9 @@ fn change_of(error: &Diagnostic) -> Option<Fix> {
     let title = line.filter(|_| more.is_none()).map_or("Change this as the help says".to_string(), |line| format!("Write `{line}`"));
     // Until Kraken 0.6.1, the compiler made this copy by itself, so the program does the same as before.
     // Until 0.7.0, the last line of a closure was its value without a `return`.
-    let safe = matches!(error.code, Some("missing-copy" | CLOSURE_RETURN));
+    // Until 0.8.0, `Response.json` took the text of a finished JSON. A program that also needs an `&` was wrong before, too.
+    let was_right = error.code == Some(FINISHED_JSON) && edits.len() == 1;
+    let safe = was_right || matches!(error.code, Some("missing-copy" | CLOSURE_RETURN));
     (!edits.is_empty()).then_some(Fix { title, safe, edits })
 }
 
