@@ -11,6 +11,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Changes that break programs
 
 - **`==` of two `Json` ignores the order of the names in an object**: `["ok": true, "id": 1] == ["id": 1, "ok": true]` is true now. Of a name that is there twice, only the last value counts, as in `get`. The order in a list still counts. If your program needs the order, compare the texts: `a.to_text() == b.to_text()`.
+- **`print` shows a `Json` as JSON**: `print(data)` and `f"{data}"` give `{"ok":true}`, and no longer `Json.Object([Member(..)])`. A struct with a `Json` in it shows JSON there too: `Page(id: 1, more: {"ok":true})`.
 
 ### New
 
@@ -51,6 +52,22 @@ fn main() {
 If a map has values of different types and nothing says `Json`, the message shows where to write it. `kraken lint` has a new hint, `json-of-text`, for a text in a variable that becomes a whole `Json`: it is one JSON text, and isn't read as JSON.
 
 A function of your own can have `Json` as the type for a value that nothing else says anything about: with `fn show[T = Json](value: &T)`, `show(&["a": 1])` now gets a `Json` and no map. So a `print` in it shows the JSON, and the names keep their order.
+
+**JSON is read and changed without `Json.Object`.** `items()` gives the values of an array, and `members()` the names and values of an object. For anything else there are none, so a loop over them needs no check before it. `set`, `add`, `push`, `remove`, `get_mut` and `at_mut` change a value where it is:
+
+```kraken
+import { Json } from "std/json"
+
+fn main() {
+    let mut config: Json = ["port": 80, "hosts": ["a"]]
+    config.set("port", 8080)
+    if let hosts = config.get_mut("hosts") { hosts.push("b") }
+    for member in config.members() { print(member.name, member.value) }
+    print(config)
+}
+```
+
+`kind()` is for a `when` over everything that a value can be, such as `when data.kind() { Int(n) { .. } Str(text) { .. } _ { .. } }`. `set`, `add` and `push` stop the program if the value is of another kind, as an index that is too large does. So ask `kind()` first if the JSON comes from somewhere else. `when data { Object(members) { .. } }` still works.
 
 ### Repaired
 
