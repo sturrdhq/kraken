@@ -652,7 +652,6 @@ fn is_around(span: Span, places: &[Span]) -> bool {
 }
 
 
-/// Whether `expr` is a text in quotes or formatted text. Both become a `str` where one is needed.
 /// True for an `if`, a `when` and a `? :`, also at the end of a block and after an `else`.
 fn has_branches(expr: &Expr) -> bool {
     match &expr.kind {
@@ -663,6 +662,7 @@ fn has_branches(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is a text in quotes or formatted text. Both become a `str` where one is needed.
 fn gives_text(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Format(_)) || gives_only_quoted(expr)
 }
