@@ -23,6 +23,7 @@ mod fixed_tables;
 mod format;
 mod git;
 mod handed_on;
+mod index;
 mod ir;
 mod joined;
 mod json;
@@ -104,7 +105,7 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 18] = [
+const COMMANDS: [Usage; 20] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
     Usage { name: "docs", text: "usage: kraken docs [<name>] [--page [<page>]]\n       kraken docs --json [--packs <file>]", options: &["--page", "--json", "--packs"] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
@@ -141,6 +142,8 @@ const COMMANDS: [Usage; 18] = [
         text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
         options: &["--fix", "--error-format"],
     },
+    Usage { name: "search", text: "usage: kraken search [<words>]", options: &[] },
+    Usage { name: "publish", text: "usage: kraken publish", options: &[] },
     Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>] [--allow <kinds>]", options: &["--as", "--allow"] },
     Usage { name: "remove", text: "usage: kraken remove <library>... [--allow <kinds>]", options: &["--allow"] },
     Usage { name: "update", text: "usage: kraken update [<library>...] [--allow <kinds>]", options: &["--allow"] },
@@ -169,6 +172,8 @@ usage:
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
+  kraken search [words]            find a library in the list at kraken.thesunset.live/packages
+  kraken publish                   put your library into that list, or a new version of it
   kraken add [library]             add a library, such as example.com/ada/colors, or write `kraken.lock` after a change
   kraken remove <library>          remove a library
   kraken update [library]          take the newest version of a library, or show what is new
@@ -217,6 +222,7 @@ fn run_command() {
         "new" => process::exit(scaffold::run(args)),
         "docs" => run_docs(args),
         "add" | "remove" | "update" => run_change(command, args),
+        "search" | "publish" => run_index(command, args),
         "build" => run_build(args),
         "run" => run_exec(args, for_program),
         "test" => test_runner::run(&with_project_folder(args)),
@@ -260,6 +266,19 @@ fn run_docs(args: &[String]) {
         Ok(text) => drop(io::stdout().write_all(text.as_bytes())),
         Err(failure) => stop(failure),
     }
+}
+
+/// `kraken search postgres` and `kraken publish`.
+fn run_index(command: &str, args: &[String]) {
+    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+        stop(unknown_option(command, option));
+    }
+    let said = match command {
+        "search" => index::search(args).unwrap_or_else(|why| stop(Failure::new("no-answer", why))),
+        _ if !args.is_empty() => usage(command),
+        _ => index::publish(&open_project(command, ErrorFormat::Human)).unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human)),
+    };
+    drop(io::stdout().write_all(said.as_bytes()));
 }
 
 pub fn print_usage(command: &str) {

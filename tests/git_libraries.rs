@@ -1585,3 +1585,117 @@ fn c_code_only_runs_in_the_program() {
     computer.kraken("run").is("colors/c/red.c\n1\n");
     assert!(computer.0.join("ran").exists());
 }
+
+/// It writes its arguments and what it gets to `asked`, and gives the next answer.
+const CURL: &str = r#"#!/bin/sh
+top='TOP'
+printf '%s\n' "$*" >> "$top/asked"
+case "$*" in *--data-binary*) cat >> "$top/asked"; echo >> "$top/asked" ;; esac
+[ -e "$top/answers/now" ] || { echo "curl: (6) Could not resolve host: kraken.thesunset.live" >&2; exit 6; }
+cat "$top/answers/now"
+n=$(cat "$top/answers/count" 2>/dev/null || echo 1)
+n=$((n+1))
+echo $n > "$top/answers/count"
+if [ -e "$top/answers/$n" ]; then mv "$top/answers/$n" "$top/answers/now"; else rm "$top/answers/now"; fi
+"#;
+
+impl Computer {
+    /// What the website says to each of the next questions, with the code for each.
+    fn website(&self, answers: &[(&str, u32)]) {
+        let _ = fs::remove_dir_all(self.0.join("answers"));
+        let _ = fs::remove_file(self.0.join("asked"));
+        self.write("bin/curl", &CURL.replace("TOP", self.0.to_str().expect("is plain")));
+        fs::set_permissions(self.0.join("bin/curl"), fs::Permissions::from_mode(0o755)).expect("can run");
+        for (at, (answer, code)) in answers.iter().enumerate() {
+            let name = if at == 0 { "now".to_string() } else { (at + 1).to_string() };
+            self.write(&format!("answers/{name}"), &format!("{answer}\n{code}"));
+        }
+    }
+}
+
+#[test]
+fn search() {
+    let computer = Computer::new("");
+    let both = r#"{"packages": [
+        {"address": "github.com/ada/pg", "version": "1.2.0", "description": "Talks to \u001b[31mPostgres\nand more"},
+        {"address": "github.com/ada/colors", "version": "0.3.1", "description": ""}], "more": true}"#;
+    computer.website(&[(both, 200), (r#"{"packages": [], "more": false}"#, 200), (r#"{"error": "too many questions, try it again in a minute"}"#, 429), ("<html>", 502)]);
+    let more = "there are more at https://kraken.thesunset.live/packages?q=postgres%20%26q%3Dx%C3%A4\n";
+    computer.kraken("search postgres &q=x\u{e4}").is(&format!("github.com/ada/pg 1.2.0      Talks to \u{fffd}[31mPostgres\u{fffd}and more\ngithub.com/ada/colors 0.3.1\n{more}"));
+    assert!(computer.read("asked").trim_end().ends_with("--url https://kraken.thesunset.live/api/packages?q=postgres%20%26q%3Dx%C3%A4"), "{}", computer.read("asked"));
+    computer.kraken("search nothing").is("no library fits `nothing`\n");
+    computer.kraken("search a").says(&["error: too many questions, try it again in a minute\n"]);
+    computer.kraken("search a").says(&["https://kraken.thesunset.live gave an answer that this Kraken can't read (code 502)"]);
+    computer.kraken("search a").says(&["could not reach https://kraken.thesunset.live: (6) Could not resolve host"]);
+}
+
+/// Only the address leaves the computer, and only if the version that everybody gets is the one that was tested here.
+#[test]
+fn publish_a_library() {
+    let computer = Computer::new("");
+    let code = "/// The code for red.\npub fn red() -> int { return 31 }\n";
+    computer.publish("github.com/ada/colors", "1.3.0", "", &[("src/c.kr", code)]);
+    let cloned = computer.command(real_git().to_str().expect("is plain"), ".").args(["clone", "--quiet", "servers/github.com/ada/colors", "work"]).status();
+    assert!(cloned.expect("starts git").success());
+    let publish = || {
+        let mut kraken = computer.command(env!("CARGO_BIN_EXE_kraken"), "work/src");
+        Said::of(kraken.arg("publish").output().expect("starts kraken"))
+    };
+    computer.website(&[]);
+    publish().says(&["this library can't be published without:", "`description = ", "`license = \"MIT\"`", "`README.md`", "`LICENSE`"]);
+    let toml = |more: &str| {
+        let about = "description = \"Colors for the terminal\"\nlicense = \"MIT\"";
+        computer.write("work/kraken.toml", &format!("[package]\nname = \"colors\"\nversion = \"1.4.0\"\nkraken = \"{THIS}\"\n{about}\n{more}"));
+    };
+    computer.write("work/README.md", "# Colors\n");
+    computer.write("work/LICENSE", "MIT\n");
+    computer.write("deep/kraken.toml", &format!("[package]\nname = \"deep\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+    computer.write("deep/src/d.kr", "pub fn one() -> int { return 1 }\n");
+    toml("[dependencies]\ndeep = { path = \"../deep\" }\n");
+    publish().says(&["this library can't be published without an address for `deep`, which is only a folder on this computer"]);
+    toml("");
+    computer.write("work/tests/red.kr", "import \"colors\"\ntest \"red\" { assert(colors.red() == 32) }\n");
+    publish().says(&["the tests of this library fail", "`kraken test` shows more"]);
+    computer.write("work/tests/red.kr", "import \"colors\"\ntest \"red\" { assert(colors.red() == 31) }\n");
+
+    // The repository.
+    publish().says(&["`origin` of this repository is `", "write it as `example.com/ada/colors`"]);
+    computer.git("../work", "remote remove origin");
+    publish().says(&["this repository has no `origin`", "git remote add origin"]);
+    computer.git("../work", "remote add origin git@github.com:ada/colors.git");
+    publish().says(&["there is no tag `v1.4.0` at github.com/ada/colors yet", "run `git tag v1.4.0 && git push origin v1.4.0`"]);
+    computer.git("../work", "add --all");
+    computer.git("../work", "commit --quiet -m new");
+    computer.git("../work", "tag v1.4.0");
+    publish().says(&["run `git push origin v1.4.0`"]);
+    computer.git("../work", "push --quiet ../servers/github.com/ada/colors v1.4.0");
+    computer.write("work/src/c.kr", &code.replace("red.", "a red text."));
+    publish().says(&["`src/c.kr` is not the same here as in 1.4.0 at github.com/ada/colors", "raise `version`"]);
+    computer.write("work/src/c.kr", code);
+    computer.write("work/src/new.kr", "pub fn blue() -> int { return 34 }\n");
+    publish().says(&["`src/new.kr` is not the same here"]);
+    fs::remove_file(computer.0.join("work/src/new.kr")).expect("is there");
+    assert_eq!(computer.read("asked"), "");
+
+    // The website.
+    publish().says(&["could not reach https://kraken.thesunset.live"]);
+    let page = "https://kraken.thesunset.live/packages/github.com/ada/colors";
+    let waiting = format!(r#"{{"state": "waiting", "address": "github.com/ada/colors", "before": 2, "page": "{page}"}}"#);
+    let ready = |version: &str| format!(r#"{{"state": "ready", "version": "{version}", "page": "{page}"}}"#);
+    computer.website(&[(&waiting, 202), (r#"{"state": "reading"}"#, 200), (&ready("1.3.0"), 200), (&ready("1.4.0"), 200)]);
+    let said = publish();
+    assert_eq!((said.code, &said.out[..]), (Some(0), &format!("published github.com/ada/colors 1.4.0: {page}\n")[..]), "{}", said.err);
+    let asked = computer.read("asked");
+    let sent: Vec<&str> = asked.lines().filter(|line| !line.starts_with("--disable ")).collect();
+    assert_eq!((sent, asked.lines().count()), (vec![r#"{"address":"github.com/ada/colors"}"#], 5), "{asked}");
+
+    let failed = r#"{"state": "failed", "error": "a public name has no comment\n\u001b[2Jsrc/c.kr:2"}"#;
+    computer.website(&[(&waiting, 202), (failed, 200)]);
+    publish().says(&["the website can't show github.com/ada/colors 1.4.0: a public name has no comment\n", "\u{fffd}[2Jsrc/c.kr:2"]);
+    computer.website(&[(r#"{"error": "that is not an address of a repository"}"#, 400)]);
+    publish().says(&["that is not an address of a repository"]);
+
+    // A program isn't a library.
+    computer.write("shop/src/main.kr", "fn main() {}\n");
+    computer.kraken("publish").says(&["`shop` is a program, and only a library can be in the list"]);
+}

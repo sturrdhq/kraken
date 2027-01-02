@@ -258,8 +258,24 @@ fn cannot(address: &Address, version: Option<&Version>, why: &str) -> Problem {
     Problem::Other(format!("could not get {library}: {why}"))
 }
 
-/// `git` for a folder of its own. It never asks anything, and only uses https and ssh.
+/// What git says about the repository of the user that this folder is in. None after an error, or if it says nothing.
+pub fn own(folder: &Path, args: &[&str]) -> Option<String> {
+    let said = quiet().args(args).current_dir(folder).stdin(Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&said.stdout).trim().to_string()).filter(|text| said.status.success() && !text.is_empty())
+}
+
+/// `git` for a folder of its own.
 fn command(folder: &Path) -> Command {
+    let mut git = quiet();
+    for setting in ["core.hooksPath=/dev/null", "gc.auto=0", "maintenance.auto=false", "fetch.unpackLimit=1", "fetch.writeCommitGraph=false"] {
+        git.args(["-c", setting]);
+    }
+    git.arg(concat_path("--git-dir=", folder)).current_dir(folder);
+    git
+}
+
+/// `git` that never asks anything, and only uses https and ssh.
+fn quiet() -> Command {
     let mut git = Command::new("git");
     // Inside of a hook, these lead to the repository of the user. From `git rev-parse --local-env-vars`, with the ones
     // that change what a path means.
@@ -292,10 +308,6 @@ fn command(folder: &Path) -> Command {
     git.env("GIT_ALLOW_PROTOCOL", "https:ssh").env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     // `said_by_git` looks for English words.
     git.env("LC_ALL", "C");
-    for setting in ["core.hooksPath=/dev/null", "gc.auto=0", "maintenance.auto=false", "fetch.unpackLimit=1", "fetch.writeCommitGraph=false"] {
-        git.args(["-c", setting]);
-    }
-    git.arg(concat_path("--git-dir=", folder)).current_dir(folder);
     git
 }
 

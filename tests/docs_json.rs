@@ -90,7 +90,7 @@ impl Folder {
         Json::parse(&out).expect("is valid JSON")
     }
 
-    fn from_packs(&self, libraries: &[(&str, &str)]) -> Json {
+    fn json_of_packs(&self, libraries: &[(&str, &str)]) -> Json {
         self.packs(libraries);
         self.json("job", &["docs", "--json", "--packs", "packs"])
     }
@@ -129,7 +129,7 @@ fn everything_about_a_library() {
     let folder = Folder::new();
     folder.publish("example.com/ada/log", "0.2.0", LOG);
     folder.publish("example.com/ada/shapes", "1.2.3", SHAPES);
-    let found = folder.from_packs(&[("example.com/ada/shapes", "1.2.3"), ("example.com/ada/log", "0.2.0")]);
+    let found = folder.json_of_packs(&[("example.com/ada/shapes", "1.2.3"), ("example.com/ada/log", "0.2.0")]);
     let expected = include_str!("docs_json/shapes.json").replace("$THIS", THIS);
     let expected = Json::parse(&expected).expect("is valid JSON");
     let [found_lines, expected_lines] = [&found, &expected].map(|json| lines(&without(json, &["commit", "checksum"])));
@@ -149,7 +149,7 @@ fn libraries_that_are_missing() {
     let needs = |json: &Json| json.get("needs").as_arr().iter().map(|one| format!("{} {}", one.get("address").as_str().unwrap_or("-"), one.get("version").as_str().unwrap_or("-"))).collect::<Vec<_>>();
     let all = [("example.com/ada/shapes", "1.2.3"), ("example.com/ada/log", "0.2.0"), ("example.com/ada/signs", "1.0.0")];
     for (count, expected) in [(1, vec!["example.com/ada/log 0.2.0"]), (2, vec!["example.com/ada/signs 1.0.0"]), (3, vec![])] {
-        let found = folder.from_packs(&all[..count]);
+        let found = folder.json_of_packs(&all[..count]);
         assert_eq!(needs(&found), expected);
         assert_eq!(found.get("reach").is_null(), count < 3);
         assert_eq!(found.get("modules").as_arr().len(), 2);
@@ -164,7 +164,7 @@ fn files_that_are_too_large_for_the_website() {
     let folder = Folder::new();
     folder.write("example.com/ada/log/vendor/big.a", vec![1; 1_200_000]);
     folder.publish("example.com/ada/log", "0.2.0", LOG);
-    let found = folder.from_packs(&[("example.com/ada/log", "0.2.0")]);
+    let found = folder.json_of_packs(&[("example.com/ada/log", "0.2.0")]);
     assert_eq!(found.get("left_out").to_string(), r#"["vendor/big.a"]"#);
     assert!(!found.get("checksum").is_null(), "the file doesn't count");
 
@@ -173,7 +173,7 @@ fn files_that_are_too_large_for_the_website() {
     folder.write("example.com/ada/log/c/large.c", "int large;\n".repeat(120_000));
     let toml = "[c]\nsources = [\"c/large.c\"]\n\n[package]";
     folder.publish("example.com/ada/log", "0.2.0", &LOG.replace("[package]", toml));
-    let found = folder.from_packs(&[("example.com/ada/log", "0.2.0")]);
+    let found = folder.json_of_packs(&[("example.com/ada/log", "0.2.0")]);
     assert_eq!(found.get("left_out").to_string(), r#"["c/large.c"]"#);
     assert!(found.get("checksum").is_null());
     assert_eq!(found.get("reach").to_string(), r#"["files","c"]"#);
@@ -233,7 +233,7 @@ fn the_same_in_the_folder_of_the_library() {
     let folder = Folder::new();
     folder.publish("example.com/ada/log", "0.2.0", LOG);
     let different = ["address", "commit", "checksum", "modules"];
-    let (packs, here) = (folder.from_packs(&[("example.com/ada/log", "0.2.0")]), folder.json("example.com/ada/log", &["docs", "--json"]));
+    let (packs, here) = (folder.json_of_packs(&[("example.com/ada/log", "0.2.0")]), folder.json("example.com/ada/log", &["docs", "--json"]));
     assert_eq!(lines(&without(&here, &different)), lines(&without(&packs, &different)));
     for key in ["address", "commit", "checksum"] {
         assert!(here.get(key).is_null(), "{key}");

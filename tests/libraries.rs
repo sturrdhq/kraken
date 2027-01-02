@@ -167,7 +167,8 @@ fn folders_for_the_tests_of_a_library() {
         assert!(!err.contains("cannot find module"), "{err}");
     };
 
-    let missing = "the C library `kr_test_number` wasn't found, and the library `colors` needs it";
+    // In the folder of the library, both have the same `kraken.toml`.
+    let missing = "the C library `kr_test_number` wasn't found\n";
     folder.write("colors/kraken.toml", &toml(""));
     fails("colors", "test tests", &[missing, "to `folders` in `[c]` inside `kraken.toml`"]);
     folder.write("colors/kraken.toml", &toml("folders = [\"c\"]\n"));
@@ -178,6 +179,7 @@ fn folders_for_the_tests_of_a_library() {
     assert_eq!(folder.kraken("colors", "check").0, Some(0));
 
     // A program doesn't get them, and they don't have to be there.
+    let missing = "the C library `kr_test_number` wasn't found, and the library `colors` needs it";
     let only_for_tests = "The `folders` of `colors` are only for its own tests and examples";
     fails("shop", "run", &[missing, "to `folders` in `[c]` inside the `kraken.toml` of this program", only_for_tests]);
     folder.write("shop/kraken.toml", &shop("[c]\nfolders = [\"../colors/vendor\"]\n"));
@@ -188,7 +190,7 @@ fn folders_for_the_tests_of_a_library() {
     // Every mistake in the file of the library is shown itself, and not as a module that nobody finds.
     let gone = "the folder `gone` in `folders` does not exist";
     for args in ["test tests", "run examples/show.kr", "check examples/show.kr", "check"] {
-        fails("colors", args, &[gone, "kraken.toml:10:12"]);
+        fails("colors", args, &[gone, "kraken.toml:9:12"]);
     }
 }
 
