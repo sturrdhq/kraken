@@ -39,7 +39,9 @@ fn are_equal(left: &Json, right: &Json) -> bool {
                 let others = right.as_object() else { return false }
                 if i == members.len() {
                     open.pop()
-                } else if !compare(&mut open, &members[i].value, &others[i].value) && !goes_on(&mut open) {
+                } else if !compare(&mut open, &members[i].value, &others[i].value) &&
+                    !goes_on(&mut open)
+                {
                     return false
                 }
             }
@@ -107,8 +109,12 @@ fn compare(open: &mut [Pair] from left, right, left: &Json, right: &Json) -> boo
             let same = count_same_names(members, others)
             if same < members.len() || same < others.len() {
                 // Most often one of these two is missing in the other object, and looking for it needs no table.
-                if same < members.len() && place_of(others, &members[same].name) == none { return false }
-                if same < others.len() && place_of(members, &others[same].name) == none { return false }
+                if same < members.len() && place_of(others, &members[same].name) == none {
+                    return false
+                }
+                if same < others.len() && place_of(members, &others[same].name) == none {
+                    return false
+                }
                 return compare_last(open, members, others, 0)
             }
         }
@@ -126,7 +132,12 @@ fn count_same_names(members: &[Member], others: &[Member]) -> usize {
 
 /// Compares two objects whose names can have another order or be there twice. Of `members`, the ones before `from` are equal
 /// already.
-fn compare_last(open: &mut [Pair] from members, others, members: &[Member], others: &[Member], from: usize) -> bool {
+fn compare_last(
+    open: &mut [Pair] from members, others,
+    members: &[Member],
+    others: &[Member],
+    from: usize,
+) -> bool {
     if members.len() <= FEW && others.len() <= FEW {
         for i in from..members.len() {
             let name = &members[i].name
@@ -161,7 +172,9 @@ fn compare_last(open: &mut [Pair] from members, others, members: &[Member], othe
         i -= 1
         let name = &members[i].name
         let mut at = hash_of(name) as usize & end
-        while table[at] != 0 && others[(table[at] & ~IS_FOUND) as usize - 1].name != name { at = (at + 1) & end }
+        while table[at] != 0 && others[(table[at] & ~IS_FOUND) as usize - 1].name != name {
+            at = (at + 1) & end
+        }
         let place = table[at]
         if place == 0 { return false }
         // From the end, the first one with this name is the last one.
