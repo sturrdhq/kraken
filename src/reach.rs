@@ -716,6 +716,13 @@ mod tests {
         })
     }
 
+    /// The line without what is in its texts, such as the `@media` of a style sheet. LLVM writes a `"` in a text as `\22`.
+    fn without_texts(line: &str) -> String {
+        let mut parts = line.split(" c\"");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |kept, part| kept + part.split_once('"').map_or("", |(_, rest)| rest))
+    }
+
     /// The functions and variables of a C program, each with the ones in it.
     fn uses_in_c(code: &str) -> HashMap<String, HashSet<String>> {
         let folder = env::temp_dir().join(format!("kraken_reach_{}", process::id()));
@@ -729,7 +736,8 @@ mod tests {
         let mut uses: HashMap<String, HashSet<String>> = HashMap::new();
         let mut open = None;
         for line in text.lines() {
-            let mut names = names_in(line).map(String::from);
+            let line = without_texts(line);
+            let mut names = names_in(&line).map(String::from);
             if line.starts_with('@') && line.contains(" external ") {
                 // A variable of the system, such as `environ`.
             } else if line.starts_with("define ") || line.starts_with('@') {
