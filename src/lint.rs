@@ -1094,19 +1094,43 @@ fn fix_all(
     let is_formatted = format_source(src).is_ok_and(|new| new == src);
     let mut text = src.to_string();
     let mut total = 0;
+    let has_errors = |lints: &[Lint]| lints.iter().any(|lint| lint.severity == Severity::Error);
     for _ in 0..10 {
         let mut edits: Vec<(Span, String)> = Vec::new();
         let mut applied = 0;
         let lints = check(&text)?;
-        for fix in lints.into_iter().filter_map(|l| l.fix) {
+        let was_right = !has_errors(&lints);
+        let (of_json, others): (Vec<_>, Vec<_>) = lints.into_iter().partition(|lint| lint.rule == old_json::RULE);
+        let mut add = |edits: &mut Vec<(Span, String)>, fix: &Fix| {
             let overlaps = fix.edits.iter().any(|(new, _)| {
                 edits
                     .iter()
                     .any(|(old, _)| new.start <= old.end && old.start <= new.end)
             });
-            if fix.safe && !overlaps {
-                edits.extend(fix.edits);
+            let fits = fix.safe && !overlaps;
+            if fits {
+                edits.extend(fix.edits.iter().cloned());
                 applied += 1;
+            }
+            fits
+        };
+        for fix in others.iter().filter_map(|lint| lint.fix.as_ref()) {
+            add(&mut edits, fix);
+        }
+        // The short form of JSON is another program for the checker. If that one isn't right, only those stay that are.
+        let of_json: Vec<&Fix> = of_json.iter().filter_map(|lint| lint.fix.as_ref()).collect();
+        let before = edits.clone();
+        let taken: Vec<&Fix> = of_json.into_iter().filter(|fix| add(&mut edits, fix)).collect();
+        let is_right = |edits: &[(Span, String)]| check(&apply(&text, edits.to_vec())).is_ok_and(|lints| !has_errors(&lints));
+        if !taken.is_empty() && was_right && !is_right(&edits) {
+            applied -= taken.len();
+            edits = before;
+            for fix in taken {
+                let more = [edits.as_slice(), fix.edits.as_slice()].concat();
+                if is_right(&more) {
+                    edits = more;
+                    applied += 1;
+                }
             }
         }
         if applied == 0 {

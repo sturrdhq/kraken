@@ -1,5 +1,5 @@
 import { Request, Response, Status } from "std/http"
-import { Json, Member } from "std/json"
+import { Json } from "std/json"
 import "std/json"
 
 const MOST_BYTES: usize = 65536
@@ -58,18 +58,18 @@ fn ran_answer(ran: Ran) -> Response {
     return api_answer(
         Status.Ok,
         [
-            Member.new("result", Json.Str(str(result))),
-            Member.new("output", Json.Str(ran.output.copy())),
-            Member.new("error", Json.Str(ran.error.copy())),
-            Member.new("cut", Json.Bool(ran.cut)),
+            "result": result.copy(),
+            "output": ran.output.copy(),
+            "error": ran.error.copy(),
+            "cut": ran.cut,
         ],
     )
 }
 
 fn formatted_answer(formatted: Formatted) -> Response {
     return when formatted {
-        Code(text) { api_answer(Status.Ok, [Member.new("code", Json.Str(text))]) }
-        Wrong(error) { api_answer(Status.Ok, [Member.new("error", Json.Str(error))]) }
+        Code(text) { api_answer(Status.Ok, ["code": text]) }
+        Wrong(error) { api_answer(Status.Ok, ["error": error]) }
     }
 }
 
@@ -86,12 +86,12 @@ fn trouble_status(trouble: Trouble) -> Status {
     }
 }
 
-fn api_answer(status: Status, members: [Member]) -> Response {
-    let mut response = Response.json(status, Json.Object(members))
+fn api_answer(status: Status, body: Json) -> Response {
+    let mut response = Response.json(status, body)
     add_header(&mut response, "cache-control", "no-store")
     return response
 }
 
 fn api_error(status: Status, message: &str) -> Response {
-    return api_answer(status, [Member.new("error", Json.Str(str(message)))])
+    return api_answer(status, ["error": message.copy()])
 }

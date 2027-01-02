@@ -6,13 +6,15 @@ use std::collections::{HashMap, HashSet};
 
 use super::json_texts::Names;
 use super::{Fix, Lint, Severity};
-use crate::analysis::{Analysis, Ty};
-use crate::ast::{BinaryOp, Expr, ExprKind, Item, Literal, Node, Pattern, Program, Stmt, StmtKind, UnaryOp, WhenArm, in_block};
+use crate::analysis::Analysis;
+use crate::ast::{BinaryOp, Block, CallArg, Expr, ExprKind, Item, Literal, Node, Pattern, Program, Stmt, StmtKind, UnaryOp, WhenArm, in_block};
 use crate::span::Span;
+
+pub const RULE: &str = "old-json";
 
 pub fn advice(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
     let json = Names::of(program, "Json");
-    if json.is_empty() {
+    if json.is_empty() && analysis.json_whens.is_empty() && analysis.json_lists.is_empty() {
         return Vec::new();
     }
     let places = analysis.json_places.iter().copied().collect();
@@ -24,6 +26,7 @@ pub fn advice(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
         }
         for function in item.functions() {
             old.end = 0;
+            old.loops(&function.body, "return");
             in_block(&function.body, &mut |node| old.look(node));
         }
     }
@@ -65,9 +68,12 @@ impl<'a> OldJson<'a> {
                 let is_needed = self.places.get(&expr.span).is_some_and(|can_be_none| !(is_null && *can_be_none));
                 self.found(expr, is_needed.then(Vec::new));
             }
-            Node::Expr(Expr { kind: ExprKind::When { scrutinee, arms }, .. }) if arms.iter().any(|arm| self.is_arm(arm)) => {
-                self.when(scrutinee, arms);
+            Node::Expr(Expr { kind: ExprKind::When { scrutinee, arms }, span }) => {
+                if let Some(&(_, only_reads)) = self.analysis.json_whens.iter().find(|(at, _)| at == span) {
+                    self.when(scrutinee, arms, only_reads);
+                }
             }
+            Node::Stmt(Stmt { kind: StmtKind::For { body, .. } | StmtKind::While { body, .. }, .. }) => self.loops(body, "continue"),
             _ => {}
         }
     }
@@ -132,7 +138,7 @@ impl<'a> OldJson<'a> {
 
     fn lint(&mut self, message: &str, span: Span, help: &str, fix: Option<Fix>) {
         self.lints.push(Lint {
-            rule: "old-json",
+            rule: RULE,
             severity: Severity::Warning,
             code: None,
             message: message.to_string(),
@@ -199,11 +205,10 @@ impl<'a> OldJson<'a> {
             _ => {
                 let fits = match kind {
                     "Array" => self.has_own_type(inner, false),
-                    "Num" if matches!(inner.kind, ExprKind::Literal(Literal::Int { .. })) => {
-                        // `2` would be a whole number.
-                        self.only(value.span, inner.span, edits)?;
-                        edits.pop();
-                        return self.change(inner.span.end, value.span.end, ".0", edits).filter(|()| self.has_only_digits(inner));
+                    // `2` would be a whole number.
+                    "Num" if self.text(inner.span).trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) => {
+                        self.change(value.span.start, inner.span.start, "", edits)?;
+                        return self.change(inner.span.end, value.span.end, ".0", edits);
                     }
                     "Num" => self.has_own_type(inner, true),
                     _ => self.has_own_type(inner, false),
@@ -217,14 +222,12 @@ impl<'a> OldJson<'a> {
         }
     }
 
-    fn has_only_digits(&self, number: &Expr) -> bool { self.text(number.span).bytes().all(|b| b.is_ascii_digit() || b == b'_') }
-
     /// The name and the value in `Member.new("a", value)` or `Member(name: str("a"), value: value)`.
     fn member<'e>(&self, member: &'e Expr) -> Option<(&'e Expr, &'e Expr)> {
         let ExprKind::Call { callee, args } = &member.kind else { return None };
         let [name, value] = args.as_slice() else { return None };
         let is_new = matches!(&callee.kind, ExprKind::Field { object, field } if field.name == "new" && self.is_called(&self.member, object));
-        let is_in_order = |arg: &crate::ast::CallArg, called: &str| arg.name.as_ref().is_none_or(|name| name.name == called);
+        let is_in_order = |arg: &CallArg, called: &str| arg.name.as_ref().is_none_or(|name| name.name == called);
         let fits = (is_new || self.is_called(&self.member, callee)) && is_in_order(name, "name") && is_in_order(value, "value");
         fits.then_some((&name.value, &value.value))
     }
@@ -287,18 +290,57 @@ impl<'a> OldJson<'a> {
         }
     }
 
-    fn is_arm(&self, arm: &WhenArm) -> bool {
-        arm.patterns().any(|pattern| match pattern {
-            Pattern::Variant { module, qualifier: Some(name), .. } => match module {
-                Some(module) => self.json.modules.contains(&module.name.as_str()) && name.name == "Json",
-                None => self.json.types.contains(&name.name.as_str()),
-            },
-            _ => false,
-        })
+    /// Advice for `when data { Json.Str(text) { .. } }`. It is the same with `kind()` if it takes nothing out of the `Json`.
+    fn when(&mut self, value: &Expr, arms: &[WhenArm], only_reads: bool) {
+        let takes = |kind: &str| matches!(kind, "Str" | "Array" | "Object");
+        // The number in a `BigInt` is another type in the two.
+        let is_same = |arm: &WhenArm| !arm.takes(|kind, _| kind == "BigInt" || !only_reads && takes(kind));
+        let place = match &value.kind {
+            ExprKind::Unary { op: UnaryOp::Ref, expr } => expr,
+            _ => value,
+        };
+        let edits = (is_place(place) && arms.iter().all(is_same)).then(|| {
+            let mut edits = Edits::new();
+            self.change(value.span.start, place.span.start, "", &mut edits)?;
+            edits.push((Span::new(place.span.end, place.span.end), ".kind()".to_string()));
+            for pattern in arms.iter().flat_map(WhenArm::patterns) {
+                if let Pattern::Variant { qualifier: Some(_), name, span, .. } = pattern {
+                    self.change(span.start, name.span.start, "", &mut edits)?;
+                }
+            }
+            Some(edits)
+        });
+        let fix = edits.flatten().map(|edits| Fix { title: "Ask for the `kind()`".to_string(), safe: true, edits });
+        let help = match fix {
+            Some(_) => "ask for its `kind()`, which gives the same",
+            None => {
+                "`when data.kind() { Str(text) { .. } }` only reads, so copy what has to stay. To change the value, use `set`, `push`, \
+                 `get_mut` or `at_mut`"
+            }
+        };
+        self.lint("a `when` over the `Json` itself goes away after this version", value.span, help, fix);
     }
 
-    /// Advice for `when data { Json.Str(text) { .. } }`.
-    fn when(&mut self, _scrutinee: &Expr, _arms: &[WhenArm]) {}
+    /// Advice for a loop over `data.as_array() else { return }`, if the same comes after the loop anyway. `end` is what the end of
+    /// the block does.
+    fn loops(&mut self, block: &Block, end: &str) {
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let StmtKind::For { iter, .. } = &stmt.kind else { continue };
+            let ExprKind::ElseBlock { expr: call, binding: None, block: other } = &iter.kind else { continue };
+            let ExprKind::Call { callee, .. } = &call.kind else { continue };
+            let ExprKind::Field { field, .. } = &callee.kind else { continue };
+            let Some(&(_, name)) = self.analysis.json_lists.iter().find(|(at, _)| *at == field.span) else { continue };
+            let [leaves] = other.stmts.as_slice() else { continue };
+            let after = block.stmts.get(i + 1).map_or(end, |next| self.text(next.span));
+            let mut edits = vec![(field.span, name.to_string())];
+            if self.text(leaves.span) != after || self.change(call.span.end, iter.span.end, "", &mut edits).is_none() {
+                continue;
+            }
+            let message = format!("a loop over `{name}()` needs no `else`, because it has no rounds for another kind of value");
+            let fix = Fix { title: format!("Loop over `{name}()`"), safe: true, edits };
+            self.lint(&message, iter.span, &format!("call `{name}()`"), Some(fix));
+        }
+    }
 }
 
 /// A variable, or a field of one.
@@ -310,5 +352,124 @@ fn is_path(value: &Expr) -> bool {
     }
 }
 
-/// Whether this is a `Json` or a pointer to one.
-fn _is_json(ty: &Ty) -> bool { matches!(ty.target(), Ty::Named(name) if name.ends_with("Json")) }
+/// A variable, or something in one.
+fn is_place(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Ident(_) => true,
+        ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => is_place(object),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RULE;
+    use crate::analysis::Analysis;
+    use crate::lint::{Lint, check_project, fix_all, is_broken};
+    use crate::modules::tests::project_in;
+
+    const HEAD: &str = "import { Json, Member, parse } from \"std/json\"\n\n";
+
+    fn lints(src: &str) -> Vec<Lint> {
+        let project = project_in(&format!("--- main.kr\n{src}"));
+        assert!(!is_broken(&project.files[0]), "{src}");
+        let analysis = Analysis::of_project(&project, &project.files[0].program, |f| f.module == 0);
+        check_project(&project, &analysis)
+    }
+
+    /// The body of `main` after `--fix`, and how many places still have advice.
+    #[track_caller]
+    fn check(before: &str, after: &str, left: usize) {
+        let program = |body: &str| format!("{HEAD}{body}\n");
+        let fixed = fix_all(&program(before), |text| Ok(lints(text))).expect("parses").0;
+        let without_head = fixed.split_once("\"std/json\"\n\n").expect("the import stays").1.trim_end();
+        assert_eq!(without_head, after);
+        let errors: Vec<_> = lints(&fixed).into_iter().filter(|l| l.severity == crate::lint::Severity::Error).map(|l| l.message).collect();
+        assert_eq!(errors, [""; 0], "{fixed}");
+        let of_json = lints(&fixed).into_iter().filter(|l| l.rule == RULE).count();
+        assert_eq!(of_json, left, "{fixed}");
+    }
+
+    /// The same for statements in a function that has `name: &str`, `all: [Json]` and `n: int`.
+    #[track_caller]
+    fn check_in_body(before: &str, after: &str, left: usize) {
+        let whole = |body: &str| format!("fn f(name: &str, all: [Json], n: int, x: float) {{\n    {body}\n}}");
+        check(&whole(before), &whole(after), left);
+    }
+
+    #[test]
+    fn a_value_is_written_as_it_looks() {
+        for (before, after) in [
+            ("let a = Json.Object([Member.new(\"ok\", Json.Bool(true))])\n    print(a)", "let a: Json = [\"ok\": true]\n    print(a)"),
+            ("let a: Json = Json.Array([Json.Int(1), Json.Num(2.5), Json.Null])\n    print(a)", "let a: Json = [1, 2.5, none]\n    print(a)"),
+            ("let a = Json.Object([])\n    print(a)", "let a: Json = [:]\n    print(a)"),
+            ("let a = Json.Array([])\n    print(a)", "let a: Json = []\n    print(a)"),
+            ("let a = Json.Array(all)\n    print(a)", "let a: Json = all\n    print(a)"),
+            ("let a = Json.Str(str(\"x\"))\n    print(a)", "let a: Json = \"x\"\n    print(a)"),
+            ("let a = Json.Str(name.copy())\n    print(a)", "let a: Json = name.copy()\n    print(a)"),
+            ("let a = Json.Str(f\"{n}!\")\n    print(a)", "let a: Json = f\"{n}!\"\n    print(a)"),
+            ("let a = Json.Num(2)\n    print(a)", "let a: Json = 2.0\n    print(a)"),
+            ("let a = Json.Num(-2)\n    print(a)", "let a: Json = -2.0\n    print(a)"),
+            ("let a = Json.Int(n * 2)\n    print(a)", "let a: Json = n * 2\n    print(a)"),
+            ("let a = Json.Null\n    print(a)", "let a: Json = none\n    print(a)"),
+            (
+                "let a = Json.Object([Member.new(name, Json.Object([Member(name: str(\"b\"), value: Json.Num(x))]))])\n    print(a)",
+                "let a: Json = [name.copy(): [\"b\": x]]\n    print(a)",
+            ),
+        ] {
+            check_in_body(before, after, 0);
+        }
+    }
+
+    #[test]
+    fn what_could_change_stays() {
+        for (body, left) in [
+            // The same name twice is an error in the short form.
+            ("let a = Json.Object([Member.new(\"a\", Json.Null), Member.new(\"a\", Json.Null)])\n    print(a)", 1),
+            // Here `none` is no value at all.
+            ("let a: Json? = Json.Null\n    print(a == none)", 1),
+            // The `2` would be a whole number.
+            ("let a = Json.Num(2 * x)\n    print(a)", 1),
+            // Nothing says that a `Json` is needed.
+            ("print(Json.Int(1))", 1),
+            // The comment would be gone.
+            ("let a = Json.Object([\n        Member.new(\"a\", // first\n            Json.Null),\n    ])\n    print(a)", 1),
+            ("let a = Json.Object(all.map(|v| Member.new(\"a\", v.copy())))\n    print(a)", 1),
+        ] {
+            check_in_body(body, body, left);
+        }
+    }
+
+    #[test]
+    fn a_when_that_only_reads() {
+        let arms = |head: &str, kind: &str| {
+            format!(
+                "fn f(data: &Json, own: Json) -> int {{\n    when {head} {{\n        {kind}Int(n) {{ return n }}\n        {kind}Str(_) | {kind}Null {{ return 1 }}\n        _ {{ return 0 }}\n    }}\n}}"
+            )
+        };
+        check(&arms("data", "Json."), &arms("data.kind()", ""), 0);
+        check(&arms("&own", "Json."), &arms("own.kind()", ""), 0);
+        check(&arms("own", ""), &arms("own.kind()", ""), 0);
+        let takes = "fn f(own: Json) -> str {\n    when own {\n        Json.Str(text) { return text }\n        _ { return str(\"\") }\n    }\n}";
+        check(takes, takes, 1);
+        let big = "fn f(data: &Json) -> str {\n    when data {\n        Json.BigInt(n) { return n.digits().copy() }\n        _ { return str(\"\") }\n    }\n}";
+        check(big, big, 1);
+        let changes = "fn f(data: &mut Json) {\n    when data {\n        Json.Int(n) { *n += 1 }\n        _ {}\n    }\n}";
+        check(changes, changes, 1);
+    }
+
+    #[test]
+    fn a_loop_needs_no_else() {
+        let program = |call: &str, after: &str| format!("fn f(data: &Json) -> int {{\n    let mut n = 0\n    for x in data.{call} {{\n        if x.is_null() {{ n += 1 }}\n    }}\n{after}}}");
+        let before = program("as_array() else { return 0 }", "    return 0\n");
+        check(&before, &program("items()", "    return 0\n"), 0);
+        // After the loop comes something else, so without a list it isn't the same.
+        let other = program("as_array() else { return 0 }", "    return n + 1\n");
+        check(&other, &other, 0);
+        check(
+            "fn f(all: &[Json]) {\n    for data in all {\n        for member in data.as_object() else { continue } { print(member.name) }\n    }\n}",
+            "fn f(all: &[Json]) {\n    for data in all {\n        for member in data.members() { print(member.name) }\n    }\n}",
+            0,
+        );
+    }
+}

@@ -1,6 +1,6 @@
 import { Docs } from "docs"
 import { Method, Request, Response, Router, Status, percent_encode, to_bytes } from "http"
-import { Json, Member } from "std/json"
+import { Json } from "std/json"
 import "path"
 import { Values, fill } from "template"
 
@@ -156,8 +156,8 @@ pub struct Website[S] {
         return api_answer(
             Status.Created,
             [
-                Member.new("id", Json.Str(id)),
-                Member.new("expires", Json.Int(snippet.expires)),
+                "id": id,
+                "expires": snippet.expires,
             ],
         )
     }
@@ -172,9 +172,9 @@ pub struct Website[S] {
         return api_answer(
             Status.Ok,
             [
-                Member.new("file", Json.Str(snippet.program.file.copy())),
-                Member.new("code", Json.Str(snippet.program.code.copy())),
-                Member.new("expires", Json.Int(snippet.expires)),
+                "file": snippet.program.file.copy(),
+                "code": snippet.program.code.copy(),
+                "expires": snippet.expires,
             ],
         )
     }

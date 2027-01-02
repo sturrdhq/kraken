@@ -1990,6 +1990,10 @@ pub struct Analysis {
     /// Each call and each name of a type in the open file, such as `Json.Null`, where the program says that a `Json` is
     /// needed. True if it can be a `Json?`.
     pub json_places: Vec<(Span, bool)>,
+    /// Each `when` in the open file over a `Json`. True if it is there by a pointer that only reads.
+    pub json_whens: Vec<(Span, bool)>,
+    /// The name in each call of `as_array` and `as_object` in the head of a `for`, and the function that needs no `else`.
+    pub json_lists: Vec<(Span, &'static str)>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
     pub text_reads: Vec<Span>,
     /// Each closure in the open file for a `&fn` or `&mut fn`. Every other one can be kept, so it owns the texts that it uses.
@@ -2089,6 +2093,8 @@ impl Analysis {
             text_args: walker.text_args,
             text_copies: walker.text_copies,
             json_places: walker.json_places,
+            json_whens: walker.json_whens,
+            json_lists: walker.json_lists,
             comparisons: walker.comparisons,
             text_reads: walker.text_reads,
             lent_closures: walker.lent_closures,
@@ -3006,6 +3012,8 @@ struct Walker {
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
     json_places: Vec<(Span, bool)>,
+    json_whens: Vec<(Span, bool)>,
+    json_lists: Vec<(Span, &'static str)>,
     comparisons: Vec<Comparison>,
     text_reads: Vec<Span>,
     lent_closures: Vec<Span>,
@@ -4790,6 +4798,11 @@ impl Walker {
                     self.lists.push((name, other));
                 }
             }
+            for (list, other) in [("as_array", "items"), ("as_object", "members")] {
+                if self.file == 0 && self.is_from(id, "std/json", list) {
+                    self.json_lists.push((name, other));
+                }
+            }
         }
         let (mutable, inside) = match &ty {
             Ty::Ref { mutable, inner } => (*mutable, &**inner),
@@ -6122,7 +6135,7 @@ impl Walker {
             let symbol = &self.symbols[*id];
             symbol.name == "Json" && self.paths.get(symbol.module).is_some_and(|path| path == "std/json")
         };
-        name.ends_with("Json") && self.types.get(name).is_some_and(of_json)
+        self.types.get(name).is_some_and(of_json)
     }
 
     /// Like `expect` for `made` in `&made`, where the pointer should have the type `ty`. A place such as `&user.name`
@@ -7978,6 +7991,9 @@ impl Walker {
     fn when(&mut self, whole: &Expr, scrutinee: &Expr, arms: &[WhenArm], is_value: bool) -> Ty {
         let ty = self.expr(scrutinee);
         let target = ty.target().clone();
+        if self.file == 0 && self.is_json(&target) {
+            self.json_whens.push((whole.span, matches!(ty, Ty::Ref { mutable: false, .. })));
+        }
         // If the type isn't known, the first variant name can still tell which enum this is.
         let is_open = self.is_open(&target);
         // It can also be an enum of a module that couldn't be read.
