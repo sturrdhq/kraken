@@ -22,6 +22,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
+- **A trait with the name of a struct or an enum, or a built-in name such as `int`, no longer stops the compiler itself** if the program has another trait with a body. The message is that there are two types with this name.
 - **A mistake in the `kraken.toml` of a library is shown in its tests and examples.** Until now, they only said that the module with the name of the library can't be found.
 
 ## 0.8.0
