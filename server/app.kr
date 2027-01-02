@@ -199,9 +199,9 @@ fn server_config() -> ServerConfig {
     config.limits.body = 458752
     // `write_timeout_ms` stays at 60 s, because a download can take long over a slow connection.
     config.max_requests_per_conn = 100
-    // The container has 1 GB, and two programs of visitors can take most of it. The downloads don't count here,
-    // because they are in memory only once.
-    config.max_waiting_bytes = 134217728
+    // The container has 1 GB, and two programs of visitors can take 760 MB of it. The rest has to be enough for this, the
+    // four downloads (60 MB, in memory only once), the files of a package that is loaded (64 MB) and a page that is made.
+    config.max_waiting_bytes = 33554432
     // As long as the slowest answer: a program can wait for 10 s, and then the launcher has 30 s for it.
     config.shutdown_timeout_ms = 40000
     return config
