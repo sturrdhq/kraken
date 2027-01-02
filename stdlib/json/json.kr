@@ -116,6 +116,16 @@ pub enum Json {
     pub fn to_pretty(&self) -> str { return write(self, true) }
 }
 
+/// The last place of a name.
+fn place_of(members: &[Member], name: &str) -> usize? {
+    let mut i = members.len()
+    while i > 0 {
+        i -= 1
+        if &members[i].name == name { return i }
+    }
+    return none
+}
+
 /// A whole number that doesn't fit in an `int`. `parse` and `Json.from_digits` make these.
 pub struct BigInt {
     digits: str

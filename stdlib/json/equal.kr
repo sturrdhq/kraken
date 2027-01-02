@@ -1,12 +1,22 @@
-/// Two arrays or two objects with as many values, and how many of these have been compared.
+/// Up to this many names, looking for each one is faster than a table of all.
+const FEW: usize = 8
+
+/// In a table: the name was already there in the other object.
+const IS_FOUND: u32 = 0x80000000
+
+/// Two arrays with as many values, or two objects with the same names in the same order. `done` is how many of the values
+/// are compared or being compared. At 0, nothing in them has been looked at yet.
 struct Pair {
     left: &Json
     right: &Json
     done: usize
 }
 
-/// Compares two values. It keeps a list of the arrays and objects it is in, so it can't run out of stack,
-/// however deep the values are.
+/// Compares two values. The order of the names in an object doesn't count, and of a name that is there twice, only the last
+/// one does, as in `get`.
+///
+/// It keeps a list of the arrays and objects it is in, so it can't run out of stack, however deep the values are. Each value
+/// is compared with one other at most, so the time only grows with the size.
 fn are_equal(left: &Json, right: &Json) -> bool {
     let mut open: [Pair] = []
     if !compare(&mut open, left, right) { return false }
@@ -21,7 +31,7 @@ fn are_equal(left: &Json, right: &Json) -> bool {
                 let others = right.as_array() else { return false }
                 if i == items.len() {
                     open.pop()
-                } else if !compare(&mut open, &items[i], &others[i]) {
+                } else if !compare(&mut open, &items[i], &others[i]) && !goes_on(&mut open) {
                     return false
                 }
             }
@@ -29,9 +39,8 @@ fn are_equal(left: &Json, right: &Json) -> bool {
                 let others = right.as_object() else { return false }
                 if i == members.len() {
                     open.pop()
-                } else {
-                    if members[i].name != others[i].name { return false }
-                    if !compare(&mut open, &members[i].value, &others[i].value) { return false }
+                } else if !compare(&mut open, &members[i].value, &others[i].value) && !goes_on(&mut open) {
+                    return false
                 }
             }
             _ {}
@@ -40,8 +49,24 @@ fn are_equal(left: &Json, right: &Json) -> bool {
     return true
 }
 
-/// Compares two simple values. Of two arrays or objects, it only compares the kind and the length, and adds
-/// them to the list.
+/// Two values in the last of these pairs are different. That doesn't matter if they belong to a name that comes again in its
+/// object, or are somewhere inside such a value. Then this leaves the pairs that still have to be compared.
+fn goes_on(open: &mut [Pair]) -> bool {
+    while true {
+        let pair = open.pop() else { return false }
+        // The ones at 0 wait for something around them, which is different now.
+        if pair.done == 0 { continue }
+        let members = pair.left.as_object() else { continue }
+        let others = pair.right.as_object() else { continue }
+        let name = &members[pair.done - 1].name
+        let mut again = false
+        for i in pair.done..members.len() { again = again || &members[i].name == name }
+        if again && compare_last(open, members, others, pair.done) { return true }
+    }
+}
+
+/// Compares two simple values. Of two arrays or objects, it only compares the lengths and the names, and adds what is left to
+/// the list.
 fn compare(open: &mut [Pair] from left, right, left: &Json, right: &Json) -> bool {
     when left {
         Null { return right.is_null() }
@@ -79,12 +104,78 @@ fn compare(open: &mut [Pair] from left, right, left: &Json, right: &Json) -> boo
         }
         Object(members) {
             let others = right.as_object() else { return false }
-            if members.len() != others.len() { return false }
+            let same = count_same_names(members, others)
+            if same < members.len() || same < others.len() {
+                // Most often one of these two is missing in the other object, and looking for it needs no table.
+                if same < members.len() && place_of(others, &members[same].name) == none { return false }
+                if same < others.len() && place_of(members, &others[same].name) == none { return false }
+                return compare_last(open, members, others, 0)
+            }
         }
     }
     open.push(Pair(left: left, right: right, done: 0))
     return true
 }
+
+/// How many names are the same at the start of both.
+fn count_same_names(members: &[Member], others: &[Member]) -> usize {
+    let mut i: usize = 0
+    while i < members.len() && i < others.len() && members[i].name == others[i].name { i += 1 }
+    return i
+}
+
+/// Compares two objects whose names can have another order or be there twice. Of `members`, the ones before `from` are equal
+/// already.
+fn compare_last(open: &mut [Pair] from members, others, members: &[Member], others: &[Member], from: usize) -> bool {
+    if members.len() <= FEW && others.len() <= FEW {
+        for i in from..members.len() {
+            let name = &members[i].name
+            let last = place_of(members, name) else { continue }
+            if last != i { continue }
+            let at = place_of(others, name) else { return false }
+            if !compare(open, &members[i].value, &others[at].value) { return false }
+        }
+        for member in others {
+            if place_of(members, &member.name) == none { return false }
+        }
+        return true
+    }
+    // It gets the last place of each name in `others`, and 1 more, because 0 is free. A name is at its hash, or at the next
+    // free place after it.
+    let mut size: usize = 32
+    while size < others.len() * 2 { size *= 2 }
+    let mut table: [u32] = []
+    table.reserve(size)
+    for _ in 0..size { table.push(0) }
+    let end = table.len() - 1
+    let mut names: usize = 0
+    for i in 0..others.len() {
+        let name = &others[i].name
+        let mut at = hash_of(name) as usize & end
+        while table[at] != 0 && others[table[at] as usize - 1].name != name { at = (at + 1) & end }
+        if table[at] == 0 { names += 1 }
+        table[at] = i as u32 + 1
+    }
+    let mut i = members.len()
+    while i > from {
+        i -= 1
+        let name = &members[i].name
+        let mut at = hash_of(name) as usize & end
+        while table[at] != 0 && others[(table[at] & ~IS_FOUND) as usize - 1].name != name { at = (at + 1) & end }
+        let place = table[at]
+        if place == 0 { return false }
+        // From the end, the first one with this name is the last one.
+        if place & IS_FOUND != 0 { continue }
+        table[at] = place | IS_FOUND
+        names -= 1
+        if !compare(open, &members[i].value, &others[place as usize - 1].value) { return false }
+    }
+    return from > 0 || names == 0
+}
+
+/// A hash that nobody can work out before, because each run of the program has keys of its own. The body is C code of the
+/// compiler.
+fn hash_of(_name: &str) -> u64 { return 0 }
 
 /// Compares exactly. Changing the whole number to a float could round it.
 fn is_same_number(whole: int, value: float) -> bool {

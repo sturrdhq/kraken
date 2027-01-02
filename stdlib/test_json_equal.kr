@@ -1,0 +1,50 @@
+// `==` of two `Json`: the order of the names in an object doesn't count, and of a name that is there twice, the last one does.
+import { Json, parse } from "std/json"
+
+fn read(text: &str) -> Json { return parse(text) else err { Json.Str(f"{err}") } }
+
+fn same(a: &str, b: &str) -> str {
+    let left = read(a)
+    let right = read(b)
+    return f"{left == right} {right == left} {left == left.copy()} {left != right}"
+}
+
+/// An object with `n` names. `step` says in which order they are.
+fn object(n: int, step: int, last: &str) -> str {
+    let mut text = str("{")
+    for i in 0..n { text.push_str(&f"\"name {i * step % n}\":[{i * step % n}],") }
+    text.push_str(&f"\"last\":{last}}}")
+    return text
+}
+
+/// Objects in objects, each with an older value of the same name before.
+fn deep(levels: int, inside: &str) -> str {
+    let mut text = str("")
+    for i in 0..levels { text.push_str(i % 2 == 0 ? "{\"a\":[1],\"b\":0,\"a\":" : "{\"b\":0,\"a\":") }
+    text.push_str(inside)
+    for i in 0..levels { text.push_str("}") }
+    return text
+}
+
+fn main() {
+    print("the order of names", same("{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}"))
+    print("inside", same("{\"x\":[{\"a\":1,\"b\":{\"c\":1,\"d\":2}}],\"y\":0}", "{\"y\":0,\"x\":[{\"b\":{\"d\":2,\"c\":1},\"a\":1}]}"))
+    print("the order of a list", same("[1,2]", "[2,1]"))
+    print("the last one of two", same("{\"a\":1,\"a\":2}", "{\"a\":2}"))
+    print("the first one of two", same("{\"a\":1,\"a\":2}", "{\"a\":1}"))
+    print("the first ones are different", same("{\"a\":[1,[2]],\"b\":3,\"a\":2}", "{\"a\":[1,[3]],\"b\":3,\"a\":2}"))
+    print("the last ones are different", same("{\"a\":[1],\"b\":3,\"a\":2}", "{\"a\":[1],\"b\":3,\"a\":4}"))
+    print("the same length, other names", same("{\"a\":1,\"b\":2,\"b\":2}", "{\"a\":1,\"b\":2,\"c\":2}"))
+    print("the same length, twice another", same("{\"a\":1,\"b\":2,\"b\":2}", "{\"a\":1,\"b\":2,\"a\":1}"))
+    print("a name is missing", same("{\"a\":1,\"b\":null}", "{\"a\":1}"))
+    print("numbers", same("{\"a\":1,\"b\":2.0}", "{\"b\":2,\"a\":1.0}"))
+    print("empty", same("{}", "{}"))
+    print("an object and a list", same("{}", "[]"))
+    print("after an older one", same("[{\"a\":[1,2,[3]],\"b\":[4],\"a\":1},5]", "[{\"a\":[1,2,[9]],\"b\":[4],\"a\":1},5]"))
+    print("after an older one, but not at the end", same("[{\"a\":[1,2,[3]],\"b\":[4],\"a\":1},5]", "[{\"a\":[1,2,[9]],\"b\":[4],\"a\":1},6]"))
+    for n in [7, 9, 101, 20011] {
+        print(n, same(&object(n, 1, "1"), &object(n, n - 1, "1")), same(&object(n, 1, "1"), &object(n, 5, "2")))
+        print(same(&object(n, 1, "1"), &object(n + 2, 1, "1")))
+    }
+    print(same(&deep(5000, "1"), &deep(5000, "1")), same(&deep(5000, "1"), &deep(5000, "2")))
+}
