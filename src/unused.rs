@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::BinaryOp;
-use crate::ir::{IrConst, IrFormatPart, IrFunction, IrInst, IrModule, SHOW};
+use crate::ir::{IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, LocalId, SHOW};
 use crate::names::{is_std, note_missed, outermost};
 use crate::types::{Type, TypeRegistry};
 
@@ -100,10 +100,13 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// Two values of this type are compared.
-    fn compared(&mut self, ty: &Type) {
+    /// `function` compares two values of this type. `sides` are the locals with them. `data.get("a") == none` needs no `equals`.
+    fn compared(&mut self, function: &IrFunction, ty: &Type, sides: &[LocalId]) {
         for owner in self.registry.compared(ty).by_equals {
-            self.function(&format!("{owner}.equals"));
+            let equals = format!("{owner}.equals");
+            if !self.registry.left_out.contains(&equals) || !sides.iter().any(|side| is_none(function, *side)) {
+                self.function(&equals);
+            }
         }
     }
 
@@ -126,14 +129,16 @@ impl<'a> Search<'a> {
                     parts.iter().filter_map(IrFormatPart::value).for_each(|(_, ty)| self.shown(ty));
                     continue;
                 }
-                IrInst::Binary { op: BinaryOp::Eq | BinaryOp::NotEq, left, .. } => {
-                    self.compared(&function.locals[*left].ty);
+                IrInst::Binary { op: BinaryOp::Eq | BinaryOp::NotEq, left, right, .. } => {
+                    self.compared(function, &function.locals[*left].ty, &[*left, *right]);
                     continue;
                 }
-                IrInst::EqBehind { ty, .. }
-                | IrInst::ListContains { elem_ty: ty, .. }
-                | IrInst::ArrayContains { elem_ty: ty, .. } => {
-                    self.compared(ty);
+                IrInst::EqBehind { ty, left, right, .. } => {
+                    self.compared(function, ty, &[*left, *right]);
+                    continue;
+                }
+                IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => {
+                    self.compared(function, elem_ty, &[]);
                     continue;
                 }
                 IrInst::Const { value, .. } => std::slice::from_ref(value),
@@ -147,6 +152,15 @@ impl<'a> Search<'a> {
             }
         }
     }
+}
+
+/// Whether a local is a written `none`, or a pointer to one.
+fn is_none(function: &IrFunction, local: LocalId) -> bool {
+    function.blocks.iter().flat_map(|block| &block.insts).any(|inst| match inst {
+        IrInst::MakeNone { dst, .. } => *dst == local,
+        IrInst::AddrOf { dst, place: IrPlace::Local(of), .. } => *dst == local && *of != local && is_none(function, *of),
+        _ => false,
+    })
 }
 
 /// True for the `fields()` that the compiler reads.

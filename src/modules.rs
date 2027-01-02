@@ -2058,9 +2058,20 @@ pub(crate) mod tests {
             let has = checked(&format!("{compares}\nfn main() {{}}"));
             assert!(has("Json.equals") && has("are_equal") && !has("Json.set"), "{compares}");
         }
+        // With `none`, nothing is compared.
+        let gone = checked("fn is_gone(data: &Json) -> bool { return data.get(\"a\") == none || none != data.at(1) }\nfn main() {}");
+        assert!(gone("Json.get") && gone("Json.at") && !gone("Json.equals"));
         // A function counts also as a value.
         let value = checked("fn main() {\n    let show: fn(&Json) -> str = Json.to_pretty\n    print(show(&Json.Null))\n}");
         assert!(value("write_pretty") && !value("Json.set"));
+        // Nothing in this program is generic, and nothing has an `impl`.
+        let project = project_in("--- main.kr\nimport \"std/path\"\nfn main() { print(path.basename(\"a/b\")) }");
+        let (program, registry, errors) = project.check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut module = crate::ir::lower(&program, &registry);
+        assert!(crate::unused::remove_unused_std(&mut module, &registry));
+        let left_out = |name: &str| registry.left_out.contains(&format!("std/path::{name}"));
+        assert!(!left_out("basename") && left_out("dirname"));
     }
 
     /// A program is only checked with the functions of the library that it can call, so a mistake in another one is found here.

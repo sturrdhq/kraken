@@ -1776,6 +1776,9 @@ impl<'p> ProgramChecker<'p> {
                     let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);
                     self.registry.counted.extend(counted);
                 }
+                if kind != BodyKind::Alone && self.within.is_none() {
+                    self.reached.append(&mut findings.reached);
+                }
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
@@ -1829,7 +1832,6 @@ impl<'p> ProgramChecker<'p> {
             self.registry.by_limit.extend(traits);
             return;
         }
-        self.reached.extend(findings.reached);
         self.registry.pointer_sites.extend(findings.open_sites);
         self.private_in_json.extend(findings.private_in_json.into_iter().map(|p| (caller.to_string(), p)));
         self.types_in_brackets.extend(findings.types_in_brackets);
