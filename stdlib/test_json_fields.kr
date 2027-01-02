@@ -412,8 +412,8 @@ fn main() {
 //>   "user_id": 6,
 //>   "odd": false
 //> }
-//> User(id: 6, password: "p", nick: none, tags: [], extra: Null, notes: none, odd: false)
-//> User(id: 6, password: "p", nick: none, tags: [], extra: Null, notes: "", odd: false)
+//> User(id: 6, password: "p", nick: none, tags: [], extra: null, notes: none, odd: false)
+//> User(id: 6, password: "p", nick: none, tags: [], extra: null, notes: "", odd: false)
 //> ! line 1, column 1: `password` is missing. Because of `Omit`, it is never written
 //> ! line 1, column 1: `user_id` is missing
 //> ! line 1, column 1: `user_id` is missing
