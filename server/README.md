@@ -38,7 +38,7 @@ Then open <http://127.0.0.1:8080>.
 | `KRAKEN_DB_PATH` | `--db` | `kraken-site.db` | SQLite database file (or `:memory:`) |
 | `KRAKEN_BIN` | `--kraken-bin` | `kraken` | Path to the `kraken` compiler binary |
 | `KRAKEN_SANDBOX` | `--sandbox` | *(empty)* | The path of `ask-launcher` from `docker/sandbox/`, which runs programs in the sandbox. Without it, programs run without a sandbox. That is only for your own computer |
-| `KRAKEN_PACKAGES_DB` | `--packages-db` | *(empty)* | The SQLite file of the package index. It has to last longer than the container. Without it, the website has no `/packages` |
+| `KRAKEN_PACKAGES_DB` or `DATABASE_PATH` | `--packages-db` | *(empty)* | The SQLite file of the package index (`DATABASE_PATH` is set by Pier after `pier db create --sqlite`). It has to last longer than the container. Without it, the website has no `/packages` |
 | `KRAKEN_HOME` | `--home` | `https://kraken.thesunset.live` | The address of the website itself, for links in the answers to `kraken search` and `kraken publish` |
 | `KRAKEN_DOWNLOAD_DIR` | `--download-dir` | *(empty)* | A folder with `install.sh` and the archives. The server keeps them in memory, for `/install.sh` and `/download/` |
 | `KRAKEN_VISITOR_HEADER` | | *(empty)* | The header in which a proxy says who the visitor is, for the limits of each visitor. Only set it if the proxy replaces what visitors send themselves. Pier does that with `x-forwarded-for` |

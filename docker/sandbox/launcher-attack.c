@@ -101,8 +101,16 @@ static void rights(void) {
     uid_t me = getuid();
     works("the user is one of the website", me >= 10001 && me < 19001 && geteuid() == me);
     works("the group is the one of the website", getgid() == me && getegid() == me);
+    /* With a package index, there is the one group that can use its database. */
     gid_t groups[8];
-    works("there are no more groups", getgroups(8, groups) == 0);
+    bool index = getenv("DATABASE_PATH") != NULL;
+    int more = getgroups(8, groups);
+    works("there are no more groups", index ? more == 1 && groups[0] == 10000 : more == 0);
+    if (index) {
+        works("it can use the database", can_open(getenv("DATABASE_PATH"), O_RDWR));
+        refused("open the database for everybody", chmod(getenv("DATABASE_PATH"), 0666) == 0);
+        refused("take the database", chown(getenv("DATABASE_PATH"), getuid(), getgid()) == 0);
+    }
     static const char* const NONE[] = {"CapInh", "CapPrm", "CapEff", "CapAmb"};
     char value[64];
     for (size_t i = 0; i < 4; i++) {
@@ -354,7 +362,7 @@ static void requests(void) {
     wrong("other letters", "GET / HTTP/1.1\r\n\r\n", 18, true);
     wrong("other letters that go on", "GET / HTTP/1.1\r\n\r\n", 18, false);
     for (int kind = 0; kind < 256; kind++) {
-        if (kind == TO_RUN || kind == TO_FORMAT) continue;
+        if (most_for((unsigned char)kind) != 0) continue;
         with_length(big, (char)kind, 0);
         wrong("another kind of job", big, ASK_HEAD, true);
     }
@@ -369,6 +377,16 @@ static void requests(void) {
         wrong("a length that is too large", big, ASK_HEAD, false);
         wrong("a length that is too large, with much text", big, sizeof(big), false);
     }
+    static const uint32_t MORE[] = {MOST_PACKS + 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xfffffff7};
+    for (size_t i = 0; i < 5; i++) {
+        with_length(big, TO_READ, MORE[i]);
+        wrong("a package that is too large", big, ASK_HEAD, false);
+        wrong("a package that is too large, with much text", big, sizeof(big), false);
+    }
+    with_length(big, TO_READ, MOST_PACKS);
+    wrong("less of a package than promised", big, sizeof(big), true);
+    with_length(big, TO_READ, 10);
+    wrong("more of a package than promised", big, ASK_HEAD + 11, true);
     /* Silent ones: they are closed after 2 s. */
     with_length(big, TO_RUN, 10);
     double before = now();

@@ -12,7 +12,7 @@ RUN cargo build --release --locked
 
 FROM debian:trixie-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang libc6-dev \
+    && apt-get install -y --no-install-recommends clang git libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/kraken /usr/local/bin/kraken
 COPY docker/sandbox /opt/sandbox

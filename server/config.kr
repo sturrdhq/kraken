@@ -96,8 +96,8 @@ pub struct Config {
             if !value.is_empty() { cfg.db_path = value }
         }
 
-        let packages_db = os.env("KRAKEN_PACKAGES_DB")
-        if packages_db.is_some() { cfg.packages_db = packages_db else str("") }
+        // Pier says in the second one where a database is that stays. The launcher takes it away if it can't be used.
+        cfg.packages_db = os.env("KRAKEN_PACKAGES_DB") else (os.env("DATABASE_PATH") else str(""))
 
         let home = os.env("KRAKEN_HOME")
         if home.is_some() {
