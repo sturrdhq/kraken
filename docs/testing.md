@@ -34,6 +34,8 @@ kraken test --release          # with the speed and the numbers of a release bui
 
 Every test runs as a program of its own. If one has a panic, the others still run.
 
+In a library, `kraken test` also checks the [examples in the comments](libraries.md#examples-in-comments). `--filter red` finds `example of red` too.
+
 Without `--release`, a number that gets too large is a panic, so tests find such mistakes. See [Overflow](ref-integers.md#overflow).
 
 ## Test for an error

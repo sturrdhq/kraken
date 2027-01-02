@@ -77,4 +77,42 @@ You only see the message of the caught panic if the test fails for another reaso
 - one while a [`Mutex`](std-sync.md#mutex) is locked
 - one in a function of a running [web server](std-http.md), although the server answers with `500` and goes on
 
+## Examples in comments
+
+In a [library](libraries.md#examples-in-comments), `kraken test` also checks the examples in the `///` comments in `src`. An example is a block that begins with ` ```kraken `. The word after it says what has to happen:
+
+| After `kraken` | The example |
+| :--- | :--- |
+| nothing | Compiles. With lines `//>` it also runs, and prints exactly these lines |
+| `run` | Runs, also without `//>` |
+| `check` | Compiles, and never runs |
+| `error` | Is refused by the compiler |
+| `panic` | Stops with a panic |
+| `lint` | Compiles, but [`kraken lint`](tool-lint.md) finds something |
+| `old` | Shows code from before a change, which doesn't compile any more |
+| `mac` | Runs only on a Mac. Other systems only compile it |
+
+With `error` and `lint`, a line `// expect-error:` has to say a part of the message. With `panic` it can:
+
+```kraken
+/// A half of an even number.
+///
+/// ```kraken panic
+/// import "numbers"
+///
+/// print(numbers.half(3))
+/// // expect-error: only for even numbers
+/// ```
+pub fn half(n: int) -> int {
+    assert(n % 2 == 0, "only for even numbers")
+    return n / 2
+}
+```
+
+- An example is a file of its own. Without a `fn main`, the lines outside of functions are the content of one.
+- In these lines, `try` takes an error of any type.
+- Its name is `example of half`, after the function below the comment. `--filter` finds it by that.
+- Blocks with another word, such as ` ```text `, aren't checked, and neither are the ones in `README.md`.
+- In a program, examples in comments aren't checked, because no other file can import a program.
+
 [Testing](testing.md) in the guide has more, such as testing a web server and a database.
