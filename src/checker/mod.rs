@@ -1062,6 +1062,8 @@ struct FnChecker<'a> {
     open_results: Vec<String>,
     /// The type parameters of that function that are a `Json` if only a closure would say what they are, see `short_json`.
     json_results: Vec<String>,
+    /// Inside of a value that becomes a `Json`, and only there, it is noted which calls give something that closes itself.
+    in_json: bool,
     /// The bodies of the closures that can give nothing, although nobody has said yet what they give.
     can_give_nothing: HashSet<Span>,
     /// The bodies of the closures that own what they use and whose place doesn't say whether they give a value.
@@ -1168,6 +1170,7 @@ impl<'a> FnChecker<'a> {
             tried: HashMap::new(),
             open_results: Vec::new(),
             json_results: Vec::new(),
+            in_json: false,
             can_give_nothing: HashSet::new(),
             open_closures: HashSet::new(),
             in_unused_calls: HashSet::new(),

@@ -195,7 +195,9 @@ impl Given {
 impl<'a> FnChecker<'a> {
     /// Checks `[..]` where a `Json` is needed.
     pub(super) fn check_json_array(&mut self, items: &'a [Expr], span: Span) -> ExprInfo {
+        let around = std::mem::replace(&mut self.in_json, true);
         self.check_list_literal(items, Some(&Type::List(Box::new(json()))), span);
+        self.in_json = around;
         self.is_part(span, Part::Array)
     }
 
@@ -203,6 +205,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_json_object(&mut self, members: &'a [(Expr, Expr)], span: Span) -> ExprInfo {
         let before = self.diagnostics.len();
         let lock_start = self.held();
+        let around = std::mem::replace(&mut self.in_json, true);
         for (name, value) in members {
             let mut text = self.check_expr(name, Some(&Type::Str));
             self.needs_value(&mut text, name);
@@ -220,6 +223,7 @@ impl<'a> FnChecker<'a> {
             self.consume_value(&info, value.span);
             self.hold_argument(&info);
         }
+        self.in_json = around;
         self.unlock_to(lock_start);
         let mut is_right = true;
         for found in &mut self.diagnostics[before..] {
