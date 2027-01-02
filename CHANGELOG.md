@@ -8,6 +8,26 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+**JSON is written as it looks.** Where a `Json` is needed, `["ok": true]` is an object, `[1, "a"]` an array, and `none` is null. Numbers, texts, lists, maps, optionals and your own structs and enums become the same JSON that `json.stringify` writes for them. The names keep their order, the values can have different types, and the same name twice is an error:
+
+```kraken
+import { Json } from "std/json"
+
+struct User { id: int, name: str }
+
+fn answer(user: User, tags: &[str]) -> Json {
+    return ["ok": true, "count": tags.len(), "user": user, "tags": tags.copy(), "note": none]
+}
+
+fn main() {
+    print(answer(User(id: 1, name: "Ada"), &["a", "b"]).to_text())
+}
+```
+
+Each value moves into the JSON, as into a list. So a text or a list from a variable that you still need gets a `.copy()`. Without a type that says `Json`, `["a": 1]` stays a map. The old form with `Json.Object([Member(..)])` still works.
+
 ## 0.8.0
 
 Parameters and fields can have default values, `if let` works with functions that can fail, lists have `sum()`, `min()` and `max()`, and JSON and fixed lists are faster. One change breaks programs: a closure with a body in `{ }` needs `return` for its value.
