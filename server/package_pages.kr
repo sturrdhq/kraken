@@ -1,5 +1,5 @@
 import { Address, Tag, Version } from "git"
-import { Links, Package, Page, Place } from "package"
+import { Links, Package, Page, Place, show_turns } from "package"
 import { DAY, Entry, Facts, Known, MOST_SENT, Packages, Release, Sent, State } from "packages"
 import "std/clock"
 import { Method, Request, Response, Router, Status, parse_query, percent_encode } from "std/http"
@@ -273,7 +273,7 @@ pub struct PackagePages {
             "toc",
             &page.places.map(|one| f"<li><a href=\"#{one.id}\">{one.title}</a></li>\n").join(""),
         )
-        return html_answer(Status.Ok, &(try fill(&self.page_template, &values)))
+        return html_answer(Status.Ok, &show_turns(&(try fill(&self.page_template, &values))))
     }
 
     /// The page of an address that has no package, or none yet.
@@ -358,7 +358,7 @@ pub struct PackagePages {
             os.eprint(&f"packages: {err}")
             return Response.error(Status.InternalServerError)
         }
-        return html_answer(status, &html)
+        return html_answer(status, &show_turns(&html))
     }
 
     // ---- Answers for `kraken` ----

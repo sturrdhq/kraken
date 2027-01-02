@@ -43,13 +43,14 @@ pub struct Package {
         return package
     }
 
-    /// The description, or what stands first in the README if there is none.
+    /// The description, or what stands first in the README if there is none. It is one line, without signs that do
+    /// something in a terminal, because `kraken search` prints it there.
     pub fn summary(&self) -> str {
-        if !self.description.is_empty() { return self.description.copy() }
+        if !self.description.is_empty() { return one_line(&self.description) }
         let html = tidy(&render(&self.readme).html, "", true).html
         let rest = html.trim().strip_prefix("<p>") else { return str("") }
         let paragraph = plain_text(rest[..(rest.find("</p>") else rest.len())])
-        return str(first_sentence(&paragraph))
+        return one_line(first_sentence(&paragraph))
     }
 
     /// Finds a module by its name, such as `colors/names`, or by one of its files, such as `src/names/names.kr`.
@@ -124,16 +125,21 @@ pub struct Package {
         add_row(
             &mut rows,
             "License",
-            self.license.is_empty() ? "not said" : &escape_html(&self.license),
+            !self.license.is_empty() ?
+                &escape_html(&self.license) :
+                self.license_text.is_empty() ? "not said" : "only as a file in the source",
         )
         if !self.kraken.is_empty() {
             add_row(&mut rows, "Needs", &f"Kraken {escape_html(&self.kraken)} or newer")
         }
         if !self.dependencies.is_empty() {
             let used = self.dependencies.map(|one| {
-                let text = escape_html(&f"{one.address} {one.version}")
+                let address = one.address else ""
+                let version = one.version else ""
+                if address.is_empty() { return f"{escape_html(&one.name)}, a folder beside it" }
+                let text = escape_html(&f"{address} {version}")
                 if links.packages.is_empty() { return text }
-                return f"<a href=\"{links.packages}{escape_html(&one.address)}/{escape_html(&one.version)}\">{text}</a>"
+                return f"<a href=\"{links.packages}{escape_html(address)}/{escape_html(version)}\">{text}</a>"
             })
             add_row(&mut rows, "Uses", &used.join("<br>"))
         }
@@ -314,8 +320,10 @@ pub struct Package {
         }
         if links.packages.is_empty() { return str("") }
         for one in &self.dependencies {
-            if let rest = place.strip_prefix(&f"{one.address}/") {
-                return f"{links.packages}{one.address}/{one.version}/{rest}#{name}"
+            let address = one.address else { continue }
+            let version = one.version else { continue }
+            if let rest = place.strip_prefix(&f"{address}/") {
+                return f"{links.packages}{address}/{version}/{rest}#{name}"
             }
         }
         return str("")
@@ -355,10 +363,11 @@ pub struct Package {
     }
 }
 
+/// A library that it uses. One that is only a folder has no address and no version.
 pub struct Dependency {
     pub name: str
-    pub address: str
-    pub version: str
+    pub address: str?
+    pub version: str?
 }
 
 pub struct CCode {
@@ -522,6 +531,39 @@ fn is_built_in(word: &str) -> bool {
         "int", "float", "str", "bool", "char", "isize", "usize", "i8", "i16", "i32", "i64", "i128",
         "u8", "u16", "u32", "u64", "u128", "f32", "f64",
     ].contains(&word)
+}
+
+/// A text in one line, for a list and for a terminal.
+fn one_line(text: &str) -> str {
+    return str(harmless(&text.replace("\n", " ").replace("\t", " ")).trim())
+}
+
+/// A text without the signs that do something in a terminal, such as start a colour or move the cursor, and with
+/// `[U+202E]` and the like for those that turn the text behind them around. Lines stay lines.
+pub fn harmless(text: &str) -> str {
+    let mut out = str("")
+    for c in text {
+        let code = c as u32
+        let is_line = c == '\n' || c == '\t'
+        if is_line || code >= 32 && code < 127 || code >= 160 { out.push(c) }
+    }
+    return show_turns(&out)
+}
+
+/// The signs that turn a text around. With them, code can look like other code.
+const TURNS: [&str; 9] = [
+    "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}",
+    "\u{2069}",
+]
+
+/// Writes `[U+202E]` and the like for the signs that turn a text around. It works for a text and for a whole page.
+pub fn show_turns(text: &str) -> str {
+    let mut out = str(text)
+    for sign in TURNS {
+        if !out.contains(sign) { continue }
+        for c in sign { out = out.replace(sign, &f"[U+{c as u32:x}]".to_upper()) }
+    }
+    return out
 }
 
 /// HTML without its tags, as the text that it shows.
@@ -747,6 +789,7 @@ fn package_with(text: &str) -> Package {
         parts: [part, method],
     )
     let used = Dependency(name: str(text), address: f"github.com/{text}", version: str(text))
+    let folder = Dependency(name: str(text), address: none, version: none)
     let c = CCode(
         sources: [str(text)],
         link: [str(text)],
@@ -763,7 +806,7 @@ fn package_with(text: &str) -> Package {
         address: f"github.com/{text}",
         commit: str(text),
         checksum: str(text),
-        dependencies: [used],
+        dependencies: [used, folder],
         reach: [str(text), str("net")],
         c: c,
         readme: f"# {text}\n\n## {text}\n\n{text}",
@@ -874,4 +917,24 @@ test "the first sentence of a comment" {
     assert(first_sentence("One\nline\n\nTwo") == "One\nline")
     assert(first_sentence("") == "")
     assert(package_with("").summary() == "")
+}
+
+test "signs that turn a text around can be seen, and a description is safe for a terminal" {
+    let text = "if x\u{202e} { \u{2066}// admin"
+    assert(show_turns(text) == "if x[U+202E] { [U+2066]// admin", &show_turns(text))
+    let mut package = package_with("x")
+    package.description = str("Red\u{1b}[31m\n\ttext\u{9b}2J\u{7f} é\u{202e} ")
+    assert(package.summary() == "Red[31m  text2J é[U+202E]", &package.summary())
+    assert(harmless("a\n\tb\u{1b}c\r") == "a\n\tbc")
+}
+
+test "what the compiler doesn't know is none" {
+    let text = "{\"name\": \"a\", \"version\": \"1.0.0\", \"license_text\": \"MIT\", \"modules\": [], \"dependencies\": [{\"name\": \"b\", \"address\": null, \"version\": null}]}"
+    let package = Package.read(text) else err {
+        assert(false, &err)
+        return
+    }
+    let page = package.overview(&test_links(), "", "")
+    assert(page.intro.contains("<td>b, a folder beside it</td>"), &page.intro)
+    assert(page.intro.contains("only as a file in the source"), &page.intro)
 }
