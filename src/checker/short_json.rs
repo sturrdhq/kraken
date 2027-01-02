@@ -80,6 +80,14 @@ pub(super) fn wants_json(ty: &Type) -> bool {
     matches!(ty.in_sum(), Type::Enum(name) if name == JSON)
 }
 
+/// True for a `Json`, and for pointers to one and optionals of one.
+fn leads_to_json(ty: &Type) -> bool {
+    match ty {
+        Type::Ref { inner, .. } | Type::Optional(inner) => leads_to_json(inner),
+        _ => *ty == json(),
+    }
+}
+
 /// The type of a written number that is too large for an `int`. A `Json` keeps all of its digits.
 pub(super) fn larger_int(value: u128, negated: bool) -> IntType {
     let fits = |ty: &IntType| if negated { ty.fits_negative(value) } else { ty.fits_positive(value) };
@@ -205,7 +213,7 @@ impl<'a> FnChecker<'a> {
     /// Checks the `value` in `x == value`, if it is written there and `x` is a `Json`: then `["ok": true]`, `1` and `none` become
     /// one too. `found` is `x`, and a pointer to a `Json` is read. None for all other values.
     pub(super) fn check_json_beside(&mut self, value: &'a Expr, other: &'a Expr, found: &mut ExprInfo) -> Option<ExprInfo> {
-        if !wants_json(found.ty.behind_pointers()) || !is_written_here(value) || is_written_here(other) || is_lent(other) {
+        if !leads_to_json(&found.ty) || !is_written_here(value) || is_written_here(other) || is_lent(other) {
             return None;
         }
         // A `Json?` is compared with `none`, and not with a value, as any other optional. The message says so.
@@ -228,7 +236,7 @@ impl<'a> FnChecker<'a> {
         is_written_here(left)
             && !is_written_here(right)
             && self.registry.enums.contains_key(JSON)
-            && wants_json(self.type_of(right).0.behind_pointers())
+            && leads_to_json(&self.type_of(right).0)
     }
 
     /// The type parameters in the result of a function that are a `Json` if only a closure would say what they are. This is
@@ -268,7 +276,7 @@ impl<'a> FnChecker<'a> {
             let param = &of.decl.type_params[*i].name;
             let is_param = |written: &TypeExpr| matches!(&behind_signs(written).kind, TypeKind::Named(name) if name == param);
             let arg = args.iter().find(|(written, arg)| is_param(written) && is_list_or_map(without_signs(arg)));
-            let Some((written, arg)) = arg.filter(|_| !found.contains_key(param)) else { continue };
+            let Some(&(written, arg)) = arg.filter(|_| !found.contains_key(param)) else { continue };
             if self.written_types(std::slice::from_ref(default)).is_none_or(|types| types != [json()]) {
                 continue;
             }
