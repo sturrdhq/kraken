@@ -886,6 +886,27 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Int,
+        "count_ones",
+        "count_ones() -> Self",
+        false,
+        "How many bits of the integer are 1.",
+    ),
+    method(
+        On::Int,
+        "leading_zeros",
+        "leading_zeros() -> Self",
+        false,
+        "How many zeros the integer begins with in binary, counted from its highest bit. For 0, all the bits it has.",
+    ),
+    method(
+        On::Int,
+        "trailing_zeros",
+        "trailing_zeros() -> Self",
+        false,
+        "How many zeros the integer ends with in binary, which is the place of its lowest 1. For 0, all the bits it has.",
+    ),
+    method(
+        On::Int,
         "min",
         "min(other: Self) -> Self",
         false,
@@ -7871,7 +7892,7 @@ impl Walker {
             ("from_utf8", _) if takes_over => Ty::Fails(Box::new(Ty::named("str")), Box::new(own_bytes())),
             ("from_utf8", _) => Ty::opt(Ty::named("str")),
             (
-                "abs" | "sqrt" | "floor" | "ceil" | "round" | "min" | "max" | "wrapping_add"
+                "abs" | "count_ones" | "leading_zeros" | "trailing_zeros" | "sqrt" | "floor" | "ceil" | "round" | "min" | "max" | "wrapping_add"
                 | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub"
                 | "saturating_mul",
                 target,
