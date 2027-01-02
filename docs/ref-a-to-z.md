@@ -541,7 +541,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Package.names`](std-docs.md#packagenames) | `std/docs` · The names of everything that it offers, with spaces between them, for a search. |
 | [`Package.overview`](std-docs.md#packageoverview) | `std/docs` · The first page: what the library is, how to add it, what it can reach, and its README. |
 | [`Package.read`](std-docs.md#packageread) | `std/docs` · Reads the JSON. |
-| [`Package.sidebar`](std-docs.md#packagesidebar) | `std/docs` · The links to all pages of it, as HTML. |
+| [`Package.sidebar`](std-docs.md#packagesidebar) | `std/docs` · The links to its pages, as HTML. |
 | [`Package.summary`](std-docs.md#packagesummary) | `std/docs` · The description, or what stands first in the README if there is none. |
 | [`package_pages`](std-docs.md#package_pages) | `std/docs` · Makes all pages about a library from the JSON of `kraken docs --json`. |
 | [`PackageLinks`](std-docs.md#packagelinks) | `std/docs` · Where the links on the pages of a library lead. |

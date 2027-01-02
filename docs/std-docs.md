@@ -254,7 +254,10 @@ its files, such as `src/names/names.kr`.
 fn sidebar(&self, links: &PackageLinks, here: &str) -> str
 ```
 
-The links to all pages of it, as HTML. `here` is the name of the module that is open, or nothing for the first page.
+The links to its pages, as HTML. `here` is the name of the module that is open, or nothing for the first page.
+
+With more than 100 modules, it has only those around the open one, and a link to the list of all. Each page has
+these links, so all pages together would become very large otherwise.
 
 ## PackageLinks
 
