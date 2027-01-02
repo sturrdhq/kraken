@@ -124,7 +124,7 @@ pub fn in_file(src: &str) -> Vec<Example> {
 /// What is after `mark` in a line that starts with it, without the space between them.
 fn after_mark(line: &str, mark: &str) -> Option<String> {
     let text = line.trim_start().strip_prefix(mark)?;
-    Some(text.strip_prefix(' ').unwrap_or(text).trim_end_matches('\r').to_string())
+    Some(text.strip_prefix(' ').unwrap_or(text).to_string())
 }
 
 /// The messages in a block with what the compiler or a program says.
