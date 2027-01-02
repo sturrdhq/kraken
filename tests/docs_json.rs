@@ -188,14 +188,14 @@ fn files_that_are_too_large_for_the_website() {
 #[test]
 fn a_library_with_a_mistake() {
     for (from, to, expected) in [
-        ("return file.exists", "return file.exist", "src/log.kr:"),
+        ("return found", "return fond", "src/log.kr:"),
         ("version = \"0.2.0\"", "version = \"0.3.0\"", "the tag is `v0.2.0`, but `kraken.toml` says 0.3.0"),
-        ("--- src/log.kr", "--- src/log/deep.kr\npub fn deep() {}\n--- src/log.kr", "the folder `src/log` has the name of the library itself"),
+        ("--- src/log.kr", "--- src/log/log.kr", "the folder `src/log` has the name of the library itself"),
         ("description", "licence", "did you mean `license`?"),
         ("[package]", "[dependencies]\na = { path = \"../a\" }\n[package]", "only on the computer of its author"),
         ("--- src/log.kr", "--- src/main.kr\nfn main() {}\n--- src/log.kr", "is a program and not a library"),
         ("\"MIT\"", "\"see below!\"", "`license` must be the short name of a license"),
-        ("# log", &"a long README\n".repeat(80_000), "more than 1 MB of text"),
+        ("# log", &"a long README\n".repeat(72_000), "more than 1 MB of text"),
     ] {
         let folder = Folder::new();
         assert!(LOG.contains(from), "{from}");

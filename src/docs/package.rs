@@ -191,7 +191,7 @@ impl Library<'_> {
             ("listed", manifest.about.listed.into()),
             ("address", or_null(&around.address)),
             ("commit", or_null(&around.commit)),
-            ("checksum", or_null(&around.checksum)),
+            ("checksum", or_null(&around.checksum.as_ref().map(|sum| format!("sha256:{sum}")))),
             ("dependencies", Json::Arr(dependencies.collect())),
             ("reach", reach.unwrap_or(Json::Null)),
             ("c", c.unwrap_or(Json::Null)),
@@ -235,9 +235,13 @@ impl Library<'_> {
             if items.is_empty() && about.is_empty() {
                 continue;
             }
-            let inside = self.at.map_or(&module.path[..], |at| &module.path[self.project.libraries[at].path.len()..]);
-            let import = [&self.manifest.word(), inside.trim_start_matches('/')].join("/");
-            let import = import.trim_end_matches('/').to_string();
+            let word = self.manifest.word();
+            // The files directly in `src` have the name of the library. No folder can have that.
+            let import = match self.at.map_or(&module.path[..], |at| module.path[self.project.libraries[at].path.len()..].trim_start_matches('/')) {
+                "" => word,
+                own if own == word => word,
+                inside => format!("{word}/{inside}"),
+            };
             found.insert(import.clone(), Json::obj([("import", import.into()), ("text", about.into()), ("items", items.into())]));
         }
         Json::Arr(found.into_values().collect())
@@ -398,6 +402,9 @@ impl OfFile<'_> {
             let is_word = |c: char| c.is_alphanumeric() || c == '_';
             let module = before.strip_suffix('.').map(|before| &before[before.trim_end_matches(is_word).len()..]);
             let name = self.source(*span);
+            if name == "self" {
+                continue;
+            }
             types.insert(module.map_or(name.to_string(), |module| format!("{module}.{name}")), Json::from(self.library.shown(place)));
         }
         Json::Obj(types.into_iter().collect())

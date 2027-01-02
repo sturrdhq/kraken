@@ -478,7 +478,6 @@ fn repositories_that_are_no_library() {
     for (needs, message) in [
         ("x = { path = \"../x\" }\n", "a library from git can't need a folder, because that is only on the computer of its author"),
         ("x = { git = \"ext::sh/x\", version = \"1.0.0\" }\n", "in this address can't be right"),
-        ("[c]\nfolders = [\"src\"]\n", "a library can't have `folders` in `[c]`"),
         ("[c]\nsources = [\"c/gone.c\"]\n", "the file `github.com/ada/colors 1.4.0/c/gone.c` in `sources` does not exist"),
         ("[c]\ninclude = [\"../other\"]\n", "`../other` in `include` can't be a part of a library"),
         ("[build]\noverflow = \"wrap\"\n", "a library can't have `[build]`"),
@@ -1550,11 +1549,12 @@ fn c_files_from_git() {
     assert!(toml.contains("\"c/red.c\""), "{toml}");
     computer.write(&format!("servers/{address}/kraken.toml"), &toml.replace("\"c/red.c\"", "\"c/red.c\", \"C/red.c\""));
     let blob = computer.git(address, "hash-object -w c/red.c");
+    computer.git(address, "update-index --force-remove c/Red.c");
     computer.git(address, "add kraken.toml");
     computer.git(address, &format!("update-index --add --cacheinfo 100644,{blob},C/red.c"));
     computer.git(address, "commit --quiet -m more");
     computer.git(address, "tag --force v1.5.0");
-    computer.kraken("update colors --allow c").says(&["a library can't have both `c` and `C`, because they are the same on a Mac"]);
+    computer.kraken("update colors --allow c").says(&["a library can't have both `C` and `c`, because they are the same on a Mac"]);
     assert!(computer.lock().contains("version = \"1.4.0\""), "{}", computer.lock());
 }
 

@@ -83,6 +83,12 @@ pub fn run(args: &[String]) {
                 continue;
             }
         };
+        // The mistake itself, in place of one for each import.
+        if let Some(problem) = &project.library_problem {
+            eprintln!("{}", problem.render(&err_style));
+            compile_errors += 1;
+            continue;
+        }
         let load_errors: Vec<_> = project.errors().collect();
         if !load_errors.is_empty() {
             for error in load_errors {

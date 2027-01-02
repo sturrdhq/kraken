@@ -65,6 +65,9 @@ pub struct Settings {
     pub entries: Vec<(String, String)>,
     /// Whether they are those of a library. All of its headers are in `include` then, and never next to a `.kr` file.
     pub is_library: bool,
+    /// Whether the `kraken.toml` of a library has `folders` that don't count here, because they are only for its own tests and
+    /// examples.
+    pub has_own_folders: bool,
     /// All files in the folders with the C code of a library, as they were checked. None as long as nobody has looked.
     pub files: Option<BTreeSet<PathBuf>>,
 }
@@ -160,6 +163,8 @@ struct Source {
 struct Link {
     /// The name of the library, or none for the project itself.
     library: Option<String>,
+    /// Whether the program is a test or an example of this library, so both have the same `kraken.toml`.
+    is_own: bool,
     settings: Settings,
 }
 
@@ -305,7 +310,9 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &mut IrModule, 
         of_libraries.extend(separated.names.into_iter().map(|name| (name, library.name.clone())));
     }
     let own = (!parts.contains(&None)).then_some(None);
-    let link = own.iter().chain(&parts).map(|part| Link { library: name(part), settings: all.part(*part).clone() }).collect();
+    let root = manifest::root_of(&project.files[0].path);
+    let is_own = |part: &Option<usize>| part.is_some_and(|at| root.as_ref() == Some(&project.libraries[at].folder));
+    let link = own.iter().chain(&parts).map(|part| Link { library: name(part), is_own: is_own(part), settings: all.part(*part).clone() }).collect();
     Ok(CParts { objects, sources, link, functions, of_libraries })
 }
 
@@ -827,9 +834,12 @@ impl CParts {
         // The library of Kraken that needs it.
         let by = |link: &Link| link.library.as_ref().map(|library| format!(", and the library `{library}` needs it")).unwrap_or_default();
         if let Some((link, name)) = self.link.iter().flat_map(|link| link.settings.link.iter().map(move |name| (link, name))).find(|(_, name)| is_missing(name)) {
-            let here = if link.library.is_some() { "the `kraken.toml` of this program" } else { "`kraken.toml`" };
+            let here = if link.library.is_some() && !link.is_own { "the `kraken.toml` of this program" } else { "`kraken.toml`" };
             let help = link.settings.how_to_install().unwrap_or_else(|| "install it".to_string());
-            let help = format!("{help}, or add the folder that it is in to `folders` in `[c]` inside {here}");
+            let mut help = format!("{help}, or add the folder that it is in to `folders` in `[c]` inside {here}");
+            if let Some(library) = link.library.as_ref().filter(|_| link.settings.has_own_folders && !link.is_own) {
+                help += &format!(". The `folders` of `{library}` are only for its own tests and examples");
+            }
             return Some(Failure::new("c-link", format!("the C library `{name}` wasn't found{}", by(link))).with_help(help));
         }
         let no_framework = |name: &str| has(&[format!("framework '{name}' not found"), format!("framework not found {name}\n")]);

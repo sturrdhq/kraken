@@ -954,3 +954,19 @@ pub fn red() -> int { return colors_red() as int }
 $ shop run
 ! the C code of the library `colors` needs `mix`, and would get the one in `own.c` of this program
 ! in the C file of this program
+
+=== a_mistake_in_the_kraken_toml_of_an_example
+--- colors/kraken.toml
+library colors
+wrong = true
+--- colors/src/c.kr
+pub fn red() -> int { return 1 }
+--- colors/examples/show.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/examples/alone.kr
+fn main() { print(2) }
+$ colors run examples/show.kr
+! unknown key `wrong`
+$ colors run examples/alone.kr
+2

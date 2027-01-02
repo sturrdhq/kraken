@@ -124,7 +124,7 @@ fn what_libraries_reach() {
 
 #[test]
 fn libraries_with_c() {
-    check(include_str!("libraries/c.txt"), 26);
+    check(include_str!("libraries/c.txt"), 27);
 }
 
 /// Git leaves an empty folder behind if all files are moved out of it.
@@ -141,6 +141,55 @@ fn an_empty_folder_with_the_name_of_the_library() {
     folder.write("colors/src/colors/deep/d.kr", "pub fn two() -> int { return 2 }\n");
     let (code, _, err) = folder.kraken("shop", "run");
     assert!(code == Some(1) && err.contains("the folder `src/colors` has the name of the library itself"), "{err}");
+}
+
+/// A C library that is built already is in no package. Only the tests and examples of a library find it there, and every
+/// program says itself where it is.
+#[test]
+fn folders_for_the_tests_of_a_library() {
+    let folder = Folder::new();
+    folder.write("number.c", "int kr_test_number(void) { return 31; }\n");
+    fs::create_dir_all(folder.0.join("colors/vendor")).expect("makes the folder");
+    for (program, args) in [("clang", &["-c", "number.c", "-o", "number.o"][..]), ("ar", &["rcs", "colors/vendor/libkr_test_number.a", "number.o"])] {
+        assert!(Command::new(program).args(args).current_dir(&folder.0).status().expect("starts").success(), "{program}");
+    }
+    let toml = |c: &str| format!("[package]\nname = \"colors\"\nversion = \"1.4.0\"\nkraken = \"{THIS}\"\n\n[c]\nlink = [\"kr_test_number\"]\ninclude = [\"c\"]\n{c}");
+    folder.write("colors/c/number.h", "int kr_test_number(void);\n");
+    folder.write("colors/src/c.kr", "extern \"C\" from \"number.h\" { fn kr_test_number() -> i32 }\npub fn red() -> int { return kr_test_number() as int }\n");
+    folder.write("colors/tests/red.kr", "import \"colors\"\ntest \"red\" { assert(colors.red() == 31) }\n");
+    folder.write("colors/examples/show.kr", "import \"colors\"\nfn main() { print(colors.red()) }\n");
+    let shop = |c: &str| format!("[package]\nname = \"shop\"\nversion = \"1.0.0\"\n[dependencies]\ncolors = {{ path = \"../colors\" }}\n{c}");
+    folder.write("shop/kraken.toml", &shop(""));
+    folder.write("shop/src/main.kr", "import \"colors\"\nfn main() { print(colors.red()) }\n");
+    let fails = |inside: &str, args: &str, messages: &[&str]| {
+        let (code, out, err) = folder.kraken(inside, args);
+        assert!(code == Some(1) && messages.iter().all(|message| err.contains(message)), "{inside} {args}: {out}{err}");
+        assert!(!err.contains("cannot find module"), "{err}");
+    };
+
+    let missing = "the C library `kr_test_number` wasn't found, and the library `colors` needs it";
+    folder.write("colors/kraken.toml", &toml(""));
+    fails("colors", "test tests", &[missing, "to `folders` in `[c]` inside `kraken.toml`"]);
+    folder.write("colors/kraken.toml", &toml("folders = [\"c\"]\n"));
+    fails("colors", "test tests", &[missing, "inside `kraken.toml`\n"]);
+    folder.write("colors/kraken.toml", &toml("folders = [\"vendor\"]\n"));
+    assert_eq!(folder.kraken("colors", "test tests").0, Some(0));
+    assert_eq!(folder.kraken("colors", "run examples/show.kr"), (Some(0), "31\n".to_string(), String::new()));
+    assert_eq!(folder.kraken("colors", "check").0, Some(0));
+
+    // A program doesn't get them, and they don't have to be there.
+    let only_for_tests = "The `folders` of `colors` are only for its own tests and examples";
+    fails("shop", "run", &[missing, "to `folders` in `[c]` inside the `kraken.toml` of this program", only_for_tests]);
+    folder.write("shop/kraken.toml", &shop("[c]\nfolders = [\"../colors/vendor\"]\n"));
+    assert_eq!(folder.kraken("shop", "run"), (Some(0), "31\n".to_string(), String::new()));
+    folder.write("colors/kraken.toml", &toml("folders = [\"gone\"]\n"));
+    assert_eq!(folder.kraken("shop", "run"), (Some(0), "31\n".to_string(), String::new()));
+
+    // Every mistake in the file of the library is shown itself, and not as a module that nobody finds.
+    let gone = "the folder `gone` in `folders` does not exist";
+    for args in ["test tests", "run examples/show.kr", "check examples/show.kr", "check"] {
+        fails("colors", args, &[gone, "kraken.toml:10:12"]);
+    }
 }
 
 /// Nothing in `[c]` of a library can lead out of its folder, or be an option for clang or a command in a message.
@@ -179,7 +228,6 @@ fn c_code_stays_inside_of_a_library() {
         ("sources = [\"a.c\"]", no_folder),
         ("sources = [\"c/b.c\"]", "the file `c/b.c` in `sources` does not exist"),
         ("sources = [\"c/a.h\"]", "`sources` can only have `.c` and `.m` files"),
-        ("folders = [\"c\"]", "a library can't have `folders` in `[c]`"),
         ("link = [\"-Xclang\"]", "`link` needs only the name of a library"),
         ("link = [\"@file\"]", "`link` needs only the name of a library"),
         ("link = [\"a,-B,x\"]", "`link` needs only the name of a library"),

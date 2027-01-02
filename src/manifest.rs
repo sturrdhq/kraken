@@ -802,12 +802,9 @@ impl<'a> Reader<'a> {
     /// What `[c]` says about the C code in a program.
     fn c_settings(&mut self, root: &Path, table: &'a Table) -> c_code::Settings {
         self.check_keys(table, "c", &["link", "sources", "include", "folders", "frameworks", "brew", "apt"]);
-        if let Some(folders) = table.get("folders").filter(|_| self.is_library) {
-            let message = "a library can't have `folders` in `[c]`, because it can't bring C libraries that are built already";
-            let mistake = Diagnostic::error(message, folders.key).with_code("library-setting");
-            let help = "leave it out, and say how to install the C library: `brew = [\"raylib\"]` and `apt = [\"libraylib-dev\"]`";
-            self.mistakes.push(mistake.with_help(help));
-        }
+        // They are for the tests and examples of a library. It can't bring C libraries that are built already, so a program
+        // that needs it has folders of its own.
+        let has_own_folders = self.kind != Kind::Project && table.get("folders").is_some();
         let [brew, apt] = ["brew", "apt"].map(|key| self.packages(table, key));
         let mut entries = Vec::new();
         let mut link = Vec::new();
@@ -841,12 +838,13 @@ impl<'a> Reader<'a> {
         }
         let mut paths = |key: &str, is_folder: bool| {
             let mut found = Vec::new();
+            if key == "folders" && has_own_folders {
+                return found;
+            }
             for (written, span) in self.strings(table, key) {
                 let mut path = path_of(root, written);
-                if self.is_library {
+                if self.is_library && key != "folders" {
                     match self.c_path(key, written, span) {
-                        // The one key that it can't have was refused above.
-                        _ if key == "folders" => continue,
                         Some(inside) => path = root.join(inside),
                         None => continue,
                     }
@@ -876,7 +874,7 @@ impl<'a> Reader<'a> {
             found
         };
         let [sources, include, folders] = [("sources", false), ("include", true), ("folders", true)].map(|(key, is_folder)| paths(key, is_folder));
-        c_code::Settings { link, sources, include, folders, frameworks, brew, apt, only_on_a_mac, entries, ..Default::default() }
+        c_code::Settings { link, sources, include, folders, frameworks, brew, apt, only_on_a_mac, entries, has_own_folders, ..Default::default() }
     }
 
     /// The packages that `brew` or `apt` name. A message shows them in a command for the terminal, so nothing else can be in

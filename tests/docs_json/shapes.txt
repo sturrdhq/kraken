@@ -50,7 +50,7 @@ import { Table as Rows } from "table"
 import "table"
 
 /// The color of most shapes.
-pub const COLOR: str = "red"
+pub const COLOR: &str = "red"
 const SIDES: int = 4
 
 /// Something with an area.
@@ -69,13 +69,13 @@ pub trait Shape {
 pub struct Corners[T: Debug] {
     /// How many there are.
     pub count: int = SIDES,
-    pub color: str = COLOR
+    pub color: &str = COLOR
     secret: int
     pub values: [T]
 
     /// Makes one.
     pub fn new(values: [T], level: Level = Level.Info) -> Corners[T] {
-        return Corners(secret: 1, values)
+        return Corners(secret: 1, values: values)
     }
 
     pub fn first(&self, other: &str) -> &T? fails lines.Level {
