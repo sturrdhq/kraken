@@ -495,7 +495,7 @@ impl Binary {
 
     /// The names of what an object file needs from others.
     pub fn needed(&self) -> HashSet<&str> {
-        self.symbols.iter().filter(|symbol| !symbol.defined && !symbol.common && !symbol.weak).map(|symbol| &symbol.name[..]).collect()
+        self.symbols.iter().filter(|symbol| symbol.shared && !symbol.defined && !symbol.common && !symbol.weak).map(|symbol| &symbol.name[..]).collect()
     }
 
     /// The names of what an object file has for others.

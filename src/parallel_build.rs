@@ -227,7 +227,7 @@ pub(crate) fn cached_compress_object(cache_root: &Path, needed: &Needed) -> Resu
         .map_err(|e| not_created(cache_root, &e))
         .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
         .and_then(|()| clang::run(clang().args(&flags).arg("-c").arg(&source).arg("-o").arg(&new)))
-        .and_then(|()| make_own_copy(std::slice::from_ref(&new)))
+        .and_then(|()| make_own_copy(std::slice::from_ref(&new)).inspect_err(|_| needed.add_if_gone(&new)))
         .and_then(|()| keep_object(&new, &object, needed));
     needed.add_if_gone(&source);
     let _ = fs::remove_file(&new);

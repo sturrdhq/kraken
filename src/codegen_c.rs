@@ -338,7 +338,8 @@ pub(crate) fn cached_sqlite_object(
     let done = clang::run(&mut cmd);
     needed.add_if_gone(&src_path);
     let _ = fs::remove_file(&src_path);
-    if let Err(err) = done.and_then(|()| make_own_copy(std::slice::from_ref(&tmp_obj))) {
+    let made = done.and_then(|()| make_own_copy(std::slice::from_ref(&tmp_obj)).inspect_err(|_| needed.add_if_gone(&tmp_obj)));
+    if let Err(err) = made {
         let _ = fs::remove_file(&tmp_obj);
         return Err(format!("could not compile SQLite: {err}"));
     }
