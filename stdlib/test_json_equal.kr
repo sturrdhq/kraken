@@ -50,3 +50,27 @@ fn main() {
     let data = deep(50000, 1, 5)
     print(data == deep(50000, 1, 5), data == deep(50000, 2, 5), deep(50000, 2, 5) == data, data == deep(50000, 2, 6))
 }
+//> the order of names true true true false
+//> inside true true true false
+//> the order of a list false false true true
+//> the last one of two true true true false
+//> the first one of two false false true true
+//> the first ones are different true true true false
+//> the last ones are different false false true true
+//> the same length, other names false false true true
+//> the same length, twice another true true true false
+//> a name is missing false false true true
+//> numbers true true true false
+//> empty true true true false
+//> an object and a list false false true true
+//> after an older one true true true false
+//> after an older one, but not at the end false false true true
+//> 7 true true true false false false true true
+//> false false true true
+//> 9 true true true false false false true true
+//> false false true true
+//> 101 true true true false false false true true
+//> false false true true
+//> 20011 true true true false false false true true
+//> false false true true
+//> true true true false
