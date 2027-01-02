@@ -9,10 +9,10 @@ use std::process::Output;
 use crate::ast::Program;
 use crate::manifest::Manifest;
 use crate::modules::Project;
-use crate::span::{Diagnostic, SourceFile, Span};
+use crate::span::{Diagnostic, Label, SourceFile, Span};
 use crate::test_runner::what_happened;
 use crate::token::{Token, TokenKind};
-use crate::{lexer, lint, modules, parser};
+use crate::{lexer, modules, parser};
 
 /// What has to happen with an example.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -183,6 +183,14 @@ fn name_after(tokens: &[Token], src: &str, end: usize) -> String {
     }
 }
 
+/// Takes away what a message says about things that nobody has written.
+pub fn keep_written(notes: &mut Vec<String>, labels: &mut Vec<Label>) {
+    // "no file `target/example/name.kr`"
+    notes.retain(|note| !note.contains(modules::EXAMPLES));
+    // The `fn main` around the lines of an example.
+    labels.retain(|label| label.span.start < label.span.end);
+}
+
 impl Example {
     /// What its words ask for, or why they can't be right.
     pub fn goal(&self) -> Result<Goal, String> {
@@ -226,17 +234,9 @@ impl Example {
         self.text.clone()
     }
 
-    /// What `kraken lint` finds, as text.
-    pub fn lints(&self, project: &Project) -> Vec<String> {
-        lint::in_first_file(project)
-    }
-
     /// Shows the lines as they are in the library, with everything around them.
     pub fn show_in(&self, project: &mut Project, src: &str, errors: &mut [Diagnostic]) {
-        // "no file `target/example/name.kr`"
-        errors.iter_mut().for_each(|error| error.notes.retain(|note| !note.contains(modules::EXAMPLES)));
-        // Nobody has written the `fn main` around the lines of an example.
-        errors.iter_mut().for_each(|error| error.labels.retain(|label| label.span.start < label.span.end));
+        errors.iter_mut().for_each(|error| keep_written(&mut error.notes, &mut error.labels));
         let source = &mut project.files[0].source;
         *source = SourceFile::new(source.name.clone(), src);
     }

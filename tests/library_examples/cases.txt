@@ -640,6 +640,76 @@ $ kraken test
 
 1 passed, 0 failed
 
+=== lint_shows_something_else
+```kraken lint
+fn main() {
+    // expect-error: nothing like this
+    let unused = 1
+}
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        this isn't in the message: nothing like this
+
+        warning: `unused` is never used
+         --> src/colors.kr:4:13
+          |
+        4 | ///     let unused = 1
+          |             ^^^^^^
+          = help: remove it, or call it `_unused` if that's on purpose
+          = rule: unused-variable
+
+0 passed, 1 failed
+
+=== a_c_function_that_is_not_there
+```kraken
+extern "C" from "stdlib.h" { fn not_there(x: int) -> int }
+
+print(not_there(1))
+//> 1
+```
+
+```kraken
+print(1)
+//> 1
+```
+
+```kraken
+print(2)
+//> 2
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        error: C has no function `not_there` in "stdlib.h"
+         --> src/colors.kr:2:37
+          |
+        2 | /// extern "C" from "stdlib.h" { fn not_there(x: int) -> int }
+          |                                     ^^^^^^^^^
+          = help: check its name, and which header the C documentation names for it
+  PASS  src/colors.kr:8 :: example of paint
+  PASS  src/colors.kr:13 :: example of paint
+
+2 passed, 1 failed
+
+=== lint_finds_a_mistake_in_lines
+```kraken lint
+print(1)
+return 5
+// expect-error: nothing like this
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        this isn't in the message: nothing like this
+
+        error: `main` returns nothing, so `return` cannot take a value
+         --> src/colors.kr:3:12
+          |
+        3 | /// return 5
+          |            ^
+          = help: add `-> Type` to the function, or return without a value
+
+0 passed, 1 failed
+
 === lint_finds_nothing
 ```kraken lint
 // expect-error: never used
