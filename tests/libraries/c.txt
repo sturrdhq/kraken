@@ -720,3 +720,128 @@ pub fn red() -> int { return deep_red(3) as int }
 $ shop run
 ! the Objective-C class `Pen` is there twice: in `c/colors.m` of the library `colors` and in `c/deep.m` of the library `deep`
 ! a program can't have both yet
+
+=== encryption_and_other_names
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+import "std/http"
+fn main() {
+    print(colors.red())
+    let reply = http.get("https://127.0.0.1:1/") else _ { return }
+    print(reply.status)
+}
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+static int SHA256_Init(void) { return 31; }
+int colors_red(void) { return SHA256_Init(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+31
+$ shop run --release
+31
+
+=== a_function_that_the_encryption_has_too
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+import "std/http"
+fn main() {
+    print(colors.red())
+    let reply = http.get("https://127.0.0.1:1/") else _ { return }
+    print(reply.status)
+}
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int SHA256_Init(void) { return 31; }
+int colors_red(void) { return SHA256_Init(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! Kraken itself needs `SHA256_Init`, and would get the one in `c/colors.c` of the library `colors`
+! write `static` in front of it
+$ shop run --release
+! Kraken itself needs `SHA256_Init`
+
+=== a_function_that_only_the_encryption_has
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+import "std/http"
+fn main() {
+    print(colors.red())
+    let reply = http.get("https://127.0.0.1:1/") else _ { return }
+    print(reply.status)
+}
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int RAND_bytes(unsigned char *to, unsigned long len);
+int colors_red(void) { unsigned char to[4]; return RAND_bytes(to, 4); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! Kraken itself has `RAND_bytes` for encryption, and the C code of the library `colors` would get that one
+! can't have this library yet
+
+=== a_function_of_the_program_that_the_encryption_has_too
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+[c]
+sources = ["own.c"]
+--- shop/own.c
+int MD5_Init(void) { return 5; }
+--- shop/src/main.kr
+import "colors"
+import "std/http"
+fn main() {
+    print(colors.red())
+    let reply = http.get("https://127.0.0.1:1/") else _ { return }
+    print(reply.status)
+}
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int colors_red(void) { return 31; }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! Kraken itself needs `MD5_Init`, and would get the one in `own.c` of this program

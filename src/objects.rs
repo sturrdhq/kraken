@@ -88,6 +88,41 @@ pub struct Binary {
     is_elf: bool,
 }
 
+/// The names in an archive such as `libx.a`: what its object files have for others, and what they need.
+#[derive(Default)]
+pub struct Archive {
+    pub given: HashSet<String>,
+    pub needed: HashSet<String>,
+}
+
+impl Archive {
+    pub fn read(data: &[u8]) -> Option<Self> {
+        let mut all = Self::default();
+        let mut reader = Reader::new(data, 0);
+        if reader.take(8)? != b"!<arch>\n" {
+            return None;
+        }
+        while reader.at < data.len() {
+            let head = reader.take(60)?;
+            let text = |from: usize, to: usize| std::str::from_utf8(&head[from..to]).ok().map(str::trim_end);
+            let len = text(48, 58)?.parse().ok()?;
+            let inside = reader.take(len)?;
+            // Each file starts at an even place.
+            reader.at += len % 2;
+            // On a Mac, a long name is in front of its file.
+            let name = text(0, 16)?.strip_prefix("#1/").map_or(Some(0), |len| len.parse().ok())?;
+            let file = inside.get(name..)?;
+            // The first ones are lists for the linker, and no object files.
+            if [&[0xcf, 0xfa, 0xed, 0xfe], b"\x7fELF"].iter().any(|start| file.starts_with(*start)) {
+                let object = Binary::read(file.to_vec())?;
+                all.given.extend(object.given().into_iter().map(str::to_string));
+                all.needed.extend(object.needed().into_iter().map(str::to_string));
+            }
+        }
+        Some(all)
+    }
+}
+
 /// Reads one value after the other.
 #[derive(Clone)]
 struct Reader<'a> {

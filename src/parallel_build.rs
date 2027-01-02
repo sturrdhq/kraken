@@ -875,6 +875,7 @@ fn compile_sharded_once(
 
     // This compiles its own files on all cores, so nothing else runs beside it.
     let tls_path = if sharded.uses_tls { Some(cached_tls_library(&cache_root, needed)?) } else { None };
+    tls_path.iter().try_for_each(|archive| c_parts.compare_with_tls(archive))?;
 
     // The files of the program, those that take longest first.
     let mut jobs: Vec<CompileJob> = Vec::new();

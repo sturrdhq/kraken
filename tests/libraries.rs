@@ -122,7 +122,23 @@ fn what_libraries_reach() {
 
 #[test]
 fn libraries_with_c() {
-    check(include_str!("libraries/c.txt"), 20);
+    check(include_str!("libraries/c.txt"), 24);
+}
+
+/// Git leaves an empty folder behind if all files are moved out of it.
+#[test]
+fn an_empty_folder_with_the_name_of_the_library() {
+    let folder = Folder::new();
+    folder.write("colors/kraken.toml", &format!("[package]\nname = \"colors\"\nversion = \"1.4.0\"\nkraken = \"{THIS}\"\n"));
+    folder.write("colors/src/c.kr", "pub fn red() -> int { return 31 }\n");
+    folder.write("shop/kraken.toml", "[package]\nname = \"shop\"\nversion = \"1.0.0\"\n[dependencies]\ncolors = { path = \"../colors\" }\n");
+    folder.write("shop/src/main.kr", "import \"colors\"\nfn main() { print(colors.red()) }\n");
+    fs::create_dir_all(folder.0.join("colors/src/colors/deep")).expect("makes the folders");
+    folder.write("colors/src/colors/deep/notes.txt", "no module");
+    assert_eq!(folder.kraken("shop", "run"), (Some(0), "31\n".to_string(), String::new()));
+    folder.write("colors/src/colors/deep/d.kr", "pub fn two() -> int { return 2 }\n");
+    let (code, _, err) = folder.kraken("shop", "run");
+    assert!(code == Some(1) && err.contains("the folder `src/colors` has the name of the library itself"), "{err}");
 }
 
 /// Nothing in `[c]` of a library can lead out of its folder, or be an option for clang or a command in a message.

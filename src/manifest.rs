@@ -231,6 +231,13 @@ fn inside(written: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Whether a folder has a `.kr` file, or one of the folders in it does. Moving all files out can leave an empty one behind.
+fn has_modules(folder: &Path) -> bool {
+    let is_folder = |entry: &fs::DirEntry| entry.file_type().is_ok_and(|kind| kind.is_dir());
+    let mut entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.any(|entry| if is_folder(&entry) { has_modules(&entry.path()) } else { entry.path().extension().is_some_and(|end| end == "kr") })
+}
+
 /// Whether a name has only letters, digits, `_`, `-` and `.`.
 pub fn is_plain(name: &str) -> bool {
     name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
@@ -729,7 +736,7 @@ impl<'a> Reader<'a> {
             self.wrong("library-name", format!("`{}` is the name of this library itself", same.name), same.span);
         }
         let folders = fs::read_dir(root.join(SOURCES)).into_iter().flatten().flatten();
-        let mut names = folders.filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name());
+        let mut names = folders.filter(|entry| entry.path().is_dir() && has_modules(&entry.path())).map(|entry| entry.file_name());
         if let Some(folder) = names.find(|folder| folder.eq_ignore_ascii_case(name)) {
             let message = format!("the folder `{SOURCES}/{}` has the name of the library itself", folder.display());
             let mistake = Diagnostic::error(message, self.table("package").map_or(Span::new(0, 0), |package| package.key));

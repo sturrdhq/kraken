@@ -431,6 +431,7 @@ fn compile_c_once(
     } else {
         None
     };
+    tls_library.iter().try_for_each(|archive| c_parts.compare_with_tls(archive))?;
     let compress_obj = if parallel_build::uses_compress(c_source) {
         Some(parallel_build::cached_compress_object(&cache::folder()?, needed)?)
     } else {

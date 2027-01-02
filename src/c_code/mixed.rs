@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::diagnostics::Failure;
-use crate::objects::Binary;
+use crate::objects::{Archive, Binary};
 
 /// The project itself, or one of its libraries.
 pub struct Part<'a> {
@@ -25,14 +25,14 @@ pub struct Part<'a> {
 pub struct Given(HashMap<String, (String, String)>);
 
 /// A C file: the number of its part, and what a message calls it.
-type File<'a> = (usize, &'a str);
+type Place<'a> = (usize, &'a str);
 
 /// How clang starts the names of what it makes for blocks and protocols in Objective-C. Every file has its own copy, and
 /// they are all the same. Each class has a second name too, which would only count it twice.
 const NOT_COMPARED: [&str; 5] = ["__block_descriptor_", "__copy_helper_block_", "__destroy_helper_block_", "_OBJC_", "OBJC_METACLASS_$_"];
 
 /// How the error starts if it is about Kraken itself.
-const BY_KRAKEN: &str = "Kraken itself needs ";
+const BY_KRAKEN: &str = "Kraken itself ";
 
 impl<'a> Part<'a> {
     pub fn new(
@@ -63,8 +63,8 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
     }
     let unreadable = |why: String| Failure::new("c-names", why);
     // Each name with the file that has it.
-    let mut given: HashMap<String, File> = HashMap::new();
-    let mut twice: Vec<(String, [File; 2])> = Vec::new();
+    let mut given: HashMap<String, Place> = HashMap::new();
+    let mut twice: Vec<(String, [Place; 2])> = Vec::new();
     let mut needed: Vec<HashSet<String>> = Vec::new();
     for (at, part) in parts.iter().enumerate() {
         let mut needs = part.called.clone();
@@ -98,7 +98,7 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
         };
         return Err(Failure::new("c-names", message).with_help(help));
     }
-    let mut wrong: Vec<(&String, usize, File)> = Vec::new();
+    let mut wrong: Vec<(&String, usize, Place)> = Vec::new();
     for (at, needs) in needed.iter().enumerate() {
         wrong.extend(needs.iter().filter_map(|name| Some((name, at, *given.get(name).filter(|(owner, _)| *owner != at)?))));
     }
@@ -125,7 +125,7 @@ fn shown_name(name: &str, kind: &str) -> String {
 }
 
 /// The file with a name: `c/names.c` of the library `colors`.
-fn in_part(parts: &[Part], (at, file): &File) -> String {
+fn in_part(parts: &[Part], (at, file): &Place) -> String {
     if parts[*at].library.is_some() { file.to_string() } else { format!("{file} of this program") }
 }
 
@@ -143,14 +143,59 @@ impl Given {
         }
         wrong.sort();
         match wrong.first() {
-            Some((name, file)) => Err(format!("{BY_KRAKEN}`{name}`, and would get the one in {file}")),
+            Some((name, file)) => Err(needed_by_kraken(name, file)),
             None => Ok(()),
         }
     }
 }
 
-/// The error for a message of `compare_with`.
+fn needed_by_kraken(name: &str, file: &str) -> String {
+    format!("{BY_KRAKEN}needs `{name}`, and would get the one in {file}")
+}
+
+/// A C file of the project or of a library.
+pub struct File<'a> {
+    pub object: &'a Path,
+    /// What a message calls it.
+    pub shown: &'a str,
+    pub library: Option<&'a str>,
+}
+
+/// Compares the C files with the archive that Kraken uses for encryption. It has names such as `SHA256_Init`, which C code
+/// often has too. The linker takes one of them for both, and on a Mac it doesn't say so.
+pub fn compare_with_tls(files: &[File], archive: &Path) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let names = fs::read(archive).ok().and_then(|data| Archive::read(&data));
+    let names = names.ok_or_else(|| format!("the archive `{}` can't be read", archive.display()))?;
+    let objects = files.iter().map(|file| read(file.object)).collect::<Result<Vec<_>, _>>()?;
+    let mut twice: Vec<(&str, &File)> = Vec::new();
+    let mut needed: Vec<(&str, &str)> = Vec::new();
+    for (file, object) in files.iter().zip(&objects) {
+        // A program can have a function of the system in its own C code on purpose.
+        let is_wrong = |name: &&str| names.given.contains(*name) || (file.library.is_some() && names.needed.contains(*name));
+        twice.extend(object.given().into_iter().filter(is_wrong).map(|name| (name, file)));
+        if let Some(library) = file.library {
+            needed.extend(object.needed().into_iter().filter(|name| names.given.contains(*name)).map(|name| (name, library)));
+        }
+    }
+    if let Some((name, file)) = twice.into_iter().min_by_key(|(name, file)| (*name, file.shown)) {
+        let of_program = if file.library.is_none() { " of this program" } else { "" };
+        return Err(needed_by_kraken(name, &format!("{}{of_program}", file.shown)));
+    }
+    match needed.iter().min() {
+        Some((name, library)) => Err(format!("{BY_KRAKEN}has `{name}` for encryption, and the C code of the library `{library}` would get that one")),
+        None => Ok(()),
+    }
+}
+
+/// The error for a message of `compare_with` or `compare_with_tls`.
 pub fn explain(message: &str) -> Option<Failure> {
-    let help = "this name belongs to the system or to Kraken. In the C file, give it another name or write `static` in front of it";
+    let help = if message.contains(" for encryption, and ") {
+        "a program that uses `https` or other encryption can't have this library yet, because both have C functions with the same names"
+    } else {
+        "this name belongs to the system or to Kraken. In the C file, give it another name or write `static` in front of it"
+    };
     message.starts_with(BY_KRAKEN).then(|| Failure::new("c-names", message).with_help(help))
 }

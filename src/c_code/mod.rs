@@ -150,6 +150,8 @@ pub struct CParts {
 #[derive(Debug)]
 struct Source {
     object: PathBuf,
+    /// The name of its library, or none for the project itself.
+    library: Option<String>,
     /// Its path in a message.
     shown: String,
     is_objective_c: bool,
@@ -263,12 +265,13 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
     let parts = parts_with_c(project, &files, &all);
     let wanted: Vec<(Option<usize>, &PathBuf)> = parts.iter().flat_map(|part| all.part(*part).sources.iter().map(|source| (*part, source))).collect();
     let mut sources = Vec::new();
+    let name = |part: &Option<usize>| part.map(|at| project.libraries[at].name.clone());
     let small = objects.len();
     let made = in_parallel(&wanted, |(part, source)| build_source(source, all.part(*part), part.map(|at| &project.libraries[at]), release));
     for (made, (part, source)) in made.into_iter().zip(&wanted) {
         let made = made?;
         let shown = shown_source(source, part.map(|at| &project.libraries[at]));
-        sources.push(Source { object: made.path.clone(), shown, is_objective_c: is_objective_c(source) });
+        sources.push(Source { object: made.path.clone(), library: name(part), shown, is_objective_c: is_objective_c(source) });
         objects.push(made);
     }
     if let Some(file) = answered.changed(&objects) {
@@ -277,7 +280,6 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
         return Err(Problem::Other(changed.in_file(file).with_help("build it again")));
     }
     objects.truncate(small);
-    let name = |part: &Option<usize>| part.map(|at| project.libraries[at].name.clone());
     let mut names = Vec::new();
     for part in &parts {
         let small = files.iter().zip(&objects).filter(|(file, _)| file.library == *part).map(|(_, object)| &object.path);
@@ -783,6 +785,12 @@ impl CParts {
         self.given.compare_with(objects)
     }
 
+    /// Whether a C file and the archive that Kraken uses for encryption have the same names.
+    pub fn compare_with_tls(&self, archive: &Path) -> Result<(), String> {
+        let files = self.sources.iter().map(|source| mixed::File { object: &source.object, shown: &source.shown, library: source.library.as_deref() });
+        mixed::compare_with_tls(&files.collect::<Vec<_>>(), archive)
+    }
+
     /// What the linker says, with `mac/window.m` in place of the name that it has in the cache.
     pub fn with_file_names(&self, message: &str) -> String {
         let mut message = message.to_string();
@@ -937,7 +945,7 @@ mod tests {
     fn only_a_second_main_is_one() {
         let sources = ["c/a.c", "c/b.c", "c/m.c"].map(PathBuf::from).to_vec();
         let objects = ["/k/c-1.o", "/k/c-2.o", "/k/c-3.o"].map(PathBuf::from).to_vec();
-        let source = |(object, source): (PathBuf, PathBuf)| Source { object, shown: shown_source(&source, None), is_objective_c: false };
+        let source = |(object, source): (PathBuf, PathBuf)| Source { object, library: None, shown: shown_source(&source, None), is_objective_c: false };
         let parts = CParts { sources: objects.into_iter().zip(sources).map(source).collect(), ..CParts::default() };
         let twice = |name: &str, files: [&str; 2]| {
             let [a, b] = files.map(|file| format!(">>> defined at x.c\n>>>            {file}:({name})\n"));
