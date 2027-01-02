@@ -1958,8 +1958,10 @@ pub struct Limit {
 /// How `try` makes the error of a function out of the error of a call, if they have different types.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Conversion {
-    /// The text that `print` shows for it, for `fails str`.
+    /// The text that `print` shows for it, for `fails str`. It was written by somebody.
     Text,
+    /// The same for a type without a text of its own, which is only possible in the lines of an example.
+    Shown,
     /// This function of the type `owner`, which it has because of the trait `From[..]`.
     From { owner: String, function: String, of_trait: String },
 }

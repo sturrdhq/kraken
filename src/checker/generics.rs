@@ -24,7 +24,7 @@ use super::numbers::{becomes_number, number_behind, with_stars};
 use super::taken::TakenAlong;
 use super::traits::type_named;
 use super::written::Edits;
-use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
+use crate::names::{IN_MODULE, is_std, main_number, name_in_trait, owner_of_impl, without_modules};
 use crate::token::IntSuffix;
 use crate::types::{ConstArm, ImplDef, NOTHING, RECEIVER, TASK, TEXT_OF, version_name};
 use std::collections::BTreeSet;
@@ -3707,7 +3707,7 @@ impl<'a> FnChecker<'a> {
         let (problem, code) = if is_built_in {
             (built_in(&name.name), "not-a-value")
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
-            if name.name == "main" {
+            if main_number(&name.name).is_some() {
                 ("`main` cannot be used as a value".to_string(), "not-a-value")
             } else if written.is_some() {
                 (not_generic(&name.name), "not-generic")

@@ -366,7 +366,7 @@ fn help() {
         "  kraken check [file.kr]           type-check and safety-check a project or source file\n",
         "  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --cpu=native, --overflow=auto|check|wrap)\n",
         "  kraken run [file.kr] [-- args]   compile and run immediately (--debug / --release, --cpu=native, --overflow=auto|check|wrap)\n",
-        "  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)\n",
+        "  kraken test [paths]              run test blocks, and check the examples of a library (--filter <pat>, --exact, --debug)\n",
         "  kraken fmt [paths]               format files in place (--check, --stdin)\n",
         "  kraken lint [paths]              find mistakes and untidy code (--fix)\n",
         "  kraken reach [file.kr]           show what can use files, the network, other programs or C code\n",

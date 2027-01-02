@@ -8,17 +8,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
-use crate::ast::{Ident, Import, Item, Program};
+use crate::ast::{Ident, Import, Item, Program, TypeExpr, TypeKind};
 use crate::c_code::Settings;
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
-use crate::names::Named;
+use crate::names::{EXAMPLE, Named};
 use crate::libraries::{self, Library, Words};
 use crate::manifest::Manifest;
 use crate::reach::{self, Part};
-use crate::{checker, lexer, manifest, names, parser, slips, stdlib};
+use crate::{checker, examples, lexer, manifest, names, parser, slips, stdlib};
 use crate::span::{Diagnostic, LabelStyle, SourceFile, Span};
-use crate::token::TokenKind;
+use crate::token::{Token, TokenKind};
 use crate::types::TypeRegistry;
 
 /// Text that is used in place of what is on disk, such as a file that isn't saved yet in the editor.
@@ -89,6 +89,39 @@ impl Project {
 
     pub fn errors(&self) -> impl Iterator<Item = &Diagnostic> {
         self.files.iter().flat_map(|f| &f.errors)
+    }
+
+    /// The modules with an `impl` for a type from somewhere else that come with this one, which can be the module itself. Such
+    /// an `impl` counts in the whole program, also in a file that has nothing to do with it.
+    pub fn with_impls_for_others(&self, module: usize) -> Vec<usize> {
+        let mut found = vec![module];
+        let mut next = 0;
+        while let Some(&module) = found.get(next) {
+            next += 1;
+            let files = self.modules[module].files.iter().map(|&file| &self.files[file]);
+            for to in files.flat_map(|file| file.imports.iter().flatten()) {
+                if !found.contains(to) {
+                    found.push(*to);
+                }
+            }
+        }
+        found.retain(|&module| self.has_impl_for_others(module));
+        found.sort_unstable();
+        found
+    }
+
+    fn has_impl_for_others(&self, module: usize) -> bool {
+        let items = || self.modules[module].files.iter().flat_map(|&file| &self.files[file].program.items);
+        let is_own = |ty: &TypeExpr| {
+            let declares = |item: &Item| match item {
+                Item::Struct(s) => Some(s.name.name.as_str()) == ty.item_name(),
+                Item::Enum(e) => Some(e.name.name.as_str()) == ty.item_name(),
+                _ => false,
+            };
+            // `colors.Color` is the one of `colors`, also if this module has a `Color` too.
+            !matches!(ty.kind, TypeKind::Qualified { .. }) && items().any(declares)
+        };
+        items().any(|item| matches!(item, Item::Impl(i) if !is_own(&i.ty)))
     }
 
     /// Checks all files as one program, and returns that program too. The mistakes are the ones that
@@ -336,6 +369,29 @@ pub fn load_with_libraries(path: &Path, unsaved: &Unsaved) -> io::Result<Project
     loader.look_for_libraries();
     loader.add_libraries(|_| true);
     Ok(loader.finish())
+}
+
+/// Where an example would be if it were a file.
+pub const EXAMPLES: &str = "target/example";
+
+/// Reads examples in the comments of a library, and what they import. Each is a file of its own, in a folder that isn't there, so
+/// no other file is beside it. With its text comes the file that the comment is in, and `library` is the project for a file that
+/// uses it.
+pub fn load_examples(examples: Vec<(&str, String)>, library: &Manifest) -> Project {
+    let unsaved = Unsaved::new();
+    let mut loader = Loader::new(&unsaved);
+    loader.manifest = Some(library);
+    let folder = library.root.join(EXAMPLES);
+    for (i, (shown, text)) in examples.into_iter().enumerate() {
+        let name = format!("{EXAMPLE}{i}");
+        let module = loader.start_module(Place::of_project(name.clone()));
+        let mut file = loader.parse_as(folder.join(name + ".kr"), text, module, examples::parse);
+        file.source.name = shown.to_string();
+        loader.project.modules[module].files = vec![loader.project.files.len()];
+        loader.project.files.push(file);
+    }
+    loader.project.top = folder;
+    loader.finish()
 }
 
 /// All files of the ones from git, without a program that uses them. The first file is an empty one.
@@ -642,6 +698,10 @@ impl Loader<'_> {
     }
 
     fn parse(&mut self, path: PathBuf, text: String, module: usize) -> LoadedFile {
+        self.parse_as(path, text, module, parser::parse_with_recovery)
+    }
+
+    fn parse_as(&mut self, path: PathBuf, text: String, module: usize, read: fn(&[Token]) -> (Program, Vec<Diagnostic>)) -> LoadedFile {
         let start = self.next_start;
         self.next_start += text.len() + 1;
         let (mut tokens, mut errors) = lexer::lex_with_recovery(&text);
@@ -656,7 +716,7 @@ impl Loader<'_> {
         for error in errors.iter_mut().chain(of_new_text) {
             error.each_place(|span| *span = span.moved(start));
         }
-        let (program, mut wrong) = parser::parse_with_recovery(&tokens);
+        let (program, mut wrong) = read(&tokens);
         slips::explain(&tokens, &mut wrong);
         let errors = lexer::to_show(errors, &wrong, &repair);
         LoadedFile {

@@ -6,7 +6,7 @@ use super::wording::same_place_instead;
 use super::written::{is_one_with_dot, name_of, with_sign};
 use super::*;
 use crate::arm_numbers::{self, Seen};
-use crate::names::{module_of, without_modules};
+use crate::names::{main_number, module_of, without_modules};
 use crate::types::{ArmValue, ConstArm, ConstVal};
 
 /// What the arms of a `when` are, unless it is about an enum.
@@ -2876,11 +2876,16 @@ impl<'a> FnChecker<'a> {
     fn convert_error(&mut self, from: &Type, to: &Type, span: Span) {
         match self.registry.conversion(from, to) {
             Some(Conversion::Text) if TypeRegistry::named(from).is_some() => return self.use_text_of(from, span),
-            Some(Conversion::Text) => return,
+            Some(Conversion::Text | Conversion::Shown) => return,
             Some(Conversion::From { owner, function, .. }) => return self.use_by_itself(&owner, &function, span),
             None => {}
         }
         let declared = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.error);
+        // Nobody has written the `fails str` around the lines of an example, so nobody has to write a text for an error there.
+        let is_written = declared.start < declared.end || self.in_closure() || main_number(&self.fn_name).is_none();
+        if *to == Type::Str && !is_written && !matches!(from.behind_pointers(), Type::Optional(_)) {
+            return;
+        }
         let message = format!("`try` error type `{from}` does not match {}'s `fails {to}`", self.this_function());
         let found = Diagnostic::error(message, span)
             .with_code("wrong-try")

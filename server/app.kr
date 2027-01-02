@@ -417,6 +417,28 @@ test "static files serve cleanly and path traversal is rejected" {
     }
 }
 
+test "docs pages and the largest file come from the memory that all visitors share" {
+    let srv = make_test_server() else { return }
+    for address in ["/", "/docs/getting-started.html", "/js/docs-index.json"] {
+        let answer = get(&srv, address)
+        assert(answer.status == Status.Ok, address)
+        assert(is_shared(&answer), address)
+        let mut again = Request.new(Method.Get, address) else { return }
+        again.headers.set("if-none-match", header_of(&answer, "etag")) else _ { return }
+        assert(srv.app.answer(&again).status == Status.NotModified, address)
+    }
+    assert(header_of(&get(&srv, "/js/docs-index.json"), "content-type") == "application/json")
+    // A small file is read for each visitor, so a change shows at once.
+    assert(!is_shared(&get(&srv, "/css/site.css")))
+}
+
+fn is_shared(answer: &Response) -> bool {
+    return when &answer.body {
+        Shared(_) { true }
+        _ { false }
+    }
+}
+
 test "downloads are sent from memory, and only what is in the folder" {
     let mut srv = make_test_server() else { return }
     assert(get(&srv, "/install.sh").status == Status.NotFound)

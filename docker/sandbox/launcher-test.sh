@@ -264,13 +264,13 @@ of_site() { soon 30 'grep -q "^path: " "$top/log"'; echo "$(sed -n 's/^Groups:[ 
 DATABASE_PATH=$index/data.db start "$top/attack" rights; wait "$launcher"; code=$?; launcher=
 grep -v '^launcher:' "$top/log" | cut -c1-200
 check "with an index, the website can't get out of its user either" $code 0
-check "the database belongs to root and the group" "$(owners)" ". 2770 0:10000 data.db 660 0:10000 "
+check "a folder of root stays with root, and only the group can enter" "$(owners)" ". 2770 0:10000 data.db 666 0:10000 "
 # Two versions of the website at the same time.
 both() { setpriv --reuid="$1" --regid="$1" --groups=10000 --no-new-privs --inh-caps=-all sh -c "$2"; }
 both 10005 "umask 007; echo one >$index/data.db-wal"; both 10006 "echo two >>$index/data.db-wal" && check "two versions can use it together" "$(tr '\n' ' ' <$index/data.db-wal)" "one two "
 for user in 10005 19500 20001; do check "user $user can't look in without the group" "$(as $user sh -c "cat $index/data.db-wal; ls $index" 2>&1 | grep -vc 'Permission denied')" 0; done
 DATABASE_PATH=$index/data.db start "${says_path[@]}"
-check "the next start takes the files of an earlier one" "$(owners)" ". 2770 0:10000 data.db 660 0:10000 data.db-wal 660 0:10000 "
+check "the next start opens the files of an earlier one" "$(owners)" ". 2770 0:10000 data.db 666 0:10000 data.db-wal 666 10005:10000 "
 check "the website has the group and the path" "$(of_site)" "10000 $index/data.db"
 # The same program as root, to see that it finds the file if nothing stops it.
 look="import \"std/fs\"
@@ -314,14 +314,163 @@ rm -f $index/data.db-wal; ln /srv/outside/folder/a $index/data.db-wal; no_index 
 rm -f $index/data.db-wal; mkdir $index/data.db-wal; no_index "a folder beside it" $index/data.db $index/data.db-wal
 rmdir $index/data.db-wal; mkfifo $index/data.db-wal; no_index "a pipe beside it" $index/data.db $index/data.db-wal
 rm -f $index/data.db-wal; echo x >$index/data.db-wal; chown 20001 $index/data.db-wal; no_index "a file of a job" $index/data.db $index/data.db-wal
-rm -f $index/data.db-wal; chown 1000 $index; no_index "a folder of somebody else" $index/data.db; chown 0 $index
+rm -f $index/data.db-wal; for user in 10005 20001 30001; do chown $user $index; no_index "a folder of user $user" $index/data.db; done; chown 0 $index
 chmod 01777 $index; no_index "a folder for everybody, such as /tmp" $index/data.db; check "it stays for everybody" "$(stat -c '%a %u:%g' $index)" "1777 0:10000"; chmod 00755 $index
 ln -s $index /srv/index-link; no_index "a link to the folder" /srv/index-link/data.db; rm -f /srv/index-link
 for path in "" data.db /data.db $index/ /nowhere/data.db; do no_index "the path '$path'" "$path"; done
 start "${says_path[@]}"
 check "without a path, there is no index and no word about it" "$(of_site) $(grep -c index "$top/log")" " none 0"
 
+# ---- the same folder as Pier makes it: for a user of its own, and open to everybody ----
+cat >"$top/writer.kr" <<'K'
+import "std/clock"
+import "std/os"
+import { Db } from "std/sqlite"
+
+// Writes for four seconds, as the website does when it reads packages, and keeps the database open.
+fn write(path: &str) fails str {
+    let db = try Db.open(path)
+    try db.exec(
+        "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS packages (name TEXT)",
+    )
+    for i in 0..400 {
+        try db.exec(&f"INSERT INTO packages VALUES ('colors {i}')")
+        clock.sleep_ms(10)
+    }
+}
+
+fn main() {
+    write(&os.args()[1]) else err {
+        print("failed:", err)
+        return
+    }
+    print("written")
+}
+K
+cat >"$top/saver.kr" <<'K'
+import "std/os"
+import { Db } from "std/sqlite"
+
+fn number(db: &Db, sql: &str) -> int fails str {
+    let mut query = try db.prepare(sql)
+    if !(try query.step()) { fail "no row" }
+    return try query.column_int(0)
+}
+
+// Saves a copy, opens it, and says what is in it.
+fn save(from: &str, to: &str) -> str fails str {
+    let db = try Db.open(from)
+    try db.exec(&f"PRAGMA busy_timeout = 5000; VACUUM INTO '{to}'")
+    let copy = try Db.open_readonly(to)
+    let tables = try number(&copy, "SELECT count(*) FROM sqlite_schema WHERE name = 'packages'")
+    if tables == 0 { return str("an empty copy") }
+    let count = try number(&copy, "SELECT count(*) FROM packages WHERE name LIKE 'colors %'")
+    return count > 0 ? str("a copy with packages") : str("a copy without packages")
+}
+
+fn main() {
+    print(save(&os.args()[1], &os.args()[2]) else err { f"failed: {err}" })
+}
+K
+sed "s#INDEX#$index#" >"$top/open.kr" <<'K'
+import "std/fs"
+import { Db } from "std/sqlite"
+
+fn reads(path: &str) fails str { let _ = try fs.open(path) }
+fn adds(path: &str) fails str { let _ = try fs.open_append(path) }
+fn makes(path: &str) fails str { let _ = try fs.create(path) }
+fn lists(path: &str) fails str { let _ = try fs.list_dir(path) }
+fn queries(path: &str) fails str { try (try Db.open_readonly(path)).exec("SELECT count(*) FROM sqlite_schema") }
+fn changes(path: &str) fails str { try (try Db.open(path)).exec("CREATE TABLE mine (a INTEGER)") }
+
+struct Way { name: str, path: str, open: fn(&str) fails str }
+
+fn main() {
+    let ways = [
+        Way(name: "lists", path: "INDEX", open: lists),
+        Way(name: "makes", path: "INDEX/new", open: makes),
+        Way(name: "reads", path: "INDEX/data.db", open: reads),
+        Way(name: "adds", path: "INDEX/data.db-wal", open: adds),
+        Way(name: "queries", path: "INDEX/data.db", open: queries),
+        Way(name: "changes", path: "INDEX/data.db", open: changes),
+    ]
+    let mut worked = 0
+    for way in &ways {
+        way.open(&way.path) else _ { continue }
+        print(way.name, way.path)
+        worked += 1
+    }
+    print(worked, "of", ways.len(), "worked")
+}
+K
+for name in writer saver open; do (cd "$top" && kraken build $name.kr -o $name) >"$top/out" 2>&1 || { check "$name.kr builds" "$(head -c 300 "$top/out")" ""; }; done
+mkdir -m 777 "$top/copies"
+pier() { setpriv --reuid=997 --regid=988 --clear-groups --no-new-privs --inh-caps=-all "$@"; }
+of_pier() { rm -rf $index; mkdir $index; : >$index/data.db; chown -R 997:988 $index; chmod 777 $index; chmod 666 $index/data.db; }
+closed=". 2770 997:10000 data.db 666 997:988 "
+# Each wall alone. This is the one of the launcher, so nothing here has the sandbox.
+stop; of_pier; : >$index/data.db-wal; chmod 666 $index/data.db-wal
+check "without both walls, a job gets in" "$(as 20001 "$top/open" | tail -1)" "6 of 6 worked"
+of_pier
+DATABASE_PATH=$index/data.db start "${says_path[@]}"
+check "Pier keeps its folder, and only the group can enter" "$(owners)" "$closed"
+check "the website has the group and the path, as with a folder of root" "$(of_site)" "10000 $index/data.db"
+echo x >$index/data.db-wal; chmod 666 $index/data.db-wal
+for user in 10005 19500 20001 30001; do check "user $user without the sandbox can't enter" "$(as $user "$top/open" | tail -1)" "0 of 6 worked"; done
+rm -f $index/data.db-wal
+check "Pier saves it before the website has written" "$(pier "$top/saver" $index/data.db "$top/copies/before")" "an empty copy"
+both 10005 "umask 007; exec $top/writer $index/data.db" >"$top/written" & writing=$!
+soon 30 '[ -s $index/data.db-wal ]'; sleep 0.3
+check "the file beside it is open for Pier" "$(stat -c '%a %u:%g' $index/data.db-wal $index/data.db-shm | tr '\n' ' ')" "666 10005:10000 666 10005:10000 "
+check "Pier saves it while the website writes" "$(pier "$top/saver" $index/data.db "$top/copies/while")" "a copy with packages"
+# Pier opens the folder again for a new version, and the old one still writes.
+chmod 00777 $index; stop
+check "a group and an owner that are right already" "$(stat -c '%a %u:%g' $index)" "777 997:10000"
+DATABASE_PATH=$index/data.db start "${says_path[@]}"
+check "the next start closes the folder again" "$(stat -c '%a %u:%g' $index)" "2770 997:10000"
+wait "$writing"; check "the old version could write all the time" "$(cat "$top/written")" "written"
+check "Pier saves it after that" "$(pier "$top/saver" $index/data.db "$top/copies/after")" "a copy with packages"
+# The other wall: the folder is open to everybody, and only the sandbox is left.
+chmod 00777 $index; echo x >$index/data.db-wal; chmod 666 $index/data.db-wal; rm -f $index/new
+check "with only the sandbox, a job can't get in" "$(ask run <"$top/open.kr")" "0 0 of 6 worked| run"
+mv /usr/local/bin/kraken /usr/local/bin/kraken-real
+printf '#!/bin/sh\n(cat %s; ls %s; echo x >%s) 2>&1 | grep -c "Permission denied"\n' $index/data.db $index $index/new >/usr/local/bin/kraken; chmod 755 /usr/local/bin/kraken
+check "a job that reads a package can't either" "$(reads "$top/packs")" "0 3| read|"
+check "the same outside of the sandbox" "$(as 20001 kraken)" "0"
+mv /usr/local/bin/kraken-real /usr/local/bin/kraken
+stop
+# The launcher is killed before each of its steps. Pier has to keep its folder, and the next start has to be right.
+clang -shared -fPIC -O1 -Wall -Werror -o "$top/kill.so" -x c - <<'C'
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+static void step(void) {
+    static int steps;
+    const char* at = getenv("KILL_AT");
+    if (at != NULL && ++steps == atoi(at)) kill(getpid(), SIGKILL);
+}
+int fchown(int fd, uid_t user, gid_t group) { step(); return (int)syscall(SYS_fchown, fd, user, group); }
+int fchmod(int fd, mode_t mode) { step(); return (int)syscall(SYS_fchmod, fd, mode); }
+int setfsuid(uid_t user) { step(); return (int)syscall(SYS_setfsuid, user); }
+C
+for made in "the file" "no file"; do
+    killed=0 lost="" wrong=""
+    for step in $(seq 20); do
+        of_pier; [ "$made" = "the file" ] || rm -f $index/data.db
+        KILL_AT=$step LD_PRELOAD=$top/kill.so DATABASE_PATH=$index/data.db launcher /bin/true >/dev/null 2>&1
+        [ $? = 137 ] && killed=$((killed + 1))
+        [ "$(stat -c %u $index)" = 997 ] && pier sh -c "ls $index && : >$index/new && rm $index/new" >/dev/null 2>&1 || lost="$lost $step"
+        DATABASE_PATH=$index/data.db launcher /bin/true >/dev/null 2>&1
+        [ "$(stat -c '%a %u:%g' $index)" = "2770 997:10000" ] && pier sh -c "echo x >>$index/data.db" 2>/dev/null || wrong="$wrong $step"
+    done 2>/dev/null
+    check "$made, killed at each step: Pier never loses its folder, and the next start is right" "$([ $killed -ge 9 ] && echo yes || echo "only $killed"), lost at:$lost, wrong after:$wrong" "yes, lost at:, wrong after:"
+done
+rm -rf $index
+
 # ---- the end ----
+start /bin/sleep 600
 (ask run <<<"$spin" >/dev/null) & asking=$!
 soon 80 running
 kill -9 "$launcher"; wait "$launcher" 2>/dev/null; launcher=; wait $asking

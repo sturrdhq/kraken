@@ -1008,6 +1008,17 @@ pub fn put_characters_right(path: &str) -> usize {
     }
 }
 
+/// What is wrong in the first file of a project.
+fn lints_of(project: &Project) -> Vec<Lint> {
+    let analysis = Analysis::of_project(project, &project.files[0].program, |f| f.module == 0);
+    check_project(project, &analysis)
+}
+
+/// The same as text, without colours.
+pub fn in_first_file(project: &Project) -> Vec<String> {
+    lints_of(project).iter().map(|lint| render(lint, project, &Style { color: false })).collect()
+}
+
 /// Checks a file together with the files that it uses, and fixes it first if `fix` is true. The report
 /// is only about this file, because every other file gets its own.
 pub fn run(path: &str, fix: bool, style: &Style) -> Report {
@@ -1024,11 +1035,6 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
         report.is_for_project = true;
         return report;
     }
-    let lints_of = |project: &Project| {
-        let file = &project.files[0];
-        let analysis = Analysis::of_project(project, &file.program, |f| f.module == 0);
-        check_project(project, &analysis)
-    };
     if fix {
         let src = &project.files[0].source.src;
         let errors = lexer::lex_with_recovery(src).1;

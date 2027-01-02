@@ -110,7 +110,7 @@ Run it in the folder of a library, after you have pushed the tag of a version. I
 
 - `description` and `license` in [`kraken.toml`](tool-project.md#package), a `README.md`, and a file `LICENSE` with the whole text
 - no library that is only a `path` on your computer
-- no errors, and all tests pass
+- no errors, and all tests pass, also the [examples in the comments](ref-tests.md#examples-in-comments)
 - the tag, such as `v1.4.0`, is on the git server, and the code, the README and the licence there are the same as in your folder
 
 Then it sends the address of the repository to this website, and nothing else. It waits until the page is there, or says why there can't be one. See [Publish your own](libraries.md#publish-your-own).
@@ -180,7 +180,7 @@ kraken test server/ math.kr
 kraken test --filter parse
 ```
 
-Runs the [`test` blocks](ref-tests.md) in these files and folders. Without a path, it looks in the current folder and below, but not in hidden folders and `target/`.
+Runs the [`test` blocks](ref-tests.md) in these files and folders. Without a path, it looks in the current folder and below, but not in hidden folders and `target/`. In a library, it also checks the [examples in the comments](ref-tests.md#examples-in-comments).
 
 | Option | What it does |
 | :--- | :--- |

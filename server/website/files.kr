@@ -1,29 +1,46 @@
 import sha256_hex from "std/hash"
 import { Request, Response, Status, mime_type } from "std/http"
+import "std/sync"
+import Shared from "std/sync"
 
-/// A cacheable page or static asset tagged with a SHA-256 ETag.
+/// A page that all visitors get from the same memory, so it needs no room for answers that wait. It has a SHA-256 ETag.
 struct Stored {
     name: str
-    content: [u8]
+    content: Shared[[u8]]
     tag: str
 
     fn new(name: &str, content: [u8]) -> Stored {
-        let tag = f"\"{sha256_hex(&content)}\""
-        return Stored(name: str(name), content: content, tag: tag)
+        let tag = tag_of(&content)
+        return Stored(name: str(name), content: sync.shared(content), tag: tag)
     }
 
-    /// Returns the asset or `304 Not Modified` when `If-None-Match` matches.
+    /// Returns the page or `304 Not Modified` when `If-None-Match` matches.
     fn answer(&self, request: &Request) -> Response {
-        let is_known = has_tag(request, &self.tag)
-        let mut response = is_known ?
-            Response.new(Status.NotModified) :
-            Response.file(&self.name, self.content.copy())
-        add_header(&mut response, "etag", &self.tag)
-        let kind = mime_type(&self.name)
-        let is_slow = kind.starts_with("font/") || kind.starts_with("image/")
-        add_header(&mut response, "cache-control", is_slow ? "public, max-age=86400" : "no-cache")
-        return response
+        if has_tag(request, &self.tag) { return not_modified(&self.name, &self.tag) }
+        return with_tag(Response.shared_file(&self.name, &self.content), &self.name, &self.tag)
     }
+}
+
+/// The same for a file that was read only for this request.
+pub fn file_answer(name: &str, content: [u8], request: &Request) -> Response {
+    let tag = tag_of(&content)
+    if has_tag(request, &tag) { return not_modified(name, &tag) }
+    return with_tag(Response.file(name, content), name, &tag)
+}
+
+fn tag_of(content: &[u8]) -> str { return f"\"{sha256_hex(content)}\"" }
+
+fn not_modified(name: &str, tag: &str) -> Response {
+    return with_tag(Response.new(Status.NotModified), name, tag)
+}
+
+fn with_tag(answer: Response, name: &str, tag: &str) -> Response {
+    let mut response = answer
+    add_header(&mut response, "etag", tag)
+    let kind = mime_type(name)
+    let is_slow = kind.starts_with("font/") || kind.starts_with("image/")
+    add_header(&mut response, "cache-control", is_slow ? "public, max-age=86400" : "no-cache")
+    return response
 }
 
 fn has_tag(request: &Request, tag: &str) -> bool {

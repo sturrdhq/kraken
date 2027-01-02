@@ -25,7 +25,7 @@ A function or type can be used before the line that declares it.
 | :--- | :--- |
 | `// text` | A comment up to the end of the line |
 | `/* text */` | A comment over any number of lines. One can be inside another |
-| `/// text` | Describes the function, type, field or method below it. Editors show it |
+| `/// text` | Describes the function, type, field or method below it. Editors show it. In a library, its [examples](libraries.md#examples-in-comments) are tested |
 
 ```kraken
 /// Adds the tax to a price.

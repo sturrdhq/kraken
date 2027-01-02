@@ -18,6 +18,13 @@ const MOST_FOUND: int = 20
 
 const MOST_WORDS_BYTES: usize = 200
 
+/// The largest page of a package that is sent. Real ones have up to 125 KB, but a small package can make one of 8 MB, and many visitors
+/// of that one would need more memory than the container has.
+const MOST_PAGE_BYTES: usize = 1000000
+
+/// How many of these pages the website remembers. After that, it starts again with none.
+const MOST_LARGE: usize = 1000
+
 /// How long a visitor waits while the pages of others are made.
 const MOST_WAIT_MS: int = 10000
 
@@ -45,6 +52,8 @@ pub struct PackagePages {
     // Has a value while the page of a package is made. So only one is made at a time: a large one needs up to 30 MB for
     // that, and the container has 1 GB for everything.
     making: Channel[bool]
+    // The pages that were too large to send, so that they aren't made again for each visitor. A version never changes.
+    large: Mutex[[str: bool]]
     page_template: str
     list_template: str
     github: str
@@ -72,6 +81,7 @@ pub struct PackagePages {
             router: router,
             sending: sync.mutex(0),
             making: sync.channel(1),
+            large: sync.mutex([:]),
             page_template: page_template,
             list_template: list_template,
             github: str(github),
@@ -222,6 +232,10 @@ pub struct PackagePages {
         let release = releases.find(|one| one.version == version) else {
             return error_page(request, Status.NotFound)
         }
+        let is_large = self.large.with_lock(
+            |all| all.contains(&page_key(&known.address, &version, &wanted.module)),
+        )
+        if is_large { return self.too_large(&up, &known.address, &wanted.module) }
         self.making.sender.send_timeout(true, MOST_WAIT_MS) else {
             return error_page(request, Status.ServiceUnavailable)
         }
@@ -288,6 +302,10 @@ pub struct PackagePages {
         here: &str,
         is_busy: bool,
     ) -> Response fails str {
+        let sidebar = shown.package.sidebar(shown.links, here)
+        if sidebar.len() + page.intro.len() + page.content.len() > MOST_PAGE_BYTES {
+            return self.keep_as_large(shown, here)
+        }
         let mut values = Values.new()
         values.html("refresh", is_busy ? REFRESH : "")
         // The whole address is always there, because anybody can call a package like another one.
@@ -296,14 +314,33 @@ pub struct PackagePages {
         values.text("github", &self.github)
         values.text("name", &shown.package.name)
         values.text("here", here.is_empty() ? "Overview" : here)
-        values.html("sidebar", &shown.package.sidebar(shown.links, here))
+        values.html("sidebar", &sidebar)
         values.html("intro", &page.intro)
         values.html("content", &page.content)
         values.html(
             "toc",
             &page.places.map(|one| f"<li><a href=\"#{one.id}\">{one.title}</a></li>\n").join(""),
         )
-        return html_answer(Status.Ok, &harmless(&(try fill(&self.page_template, &values))))
+        let html = harmless(&(try fill(&self.page_template, &values)))
+        if html.len() > MOST_PAGE_BYTES { return self.keep_as_large(shown, here) }
+        return html_answer(Status.Ok, &html)
+    }
+
+    fn keep_as_large(&self, shown: &Shown, here: &str) -> Response {
+        let page = page_key(&shown.known.address, &shown.package.version, here)
+        self.large.update(|all| {
+            if all.len() >= MOST_LARGE { *all = [:] }
+            all[page.copy()] = true
+        })
+        return self.too_large(shown.up, &shown.known.address, here)
+    }
+
+    /// Instead of a page that is too large. `here` is its module, or empty for the first page of the package.
+    fn too_large(&self, up: &str, of: &str, here: &str) -> Response {
+        let address = escape_html(of)
+        let name = here.is_empty() ? address.copy() : escape_html(here)
+        let body = f"<h1>{name}</h1>\n<p>This page is too large to show here. You can read the code at <a href=\"https://{address}\" rel=\"nofollow\">{address}</a>.</p>\n"
+        return self.simple(Status.Ok, up, of, "", "", &body)
     }
 
     /// The page of an address that has no package, or none yet.
@@ -525,6 +562,10 @@ struct Wanted {
         let address = Address.read(path) else _ { return none }
         return Wanted(address: address, version: str(""), module: str(""))
     }
+}
+
+fn page_key(address: &str, version: &str, module: &str) -> str {
+    return f"{address} {version} {module}"
 }
 
 /// What all pages of one version need.
@@ -903,4 +944,45 @@ fn check_turns() fails str {
 
 test "a page that can't be made lets the next one go" {
     check_turns() else err { assert(false, &err) }
+}
+
+fn package_with(text: &str) -> str {
+    let item = f"{{\"kind\": \"fn\", \"name\": \"f\", \"code\": \"fn f()\", \"text\": {json.stringify(&str(text))}}}"
+    return f"{{\"name\": \"x\", \"version\": \"1.0.0\", \"modules\": [{{\"import\": \"x\", \"items\": [{item}, {item}]}}]}}"
+}
+
+fn check_large() fails str {
+    let pages = try test_pages()
+    let facts = Facts(
+        name: str("x"),
+        description: str(""),
+        is_listed: true,
+        names: str(""),
+        readme: str(""),
+    )
+    // Each `&` is five letters in a page, and each of the two items has the text once. So one page has 800 KB, and the other 1.2 MB.
+    for name, count in ["small": 80000, "large": 120000] {
+        let mut text = str("a\n\n")
+        for _ in 0..count { text.push('&') }
+        let address = try Address.read(&f"github.com/ada/{name}")
+        try pages.packages.add(&address, &(try test_tag()), &facts, &package_with(&text), 1000)
+    }
+    let small = try page_of(&pages, "/packages/github.com/ada/small/1.0.0/x")
+    assert(small.len() > 800000 && small.contains("&amp;&amp;&amp;"), &f"{small.len()}")
+    let large = try page_of(&pages, "/packages/github.com/ada/large/1.0.0/x")
+    assert(large.len() < 10000 && large.contains("This page is too large to show here."), &large)
+    assert(large.contains("<a href=\"https://github.com/ada/large\" rel=\"nofollow\">"), &large)
+    assert(
+        (try page_of(&pages, "/packages/github.com/ada/large")).contains("<h1"),
+        "its first page is there",
+    )
+
+    // It isn't made again: this answer doesn't wait, although another page is being made now.
+    pages.making.sender.send_timeout(true, 1000) else { fail str("nobody is making a page") }
+    assert((try page_of(&pages, "/packages/github.com/ada/large/1.0.0/x")) == large)
+    let _ = pages.making.receiver.recv()
+}
+
+test "a page that is too large isn't sent, and isn't made twice" {
+    check_large() else err { assert(false, &err) }
 }

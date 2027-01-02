@@ -12,7 +12,7 @@ use crate::ir::{
     BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, IrWay, LocalId,
     Printed,
 };
-use crate::names::module_of;
+use crate::names::{main_number, module_of};
 use crate::types::{ListOp, StructDef, TotalOp, Type, TypeRegistry};
 
 /// Modules of the library whose functions are written in C. Their bodies in Kraken are empty.
@@ -123,7 +123,7 @@ pub fn tls_that_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashS
         Some((owner, name)) => registry.own_string(owner).is_some_and(|own| name.starts_with(own)),
         None => false,
     };
-    let starts = module.tests.iter().map(|test| &test.func).chain(functions.get("main").copied());
+    let starts = module.tests.iter().map(|test| &test.func).chain(module.functions.iter().filter(|f| main_number(&f.name).is_some()));
     let mut open: Vec<&IrFunction> = starts.collect();
     if open.is_empty() {
         open.extend(&module.functions);

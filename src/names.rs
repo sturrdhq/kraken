@@ -24,6 +24,17 @@ use crate::span::{Diagnostic, Span};
 use crate::stdlib;
 use crate::types::{EQUALS, EQUATABLE, FROM, FloatType, IntType, REPLACE, SAME_PLACE};
 
+/// The modules of examples in comments have this name with a number behind it. No import can have it.
+pub const EXAMPLE: &str = "example ";
+
+/// For the `fn main` of a program 0, and for the one of an example its number.
+pub fn main_number(key: &str) -> Option<usize> {
+    match key.strip_suffix("main")? {
+        "" => Some(0),
+        module => module.strip_prefix(EXAMPLE)?.strip_suffix("::")?.parse().ok(),
+    }
+}
+
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
 

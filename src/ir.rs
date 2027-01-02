@@ -5208,7 +5208,9 @@ impl<'a> FnLowerer<'a> {
                 self.switch_to(err_bb);
                 self.consume_temp(res_id);
                 let of_fn = self.error_type.clone();
-                let conversion = of_fn.filter(|to| *to != *err).and_then(|to| self.registry.conversion(&err, &to));
+                // The checker allows this for the lines of an example.
+                let as_text = |to: &Type| (*to == Type::Str).then_some(Conversion::Shown);
+                let conversion = of_fn.filter(|to| *to != *err).and_then(|to| self.registry.conversion(&err, &to).or_else(|| as_text(&to)));
                 let err_val = self.new_local("_err", *err);
                 self.emit(IrInst::UnwrapErr {
                     dst: err_val,
@@ -10086,7 +10088,7 @@ impl<'a> FnLowerer<'a> {
                 let callee = Box::new(of(ExprKind::Ident(name)));
                 ExprKind::Call { callee, args: vec![CallArg { name: None, value: error, span }] }
             }
-            Conversion::Text => ExprKind::Format(vec![FormatPart::Value { expr: error, spec: None }]),
+            Conversion::Text | Conversion::Shown => ExprKind::Format(vec![FormatPart::Value { expr: error, spec: None }]),
             Conversion::From { owner, function, .. } => {
                 let object = Box::new(of(ExprKind::Ident(owner)));
                 let callee = Box::new(of(ExprKind::Field { object, field: Ident::new(function, span) }));

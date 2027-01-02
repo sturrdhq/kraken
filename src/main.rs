@@ -19,6 +19,7 @@ mod diagnostics;
 mod docs;
 mod doctor;
 mod divisors;
+mod examples;
 mod fixed_tables;
 mod format;
 mod git;
@@ -169,7 +170,7 @@ usage:
   kraken emit-c <file.kr>          generate C11 source to stdout
   kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --cpu=native, --overflow=auto|check|wrap)
   kraken run [file.kr] [-- args]   compile and run immediately (--debug / --release, --cpu=native, --overflow=auto|check|wrap)
-  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
+  kraken test [paths]              run test blocks, and check the examples of a library (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
   kraken search [words]            find a library in the list at kraken.thesunset.live/packages

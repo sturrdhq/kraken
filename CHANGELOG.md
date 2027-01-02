@@ -8,6 +8,14 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **`kraken test` checks the examples in the comments of a library.** An example is a block that begins with ` ```kraken ` in a `///` comment in `src`. It is a file of its own, with its imports, and its mistakes are shown with their line in the comment. It can be a whole program, or only some lines without `fn main`. If it has lines with `//>`, it also runs and has to print exactly these lines. `error`, `panic`, `lint`, `old`, `check`, `run` and `mac` behind `kraken` mean the same as in the pages of Kraken. ` ```text ` isn't checked. Programs have no such examples, because nobody can import them. `kraken publish` runs the tests, so it stops if an example is wrong.
+
+### Repaired
+
+- **On a Mac, `kraken test` no longer leaves a folder behind for each file with tests.** They were in the folder for temporary files, with names such as `kraken_test_2592_1798879654211554000_0.dSYM`.
+
 ## 0.9.0
 
 JSON is written as it looks, libraries can have C code, and there is a list of libraries that everybody can search. `kraken check` needs much less work for most programs. Three changes break programs, and all of them are about JSON.

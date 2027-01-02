@@ -8,7 +8,7 @@ use super::own_names::{KnownVersion, LedTo, OwnName};
 use super::traits::Traits;
 use super::*;
 use crate::modules::LANGUAGE_MODULE;
-use crate::names::{is_std, module_of};
+use crate::names::{is_std, main_number, module_of};
 use crate::slips;
 use crate::types::{EQUALS, SigPlaces, TASK, version_name};
 use std::collections::VecDeque;
@@ -513,7 +513,7 @@ impl<'p> ProgramChecker<'p> {
         self.check_type_defaults(f, owner_params);
         if !self.is_generic(f) {
             self.record_signature(f);
-        } else if key == "main" {
+        } else if main_number(&key).is_some() {
             self.error("`main` cannot have type parameters", f.name.span);
         } else {
             let template = Template { decl: f, owner_params, origin: TemplateOrigin::Declared };
@@ -553,7 +553,7 @@ impl<'p> ProgramChecker<'p> {
             .unwrap_or(Type::Void);
         let error_type = f.error_type.as_ref().map(|t| self.resolve_value_type(t));
 
-        if key == "main" {
+        if main_number(&key).is_some() {
             if !params.is_empty() {
                 self.error("`main` cannot take parameters", f.name.span);
             }
