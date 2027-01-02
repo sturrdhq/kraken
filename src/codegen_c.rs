@@ -12614,7 +12614,27 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         }
         if template == "std/json::hash_of" {
             let text = p(0);
-            writeln!(self.out, "{} {{ return kr_hash_bytes(v{text}.ptr, v{text}.len); }}\n", self.fn_sig_string(f)).unwrap();
+            // Names are short, and two multiplications with keys of this run take less time than `kr_hash_bytes`.
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   size_t len = v{text}.len;\n\
+                 \x20   if (len > 16u) return kr_hash_bytes(v{text}.ptr, len);\n\
+                 \x20   uint64_t first = 0, last = 0;\n\
+                 \x20   if (len >= 8u) {{\n\
+                 \x20       memcpy(&first, v{text}.ptr, 8);\n\
+                 \x20       memcpy(&last, v{text}.ptr + len - 8u, 8);\n\
+                 \x20   }} else if (len >= 4u) {{\n\
+                 \x20       memcpy(&first, v{text}.ptr, 4);\n\
+                 \x20       memcpy(&last, v{text}.ptr + len - 4u, 4);\n\
+                 \x20   }} else if (len > 0u) {{\n\
+                 \x20       first = (uint64_t)v{text}.ptr[0] | (uint64_t)v{text}.ptr[len >> 1] << 8 | (uint64_t)v{text}.ptr[len - 1u] << 16;\n\
+                 \x20   }}\n\
+                 \x20   return kr_hash_u64(last, kr_hash_u64(first, (uint64_t)len));\n\
+                 }}\n",
+                self.fn_sig_string(f)
+            )
+            .unwrap();
             return true;
         }
         if template == "std/json::taken" {
