@@ -505,12 +505,12 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Makes both sides of `a else b` a `Json`, if one is needed and they have different types. `found` is the value that
-    /// `a` gives, and `other` the one of `fallback`.
+    /// `a` gives, and `other` the one of `fallback`, which is `in_block` in `a else err { b }`.
     pub(super) fn sides_become_json(
         &mut self,
         expected: Option<&Type>,
         (before, found, fails): (&'a Expr, &ExprInfo, bool),
-        (fallback, other): (&'a Expr, &mut ExprInfo),
+        (fallback, other, in_block): (&'a Expr, &mut ExprInfo, bool),
         span: Span,
     ) -> Option<ExprInfo> {
         let wanted = expected.filter(|ty| wants_json(ty) && !found.ty.is_error() && !wants_json(&found.ty))?;
@@ -523,6 +523,7 @@ impl<'a> FnChecker<'a> {
         let given = given.or_else(|| is_copied.then(|| Part::Copied { stars: count_pointers(&found.ty) }));
         let Some(given) = given else {
             let wrong = match only_points(&found.ty) {
+                true if fails => copy_before_else(&found.ty, before, Some(fallback).filter(|_| !in_block)),
                 true => needs_copy(&json(), &found.ty, before),
                 false => self.wrong_type(&json(), found, Some(before), before.span, Wanted::Here),
             };
@@ -647,6 +648,19 @@ fn with_sign_and_copy(span: Span, inner: &Expr) -> Edits {
     let mut change = with_sign(span, inner, "&");
     change.extend(copied(inner));
     change
+}
+
+/// The mistake of a pointer in `load(1) else none`, where a `Json` is needed and `load` can fail: `load(1).copy()` would leave
+/// the error. `alone` is the value after the `else` if it isn't in a block.
+fn copy_before_else(actual: &Type, before: &Expr, alone: Option<&Expr>) -> Diagnostic {
+    let found = needs_copy(&json(), actual, before);
+    if matches!(actual, Type::Optional(_)) {
+        let help = "handle the error first, with `let found = ... else err { ... }`. Then copy what was found: `found.copy()`";
+        return Diagnostic { change: Edits::new(), ..found.with_help(help) };
+    }
+    let mut change = around(before, "if let value = ", " { value.copy() }");
+    change.extend(alone.into_iter().flat_map(|value| around(value, "_ { ", " }")));
+    Diagnostic { change, ..found }
 }
 
 /// The mistake of an optional where a `wanted` is needed, which is a `Json?`.
