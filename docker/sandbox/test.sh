@@ -586,6 +586,39 @@ turn
 expect too_big_to_compile compile "134|137|124" "memory allocation|CPU or memory limit|after 10 seconds" >"$results/too_big_to_compile" &
 wait
 
+# ---- the read stage, with the real compiler and git ----
+# The attacks further down only show what is refused. These show that a package can still be read: `kraken` starts git
+# for it, and that needs calls which a sandbox can refuse by mistake.
+# pack NAME VERSION [LINE FOR kraken.toml]: a library in git, in the form of `kraken docs --json --packs`.
+pack() {
+    local from=/tmp/packs/$1 id
+    mkdir -p "$from/src"
+    printf '[package]\nname = "%s"\nversion = "%s"\nkraken = "0.4"\n%b' "$1" "$2" "${3:-}" >"$from/kraken.toml"
+    printf '/// The %s of it.\npub fn %s_it(a: int) -> int { return a + 1 }\n' "$1" "$1" >"$from/src/$1.kr"
+    git -C "$from" init -q
+    git -C "$from" add -A
+    git -C "$from" -c user.name=test -c user.email=test@example.com commit -q -m one
+    id=$(git -C "$from" rev-parse HEAD)
+    git -C "$from" pack-objects --all --stdout -q </dev/null >"$from.pack"
+    echo "github.com/ada/$1 $2 $id $(stat -c %s "$from.pack")"
+    cat "$from.pack"
+}
+# read_test NAME CODE PATTERN: reads the packs on stdin.
+read_test() {
+    new_job "$1"
+    mv "$job/main.kr" "$job/packs"
+    wanted=$((wanted + 1))
+    expect "$1" read "$2" "$3" >"$results/$1"
+}
+for sandbox in sandbox sandbox-old-linux; do
+    { pack charts 1.2.0 '\n[dependencies]\ncolors = { git = "github.com/ada/colors", version = "1.0.0" }\n'; pack colors 1.0.0; } |
+        cat >/tmp/two-packs
+    read_test "reads_a_package_$sandbox" 0 '"name":"charts".*charts_it' </tmp/two-packs
+    rm -rf /tmp/packs
+done
+sandbox=sandbox
+read_test reads_no_broken_pack 1 "error: " < <(head -c 300 /tmp/two-packs)
+
 # ---- the compile stage, taken over ----
 # The attack takes the place of the compiler, so these run one at a time.
 mv /usr/local/bin/kraken /tmp/kraken.real
