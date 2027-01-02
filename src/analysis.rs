@@ -1057,6 +1057,16 @@ fn is_text_or_list(ty: &Ty) -> bool {
 /// What each type parameter stands for: `T` is `int`.
 pub type Types = HashMap<String, Ty>;
 
+/// Why a `Json` is needed somewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonPlace {
+    Taken,
+    /// A `Json?` is needed, where `none` is no value at all.
+    CanBeNone,
+    /// It is compared with another one. There, only a literal, a list and an object become a `Json`.
+    Compared,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub enum Ty {
     #[default]
@@ -1988,8 +1998,8 @@ pub struct Analysis {
     /// Each `name.copy()` in the open file where a `str` is needed.
     pub text_copies: Vec<Span>,
     /// Each call and each name of a type in the open file, such as `Json.Null`, where the program says that a `Json` is
-    /// needed. True if it can be a `Json?`.
-    pub json_places: Vec<(Span, bool)>,
+    /// needed.
+    pub json_places: Vec<(Span, JsonPlace)>,
     /// Each `when` in the open file over a `Json`. True if it is there by a pointer that only reads.
     pub json_whens: Vec<(Span, bool)>,
     /// The name in each call of `as_array` and `as_object` in the head of a `for`, and the function that needs no `else`.
@@ -3011,7 +3021,7 @@ struct Walker {
     lists: Vec<(Span, &'static str)>,
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
-    json_places: Vec<(Span, bool)>,
+    json_places: Vec<(Span, JsonPlace)>,
     json_whens: Vec<(Span, bool)>,
     json_lists: Vec<(Span, &'static str)>,
     comparisons: Vec<Comparison>,
@@ -6007,9 +6017,13 @@ impl Walker {
     fn expect(&mut self, expr: &Expr, ty: &Ty) {
         let ty = &ty.settled();
         if self.file == 0 && !self.decides_param && matches!(expr.kind, ExprKind::Call { .. } | ExprKind::Field { .. }) {
-            let (can_be_none, whole) = if let Ty::Opt(inner) = ty { (true, &**inner) } else { (false, ty) };
+            let (place, whole) = match ty {
+                Ty::Opt(inner) => (JsonPlace::CanBeNone, &**inner),
+                _ if self.is_reading => (JsonPlace::Compared, ty),
+                _ => (JsonPlace::Taken, ty),
+            };
             if self.is_json(whole) {
-                self.json_places.push((expr.span, can_be_none));
+                self.json_places.push((expr.span, place));
             }
         }
         match &expr.kind {

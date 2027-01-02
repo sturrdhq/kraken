@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::json_texts::Names;
 use super::{Fix, Lint, Severity, apply};
-use crate::analysis::Analysis;
+use crate::analysis::{Analysis, JsonPlace};
 use crate::ast::{BinaryOp, Block, CallArg, Expr, ExprKind, Item, Literal, Node, Pattern, Program, Stmt, StmtKind, UnaryOp, WhenArm, in_block};
 use crate::span::Span;
 
@@ -39,7 +39,7 @@ struct OldJson<'a> {
     json: Names<'a>,
     member: Names<'a>,
     /// Where a `Json` is needed, see `Analysis::json_places`.
-    places: HashMap<Span, bool>,
+    places: HashMap<Span, JsonPlace>,
     /// The end of the last value that was looked at as a whole.
     end: usize,
     lints: Vec<Lint>,
@@ -63,10 +63,13 @@ impl<'a> OldJson<'a> {
                 self.found(value, Some(vec![ty]));
             }
             Node::Expr(expr) if expr.span.start >= self.end && self.old(expr).is_some() => {
-                let is_null = matches!(self.old(expr), Some(Old::Null));
-                // A `none` is no value at all where a `Json?` is needed.
-                let is_needed = self.places.get(&expr.span).is_some_and(|can_be_none| !(is_null && *can_be_none));
-                self.found(expr, is_needed.then(Vec::new));
+                let is_right = |old: Old| match (self.places.get(&expr.span), old) {
+                    (None, _) | (Some(JsonPlace::CanBeNone | JsonPlace::Compared), Old::Null) => false,
+                    (Some(JsonPlace::Compared), Old::Of(_, value)) => is_written_out(value),
+                    _ => true,
+                };
+                let is_right = self.old(expr).is_some_and(is_right);
+                self.found(expr, is_right.then(Vec::new));
             }
             Node::Expr(Expr { kind: ExprKind::When { scrutinee, arms }, span }) => {
                 if let Some(&(_, only_reads)) = self.analysis.json_whens.iter().find(|(at, _)| at == span) {
@@ -340,6 +343,15 @@ impl<'a> OldJson<'a> {
     }
 }
 
+/// A literal, also with a `-` before it, or a list.
+fn is_written_out(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Literal(_) | ExprKind::List(_) => true,
+        ExprKind::Unary { op: UnaryOp::Neg, expr } => matches!(expr.kind, ExprKind::Literal(_)),
+        _ => false,
+    }
+}
+
 /// A variable, or a field of one.
 fn is_path(value: &Expr) -> bool {
     match &value.kind {
@@ -409,6 +421,7 @@ mod tests {
             ("let a = Json.Num(x * 2.0)\n    print(a)", "let a: Json = x * 2.0\n    print(a)"),
             ("let a = Json.Int(n * 2)\n    print(a)", "let a: Json = n * 2\n    print(a)"),
             ("let a = Json.Null\n    print(a)", "let a: Json = none\n    print(a)"),
+            ("print(all[0] == Json.Num(-1.5), all[0] == Json.Array([Json.Int(n)]))", "print(all[0] == -1.5, all[0] == [n])"),
             (
                 "let a = Json.Object([Member.new(name, Json.Object([Member(name: str(\"b\"), value: Json.Num(x))]))])\n    print(a)",
                 "let a: Json = [name.copy(): [\"b\": x]]\n    print(a)",
@@ -429,6 +442,8 @@ mod tests {
             ("print(Json.Int(1))", 1),
             // The comment would be gone.
             ("let a = Json.Object([\n        Member.new(\"a\", // first\n            Json.Null),\n    ])\n    print(a)", 1),
+            // Only what is written out becomes a `Json` in a comparison.
+            ("let a: Json = 1\n    print(a == Json.Int(n), a == Json.Null)", 2),
             ("let a = Json.Object(all.map(|v| Member.new(\"a\", v.copy())))\n    print(a)", 1),
         ] {
             check_in_body(body, body, left);
