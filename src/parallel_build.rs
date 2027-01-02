@@ -30,6 +30,7 @@ use crate::cpu::Cpu;
 use crate::diagnostics::{AT_LIMIT, Failure, NO_MEMORY, why};
 use crate::ir::IrModule;
 use crate::placement::{self, Program, with_declared};
+use crate::objects::{OWN_COPY, make_own_copy};
 use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
 use crate::sha256::{Sha256, bytes_to_hex};
 use crate::span::SourceFile;
@@ -180,7 +181,7 @@ pub(crate) fn uses_tls(c: &str) -> bool {
 pub(crate) fn cached_tls_library(cache_root: &Path, needed: &Needed) -> Result<PathBuf, String> {
     let platform = awslc::this_platform();
     let mut key = Sha256::new();
-    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, &awslc::key(&platform)] {
+    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, &awslc::key(&platform), OWN_COPY] {
         key.update(part.as_bytes());
         key.update(b"\0");
     }
@@ -191,7 +192,7 @@ pub(crate) fn cached_tls_library(cache_root: &Path, needed: &Needed) -> Result<P
         return Ok(finished);
     }
     let library = cache_root.join(name);
-    make_tls_library_once(cache_root, &library, needed, |dir, out| awslc::build(&platform, dir, &[], out))?;
+    make_tls_library_once(cache_root, &library, needed, |dir, out| awslc::build(&platform, dir, &[], true, out))?;
     Ok(library)
 }
 
@@ -206,7 +207,7 @@ pub(crate) fn cached_compress_object(cache_root: &Path, needed: &Needed) -> Resu
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let flags = [libdeflate::FLAGS, APART].concat();
     let mut key = Sha256::new();
-    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?].iter().chain(&flags) {
+    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, OWN_COPY].iter().chain(&flags) {
         key.update(part.as_bytes());
         key.update(b"\0");
     }
@@ -221,11 +222,15 @@ pub(crate) fn cached_compress_object(cache_root: &Path, needed: &Needed) -> Resu
     }
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let source = cache_root.join(format!("tmp_libdeflate_{}_{count}.c", std::process::id()));
+    let new = source.with_extension("o");
     let made = cache::make_folder(cache_root)
         .map_err(|e| not_created(cache_root, &e))
         .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
-        .and_then(|()| compile_c_to_cached_obj(&source, None, None, &flags, &object, "libdeflate", needed));
+        .and_then(|()| clang::run(clang().args(&flags).arg("-c").arg(&source).arg("-o").arg(&new)))
+        .and_then(|()| make_own_copy(std::slice::from_ref(&new)).inspect_err(|_| needed.add_if_gone(&new)))
+        .and_then(|()| keep_object(&new, &object, needed));
     needed.add_if_gone(&source);
+    let _ = fs::remove_file(&new);
     let _ = fs::remove_file(&source);
     match made {
         Ok(()) => Ok(object),
@@ -488,9 +493,13 @@ fn compile_c_to_cached_obj(
     cmd.arg("-c").arg(src_path).arg("-o").arg(&tmp_obj);
 
     clang::run(&mut cmd).inspect_err(|_| _ = fs::remove_file(&tmp_obj))?;
+    keep_object(&tmp_obj, final_obj, needed)
+}
 
-    if let Err(err) = fs::rename(&tmp_obj, final_obj) {
-        let _ = fs::remove_file(&tmp_obj);
+/// Puts a new object into the cache under its final name.
+fn keep_object(new: &Path, final_obj: &Path, needed: &Needed) -> Result<(), String> {
+    if let Err(err) = fs::rename(new, final_obj) {
+        let _ = fs::remove_file(new);
         needed.add(final_obj);
         if !final_obj.is_file() {
             return Err(not_written(final_obj, &err));
@@ -2865,10 +2874,10 @@ fn main() {
         let dir = env::temp_dir().join(format!("kraken_tls_link_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let header = "#include <stdio.h>\nextern const char* OpenSSL_version(int);\n\
-                      extern const void* TLS_method(void);\n";
+        let header = "#include <stdio.h>\nextern const char* kr_own_OpenSSL_version(int);\n\
+                      extern const void* kr_own_TLS_method(void);\n";
         let call = "__attribute__((constructor)) static void use_tls(void) {\n    \
-                    printf(\"%s %d\\n\", OpenSSL_version(0), TLS_method() != NULL);\n    fflush(stdout);\n}\n";
+                    printf(\"%s %d\\n\", kr_own_OpenSSL_version(0), kr_own_TLS_method() != NULL);\n    fflush(stdout);\n}\n";
         let run = |bin: &Path| {
             let out = Command::new(bin).output_in_time().unwrap();
             assert!(out.status.success());
@@ -2896,6 +2905,7 @@ fn main() {
             runtime::KRAKEN_SYNC_H,
             runtime::KRAKEN_NET_H,
             awslc::ASKS_SYSTEM,
+            runtime::TLS_NAMES_H,
             runtime::KRAKEN_TLS_H,
             "int main(void) {\n    KrTlsTrust* trust = NULL;\n    if (kr_tls_trust_system(&trust) == 0) ",
             "kr_tls_trust_drop(&trust);\n    puts(\"asked\");\n    return 0;\n}\n",

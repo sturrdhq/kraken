@@ -11,6 +11,7 @@ use crate::analysis::{METHODS, On};
 use crate::diagnostics::{self, Failure, suggest_similar};
 
 mod libraries;
+pub mod package;
 
 /// `PAGES` has the name of each page, such as `ref-text`, and its text.
 mod files {

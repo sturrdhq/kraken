@@ -58,9 +58,9 @@ fn refused(err: &str) -> Said {
     (Some(1), String::new(), format!("{err}\n"))
 }
 
-const USAGES: [(&str, &str); 18] = [
+const USAGES: [(&str, &str); 20] = [
     ("new", "usage: kraken new <name>"),
-    ("docs", "usage: kraken docs [<name>] [--page [<page>]]"),
+    ("docs", "usage: kraken docs [<name>] [--page [<page>]]\n       kraken docs --json [--packs <file>]"),
     ("lex", "usage: kraken lex <file.kr>"),
     ("ast", "usage: kraken ast <file.kr>"),
     ("check", "usage: kraken check [file.kr] [--error-format=human|json]"),
@@ -74,6 +74,8 @@ const USAGES: [(&str, &str); 18] = [
     ("test", "usage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]"),
     ("fmt", "usage: kraken fmt [paths] [--check] [--stdin]"),
     ("lint", "usage: kraken lint [paths] [--fix] [--error-format=human|json]"),
+    ("search", "usage: kraken search [<words>]"),
+    ("publish", "usage: kraken publish"),
     ("add", "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>] [--allow <kinds>]"),
     ("remove", "usage: kraken remove <library>... [--allow <kinds>]"),
     ("update", "usage: kraken update [<library>...] [--allow <kinds>]"),
@@ -246,7 +248,7 @@ fn missing_and_extra_arguments() {
             "lex" | "ast" | "ir" | "emit-c" | "new" => {
                 assert_eq!(kraken(&folder.0, &[command]), refused(usage));
             }
-            "doctor" => assert_eq!(kraken(&folder.0, &[command, "x"]), refused(usage)),
+            "doctor" | "publish" => assert_eq!(kraken(&folder.0, &[command, "x"]), refused(usage)),
             _ => {}
         }
         if matches!(command, "lex" | "ast" | "ir" | "emit-c" | "check" | "build" | "run") {

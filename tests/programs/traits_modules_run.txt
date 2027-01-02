@@ -253,7 +253,7 @@ impl Letters for int {
 }
 
 pub fn unrelated() -> int { return 1 }
-//> Array([Int(1), Int(2)]) A 9223372036854775807 5 1
+//> [1,2] A 9223372036854775807 5 1
 //> 9223372036854775807 A
 
 === no_address_of_a_database
