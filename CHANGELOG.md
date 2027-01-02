@@ -15,6 +15,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Repaired
 
 - **On a Mac, `kraken test` no longer leaves a folder behind for each file with tests.** They were in the folder for temporary files, with names such as `kraken_test_2592_1798879654211554000_0.dSYM`.
+- **The pages of a library have no empty columns any more.** If no field has a comment, the table of a struct only has its fields. The same counts for the variants of an enum, and for the list at the top of a module. That is for `kraken docs --html` and for the list of packages.
 
 ## 0.9.0
 
