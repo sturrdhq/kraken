@@ -496,9 +496,11 @@ mod tests {
             "{HEAD}fn opt(data: Json? = Json.Null) -> bool {{ return data == none }}\n\n\
              fn give(n: int) -> Json? {{ return n > 0 ? Json.Null : none }}\n\n\
              fn main() {{\n    let a: Json? = Json.Null\n    let b = [Json.Int(1), Json.Null]\n    let c = [\"a\": Json.Int(1), \"b\": Json.Null]\n    \
-             print(a, b, c, opt(Json.Null), give(1), a == Json.Null)\n}}\n"
+             print(a, b, c, opt(Json.Null), give(1), b[0] == Json.Null)\n}}\n"
         );
-        let found = lints(&src).into_iter().filter(|l| l.rule == RULE && src[l.span.start..l.span.end] == *"Json.Null");
+        let all = lints(&src);
+        assert!(all.iter().all(|l| l.severity == crate::lint::Severity::Warning), "{all:?}");
+        let found = all.into_iter().filter(|l| l.rule == RULE && src[l.span.start..l.span.end] == *"Json.Null");
         let found: Vec<_> = found.map(|l| (l.help.expect("a help"), l.fix.is_some())).collect();
         let want = [
             "as in `data: Json = none`", "For null, write `let empty: Json = none` first", "For null, write `let empty: Json = none` first",
