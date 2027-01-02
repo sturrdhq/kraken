@@ -186,7 +186,7 @@ const PG: &str = """
      {"kind": "field", "name": "log", "code": "log: Log", "text": "Where it writes.", "types": {"Log": "github.com/ada/log/src/log.kr"}},
      {"kind": "method", "name": "get", "line": 9, "code": "fn get[T: json.Codable](&self, name: &str = \\"<\\") -> T", "text": "Reads it, e.g. a number.", "types": {"json.Codable": "std/json"}}]},
    {"kind": "fn", "name": "connect", "file": "src/pg.kr", "line": 1, "code": "fn connect(call: http.Call, other: Gone) -> Row fails str", "types": {"http.Call": "std/http", "Row": "github.com/ada/pg/src/row.kr", "Gone": "github.com/x/y/z.kr"}},
-   {"kind": "const", "name": "PORT", "file": "src/pg.kr", "line": 2, "code": "const PORT: int = 5432"}]},
+   {"kind": "const", "name": "PORT", "file": "src/pg.kr", "line": 2, "code": "const PORT: int = 5432", "text": "For `SELECT ... FROM x` here. And `more`."}]},
   {"import": "index", "items": []}, {"import": "pg/names", "items": []}]}
 """
 
@@ -204,7 +204,7 @@ fn pages() fails str {
     let module = files.get("pg.html") else { return }
     for text in [
         "<title>", "aria-current=", "import", "id=\"-functions\"", "fn</span> connect",
-        "id=\"Row\"", "traits", "log:", "id=\"Row.get\"", "get[", "e.g.", "id=\"PORT\"",
+        "id=\"Row\"", "traits", "log:", "id=\"Row.get\"", "get[", "e.g.", "#PORT", "id=\"PORT\"",
     ] { show(module, text) }
 
     // On a website, other libraries have pages too.
@@ -282,8 +282,9 @@ fn main() fails str {
 //> <h3 id="Row.get">Row.get <a class="src" href="https://github.com/ada/pg/blob/abc/src/row.kr#L9" rel="nofollow">source</a></h3>
 //> <pre class="sig"><code class="language-api"><span class="k">fn</span> get[<span class="y">T</span>: <a class="ref y" href="https://kraken.thesunset.live/docs/std-json.html#codable">json.Codable</a>](&amp;self, name: &amp;<span class="y">str</span> = <span class="s">&quot;&lt;&quot;</span>) -&gt; <span class="y">T</span>
 //> <p>Reads it, e.g. a number.</p>
+//> <tr><td><a href="#PORT"><code>PORT</code></a></td><td>For <code>SELECT ... FROM x</code> here.</td></tr>
 //> <h3 id="PORT">PORT <a class="src" href="https://github.com/ada/pg/blob/abc/src/pg.kr#L2" rel="nofollow">source</a></h3>
-//> pg 1.2.0 true Talks to PostgreSQL. pg Row get connect PORT index pg/names
+//> pg 1.2.0 true Talks to PostgreSQL. pg Row get connect PORT index pg/names 
 //> pg · pg 1.2.0 pg -functions Row -constants
 //> <tr><td><code>log: <a class="ref y" href="/p/github.com/ada/log/0.2.0/src/log.kr#Log">Log</a></code></td><td>Where it writes.</td></tr>
 //> <tr><td>Uses</td><td><a href="/p/github.com/ada/log/0.2.0">github.com/ada/log 0.2.0</a><br>near, a folder beside it</td></tr>

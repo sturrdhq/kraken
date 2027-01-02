@@ -600,7 +600,11 @@ fn reach_text(what: &str) -> str {
 fn first_sentence(text: &str) -> &str from text {
     let paragraph = text[..(text.find("\n\n") else text.len())]
     let bytes = paragraph.bytes()
+    let mut in_code = false
     for i in 1..bytes.len() {
+        if bytes[i - 1] == '`' { in_code = !in_code }
+        // Not in the middle of code, such as `SELECT ... FROM`.
+        if in_code { continue }
         let is_end = bytes[i - 1] == '.' && (bytes[i] == ' ' || bytes[i] == '\n')
         // Not after `e.g.` and the like.
         if is_end && i + 1 < bytes.len() && !(bytes[i + 1] >= 'a' && bytes[i + 1] <= 'z') {
