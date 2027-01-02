@@ -6355,8 +6355,12 @@ impl Walker {
                 let equals = types.find_map(|ty| self.method_of(ty, "equals"));
                 self.called.extend(equals.map(|id| (id, whole.span)));
             }
-            for (lit, other) in [(right, left), (left, right)] {
-                if let ExprKind::Literal(Literal::Bool(value)) = lit.kind {
+            for (lit, other, ty) in [(right, left, &a), (left, right, &b)] {
+                // `data == true` asks a `Json` whether it is `true`. `data` alone is no condition.
+                let is_bool = matches!(ty.target(), Ty::Unknown) || *ty.target() == Ty::named("bool");
+                if let ExprKind::Literal(Literal::Bool(value)) = lit.kind
+                    && is_bool
+                {
                     let keep = value == (op == BinaryOp::Eq);
                     self.warn(
                         "bool-compare",
