@@ -15,7 +15,12 @@ fn kind_of(data: &Json) -> str {
 }
 
 fn reading() {
-    let data: Json = ["a": 1, "b": [1, 2.5, "x", none, true], "c": ["d": 18446744073709551616u128], "e": 7]
+    let data: Json = [
+        "a": 1,
+        "b": [1, 2.5, "x", none, true],
+        "c": ["d": 18446744073709551616u128],
+        "e": 7,
+    ]
     print(data)
     print(f"{data.len()} {data.items().len()} {data.members().len()} {data}")
     for member in data.members() { print(member.name, kind_of(&member.value)) }
@@ -52,7 +57,10 @@ fn changing() {
 
 fn twice() {
     let text = "{\"a\":1,\"b\":2,\"a\":3,\"c\":4,\"a\":5}"
-    let data: Json = parse(text) else e { print(e); return }
+    let data: Json = parse(text) else e {
+        print(e)
+        return
+    }
     let mut one = data.copy()
     one.set("a", 9)
     print(one, one.get("a"))
@@ -85,3 +93,36 @@ fn main() {
     from_nothing()
     print(Page(id: 1, more: ["a": [1]]))
 }
+
+//> {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":18446744073709551616},"e":7}
+//> 4 0 4 {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":18446744073709551616},"e":7}
+//> a int 2
+//> b array 5
+//> c object 1 d
+//> e int 8
+//> 0
+//> int 2
+//> num 5
+//> text 1 x
+//> null
+//> bool true
+//> 5
+//> object 1 d 18446744073709551616
+//> null 0 0 0
+//> true 0 0 0
+//> 3 0 0 0
+//> 2.5 0 0 0
+//> "abc" 0 0 0
+//> [] 0 0 0
+//> {} 0 0 0
+//> true none false
+//> true true true
+//> true true
+//> {"port":8080,"list":[1,"two",{"three":3,"four":4}],"new":{"x":null},"server":{"host":"::1","tls":false}}
+//> {"a":1,"b":2,"a":3,"c":4,"a":9} 9
+//> 9
+//> {"b":2,"c":4}
+//> none 2 4
+//> {}
+//> {"x":1} {"x":1} [1] {"k":1,"l":1,"k":1} [0,1,2]
+//> Page(id: 1, more: {"a":[1]})

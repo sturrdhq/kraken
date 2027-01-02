@@ -1385,12 +1385,12 @@ fn main() {
     let through: Json = words.map(|w| ["w": any(w.copy(), w.len() == 1) else _ { 5 }, "n": any(w.copy(), false) else _ { 5 }])
     print(through)
 }
-//> Object([Member(name: "text", value: Int(3)), Member(name: "error", value: Int(3)), Member(name: "last", value: Int(3))]) Object([Member(name: "text", value: Null), Member(name: "error", value: Null), Member(name: "last", value: Null)]) Array([Int(3)]) Array([Null])
-//> Object([Member(name: "text", value: Str("broken")), Member(name: "error", value: Object([Member(name: "error", value: Str("no"))])), Member(name: "last", value: Int(3))]) Object([Member(name: "text", value: Str("broken")), Member(name: "error", value: Object([Member(name: "error", value: Str("no"))])), Member(name: "last", value: Null)]) Array([Array([Int(1), Str("a")])]) Str("left")
-//> Object([Member(name: "id", value: Int(1)), Member(name: "name", value: Str("Ada"))]) Object([Member(name: "a", value: Object([])), Member(name: "b", value: Array([Int(1), Int(2)])), Member(name: "c", value: Str("bad!"))]) Array([Array([Null, Str("y")])])
-//> [Str("w"), Int(7), Str("z")]
-//> Int(7) Null
-//> Array([Object([Member(name: "w", value: Int(5)), Member(name: "n", value: Str("w"))])])
+//> {"text":3,"error":3,"last":3} {"text":null,"error":null,"last":null} [3] [null]
+//> {"text":"broken","error":{"error":"no"},"last":3} {"text":"broken","error":{"error":"no"},"last":null} [[1,"a"]] "left"
+//> {"id":1,"name":"Ada"} {"a":{},"b":[1,2],"c":"bad!"} [[null,"y"]]
+//> ["w", 7, "z"]
+//> 7 null
+//> [{"w":5,"n":"w"}]
 === an answer with json
 import { Json } from "std/json"
 import { Response, Status } from "std/http"
