@@ -364,3 +364,62 @@ pub fn spot(x: int, note: int) -> Spot { return Spot(x: x, note: note) }
 //> true false false
 //> true false true false
 //> true false false
+=== a_limit_means_its_own_trait
+--- main.kr
+import { Plain, Spot, spot } from "shapes"
+
+trait Mine {
+    fn string(&self) -> str
+    fn equals(&self, other: &Self) -> bool
+}
+
+impl Mine for Spot {
+    fn string(&self) -> str { return "mine" }
+    fn equals(&self, other: &Spot) -> bool { return false }
+}
+
+impl Mine for Plain {
+    fn string(&self) -> str { return "mine" }
+    fn equals(&self, other: &Plain) -> bool { return false }
+}
+
+impl Mine for int {
+    fn string(&self) -> str { return "mine" }
+    fn equals(&self, other: &int) -> bool { return false }
+}
+
+fn text[T: Debug](a: &T) -> str { return a.string() }
+
+fn same[T: Equatable](a: &T, b: &T) -> bool { return a.equals(b) }
+
+fn same_by_value[T: Equatable](a: &T, b: &T) -> bool {
+    let rule: fn(&T, &T) -> bool = T.equals
+    return rule(a, b)
+}
+
+fn mine[T: Mine](a: &T) -> str { return f"{a.string()} {a.equals(a)}" }
+
+fn main() {
+    // Both `Spot` have the same place, and the note doesn't count.
+    let a = spot(1, 2)
+    let b = spot(1, 3)
+    print(text(&a), same(&a, &b), same_by_value(&a, &b))
+    print(mine(&a))
+    print(text(&Plain(x: 1)), same(&Plain(x: 1), &Plain(x: 1)), mine(&Plain(x: 1)))
+    print(text(&5), same(&5, &5), mine(&5))
+}
+--- shapes/shapes.kr
+pub struct Spot {
+    x: int
+    note: int
+    fn string(&self) -> str { return f"at {self.x}" }
+    fn equals(&self, other: &Spot) -> bool { return self.x == other.x }
+}
+
+pub struct Plain { pub x: int }
+
+pub fn spot(x: int, note: int) -> Spot { return Spot(x: x, note: note) }
+//> Spot(x: 1, note: 2) true true
+//> mine false
+//> Plain(x: 1) true mine false
+//> 5 true mine false

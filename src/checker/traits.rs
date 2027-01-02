@@ -808,7 +808,10 @@ impl<'a> FnChecker<'a> {
     /// The function that a limit has decided on, if this is a version of generic code. None if it has not.
     fn of_limit(&self, owner: &str, name: &Ident) -> Option<Lookup> {
         let of_trait = self.registry.by_limit.get(&name.span)?;
-        let stored = self.registry.function_of_trait(owner, of_trait, &name.name)?;
+        let Some(stored) = self.registry.function_of_trait(owner, of_trait, &name.name) else {
+            // `T: Equatable` and `T: Debug` also take a type without an `impl`. Then no other trait is meant.
+            return matches!(of_trait.as_str(), EQUATABLE | DEBUG).then_some(Ok(None));
+        };
         if self.registry.is_wrong_impl(owner, of_trait, &name.name) {
             return Some(Err(None));
         }
