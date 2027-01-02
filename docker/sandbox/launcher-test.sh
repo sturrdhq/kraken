@@ -310,7 +310,7 @@ rm -f $index/data.db-wal; mkdir $index/data.db-wal; no_index "a folder beside it
 rmdir $index/data.db-wal; mkfifo $index/data.db-wal; no_index "a pipe beside it" $index/data.db $index/data.db-wal
 rm -f $index/data.db-wal; echo x >$index/data.db-wal; chown 20001 $index/data.db-wal; no_index "a file of a job" $index/data.db $index/data.db-wal
 rm -f $index/data.db-wal; chown 1000 $index; no_index "a folder of somebody else" $index/data.db; chown 0 $index
-chmod 1777 $index; no_index "a folder for everybody, such as /tmp" $index/data.db; check "it stays for everybody" "$(stat -c '%a %u:%g' $index)" "1777 0:10000"; chmod 755 $index
+chmod 01777 $index; no_index "a folder for everybody, such as /tmp" $index/data.db; check "it stays for everybody" "$(stat -c '%a %u:%g' $index)" "1777 0:10000"; chmod 00755 $index
 ln -s $index /srv/index-link; no_index "a link to the folder" /srv/index-link/data.db; rm -f /srv/index-link
 for path in "" data.db /data.db $index/ /nowhere/data.db; do no_index "the path '$path'" "$path"; done
 start "${says_path[@]}"
