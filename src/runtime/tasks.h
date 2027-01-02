@@ -305,8 +305,6 @@ typedef struct KrWorker {
     atomic_size_t join_waits; /* so often a task here has begun to wait for the end of another one */
     atomic_size_t join_ends;  /* so often a task that ended here had one that waited for it */
     unsigned newer;        /* so many of them began before the oldest one, since that last had its turn */
-    int64_t oldest_at;     /* `new_since` at that time */
-    int64_t oldest_waits;  /* so many ticks */
     bool takes_oldest;
     atomic_bool runs_oldest;  /* the task that runs now is the last oldest one */
     atomic_bool oldest_joins; /* that one has started others and waits for them */
@@ -1950,16 +1948,18 @@ KR_UNUSED static KrTask* kr_worker_next_taken(KrWorker* w) {
  * task starts others and waits for them, nearly all of them would begin before the first one ends, each with its
  * stack. After KR_NEWER_LEAST that went first, the oldest one has its turn all the same, or it could wait forever. If
  * it ends at once, the next oldest one follows, see KR_NEW_FOLLOW_US. But if it also did nothing but start others and
- * wait for them, the next one has its turn only after KR_NEWER_MOST, or after KR_OLDEST_US. */
+ * wait for them, the next one has its turn only after KR_NEWER_MOST.
+ *
+ * This only counts them, and never looks at the time. With a turn for the oldest one after 1 ms as well, a tree of 8,191
+ * tasks that each calculate for 0.1 ms had 1,100 stacks at the same time instead of 200, and a small task beside it
+ * waited only a quarter less. */
 #define KR_NEWER_LEAST 3u
 #define KR_NEWER_MOST 31u
-#define KR_OLDEST_US 1000
 
 KR_UNUSED static KrTask* kr_worker_oldest_new(KrWorker* w) {
     KrTask* t = kr_queue_pop(&w->ready[KR_NEW]);
     if (t == NULL) return NULL;
     w->newer = 0;
-    w->oldest_at = w->new_since;
     w->takes_oldest = true;
     return t;
 }
@@ -1968,9 +1968,8 @@ KR_UNUSED static KrTask* kr_worker_next_new(KrWorker* w) {
     KrQueue* awaited = &w->ready[KR_AWAITED];
     if (kr_queue_is_empty(awaited)) return kr_worker_oldest_new(w);
     const bool joins = atomic_load_explicit(&w->oldest_joins, memory_order_relaxed);
-    const bool later = joins && w->new_since - w->oldest_at < w->oldest_waits;
     const bool follows = !joins && w->newer == 0 && w->new_follows;
-    const unsigned most = later ? KR_NEWER_MOST : follows ? 0 : KR_NEWER_LEAST;
+    const unsigned most = joins ? KR_NEWER_MOST : follows ? 0 : KR_NEWER_LEAST;
     KrTask* t = w->newer < most ? NULL : kr_worker_oldest_new(w);
     if (t != NULL) return t;
     w->newer++;
@@ -2206,7 +2205,6 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
     w->new_large = kr_ticks_in_us(KR_NEW_LARGE_US);
     w->others_wait = kr_quick_ticks_to_wait();
     w->new_long = kr_ticks_in_us(KR_NEW_FOLLOW_US);
-    w->oldest_waits = kr_ticks_in_us(KR_OLDEST_US);
 #if defined(KR_TASKS_TSAN)
     w->fiber = __tsan_get_current_fiber();
     kr_order_give(&w->fiber);
