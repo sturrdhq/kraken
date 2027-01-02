@@ -215,7 +215,7 @@ fn pages() fails str {
         first: str("/p/x"),
         own: str("/p/x/"),
     )
-    print(package.name, package.version, package.listed, package.summary(), package.names())
+    print(package.name, package.version, package.listed, package.summary(), package.names().trim())
     let page = package.module("src/row.kr", &links) else { return }
     print(page.title, page.module, page.places.map(|one| one.id.copy()).join(" "))
     show(&page.content, "log:")
@@ -284,7 +284,7 @@ fn main() fails str {
 //> <p>Reads it, e.g. a number.</p>
 //> <tr><td><a href="#PORT"><code>PORT</code></a></td><td>For <code>SELECT ... FROM x</code> here.</td></tr>
 //> <h3 id="PORT">PORT <a class="src" href="https://github.com/ada/pg/blob/abc/src/pg.kr#L2" rel="nofollow">source</a></h3>
-//> pg 1.2.0 true Talks to PostgreSQL. pg Row get connect PORT index pg/names 
+//> pg 1.2.0 true Talks to PostgreSQL. pg Row get connect PORT index pg/names
 //> pg · pg 1.2.0 pg -functions Row -constants
 //> <tr><td><code>log: <a class="ref y" href="/p/github.com/ada/log/0.2.0/src/log.kr#Log">Log</a></code></td><td>Where it writes.</td></tr>
 //> <tr><td>Uses</td><td><a href="/p/github.com/ada/log/0.2.0">github.com/ada/log 0.2.0</a><br>near, a folder beside it</td></tr>
