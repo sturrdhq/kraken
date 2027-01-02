@@ -91,6 +91,7 @@ fn main() {
 - **A mistake in the `kraken.toml` of a library is shown in its tests and examples.** Until now, they only said that the module with the name of the library can't be found.
 - The help for a function with default values that is used as a value shows a closure that works: with the name as the program writes it, and with a method called on its value.
 - "Gone too early" marks the value that something still points into, also if the same value is copied next to it, and one mistake gives one message.
+- **A value with `else` works as the argument of each call.** `str.from_utf8(load() else [])`, `data.contains(part else other)` with several bytes, and a pointer for C with an `else` stopped the build with an internal error.
 
 ## 0.8.0
 
