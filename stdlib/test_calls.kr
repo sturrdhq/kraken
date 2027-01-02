@@ -142,8 +142,10 @@ fn what_is_sent() fails str {
     let form = Call.put(&server.address("")).basic("ada", "p:w").form("a", "1 2").form("b&", "ä=")
     show("form", &form, &server)
     server.show()
-    show("empty", &Call.post(&server.address("/")), &server)
+    let empty = Call.post(&server.address("/"))
+    show("empty", &empty, &server)
     server.show()
+    print("taken back:", str.from_utf8(form.take_body()) else "?", empty.take_body())
 }
 
 fn wrong_calls() fails str {
@@ -544,6 +546,7 @@ fn main() {
 //>   > content-length: 0
 //>   >
 //>   >
+//> taken back: a=1%202&b%26=%C3%A4 []
 //> line end: error: the value of `x-key` has a line end or another control character in it
 //> name: error: the name of a header is empty or has a wrong character in it
 //> length: error: the header `content-length` can't be set, because Kraken does that

@@ -214,6 +214,44 @@ fn too_much_room_ends_the_program_with_a_message() {
     }
 }
 
+const ADDRESS: &str = "#include <stddef.h>\nstatic inline size_t address_of(const unsigned char *place) { return (size_t)place; }\n";
+
+const PIECES: &str = r#"
+import { Call } from "std/http"
+
+extern "C" from "address.h" {
+    fn address_of(place: *u8) -> usize
+}
+
+fn main() {
+    let mut bytes: [u8] = []
+    bytes.reserve(1000000)
+    bytes.push(1)
+    let first = address_of(&bytes)
+    for i in 0..3 {
+        let call = Call.put("http://127.0.0.1:1").body("text/plain", bytes)
+        bytes = call.take_body()
+        print(bytes, address_of(&bytes) == first)
+        bytes.clear()
+        while bytes.len() < 1000000 { bytes.push(i as u8) }
+        print(bytes.len(), address_of(&bytes) == first)
+        bytes.truncate(2)
+    }
+    print(Call.get("http://127.0.0.1:1").take_body(), Call.get("wrong address").take_body())
+}
+"#;
+
+/// A program that sends many pieces fills the same list again and again.
+#[test]
+fn a_call_gives_its_list_back() {
+    let dir = TempDir::new("pieces");
+    fs::write(dir.0.join("address.h"), ADDRESS).expect("write the header");
+    let out = dir.kraken(&["run"], PIECES);
+    let text = String::from_utf8(out.stdout).expect("text");
+    let wanted = "[1] true\n1000000 true\n[0, 0] true\n1000000 true\n[1, 1] true\n1000000 true\n[] []\n";
+    assert_eq!(text, wanted, "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 const SHORT_JSON: &str = r#"
 import "std/json"
 import { Json } from "std/json"
