@@ -3267,7 +3267,7 @@ error: could not read `main.kr`: file is not valid UTF-8 text
 
 ## C
 
-Mistakes in an [`extern "C"`](ref-c.md) block and with C files. `c-header`, `c-declaration`, `c-source` and `c-link` come from `clang`, so only `kraken build`, `run` and `test` show them.
+Mistakes in an [`extern "C"`](ref-c.md) block and with C files. `c-header`, `c-declaration`, `c-source`, `c-link` and `c-names` come up while the C code is built, so only `kraken build`, `run` and `test` show them.
 
 ### c-type
 
@@ -3525,6 +3525,22 @@ help: add its library to `link`, or its C file to `sources`, in `[c]` inside `kr
 
 A C file with a `main` of its own gives this error too, because the program starts in the `main` of Kraken. Give the one in C another name.
 
+### c-names
+
+The C functions of a [library](libraries.md#c-code-in-a-library) are only for the library itself. Here, a C file of the program calls one of them.
+
+```text
+error: C code of this program needs `tally_add`, and only the library `tally` has it
+help: the C functions of a library are only for the library itself. Call it from Kraken, or name the C library that has this function in `link` in `[c]`
+```
+
+**Fix:** Call the library from Kraken. If the function belongs to a C library of the system, name that one in `link`.
+
+It also comes up in two other cases:
+
+- **The C code of a library needs a function that only the program has.** Give the one in the program another name, or write `static` in front of it.
+- **Two Objective-C classes have the same name,** one in the program and one in a library, or in two libraries. macOS finds a class by its name, so there can be only one. Rename one of them.
+
 ## The project file
 
 Mistakes in [`kraken.toml`](tool-project.md).
@@ -3549,7 +3565,8 @@ And with [libraries](libraries.md):
 | `library-path` | ``the folder `../colours` does not exist`` | Correct the `path`. It starts at the folder of this `kraken.toml` |
 | `library-name` | ``a library can't be called `std` `` | Use another word in `[dependencies]` |
 | `library-files` | `` `../colors` is a program and not a library, because it has `../colors/src/main.kr` `` | A library has no `main.kr`, no links, and only [plain names](libraries.md#what-a-library-cant-do) |
-| `library-with-c` | ``a library can't use C yet`` | Move this file into the program |
+| `library-with-c` | ``tally contains C code, and Kraken can't check it`` | If you trust it, add `--allow c` |
+| `library-with-c` | ``the C header "../x.h" can't be a part of a library`` | Keep all [C code of a library](libraries.md#c-code-in-a-library) in a folder inside of it |
 | `library-setting` | ``a library can't have `[build]`, because the program decides this`` | Remove it there |
 | `library-address` | ``an address has nothing in front of the host, write it as `example.com/ada/colors` `` | Leave out `https://` and `.git` |
 | `library-download` | ``example.com/ada/colors has no version 1.5.0: there is no tag `v1.5.0` `` | Name a version that has a tag |

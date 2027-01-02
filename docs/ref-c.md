@@ -206,6 +206,8 @@ sources = ["c/helper.c"]       # C files that are built with the program
 include = ["vendor/include"]   # folders with headers
 folders = ["vendor/lib"]       # folders with libraries
 frameworks = ["CoreGraphics"]  # frameworks of macOS
+brew = ["sqlite"]              # how to get the libraries on a Mac
+apt = ["libsqlite3-dev"]       # and on Debian and Ubuntu
 ```
 
 ## Objective-C

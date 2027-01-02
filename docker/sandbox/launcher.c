@@ -4,8 +4,8 @@
  *   launcher PROGRAM [ARGUMENTS]    PROGRAM is the website
  *
  * Only root can give each job a user of its own, and end everything of that user. So something has to be root. This
- * program is small, and all that the website can ask for is "compile and run this text" and "format this text", see
- * launcher.h. If somebody takes over the website, these two requests are what they get.
+ * program is small, and all that the website can ask for is "compile and run this text", "format this text" and
+ * "describe this package", see launcher.h. If somebody takes over the website, these three requests are what they get.
  *
  * The first process only starts others, says who gets a place, and ends what takes too long. It never touches what the
  * website sends. That matters: somebody can send an open file along with a request, and Linux closes it in the process
@@ -66,6 +66,9 @@
 
 #define JOBS "/run/jobs"
 #define DATA "/var/lib/kraken-site"
+/* The group that can use the database of the package index. Two versions of the website use it at the same time during a
+ * deployment, and each has a user of its own. No job is in this group. */
+#define PACKAGES_GROUP 10000
 #define SANDBOX "/usr/local/bin/sandbox"
 
 /* As many as MAX_JOBS in server/runner.kr. With the memory limits of the sandbox, two fit into the container. */
@@ -142,9 +145,9 @@ static void drop_rights(void) {
     set_rights(keep);
 }
 
-/* Changes to a user without rights, and makes sure that there is no way back. */
-static void become(uid_t uid) {
-    if (setgroups(0, NULL) != 0 || setresgid(uid, uid, uid) != 0 || setresuid(uid, uid, uid) != 0) {
+/* Changes to a user without rights, and makes sure that there is no way back. `group` is one more group, or 0. */
+static void become(uid_t uid, gid_t group) {
+    if (setgroups(group == 0 ? 0 : 1, &group) != 0 || setresgid(uid, uid, uid) != 0 || setresuid(uid, uid, uid) != 0) {
         give_up("could not change the user");
     }
     set_rights(0);
@@ -278,7 +281,7 @@ static bool help(uid_t uid, bool kill_all) {
         if (kill(-1, SIGKILL) != 0 && errno != ESRCH && errno != EPERM) give_up("could not end a job");
         _exit(0);
     }
-    become(uid);
+    become(uid, 0);
     end_with(parent);
     char folder[64];
     name_folder(folder, uid);
@@ -291,9 +294,9 @@ static bool help(uid_t uid, bool kill_all) {
 
 /* Ends everything that runs as the user of a job, and deletes its folder. Says if nothing is left. */
 static bool clean_up(uid_t uid) {
-    char folder[64], source[80];
+    static const char* const SOURCES[] = {"main.kr", "packs"};
+    char folder[64];
     name_folder(folder, uid);
-    snprintf(source, sizeof(source), "%s/main.kr", folder);
     for (int tries = 0; tries < 200; tries++) {
         if (tries > 0) poll(NULL, 0, 10);
         bool killed = help(uid, true);
@@ -304,7 +307,11 @@ static bool clean_up(uid_t uid) {
         if (lstat(folder, &st) != 0) return errno == ENOENT;
         if (st.st_uid == 0) {
             /* The job never got it, so nobody else has been in there. */
-            if (unlink(source) != 0 && errno != ENOENT) return false;
+            for (size_t i = 0; i < COUNT(SOURCES); i++) {
+                char source[80];
+                snprintf(source, sizeof(source), "%s/%s", folder, SOURCES[i]);
+                if (unlink(source) != 0 && errno != ENOENT) return false;
+            }
         } else if (st.st_uid != uid || !help(uid, false)) {
             continue;
         }
@@ -342,10 +349,10 @@ static Ended problem_now(char stage, const char* what) {
     return problem(stage, why);
 }
 
-/* Writes main.kr into the new folder of the job. */
-static bool write_source(const char* folder, Text source) {
+/* Writes the only file into the new folder of the job. */
+static bool write_source(const char* folder, const char* name, Text source) {
     int in = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    int fd = in < 0 ? -1 : openat(in, "main.kr", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int fd = in < 0 ? -1 : openat(in, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (in >= 0) close(in);
     if (fd < 0) return false;
     size_t done = 0;
@@ -493,28 +500,46 @@ static _Noreturn void refuse(int fd, const char* why) {
     _exit(1);
 }
 
-/* Reads a whole request into `to`, and returns the length of its text. */
-static size_t read_request(int fd, unsigned char* to, size_t size) {
+typedef struct Request {
+    unsigned char kind;
+    Text text;
+} Request;
+
+/* Reads a whole request. Its memory is only there once the head has said how much it is. */
+static Request read_request(int fd) {
     int64_t until = now_ms() + READ_MS;
-    size_t got = 0;
+    unsigned char head[ASK_HEAD];
+    size_t in_head = 0, got = 0;
+    Request r = {0};
     for (;;) {
         struct pollfd p = {fd, POLLIN, 0};
         int wait = left_ms(until);
         if (wait == 0 || poll(&p, 1, wait) == 0) refuse(fd, "the request took too long");
+        unsigned char more;
+        bool whole = in_head == ASK_HEAD && got == r.text.len;
         /* Files that somebody sends along are closed by Linux, because `read` doesn't take them. */
-        ssize_t n = read(fd, to + got, size - got);
+        ssize_t n = in_head < ASK_HEAD ? read(fd, head + in_head, ASK_HEAD - in_head)
+                    : whole            ? read(fd, &more, 1)
+                                       : read(fd, r.text.bytes + got, r.text.len - got);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n < 0) _exit(1);
-        got += (size_t)n;
-        if (memcmp(to, ASK, got < 4 ? got : 4) != 0) refuse(fd, "this is no request");
-        if (got > 4 && to[4] != TO_RUN && to[4] != TO_FORMAT) refuse(fd, "there is no such job");
-        if (got >= ASK_HEAD) {
-            uint32_t len = get_length(to + 5);
-            if (len > MOST_TEXT || got > ASK_HEAD + (size_t)len) refuse(fd, "the program is too long");
-            /* It is whole when the other side has closed its direction. */
-            if (n == 0 && got == ASK_HEAD + (size_t)len) return len;
-        }
+        /* It is whole when the other side has closed its direction. */
+        if (n == 0 && whole) return r;
         if (n == 0) refuse(fd, "the request is not complete");
+        if (whole) refuse(fd, "the program is too long");
+        if (in_head == ASK_HEAD) {
+            got += (size_t)n;
+            continue;
+        }
+        in_head += (size_t)n;
+        if (memcmp(head, ASK, in_head < 4 ? in_head : 4) != 0) refuse(fd, "this is no request");
+        if (in_head > 4 && most_for(head[4]) == 0) refuse(fd, "there is no such job");
+        if (in_head < ASK_HEAD) continue;
+        r.kind = head[4];
+        r.text.len = get_length(head + 5);
+        if (r.text.len > most_for(r.kind)) refuse(fd, "the program is too long");
+        r.text.bytes = malloc(r.text.len + 1);
+        if (r.text.bytes == NULL) refuse(fd, "there is not enough memory");
     }
 }
 
@@ -561,15 +586,20 @@ static _Noreturn void be_door(int to_first, int from_first, int listening, uid_t
     socklen_t len = sizeof(who);
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &len) != 0 || who.uid != site) _exit(1);
 
-    static unsigned char request[ASK_HEAD + MOST_TEXT + 1]; /* one more than allowed, to see if there is more */
-    size_t text = read_request(fd, request, sizeof(request));
+    Request request = read_request(fd);
     uid_t uid = wait_for_place(fd);
 
     char folder[64];
     name_folder(folder, uid);
     Ended e;
-    if (!write_source(folder, (Text){request + ASK_HEAD, text})) e = problem_now(NOTHING, "main.kr");
-    else if (request[4] == TO_FORMAT) e = run_stage(FORMATTED, "format", folder, uid, RUN_MS);
+    const char* name = request.kind == TO_READ ? "packs" : "main.kr";
+    bool written = write_source(folder, name, request.text);
+    int why = errno;
+    free(request.text.bytes);
+    errno = why;
+    if (!written) e = problem_now(NOTHING, name);
+    else if (request.kind == TO_FORMAT) e = run_stage(FORMATTED, "format", folder, uid, RUN_MS);
+    else if (request.kind == TO_READ) e = run_stage(HAS_READ, "read", folder, uid, COMPILE_MS);
     else {
         e = run_stage(COMPILED, "compile", folder, uid, COMPILE_MS);
         if (e.code == 0) {
@@ -598,6 +628,7 @@ typedef struct Door {
 
 static Door doors[DOORS];
 static uid_t site_user, next_user;
+static bool has_packages; /* there is a database for the package index */
 
 /* Makes the folder of a job with a user that no other job has. If a folder could not be deleted, it is still there,
  * and its user isn't used again. */
@@ -766,6 +797,85 @@ static void give_data(void) {
     close(in);
 }
 
+/* Lets the group of the package index use one file of its database. Says no if there is something else in its place. */
+static bool give_to_group(int in, const char* name, bool make) {
+    if (make) {
+        int new = openat(in, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (new >= 0) close(new);
+        else if (errno != EEXIST) return false;
+    }
+    /* Everything goes through the open file and not its name, because another version of the website can be running. */
+    int fd = openat(in, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT && !make;
+    struct stat st;
+    bool good = fstat(fd, &st) == 0;
+    /* The other version has deleted it since it was opened, as SQLite does with these files. */
+    if (good && st.st_nlink == 0 && !make) {
+        close(fd);
+        return true;
+    }
+    if (good && (!S_ISREG(st.st_mode) || st.st_nlink != 1 || !was_of_site(st.st_uid))) {
+        errno = EPERM;
+        good = false;
+    }
+    /* First the owner: only the owner of a file may change who can open it. */
+    good = good && fchown(fd, 0, PACKAGES_GROUP) == 0 && fchmod(fd, 0660) == 0;
+    int why = errno;
+    close(fd);
+    errno = why;
+    return good;
+}
+
+/* Lets the website use the database of the package index, if Pier has one for it: DATABASE_PATH says where. If that
+ * doesn't work, the website starts without the index, and the log says why. */
+static void give_packages(void) {
+    const char* path = getenv("DATABASE_PATH");
+    if (path == NULL) return;
+    /* For a new version after a break-in: whoever has taken over the old one can write in the same folder, and can end
+     * the new one with that. See server/SECURITY.md. Nobody has time for the right spelling then, so OFF, 0 and every
+     * other word switch it off too. */
+    const char* wish = getenv("KRAKEN_INDEX");
+    if (wish != NULL && wish[0] != '\0' && strcmp(wish, "on") != 0) {
+        say("the package index is switched off");
+        if (unsetenv("DATABASE_PATH") != 0) give_up("unsetenv");
+        return;
+    }
+    char folder[512], file[280];
+    const char* name = strrchr(path, '/');
+    bool good = path[0] == '/' && name != path && name[1] != '\0' && strlen(path) < sizeof(folder) && strlen(name) < 256;
+    int in = -1;
+    errno = EINVAL;
+    if (good) {
+        snprintf(folder, sizeof(folder), "%.*s", (int)(name - path), path);
+        name++;
+        in = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    struct stat st;
+    good = in >= 0 && fstat(in, &st) == 0;
+    /* A folder such as /tmp is for everybody, and has to stay that way. */
+    if (good && (st.st_uid != 0 || (st.st_mode & S_ISVTX) != 0)) {
+        errno = EPERM;
+        good = false;
+    }
+    /* New files in the folder get its group. Linux only lets a member of the group say so. */
+    gid_t group = PACKAGES_GROUP;
+    good = good && setgroups(1, &group) == 0 && fchown(in, 0, group) == 0 && fchmod(in, 02770) == 0;
+    static const char* const MORE[] = {"", "-wal", "-shm", "-journal"};
+    const char *what = good ? "" : "the folder of ", *more = "";
+    for (size_t i = 0; good && i < COUNT(MORE); i++) {
+        more = MORE[i];
+        snprintf(file, sizeof(file), "%s%s", name, more);
+        good = give_to_group(in, file, i == 0);
+    }
+    int why = errno;
+    if (in >= 0) close(in);
+    if (setgroups(0, NULL) != 0) give_up("setgroups");
+    has_packages = good;
+    if (good) return;
+    say("the website has no package index, because of %s%.200s%s: %s", what, path, more, strerror(why));
+    if (unsetenv("DATABASE_PATH") != 0) give_up("unsetenv");
+}
+
 /* The socket is in a folder that only root and the website can open. */
 static int listen_for_site(void) {
     if (mkdir(SOCKET_FOLDER, 0750) != 0 && errno != EEXIST) give_up(SOCKET_FOLDER);
@@ -792,7 +902,7 @@ static pid_t start_site(char** args) {
     struct rlimit most = {SITE_PROCESSES, SITE_PROCESSES};
     /* Without the second one, it could use up all processes of the container, and nobody could clean up a job. */
     if (setrlimit(RLIMIT_CORE, &no) != 0 || setrlimit(RLIMIT_NPROC, &most) != 0) give_up("setrlimit");
-    become(site_user);
+    become(site_user, has_packages ? PACKAGES_GROUP : 0);
     end_with(parent);
     execv(args[0], args);
     give_up(args[0]);
@@ -834,6 +944,7 @@ int main(int argc, char** argv) {
 
     clean_old_jobs();
     give_data();
+    give_packages();
     for (int i = 0; i < DOORS; i++) doors[i].from = doors[i].to = -1;
 
     sigset_t signals;

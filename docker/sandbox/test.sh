@@ -586,18 +586,59 @@ turn
 expect too_big_to_compile compile "134|137|124" "memory allocation|CPU or memory limit|after 10 seconds" >"$results/too_big_to_compile" &
 wait
 
+# ---- the read stage, with the real compiler and git ----
+# The attacks further down only show what is refused. These show that a package can still be read: `kraken` starts git
+# for it, and that needs calls which a sandbox can refuse by mistake.
+# pack NAME VERSION [LINE FOR kraken.toml]: a library in git, in the form of `kraken docs --json --packs`.
+pack() {
+    local from=/tmp/packs/$1 id
+    mkdir -p "$from/src"
+    printf '[package]\nname = "%s"\nversion = "%s"\nkraken = "0.4"\n%b' "$1" "$2" "${3:-}" >"$from/kraken.toml"
+    printf '/// The %s of it.\npub fn %s_it(a: int) -> int { return a + 1 }\n' "$1" "$1" >"$from/src/$1.kr"
+    git -C "$from" init -q
+    git -C "$from" add -A
+    # With a fixed date, the bytes are the same each time.
+    GIT_AUTHOR_DATE='2027-01-02T00:00:00Z' GIT_COMMITTER_DATE='2027-01-02T00:00:00Z' \
+        git -C "$from" -c user.name=test -c user.email=test@example.com commit -q -m one
+    id=$(git -C "$from" rev-parse HEAD)
+    git -C "$from" pack-objects --all --stdout -q </dev/null >"$from.pack"
+    echo "github.com/ada/$1 $2 $id $(stat -c %s "$from.pack")"
+    cat "$from.pack"
+}
+# read_test NAME CODE PATTERN: reads the packs on stdin.
+read_test() {
+    new_job "$1"
+    mv "$job/main.kr" "$job/packs"
+    wanted=$((wanted + 1))
+    expect "$1" read "$2" "$3" >"$results/$1"
+}
+for sandbox in sandbox sandbox-old-linux; do
+    { pack charts 1.2.0 '\n[dependencies]\ncolors = { git = "github.com/ada/colors", version = "1.0.0" }\n'; pack colors 1.0.0; } |
+        cat >/tmp/two-packs
+    read_test "reads_a_package_$sandbox" 0 '"name":"charts".*charts_it' </tmp/two-packs
+    rm -rf /tmp/packs
+done
+sandbox=sandbox
+# The words matter: a git that can't start at all gives an error too. `kraken` itself finds the first one, and git the second.
+size=$(stat -c %s /tmp/two-packs)
+read_test reads_no_short_pack 1 "before a pack is wrong" < <(head -c $((size - 9)) /tmp/two-packs)
+{ head -c $((size - 60)) /tmp/two-packs; printf XXXXXXXX; tail -c 52 /tmp/two-packs; } >/tmp/changed-packs
+read_test reads_no_changed_pack 1 "could not read github.com/ada/colors 1.0.0: .*(pack|inflate)" </tmp/changed-packs
+
 # ---- the compile stage, taken over ----
 # The attack takes the place of the compiler, so these run one at a time.
 mv /usr/local/bin/kraken /tmp/kraken.real
 # taken_over NAME PATTERN [clang option] [STAGE]
 taken_over() {
     new_job "$1" <<<'fn main() {}'
+    [ "${4:-}" != read ] || mv "$job/main.kr" "$job/packs"
     wanted=$((wanted + 1))
     clang -O1 -w ${3:-} "-DJOB=\"$job\"" -o /usr/local/bin/kraken /opt/sandbox/attack.c || exit 1
     expect "$1" "${4:-compile}" 0 "$2" >"$results/$1"
 }
 taken_over attack_compile "attacks tried, 0 escaped"
 taken_over attack_format "attacks tried, 0 escaped" -DFORMAT_STAGE format
+taken_over attack_read "attacks tried, 0 escaped" -DREAD_STAGE read
 taken_over fight_clean_up "fighting" -DFIGHT_CLEAN_UP
 
 # The same on the oldest Linux that has Landlock. There, only the separate users
@@ -605,6 +646,7 @@ taken_over fight_clean_up "fighting" -DFIGHT_CLEAN_UP
 sandbox=sandbox-old-linux
 taken_over attack_compile_old_linux "attacks tried, 0 escaped"
 taken_over attack_format_old_linux "attacks tried, 0 escaped" -DFORMAT_STAGE format
+taken_over attack_read_old_linux "attacks tried, 0 escaped" -DREAD_STAGE read
 for i in 1 2 3; do taken_over "fight_clean_up_old_linux_$i" "fighting" -DFIGHT_CLEAN_UP; done
 c_test attack_run_old_linux 0 "attacks tried, 0 escaped" </opt/sandbox/attack.c
 wait
@@ -701,6 +743,8 @@ target=/jobs/not_new
 new_folder "$target"
 refused run_before_compile "$target" "must be a folder owned by UID" run
 refused format_outside /srv/private "$inside" format
+refused read_outside /srv/private "$inside" read
+refused read_a_program "$target" "containing only packs" read
 chmod 755 "$target"
 refused open_folder "$target" "$kind"
 chmod 700 "$target"
@@ -719,6 +763,18 @@ refused source_is_hard_link "$target" "$kind"
 rm "$target/main.kr"
 mkdir "$target/main.kr"
 refused source_is_folder "$target" "$kind"
+rmdir "$target/main.kr"
+echo "a pack" >"$target/packs"
+refused compile_packs "$target" "$kind"
+refused format_packs "$target" "containing only main.kr" format
+echo "server data" >"$target/data"
+refused read_other_file "$target" "containing only packs" read
+rm "$target/data" "$target/packs"
+ln -s /srv/secret.txt "$target/packs"
+refused read_source_is_link "$target" "containing only packs" read
+rm "$target/packs"
+ln /srv/secret.txt "$target/packs"
+refused read_source_is_hard_link "$target" "containing only packs" read
 target=/jobs/of_another_job
 new_folder "$target"
 chown 29999:29999 "$target"

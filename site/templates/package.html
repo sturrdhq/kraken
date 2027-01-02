@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {{refresh}}<title>{{title}} · Kraken packages</title>
+  <link rel="icon" href="{{top}}img/mark.svg" type="image/svg+xml">
+  <script src="{{top}}js/theme.js"></script>
+  <link rel="stylesheet" href="{{top}}css/site.css">
+  <link rel="stylesheet" href="{{top}}css/docs.css">
+  <link rel="stylesheet" href="{{top}}css/packages.css">
+  <script src="{{top}}js/site.js" defer></script>
+  <script src="{{top}}js/code.js" defer></script>
+  <script src="{{top}}js/packages.js" defer></script>
+  <script src="{{top}}js/toc.js" defer></script>
+</head>
+<body class="docs package">
+  <a class="skip" href="#docs-main">Skip to content</a>
+
+  <header class="top">
+    <div class="in">
+      <a class="logo" href="{{top}}index.html"><img src="{{top}}img/logo.svg" width="186" height="40" alt="Kraken"></a>
+      <nav class="tabs" aria-label="Parts of the site">
+        <a href="{{top}}docs/getting-started.html">Docs</a>
+        <a href="{{top}}packages" aria-current="true">Packages</a>
+      </nav>
+      <div class="tools">
+        <button class="find-btn" type="button" data-opens aria-label="Search the packages" aria-expanded="false" aria-controls="docs-find"></button>
+        <form class="find" id="docs-find" action="{{top}}packages" method="get" role="search">
+          <input type="search" name="q" maxlength="200" placeholder="Search the packages" aria-label="Search the packages" autocomplete="off" spellcheck="false">
+        </form>
+        <a class="play" href="{{top}}playground.html">Playground</a>
+        <button class="theme-btn" type="button" aria-label="Switch between light and dark"></button>
+      </div>
+    </div>
+  </header>
+
+  <div class="cols">
+    <div class="side">
+      <button class="where" type="button" data-opens aria-expanded="false" aria-controls="docs-pages"><span>{{name}}</span> {{here}}</button>
+      <nav id="docs-pages" aria-label="Pages of this package">
+        {{sidebar}}
+      </nav>
+    </div>
+
+    <main class="page" id="docs-main">
+      <div class="body start">
+        {{intro}}
+      </div>
+      <nav class="toc" aria-label="On this page">
+        <button type="button" data-opens aria-expanded="false" aria-controls="docs-toc">On this page</button>
+        <ol id="docs-toc">
+          {{toc}}
+        </ol>
+      </nav>
+      <div class="body rest">
+        {{content}}
+      </div>
+    </main>
+  </div>
+
+  <footer class="foot">
+    <div class="us"><img src="{{top}}img/mark.svg" width="28" height="32" alt=""><span>This page is made from the code of its author. Nobody has checked the package.</span></div>
+    <ul>
+      <li><a href="{{top}}index.html">Start page</a></li>
+      <li><a href="{{top}}packages/add">Add a package</a></li>
+      <li><a href="{{top}}docs/libraries.html">How libraries work</a></li>
+      <li><a href="{{github}}">GitHub</a></li>
+    </ul>
+  </footer>
+</body>
+</html>

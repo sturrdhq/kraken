@@ -1,0 +1,417 @@
+import { Call, CallError } from "std/http"
+
+/// The servers that packages can be on. So nobody can make this server call an address of its own network.
+const HOSTS: [&str; 3] = ["github.com", "gitlab.com", "codeberg.org"]
+const HOSTS_TEXT = "github.com, gitlab.com and codeberg.org"
+
+/// How much a list of tags and a pack can have. A file above `LARGEST_FILE` stays on the other server.
+const MOST_TAGS_BYTES: usize = 4194304
+const MOST_PACK_BYTES: usize = 20971520
+const LARGEST_FILE: int = 1048576
+const TIMEOUT_MS: int = 60000
+
+/// The address of a package, such as `github.com/ada/colors`.
+pub struct Address {
+    pub host: str
+    /// The rest of it, such as `ada/colors`.
+    pub path: str
+
+    /// Reads what somebody has written or pasted: with or without `https://`, `.git` and a slash at the end.
+    pub fn read(text: &str) -> Address fails str {
+        let mut rest = text.trim()
+        for start in ["https://", "http://", "ssh://git@", "git@"] {
+            rest = rest.strip_prefix(start) else rest
+        }
+        for end in ["/", ".git"] {
+            rest = rest.strip_suffix(end) else rest
+        }
+        // The short form for `ssh` has a colon: git@github.com:ada/colors.git
+        let mut plain = str(rest)
+        let colon = rest.find(":") else rest.len()
+        if !rest[..colon].contains("/") { plain = rest.replace(":", "/") }
+        let slash = plain.find("/") else { fail no_address(text) }
+        let host = plain[..slash].to_lower()
+        if !HOSTS.any(|known| host == known) {
+            fail f"packages can be on {HOSTS_TEXT}, and this is on `{shown(&host)}`"
+        }
+        let path = plain[slash + 1..]
+        let parts = path.split("/")
+        // Only GitLab has groups inside of groups.
+        let most = host == "gitlab.com" ? 6usize : 2usize
+        if parts.len() < 2 || parts.len() > most { fail no_address(text) }
+        for part in parts {
+            if !is_name(part) { fail no_address(text) }
+        }
+        // `/packages/gitlab.com/a/b/1.2.3` has to be a version of `gitlab.com/a/b`.
+        if Version.read(parts[parts.len() - 1]).is_some() { fail no_address(text) }
+        return Address(host: host, path: path.copy())
+    }
+
+    pub fn text(&self) -> str { return f"{self.host}/{self.path}" }
+
+    /// The same for all ways to write an address, because these servers don't tell large letters from small ones.
+    pub fn key(&self) -> str { return self.text().to_lower() }
+
+    fn service(&self) -> str { return f"https://{self.host}/{self.path}.git/git-upload-pack" }
+}
+
+fn no_address(text: &str) -> str {
+    return f"`{shown(text)}` isn't the address of a package. It looks like this: github.com/ada/colors"
+}
+
+/// At most the start of what somebody has written, for a message.
+fn shown(text: &str) -> str {
+    let mut out = str("")
+    let mut count = 0
+    for c in text {
+        if count == 80 { return f"{out}…" }
+        out.push(c)
+        count += 1
+    }
+    return out
+}
+
+fn is_name(part: &str) -> bool {
+    if part.is_empty() || part.len() > 100usize || part.starts_with(".") || part.starts_with("-") {
+        return false
+    }
+    for b in part.bytes() {
+        let fits = b >= 'a' && b <= 'z' ||
+            b >= 'A' && b <= 'Z' ||
+            b >= '0' && b <= '9' ||
+            b == '-' ||
+            b == '_' ||
+            b == '.'
+        if !fits { return false }
+    }
+    return !part.ends_with(".lock")
+}
+
+/// Three numbers, such as 1.4.0.
+pub struct Version {
+    pub major: int
+    pub minor: int
+    pub patch: int
+
+    /// Reads `1.4.0`. Everything else is none, also `1.4`, `01.4.0` and `1.4.0-beta`, as for `kraken add`.
+    pub fn read(text: &str) -> Version? {
+        let parts = text.split(".")
+        if parts.len() != 3 { return none }
+        return Version(
+            major: number(parts[0]) else { return none },
+            minor: number(parts[1]) else { return none },
+            patch: number(parts[2]) else { return none },
+        )
+    }
+
+    pub fn text(&self) -> str { return f"{self.major}.{self.minor}.{self.patch}" }
+
+    pub fn is_after(&self, other: &Version) -> bool {
+        if self.major != other.major { return self.major > other.major }
+        if self.minor != other.minor { return self.minor > other.minor }
+        return self.patch > other.patch
+    }
+}
+
+fn number(text: &str) -> int? {
+    if text.is_empty() || text.len() > 9usize || text.len() > 1usize && text.starts_with("0") {
+        return none
+    }
+    for b in text.bytes() {
+        if b < '0' || b > '9' { return none }
+    }
+    return text.parse_int()
+}
+
+/// A tag such as `v1.4.0`, and the 40 digits that it leads to.
+pub struct Tag {
+    pub version: Version
+    pub id: str
+}
+
+/// The tags of a repository that are versions, the newest first.
+pub fn tags(address: &Address) -> [Tag] fails str {
+    let answer = try ask(address, ask_tags(), MOST_TAGS_BYTES)
+    return read_tags(&answer) else err {
+        fail f"{address.host} gave an answer that isn't from git: {err}"
+    }
+}
+
+/// The files of one commit as git packs them, without the large ones and without what was before.
+pub fn pack(address: &Address, id: &str) -> [u8] fails str {
+    let answer = try ask(address, ask_pack(id), MOST_PACK_BYTES)
+    return read_pack(&answer) else err { fail f"{address.host} didn't give the files: {err}" }
+}
+
+/// Sends one question to the git server of a repository, in version 2 of its protocol.
+fn ask(address: &Address, question: [u8], most: usize) -> [u8] fails str {
+    let call = Call
+        .post(&address.service())
+        .header("git-protocol", "version=2")
+        .header("accept", "application/x-git-upload-pack-result")
+        .header("user-agent", "git/kraken-packages")
+        .body("application/x-git-upload-pack-request", question)
+        .timeout_ms(TIMEOUT_MS)
+        .max_bytes(most)
+        .redirects(0)
+    let answer = call.send() else err { fail why(address, &err) }
+    let kind = answer.headers.get("content-type") else ""
+    if kind != "application/x-git-upload-pack-result" {
+        fail f"there is no git repository at {address.text()}"
+    }
+    return answer.body
+}
+
+/// What the author of a package has to know if the server didn't give an answer.
+fn why(address: &Address, err: &CallError) -> str {
+    return when err {
+        Moved(_, _) { f"{address.text()} has moved. Send in its new address" }
+        Status(answer) {
+            when answer.status {
+                301 | 302 | 307 | 308 { f"{address.text()} has moved. Send in its new address" }
+                401 | 403 | 404 | 422 { f"there is no public repository at {address.text()}" }
+                _ { f"{address.host} has answered with {answer.status}. Try it again later" }
+            }
+        }
+        TooLarge(_, _) {
+            f"{address.text()} is too large: its files can have 20 MB together when they are packed"
+        }
+        TooSlow(_, _) { f"{address.host} was too slow. Try it again later" }
+        _ { f"{address.host} can't be reached now. Try it again later" }
+    }
+}
+
+fn ask_tags() -> [u8] {
+    let mut out: [u8] = []
+    add_line(&mut out, "command=ls-refs\n")
+    add_line(&mut out, "object-format=sha1")
+    out.extend("0001".bytes())
+    add_line(&mut out, "ref-prefix refs/tags/v\n")
+    out.extend("0000".bytes())
+    return out
+}
+
+fn ask_pack(id: &str) -> [u8] {
+    let mut out: [u8] = []
+    add_line(&mut out, "command=fetch")
+    add_line(&mut out, "object-format=sha1")
+    out.extend("0001".bytes())
+    add_line(&mut out, "deepen 1\n")
+    add_line(&mut out, "no-progress\n")
+    add_line(&mut out, "ofs-delta\n")
+    add_line(&mut out, &f"filter blob:limit={LARGEST_FILE}\n")
+    add_line(&mut out, &f"want {id}\n")
+    add_line(&mut out, "done\n")
+    out.extend("0000".bytes())
+    return out
+}
+
+/// Each line starts with its length in 4 hexadecimal digits, and these count too.
+fn add_line(out: &mut [u8], text: &str) {
+    out.extend(f"{text.len() + 4usize:04x}".bytes())
+    out.extend(text.bytes())
+}
+
+/// Returns the line that starts at `at`, and moves `at` behind it. `0000`, `0001` and `0002` only divide the answer
+/// into parts, and count as empty lines.
+fn next_line(answer: &[u8], at: &mut usize) -> &[u8] from answer fails str {
+    let start = *at
+    if answer.len() - start < 4usize { fail "it ends too early" }
+    let mut size = 0usize
+    for b in answer[start..start + 4usize] {
+        let digit = digit_of(b) else { fail "a line in it has no length" }
+        size = size * 16usize + digit
+    }
+    if size < 3usize {
+        *at = start + 4usize
+        return answer[start..start]
+    }
+    if size < 4usize || size > answer.len() - start { fail "a line in it has a wrong length" }
+    *at = start + size
+    return answer[start + 4usize..start + size]
+}
+
+/// The value of a hexadecimal digit.
+fn digit_of(b: u8) -> usize? {
+    if b >= '0' && b <= '9' { return (b - '0') as usize }
+    if b >= 'a' && b <= 'f' { return (b - 'a') as usize + 10usize }
+    if b >= 'A' && b <= 'F' { return (b - 'A') as usize + 10usize }
+    return none
+}
+
+fn read_tags(answer: &[u8]) -> [Tag] fails str {
+    let mut out: [Tag] = []
+    let mut at = 0usize
+    while at < answer.len() {
+        let line = (try next_line(answer, &mut at)).text() else { continue }
+        let words = line.trim().split(" ")
+        if words.len() < 2 || !is_id(words[0]) { continue }
+        let name = words[1].strip_prefix("refs/tags/v") else { continue }
+        let version = Version.read(name) else { continue }
+        out.push(Tag(version: version, id: str(words[0])))
+    }
+    out.sort_by(|a, b| a.version.is_after(&b.version))
+    return out
+}
+
+fn is_id(text: &str) -> bool {
+    if text.len() != 40 { return false }
+    for b in text.bytes() {
+        if (b < '0' || b > '9') && (b < 'a' || b > 'f') { return false }
+    }
+    return true
+}
+
+/// The pack comes in many lines. The first byte of each one says what it is: 1 for the pack, 2 for what the server
+/// tells a person, 3 for an error.
+fn read_pack(answer: &[u8]) -> [u8] fails str {
+    let mut out: [u8] = []
+    let mut at = 0usize
+    let mut is_pack = false
+    while at < answer.len() {
+        let line = try next_line(answer, &mut at)
+        if line.is_empty() { continue }
+        if !is_pack {
+            if line.starts_with("ERR ".bytes()) { fail shown(line[4..].text() else "") }
+            is_pack = line == "packfile\n".bytes()
+            continue
+        }
+        if line[0] == 1 { out.extend(line[1..]) }
+        if line[0] == 3 { fail shown(line[1..].text() else "") }
+    }
+    if !out.starts_with("PACK".bytes()) { fail "there is no pack in it" }
+    return out
+}
+
+// ---- Tests, without the network ----
+
+/// The lines of an answer as a server sends them.
+fn answer_of(lines: &[&str]) -> [u8] {
+    let mut out: [u8] = []
+    for line in lines {
+        if line.is_empty() { out.extend("0000".bytes()) } else { add_line(&mut out, line) }
+    }
+    return out
+}
+
+fn read_or_empty(text: &str) -> str {
+    let address = Address.read(text) else _ { return str("") }
+    return address.text()
+}
+
+test "reads all usual forms of an address" {
+    for text in [
+        "github.com/ada/colors", " https://github.com/ada/colors/ ",
+        "https://github.com/ada/colors.git", "git@github.com:ada/colors.git",
+        "ssh://git@github.com/ada/colors", "GitHub.com/ada/colors",
+    ] {
+        assert(read_or_empty(text) == "github.com/ada/colors", text)
+    }
+    assert(read_or_empty("gitlab.com/a/b/c") == "gitlab.com/a/b/c")
+    assert(read_or_empty("codeberg.org/ada/My_Lib.kr") == "codeberg.org/ada/My_Lib.kr")
+    let address = Address.read("github.com/Ada/Colors") else _ { return }
+    assert(address.key() == "github.com/ada/colors")
+}
+
+test "refuses every address that could lead somewhere else" {
+    for text in [
+        "", "github.com", "github.com/", "github.com/ada", "github.com/ada/",
+        "github.com/ada/colors/tree", "localhost/a/b", "127.0.0.1/a/b", "github.com:8080/a/b",
+        "github.com@127.0.0.1/a/b", "github.com.example.com/a/b", "example.com/github.com/a/b",
+        "https://user:pass@github.com/a/b", "github.com/../b", "github.com/a/..",
+        "github.com/a/.git", "github.com/-a/b", "github.com/a/b?x=1", "github.com/a/b#c",
+        "github.com/a/b c", "github.com/a/b\n", "github.com/a/b%2f", "github.com//b",
+        "file:///etc/passwd", "http://[::1]/a/b", "github.com/a/b.lock", "github.com/a/1.2.3",
+        "gitlab.com/a/b/c/d/e/f/g", "gitlab.com/a:b/c",
+    ] {
+        // A line end at the end is only what somebody has pasted along.
+        if text == "github.com/a/b\n" { continue }
+        assert(read_or_empty(text).is_empty(), text)
+    }
+    let mut long = str("github.com/a/")
+    for _ in 0..101 { long.push('b') }
+    assert(read_or_empty(&long).is_empty())
+}
+
+test "versions are three numbers" {
+    for text in ["0.0.0", "1.4.0", "10.20.30", "999999999.0.1"] {
+        let version = Version.read(text) else { Version(major: -1, minor: 0, patch: 0) }
+        assert(version.text() == text, text)
+    }
+    for text in [
+        "", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.03", "1.2.3-beta", "v1.2.3", "1..3", "+1.2.3",
+        "-1.2.3", "1.2.3 ", "1000000000.0.0",
+    ] {
+        assert(Version.read(text).is_none(), text)
+    }
+    let small = Version(major: 1, minor: 9, patch: 9)
+    let large = Version(major: 1, minor: 10, patch: 0)
+    assert(large.is_after(&small) && !small.is_after(&large) && !small.is_after(&small))
+}
+
+const ID: &str = "7ce055894717dd1b012b79dac26d80aaafc49f7f"
+
+test "reads the tags that are versions, the newest first" {
+    let answer = answer_of(
+        &[
+            &f"{ID} refs/tags/v0.9.0\n",
+            &f"{ID} refs/tags/v0.10.0\n",
+            &f"{ID} refs/tags/v1.0.0-beta\n",
+            &f"{ID} refs/tags/very\n",
+            "short refs/tags/v2.0.0\n",
+            "",
+        ],
+    )
+    let found = read_tags(&answer) else err {
+        assert(false, &err)
+        return
+    }
+    assert(found.len() == 2)
+    assert(found[0].version.text() == "0.10.0" && found[1].version.text() == "0.9.0")
+    assert(found[0].id == ID)
+}
+
+test "takes the pack out of its lines" {
+    let answer = answer_of(
+        &[
+            "shallow-info\n",
+            &f"shallow {ID}",
+            "",
+            "packfile\n",
+            "\u{1}PACK1",
+            "\u{2}Counting objects\n",
+            "\u{1}23",
+            "",
+        ],
+    )
+    let found = read_pack(&answer) else err {
+        assert(false, &err)
+        return
+    }
+    assert(found == "PACK123".bytes().copy())
+}
+
+test "a broken answer is an error and nothing else" {
+    for lines in [
+        answer_of(&["packfile\n", "\u{3}access denied"]),
+        answer_of(&["ERR not our ref"]),
+        answer_of(&["packfile\n"]),
+        answer_of(&["packfile\n", "\u{1}NOPE"]),
+        "00".bytes().copy(),
+        "zzzz".bytes().copy(),
+        "0003".bytes().copy(),
+        "ffffabc".bytes().copy(),
+        "0009abc".bytes().copy(),
+        "".bytes().copy(),
+    ] {
+        let found = read_pack(lines) else _ { continue }
+        assert(false, &f"{found.len()} bytes")
+    }
+}
+
+test "the questions have the form that git servers read" {
+    let question = ask_pack(ID)
+    let text = question.text() else ""
+    assert(text.starts_with("0011command=fetch0016object-format=sha10001000d"), text)
+    assert(text.contains(&f"0032want {ID}\n0009done\n0000"), text)
+}

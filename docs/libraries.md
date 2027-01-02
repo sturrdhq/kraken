@@ -121,7 +121,21 @@ A program can have this line too.
 
 ## From git
 
-A library can also come from a git repository. This one exists, so you can try it in a project of your own:
+A library can also come from a git repository.
+
+### Find one
+
+[Packages](https://kraken.thesunset.live/packages) lists libraries of other people, with a page for each version: what it is for, what it can reach, and every function and type. `kraken search` does the same in the terminal:
+
+```sh
+kraken search colors
+```
+
+Anybody can add a package to that list, and nobody has checked them. So look at the full address and not only at the name.
+
+### Add it
+
+This one exists, so you can try it in a project of your own:
 
 ```sh
 kraken add github.com/sturrdhq/kraken-colors
@@ -168,10 +182,10 @@ The one in `kraken.toml`, and never a newer one by itself. `kraken update` shows
 
 ```text
 paint 1.0.0: 1.2.0 is there. `kraken update paint` takes it
-paint 1.0.0: 2.0.0 is there, with changes that can break this program
+paint 1.0.0: 2.0.0 is there, with changes that can break this program. `kraken add example.com/ada/paint@2.0.0` takes it
 ```
 
-`kraken update paint` takes 1.2.0. For 2.0.0, change the number in `kraken.toml` and run `kraken add`.
+`kraken update paint` takes 1.2.0, and `kraken add` with the number takes 2.0.0.
 
 If several libraries need the same one, everybody gets the highest version that one of them names. With 1.4.0 in your program and 1.6.0 in a library, both use 1.6.0.
 
@@ -197,7 +211,22 @@ git tag v1.4.0
 git push origin v1.4.0
 ```
 
-`kraken.toml` and `src` have to stand at the top of the repository. A library from git can only need others from git, because a `path` is only on your own computer.
+Now everybody can add it by its address. `kraken.toml` and `src` have to stand at the top of the repository. A library from git can only need others from git, because a `path` is only on your own computer.
+
+To put it into the list of packages too, run this in its folder:
+
+```sh
+kraken publish
+```
+
+You don't need an account. [`kraken publish`](tool-cli.md#kraken-publish) checks the library and then sends its address. You can also paste the address at [Add a package](https://kraken.thesunset.live/packages/add). The repository has to be public, on github.com, gitlab.com or codeberg.org.
+
+- **The page** is made from the code: the `///` comments of everything that is `pub`, and the README. The first line of a comment stands in the overview.
+- **A new version** is a new tag. The website looks for new ones once a day, or at once after `kraken publish`.
+- **A version stays as it was.** If you move its tag to other code, its page says so. Make a new version instead.
+- **To take it out,** write `listed = false` under `[package]` and publish a new version.
+
+`kraken add` never asks this website. If the list is gone, every library still works.
 
 ## Libraries that need others
 
@@ -207,9 +236,75 @@ A library can have its own `[dependencies]`. The program doesn't see them. If it
 - If two paths lead to the same folder, it is one library, and its types fit together.
 - Two modules can't import each other, also not in different libraries.
 
+## C code in a library
+
+A library can bring C files, or use a C library of the system. It works as in a program, with [`extern "C"`](ref-c.md) and [`[c]`](tool-project.md#c):
+
+```kraken project
+// file: tally/kraken.toml
+[package]
+name = "tally"
+version = "1.0.0"
+kraken = "0.8"
+
+[c]
+sources = ["c/tally.c"]
+include = ["c"]
+
+// file: tally/c/tally.h
+#include <stdint.h>
+
+int32_t tally_add(int32_t a, int32_t b);
+
+// file: tally/c/tally.c
+#include "tally.h"
+
+int32_t tally_add(int32_t a, int32_t b) { return a + b; }
+
+// file: tally/src/tally.kr
+extern "C" from "tally.h" {
+    fn tally_add(a: i32, b: i32) -> i32
+}
+
+/// The sum of two numbers.
+pub fn add(a: int, b: int) -> int {
+    return tally_add(a as i32, b as i32) as int
+}
+
+// file: app/kraken.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+tally = { path = "../tally" }
+
+// file: app/src/main.kr
+import "tally"
+
+fn main() {
+    print(tally.add(2, 3))
+}
+//> 5
+```
+
+- **You are asked first.** C code can do everything, and Kraken can't check it. So `kraken add` and `kraken update` ask before they bring the first C code of a library into your program, also if another library needs it. Without a terminal, such as on a build server, write `--allow c`.
+- **A folder of its own:** the C files have to be in a folder such as `c`, and not next to `kraken.toml`. Everything in the folders of `sources` and `include` becomes a part of the library.
+- **Names don't collide.** The C functions of a library are only for the library itself. Two libraries can have functions with the same names, or both bring `stb_image.h`. Only Objective-C classes need [different names](ref-compiler-errors.md#c-names), because macOS finds them by name.
+- **A C library of the system** goes into `link`, and the program needs nothing for it. Name its packages in [`brew` and `apt`](tool-project.md#c), so that people see how to install it.
+- **`folders`** is only for the library's own tests and examples. A program that needs such a folder names it itself.
+
+[`kraken reach`](tool-reach.md) shows which libraries have C code.
+
+Two things stay unchecked, so only add C code from people you trust:
+
+- **What it does when the program runs.** It can do everything that the program can.
+- **Which files it includes while it is built.** An `#include` can name any file on the computer.
+
+No part of a library runs while you build. There are no build scripts.
+
 ## What a library can't do
 
-- **Use C:** `extern "C"` and `[c]` are an error for now. Move that file into the program, and give the library what it needs as an argument.
 - **Import from the program.** It only sees its own modules and its own libraries.
 - **Have links** in its folder `src`. All files have to be there themselves.
 - **Decide how it is built.** `[build]` stands in the `kraken.toml` of the program.

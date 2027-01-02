@@ -31,6 +31,9 @@ colors = { path = "../colors" }
 | `version` | needed | Three numbers, such as `"0.1.0"` |
 | `edition` | | `"2026"` is the only one |
 | `entry` | | The file with `fn main`. Without it, `src/main.kr`. A library has none |
+| `description` | needed to publish | What it is for, in one sentence |
+| `license` | needed to publish | The licence, such as `"MIT"` |
+| `listed` | | With `false`, the library isn't in the [list of packages](libraries.md#publish-your-own) |
 | `kraken` | needed in a library | The oldest Kraken that works, such as `"0.4"`. An older one stops and says so. Kraken 0.3.0 only says that it doesn't know this key |
 
 The folder of the `entry` is the top folder for [imports](ref-modules.md).
@@ -43,7 +46,7 @@ The folder of the `entry` is the top folder for [imports](ref-modules.md).
 
 ## c
 
-What a program with [`extern "C"`](ref-c.md) needs. Every key has a list.
+What a program or a [library](libraries.md#c-code-in-a-library) with [`extern "C"`](ref-c.md) needs. Every key has a list.
 
 | Key | Meaning |
 | :--- | :--- |
@@ -52,6 +55,10 @@ What a program with [`extern "C"`](ref-c.md) needs. Every key has a list.
 | `include` | Folders with headers |
 | `folders` | Folders with libraries |
 | `frameworks` | Frameworks of macOS, by their name: `"CoreGraphics"`. Not needed for those that only `.m` files use |
+| `brew` | Homebrew packages with the libraries in `link`, such as `"raylib"` |
+| `apt` | The same for Debian and Ubuntu, such as `"libraylib-dev"` |
+
+If a library is missing, the error shows the command that installs the package from `brew` or `apt`. Kraken never installs one itself. On a Mac, it finds the headers and libraries of the packages in `brew` without `include` and `folders`.
 
 Paths start at the folder of `kraken.toml`, and `"."` is this folder itself. With a `.m` file or a framework, the project can only be built on a Mac.
 

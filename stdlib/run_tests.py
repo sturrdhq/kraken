@@ -4169,8 +4169,8 @@ def wrong_starts(program):
     return "\n".join(problems) or None
 
 
-# The website doesn't have these addresses. `server/downloads.kr` sends them, and has its own tests.
-FILES_OF_THE_SERVER = {"/install.sh": "scripts/install.sh"}
+# The website doesn't have these addresses. The server sends them, and has its own tests in the files of `server`.
+FILES_OF_THE_SERVER = {"/install.sh": "scripts/install.sh", "/packages": "server/package_pages.kr"}
 
 
 def real_website(docs_program, program):

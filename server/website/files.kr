@@ -36,6 +36,6 @@ fn has_tag(request: &Request, tag: &str) -> bool {
     return false
 }
 
-fn add_header(response: &mut Response, name: &str, value: &str) {
+pub fn add_header(response: &mut Response, name: &str, value: &str) {
     response.headers.set(name, value) else _ { return }
 }

@@ -12,6 +12,9 @@ pub const DEFAULT_DB_PATH: &str = "kraken-site.db"
 
 pub const DEFAULT_KRAKEN_BIN: &str = "kraken"
 
+/// Where the public website is.
+pub const DEFAULT_HOME: &str = "https://kraken.thesunset.live"
+
 /// The public repository. Without an address, `site/css/site.css` hides the links to it.
 pub const DEFAULT_GITHUB: &str = "https://github.com/lenajeremy/kraken-lang"
 
@@ -22,6 +25,10 @@ pub struct Config {
     pub site_dir: str
     pub docs_dir: str
     pub db_path: str
+    /// The database of the package index. It has to stay when the server is replaced. Without it, there is no index.
+    pub packages_db: str
+    /// The public address of this website, without a slash at the end.
+    pub home: str
     pub kraken_bin: str
     pub sandbox_bin: str
     pub download_dir: str
@@ -38,6 +45,8 @@ pub struct Config {
             site_dir: str(DEFAULT_SITE_DIR),
             docs_dir: str(DEFAULT_DOCS_DIR),
             db_path: str(DEFAULT_DB_PATH),
+            packages_db: str(""),
+            home: str(DEFAULT_HOME),
             kraken_bin: str(DEFAULT_KRAKEN_BIN),
             sandbox_bin: str(""),
             download_dir: str(""),
@@ -48,7 +57,7 @@ pub struct Config {
     }
 
     /// Loads configuration from environment variables (`KRAKEN_HOST`, `KRAKEN_PORT` / `PORT`,
-    /// `KRAKEN_SITE_DIR`, `KRAKEN_DOCS_DIR`, `KRAKEN_DB_PATH`, `KRAKEN_BIN`, `KRAKEN_SANDBOX`, `KRAKEN_DOWNLOAD_DIR`,
+    /// `KRAKEN_SITE_DIR`, `KRAKEN_DOCS_DIR`, `KRAKEN_DB_PATH`, `KRAKEN_PACKAGES_DB`, `KRAKEN_HOME`, `KRAKEN_BIN`, `KRAKEN_SANDBOX`, `KRAKEN_DOWNLOAD_DIR`,
     /// `KRAKEN_VISITOR_HEADER`, `KRAKEN_GITHUB`) and applies any CLI flag overrides.
     pub fn load(args: &[str]) -> Config fails str {
         let mut cfg = Config.defaults()
@@ -85,6 +94,15 @@ pub struct Config {
         if db_path.is_some() {
             let value = db_path else str("")
             if !value.is_empty() { cfg.db_path = value }
+        }
+
+        // Pier says in the second one where a database is that stays. The launcher takes it away if it can't be used.
+        cfg.packages_db = os.env("KRAKEN_PACKAGES_DB") else (os.env("DATABASE_PATH") else str(""))
+
+        let home = os.env("KRAKEN_HOME")
+        if home.is_some() {
+            let value = home else str("")
+            if !value.is_empty() { cfg.home = value }
         }
 
         let kraken_bin = os.env("KRAKEN_BIN")
@@ -140,6 +158,12 @@ pub struct Config {
             } else if arg == "--db" {
                 self.db_path = try next_value(args, i, "--db")
                 i += 2
+            } else if arg == "--packages-db" {
+                self.packages_db = try next_value(args, i, "--packages-db")
+                i += 2
+            } else if arg == "--home" {
+                self.home = try next_value(args, i, "--home")
+                i += 2
             } else if arg == "--kraken-bin" {
                 self.kraken_bin = try next_value(args, i, "--kraken-bin")
                 i += 2
@@ -160,7 +184,7 @@ pub struct Config {
 }
 
 pub fn usage() -> &str {
-    return "usage: kraken-site [--host ADDR] [--port PORT] [--site-dir DIR] [--docs-dir DIR] [--db PATH] [--kraken-bin PATH] [--sandbox PATH] [--download-dir DIR] [--github URL]\n\nEnvironment variables:\n  KRAKEN_HOST      bind address (default: 127.0.0.1)\n  KRAKEN_PORT/PORT listen port (default: 8080)\n  KRAKEN_SITE_DIR  static site directory (default: site)\n  KRAKEN_DOCS_DIR  markdown docs directory (default: docs)\n  KRAKEN_DB_PATH   SQLite database path (default: kraken-site.db)\n  KRAKEN_BIN       kraken compiler path (default: kraken)\n  KRAKEN_SANDBOX   optional Linux sandbox binary path\n  KRAKEN_DOWNLOAD_DIR  folder with install.sh and the archives (default: none)\n  KRAKEN_VISITOR_HEADER  header of a trusted proxy with the address of the visitor (default: none)\n  KRAKEN_GITHUB    repository URL for {{github}} links"
+    return "usage: kraken-site [--host ADDR] [--port PORT] [--site-dir DIR] [--docs-dir DIR] [--db PATH] [--packages-db PATH] [--home URL] [--kraken-bin PATH] [--sandbox PATH] [--download-dir DIR] [--github URL]\n\nEnvironment variables:\n  KRAKEN_HOST      bind address (default: 127.0.0.1)\n  KRAKEN_PORT/PORT listen port (default: 8080)\n  KRAKEN_SITE_DIR  static site directory (default: site)\n  KRAKEN_DOCS_DIR  markdown docs directory (default: docs)\n  KRAKEN_DB_PATH   SQLite database path (default: kraken-site.db)\n  KRAKEN_PACKAGES_DB  database of the package index (default: no index)\n  KRAKEN_HOME      public address of this website (default: https://kraken.thesunset.live)\n  KRAKEN_BIN       kraken compiler path (default: kraken)\n  KRAKEN_SANDBOX   optional Linux sandbox binary path\n  KRAKEN_DOWNLOAD_DIR  folder with install.sh and the archives (default: none)\n  KRAKEN_VISITOR_HEADER  header of a trusted proxy with the address of the visitor (default: none)\n  KRAKEN_GITHUB    repository URL for {{github}} links"
 }
 
 fn env_first(primary: &str, fallback: &str) -> str? {

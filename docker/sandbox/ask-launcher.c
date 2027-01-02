@@ -2,11 +2,14 @@
  *
  *   ask-launcher run       compiles and runs the program on stdin
  *   ask-launcher format    formats it
+ *   ask-launcher read FILE    describes the package in FILE as JSON. It isn't on stdin, because it is no text
  *
  * The website starts this, with the rights of the website, which are none. The first line of stderr is always from here
- * and says which stage ended last: `compile`, `run`, `format`, or `nothing` if there was a problem before that. Behind
+ * and says which stage ended last: `compile`, `run`, `format`, `read`, or `nothing` if there was a problem before that. Behind
  * it comes what the stage has written to stderr. The exit code is that of the stage, or 125 for a problem. */
+#define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -51,13 +54,18 @@ int main(int argc, char** argv) {
     char kind = 0;
     if (argc == 2 && strcmp(argv[1], "run") == 0) kind = TO_RUN;
     if (argc == 2 && strcmp(argv[1], "format") == 0) kind = TO_FORMAT;
-    if (kind == 0) give_up("usage", "ask-launcher run|format");
+    if (argc == 3 && strcmp(argv[1], "read") == 0) kind = TO_READ;
+    if (kind == 0) give_up("usage", "ask-launcher run|format|read FILE");
     signal(SIGPIPE, SIG_IGN);
 
+    int from = kind == TO_READ ? open(argv[2], O_RDONLY | O_CLOEXEC) : 0;
+    if (from < 0) give_up(argv[2], strerror(errno));
     /* One byte more than allowed, to see if there is more. */
-    static unsigned char request[ASK_HEAD + MOST_TEXT + 1];
-    size_t len = read_all(0, request + ASK_HEAD, MOST_TEXT + 1);
-    if (len > MOST_TEXT) give_up("the program", "it has more than 64 KB");
+    size_t most = most_for((unsigned char)kind);
+    unsigned char* request = malloc(ASK_HEAD + most + 1);
+    if (request == NULL) give_up("memory", strerror(errno));
+    size_t len = read_all(from, request + ASK_HEAD, most + 1);
+    if (len > most) give_up("the program", kind == TO_READ ? "it has more than 24 MB" : "it has more than 64 KB");
     memcpy(request, ASK, 4);
     request[4] = (unsigned char)kind;
     put_length(request + 5, (uint32_t)len);
@@ -83,6 +91,7 @@ int main(int argc, char** argv) {
     const char* stage = head[4] == COMPILED    ? "compile\n"
                         : head[4] == RAN       ? "run\n"
                         : head[4] == FORMATTED ? "format\n"
+                        : head[4] == HAS_READ  ? "read\n"
                                                : "nothing\n";
     bool written = write_all(1, text, out) && write_all(2, (const unsigned char*)stage, strlen(stage)) &&
                    write_all(2, text + out, err);

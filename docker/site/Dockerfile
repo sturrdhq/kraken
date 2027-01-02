@@ -4,7 +4,7 @@
 # The builds here use two processor cores, because other apps live on the same server.
 FROM debian:trixie-slim AS base
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates clang libc6-dev \
+    && apt-get install -y --no-install-recommends ca-certificates clang git libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY kraken /usr/local/bin/kraken
 COPY sandbox /opt/sandbox

@@ -3,6 +3,7 @@
  *   sandbox compile DIR UID    turn DIR/main.kr into DIR/main
  *   sandbox run DIR UID        run DIR/main
  *   sandbox format DIR UID     print DIR/main.kr, formatted
+ *   sandbox read DIR UID       describe the package in DIR/packs as JSON, for the package index
  *
  * It is made for a normal Pier app container, where namespaces and nested
  * cgroups are blocked. It uses what still works there:
@@ -15,7 +16,7 @@
  * If any of these cannot be set up, nothing runs.
  *
  * DIR has to be directly inside TMPDIR, or inside /tmp if there is no TMPDIR. The
- * compile stage gives a new folder to the job's user. See `take_folder`.
+ * compile and the read stage give a new folder to the job's user. See `take_folder`.
  *
  * Give every job that runs at the same time its own UID, from 20000 to 29999.
  * Everything that runs as that user is killed at the end. UID + 10000 is used
@@ -74,8 +75,13 @@ static const Limits COMPILE = {10, 8, 1024 * MIB, 32, 32 * MIB, 128, 64 * 1024};
 static const Limits RUN = {5, 3, 384 * MIB, 64, 0, 16, 256 * 1024};
 /* The formatted code can be larger than the code, because of the spaces in front of the lines. */
 static const Limits FORMAT = {5, 3, 1024 * MIB, 32, 0, 16, 1024 * 1024};
+/* git writes each pack once more, and the files of a package come out of it. */
+static const Limits READ = {10, 8, 1024 * MIB, 32, 32 * MIB, 128, 1024 * 1024};
 
-typedef enum Stage { TO_COMPILE, TO_RUN, TO_FORMAT } Stage;
+typedef enum Stage { TO_COMPILE, TO_RUN, TO_FORMAT, TO_READ } Stage;
+
+/* The only file in the new folder of a job. */
+static const char* source_of(Stage stage) { return stage == TO_READ ? "packs" : "main.kr"; }
 
 static int status_fd = -1; /* the child reports a failed setup here */
 
@@ -130,11 +136,13 @@ static void limit_files(Stage stage, const char* dir) {
         /* The code is its input, so it does not need the folder of the job. */
         allow(rules, "/usr", READ_TREE | EXECUTE, true);
         allow(rules, "/etc/ld.so.cache", READ_FILE, false);
-    } else if (stage == TO_COMPILE) {
+    } else if (stage == TO_COMPILE || stage == TO_READ) {
         allow(rules, "/usr", READ_TREE | EXECUTE, true);
         allow(rules, "/etc/ld.so.cache", READ_FILE, false);
         allow(rules, "/dev/null", READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE, true);
-        /* The compiler makes folders in there for a program with many functions. */
+        /* git makes the names of its files from it. */
+        if (stage == TO_READ) allow(rules, "/dev/urandom", READ_FILE, true);
+        /* The compiler makes folders in there for a program with many functions, and git for a repository. */
         allow(rules, dir,
               READ_TREE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG |
                   LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE |
@@ -187,7 +195,7 @@ static const int RUN_ALLOWED[] = {
 #endif
 };
 
-/* `kraken` and `clang` need many calls, so this list says what is refused. */
+/* `kraken`, `clang` and `git` need many calls, so this list says what is refused. */
 static const int COMPILE_REFUSED[] = {
     SYS_socket, SYS_socketpair, SYS_connect, SYS_bind, SYS_listen, SYS_accept, SYS_accept4,
     SYS_sendto, SYS_sendmsg, SYS_sendmmsg, SYS_io_uring_setup, SYS_io_uring_enter,
@@ -324,7 +332,7 @@ static _Noreturn void child(Stage stage, const Limits* l, const char* dir, uid_t
     status_fd = 3;
     if (syscall(SYS_close_range, 4u, ~0u, 0) != 0) child_fail("close_range");
     if (setsid() < 0) child_fail("setsid");
-    if (stage != TO_COMPILE && chdir("/") != 0) child_fail("/");
+    if (stage != TO_COMPILE && stage != TO_READ && chdir("/") != 0) child_fail("/");
 
     /* If the container runs out of memory, jobs go first and not the server. */
     int oom = open("/proc/self/oom_score_adj", O_WRONLY);
@@ -369,6 +377,14 @@ static _Noreturn void child(Stage stage, const Limits* l, const char* dir, uid_t
         char* env[] = {"PATH=/usr/local/bin:/usr/bin", tmp, NULL};
         char* args[] = {"kraken", "build", "main.kr", "-o", "main", NULL};
         execve("/usr/local/bin/kraken", args, env);
+    } else if (stage == TO_READ) {
+        char tmp[4096];
+        snprintf(tmp, sizeof(tmp), "TMPDIR=%s", dir);
+        /* git takes no settings from outside of the job, and never asks anybody. */
+        char* env[] = {"PATH=/usr/local/bin:/usr/bin", tmp, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+                       "GIT_TERMINAL_PROMPT=0", NULL};
+        char* args[] = {"kraken", "docs", "--json", "--packs", "packs", NULL};
+        execve("/usr/local/bin/kraken", args, env);
     } else {
         /* The C library would reserve 64 MiB of address space for each thread that allocates. */
         char* env[] = {"MALLOC_ARENA_MAX=1", NULL};
@@ -391,28 +407,28 @@ static int64_t now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-/* Says if a folder has main.kr and nothing else. A link does not count as main.kr. */
-static bool has_only_source(DIR* folder) {
+/* Says if a folder has this file and nothing else. A link does not count as the file. */
+static bool has_only(DIR* folder, const char* file) {
     bool source = false;
     errno = 0;
     for (struct dirent* e; (e = readdir(folder)) != NULL; errno = 0) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-        if (strcmp(e->d_name, "main.kr") != 0) return false;
+        if (strcmp(e->d_name, file) != 0) return false;
         source = true;
     }
     struct stat st;
     return errno == 0 && source &&
-           fstatat(dirfd(folder), "main.kr", &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+           fstatat(dirfd(folder), file, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
            S_ISREG(st.st_mode) && st.st_nlink == 1;
 }
 
-/* Checks the folder of the job. The compile stage gives a new one to the job's user. The format
- * stage needs a new one too, but keeps it for root.
+/* Checks the folder of the job. The compile and the read stage give a new one to the job's user. The
+ * format stage needs a new one too, but keeps it for root.
  *
  * This is root, so it must not give away anything else. The folder has to be
  * directly inside the one where `fs.make_temp_dir` of the server makes it, and no
  * part of the path can be a symbolic link. A new folder belongs to root, nobody
- * else can open it, and it has only main.kr. The owner is changed through the open
+ * else can open it, and it has only one file, see `source_of`. The owner is changed through the open
  * folder and not by its name, so it is always the one that was checked.
  *
  * The other steps use the name again. Nobody can put another folder there: only
@@ -450,7 +466,7 @@ static void take_folder(Stage stage, const char* dir, uid_t uid) {
     if (fd < 0) parent_fail(dir);
     close(outside);
     if (fstat(fd, &st) != 0) parent_fail(dir);
-    if (st.st_uid == uid && stage != TO_FORMAT) {
+    if (st.st_uid == uid && (stage == TO_COMPILE || stage == TO_RUN)) {
         close(fd);
         return;
     }
@@ -460,13 +476,13 @@ static void take_folder(Stage stage, const char* dir, uid_t uid) {
     }
     DIR* folder = fdopendir(fd);
     if (folder == NULL) parent_fail(dir);
-    if (st.st_uid != 0 || (st.st_mode & 0777) != 0700 || !has_only_source(folder)) {
+    if (st.st_uid != 0 || (st.st_mode & 0777) != 0700 || !has_only(folder, source_of(stage))) {
         fprintf(stderr, "sandbox: DIR must be %sa mode-700 folder owned by root "
-                        "containing only main.kr\n",
-                stage == TO_COMPILE ? "owned by UID, or be " : "");
+                        "containing only %s\n",
+                stage == TO_COMPILE ? "owned by UID, or be " : "", source_of(stage));
         exit(125);
     }
-    if (stage == TO_COMPILE && fchown(fd, uid, uid) != 0) {
+    if (stage != TO_FORMAT && fchown(fd, uid, uid) != 0) {
         parent_fail("could not change owner of DIR");
     }
     closedir(folder);
@@ -551,11 +567,12 @@ int main(int argc, char** argv) {
         [TO_COMPILE] = {"compile", "compiling", &COMPILE},
         [TO_RUN] = {"run", "the program", &RUN},
         [TO_FORMAT] = {"format", "formatting", &FORMAT},
+        [TO_READ] = {"read", "reading the package", &READ},
     };
     size_t stage = 0;
     while (argc == 4 && stage < COUNT(STAGES) && strcmp(argv[1], STAGES[stage].name) != 0) stage++;
     if (argc != 4 || stage == COUNT(STAGES)) {
-        fprintf(stderr, "usage: sandbox compile|run|format DIR UID\n");
+        fprintf(stderr, "usage: sandbox compile|run|format|read DIR UID\n");
         return 125;
     }
     const Limits* l = STAGES[stage].limits;

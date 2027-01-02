@@ -209,6 +209,118 @@ check "nothing outside is changed by it" "$(outside)" "$before"
 mv /usr/local/bin/kraken-real /usr/local/bin/kraken
 check "programs still run" "$(ask run <<<"$hello")" "0 hello 42| run"
 
+# ---- reading a package ----
+# The compiler only gets its one fixed command, so a small script can take its place. It uses git as the real one does.
+mv /usr/local/bin/kraken /usr/local/bin/kraken-real
+cat >/usr/local/bin/kraken <<'SH'
+#!/bin/sh
+[ "$*" = "docs --json --packs packs" ] || exit 9
+size=$(wc -c <packs)
+[ "$size" -lt 1000000 ] || { echo "$size bytes"; exit 0; }
+git init -q --bare repo && git -C repo index-pack --stdin <packs >/dev/null || exit 8
+tree=$(git -C repo cat-file --batch-check --batch-all-objects | sed -n 's/ commit .*//p')
+git -C repo ls-tree -r --name-only "$tree" | tr '\n' ' '; git -C repo show "$tree:kraken.toml"
+touch left-over; mkdir -p deep/er; echo warned >&2; exit 3
+SH
+chmod 755 /usr/local/bin/kraken
+mkdir "$top/package"; (cd "$top/package" && git init -q . && echo 'name = "colors"' >kraken.toml && mkdir src && echo x >src/colors.kr &&
+    printf '#!/bin/sh\ntouch /tmp/hook-ran\n' >.git/hooks/post-checkout && chmod 755 .git/hooks/post-checkout && git add . &&
+    git -c user.name=a -c user.email=a@b.c commit -qm one && git rev-list --objects HEAD | cut -d' ' -f1 | git pack-objects -q --stdout >"$top/packs") || echo "        no pack"
+head -c $((24 * 1024 * 1024)) /dev/zero >"$top/largest"; (cat "$top/largest"; echo) >"$top/too-large"; : >"$top/no-packs"
+chmod 644 "$top/packs" "$top/largest" "$top/too-large" "$top/no-packs"
+reads() { site ask-launcher read "$1" >"$top/out" 2>"$top/err"; echo "$? $(head -c 200 "$top/out" | tr '\n' '|') $(tr '\n' '|' <"$top/err")"; }
+check "a package is read, with git" "$(reads "$top/packs")" '3 kraken.toml src/colors.kr name = "colors"| read|warned|'
+check "a package can have 24 MB" "$(reads "$top/largest")" "0 25165824 bytes| read|"
+check "one more isn't allowed" "$(reads "$top/too-large" | cut -d'|' -f1)" "125  nothing"
+check "no pack is no package, but an answer" "$(reads "$top/no-packs" | cut -d' ' -f1,3 | cut -d'|' -f1)" "8 read"
+check "a package that isn't there" "$(reads /nowhere | cut -d'|' -f1)" "125  nothing"
+check "the website can't read a file of root this way" "$(chmod 600 "$top/packs"; reads "$top/packs" | cut -d'|' -f1)" "125  nothing"
+chmod 644 "$top/packs"
+for n in 1 2 3; do (site ask-launcher read "$top/largest" >"$top/out$n" 2>/dev/null) & asking[n]=$!; done
+check "a program runs next to three packages" "$(mv /usr/local/bin/kraken /usr/local/bin/kraken-read; cp -p /usr/local/bin/kraken-real /usr/local/bin/kraken; ask run <<<"$hello")" "0 hello 42| run"
+wait "${asking[@]}"; unset asking
+soon 50 nothing_left; check "nothing is left of the packages" "$(of_jobs) $(folders)" "0 0"
+check "no hook of a package has run" "$(ls /tmp/hook-ran 2>/dev/null)" ""
+# Killed while the file is being written, and while it is being read.
+printf '#!/bin/sh\nsleep 5\n' >/usr/local/bin/kraken; chmod 755 /usr/local/bin/kraken
+for i in $(seq 20); do
+    (site ask-launcher read "$top/largest" >/dev/null 2>&1) & asking=$!
+    sleep "0.$(printf %03d $((RANDOM % 120)))"; door=$(busy_door); [ -n "$door" ] || { sleep 0.2; door=$(busy_door); }
+    [ -z "$door" ] || kill -9 "$door" 2>/dev/null
+    wait "$asking"
+done
+soon 80 nothing_left; check "packages whose doors are killed leave nothing" "$(of_jobs) $(folders)" "0 0"
+rm -f /usr/local/bin/kraken /usr/local/bin/kraken-read; mv /usr/local/bin/kraken-real /usr/local/bin/kraken
+check "programs still run after that" "$(ask run <<<"$hello")" "0 hello 42| run"
+stop
+
+# ---- the database of the package index ----
+index=/srv/index; rm -rf $index; mkdir -m 755 $index
+owners() { (cd $index && stat -c '%n %a %u:%g' . data.db* | tr '\n' ' '); }
+# A website that says which path it has got. Root can't look at the variables of another user here.
+says_path=(/bin/sh -c 'echo "path: ${DATABASE_PATH-none}"; exec sleep 600')
+# What the website has got: its groups, and the path.
+of_site() { soon 30 'grep -q "^path: " "$top/log"'; echo "$(sed -n 's/^Groups:[ \t]*//p' "/proc/$(named sleep "$launcher" | head -1)/status" | tr -d ' ') $(sed -n 's/^path: //p' "$top/log")"; }
+DATABASE_PATH=$index/data.db start "$top/attack" rights; wait "$launcher"; code=$?; launcher=
+grep -v '^launcher:' "$top/log" | cut -c1-200
+check "with an index, the website can't get out of its user either" $code 0
+check "the database belongs to root and the group" "$(owners)" ". 2770 0:10000 data.db 660 0:10000 "
+# Two versions of the website at the same time.
+both() { setpriv --reuid="$1" --regid="$1" --groups=10000 --no-new-privs --inh-caps=-all sh -c "$2"; }
+both 10005 "umask 007; echo one >$index/data.db-wal"; both 10006 "echo two >>$index/data.db-wal" && check "two versions can use it together" "$(tr '\n' ' ' <$index/data.db-wal)" "one two "
+for user in 10005 19500 20001; do check "user $user can't look in without the group" "$(as $user sh -c "cat $index/data.db-wal; ls $index" 2>&1 | grep -vc 'Permission denied')" 0; done
+DATABASE_PATH=$index/data.db start "${says_path[@]}"
+check "the next start takes the files of an earlier one" "$(owners)" ". 2770 0:10000 data.db 660 0:10000 data.db-wal 660 0:10000 "
+check "the website has the group and the path" "$(of_site)" "10000 $index/data.db"
+# The same program as root, to see that it finds the file if nothing stops it.
+look="import \"std/fs\"
+fn main() {
+    let text = fs.read_file(\"$index/data.db-wal\") else _ { str(\"closed\") }
+    let names = fs.list_dir(\"$index\") else _ {
+        print(text.trim(), \"closed\")
+        return
+    }
+    print(text.len(), names.len())
+}"
+echo "$look" >"$top/look.kr"
+check "a program that looks for the database finds it as root" "$(cd "$top" && kraken run look.kr 2>&1 | tail -1)" "8 2"
+check "a job can't see the database" "$(ask run <<<"$look")" "0 closed closed| run"
+mv /usr/local/bin/kraken /usr/local/bin/kraken-real
+printf '#!/bin/sh\n(cat %s; ls %s) 2>&1 | grep -c "Permission denied"\n' "$index/data.db-wal" $index >/usr/local/bin/kraken; chmod 755 /usr/local/bin/kraken
+check "a job that reads a package can't see it either" "$(reads "$top/packs")" "0 2| read|"
+mv /usr/local/bin/kraken-real /usr/local/bin/kraken
+stop
+# SQLite deletes the files beside the database and makes them again, and the other version can do that at any moment.
+setpriv --reuid=10005 --regid=10005 --groups=10000 --no-new-privs --inh-caps=-all "$top/attack" journal $index/data.db-journal & changing=$!
+without=0
+for _ in $(seq 60); do DATABASE_PATH=$index/data.db launcher /bin/sh -c '[ -n "${DATABASE_PATH:-}" ]' >>"$top/journal" 2>&1 || without=$((without + 1)); done
+kill "$changing"; wait "$changing" 2>/dev/null; rm -f $index/data.db-journal
+check "60 starts while a journal comes and goes: all have the index" "$without $(head -n 1 "$top/journal")" "0 "
+for word in off OFF 0 false; do
+    DATABASE_PATH=$index/data.db KRAKEN_INDEX=$word start "${says_path[@]}"
+    check "$word switches the index off" "$(of_site) $(grep '^launcher' "$top/log")" " none launcher: the package index is switched off"
+    stop
+done
+for word in on ""; do
+    check "\"$word\" leaves the index on" "$(DATABASE_PATH=$index/data.db KRAKEN_INDEX=$word launcher /bin/sh -c 'echo "${DATABASE_PATH:-none}"' 2>&1)" "$index/data.db"
+done
+no_index() { # NAME PATH [WHAT THE LOG HAS TO NAME]: the website starts, but has no index, and nothing outside has changed
+    DATABASE_PATH=$2 start "${says_path[@]}"
+    check "$1: a website without an index" "$(of_site) $(grep -cF "launcher: the website has no package index, because of ${3:-the folder of $2}: " "$top/log") $(outside)" " none 1 $before"
+    stop
+}
+rm -f $index/data.db-wal; ln -s /srv/outside/b $index/data.db-wal; no_index "a link beside it" $index/data.db $index/data.db-wal
+rm -f $index/data.db-wal; ln /srv/outside/folder/a $index/data.db-wal; no_index "a second name of a file" $index/data.db $index/data.db-wal
+rm -f $index/data.db-wal; mkdir $index/data.db-wal; no_index "a folder beside it" $index/data.db $index/data.db-wal
+rmdir $index/data.db-wal; mkfifo $index/data.db-wal; no_index "a pipe beside it" $index/data.db $index/data.db-wal
+rm -f $index/data.db-wal; echo x >$index/data.db-wal; chown 20001 $index/data.db-wal; no_index "a file of a job" $index/data.db $index/data.db-wal
+rm -f $index/data.db-wal; chown 1000 $index; no_index "a folder of somebody else" $index/data.db; chown 0 $index
+chmod 01777 $index; no_index "a folder for everybody, such as /tmp" $index/data.db; check "it stays for everybody" "$(stat -c '%a %u:%g' $index)" "1777 0:10000"; chmod 00755 $index
+ln -s $index /srv/index-link; no_index "a link to the folder" /srv/index-link/data.db; rm -f /srv/index-link
+for path in "" data.db /data.db $index/ /nowhere/data.db; do no_index "the path '$path'" "$path"; done
+start "${says_path[@]}"
+check "without a path, there is no index and no word about it" "$(of_site) $(grep -c index "$top/log")" " none 0"
+
 # ---- the end ----
 (ask run <<<"$spin" >/dev/null) & asking=$!
 soon 80 running
@@ -234,4 +346,4 @@ echo "        one program: $(times direct) ms with the sandbox alone, $(times th
 stop
 
 echo "$good of $((good + red)) passed"
-[ $red = 0 ] && [ $good -ge 59 ]
+[ $red = 0 ] && [ $good -ge 103 ]

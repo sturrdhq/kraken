@@ -1,4 +1,3 @@
-import "std/clock"
 import "std/exec"
 import { Output } from "std/exec"
 import "std/fs"
@@ -13,6 +12,8 @@ const COMPILE_TIMEOUT_MS: int = 8000
 const RUN_TIMEOUT_MS: int = 5000
 
 const FMT_TIMEOUT_MS: int = 5000
+
+const READ_TIMEOUT_MS: int = 10000
 
 /// The launcher has shorter limits and always answers before this: 2 s to read a request, 5 s until there is a place,
 /// 13 s to compile, 8 s to run, and the time to clean up.
@@ -60,8 +61,8 @@ pub struct Runner {
         let job = Job.Run(program: program.copy())
         return when try self.finish(job, visitor) {
             Ran(ran) { ran }
-            Formatted(_) { fail Trouble.Broken }
             Failed(trouble) { fail trouble }
+            _ { fail Trouble.Broken }
         }
     }
 
@@ -69,9 +70,21 @@ pub struct Runner {
         try self.wait_for_turn(visitor)
         let job = Job.Format(program: program.copy())
         return when try self.finish(job, visitor) {
-            Ran(_) { fail Trouble.Broken }
             Formatted(formatted) { formatted }
             Failed(trouble) { fail trouble }
+            _ { fail Trouble.Broken }
+        }
+    }
+
+    /// Lets the compiler describe a package. `packs` is what git servers have sent, in the form for
+    /// `kraken docs --json --packs`. Only one is read at a time, so visitors always have a place left.
+    pub fn read_package(&self, packs: [u8]) -> PackageRead fails Trouble {
+        let visitor = "the package index"
+        try self.wait_for_turn(visitor)
+        return when try self.finish(Job.Read(packs: packs), visitor) {
+            Read(read) { read }
+            Failed(trouble) { fail trouble }
+            _ { fail Trouble.Broken }
         }
     }
 
@@ -121,11 +134,20 @@ fn leave(here: &mut Here, visitor: str) -> int {
 enum Job {
     Run(program: Program)
     Format(program: Program)
+    Read(packs: [u8])
+}
+
+/// What came of reading a package.
+pub enum PackageRead {
+    Json(text: str)
+    // What its author has to change.
+    Wrong(error: str)
 }
 
 enum Done {
     Ran(ran: Ran)
     Formatted(formatted: Formatted)
+    Read(read: PackageRead)
     Failed(trouble: Trouble)
 }
 
@@ -141,6 +163,7 @@ fn done_job(tools: &Tools, job: &Job) -> Done fails Trouble {
     return when job {
         Run(program) { Done.Ran(try tools.run_program(program)) }
         Format(program) { Done.Formatted(try tools.format_program(program)) }
+        Read(packs) { Done.Read(try tools.read_package(packs)) }
     }
 }
 
@@ -173,6 +196,37 @@ struct Tools {
             program,
             &(try start(&self.kraken_bin, &args, &program.code, "", FMT_TIMEOUT_MS)),
         )
+    }
+
+    /// The packs go through a file, because the input of a program is always text in Kraken.
+    fn read_package(&self, packs: &[u8]) -> PackageRead fails Trouble {
+        let tmp = try make_folder()
+        let out = self.read_in(&tmp, packs) else err {
+            remove_folder(&tmp)
+            fail err
+        }
+        remove_folder(&tmp)
+        return try read_answer(&out)
+    }
+
+    fn read_in(&self, tmp: &str, packs: &[u8]) -> Output fails Trouble {
+        let file = path.join(tmp, "packs")
+        fs.write_bytes(&file, packs) else err {
+            os.eprint(&f"could not write `{file}`: {err}")
+            fail Trouble.Broken
+        }
+        if self.sandbox_bin.is_empty() {
+            let args = [str("docs"), str("--json"), str("--packs"), str("packs")]
+            return try start(&self.kraken_bin, &args, "", tmp, READ_TIMEOUT_MS)
+        }
+        let last = last_stage(
+            try start(&self.sandbox_bin, &[str("read"), file], "", "", LAUNCHER_TIMEOUT_MS),
+        )
+        if last.name != "read" || last.out.code == 125 {
+            os.eprint(&f"the launcher couldn't read a package: {last.out.stderr.trim()}")
+            fail Trouble.Broken
+        }
+        return last.out
     }
 
     /// Gives a program to the launcher, and waits until the job has ended. If the launcher or the sandbox doesn't work,
@@ -329,10 +383,10 @@ fn has_extern(code: &str) -> bool {
 }
 
 fn is_word(byte: u8) -> bool {
-    return byte == '_' as u8 ||
-        byte >= '0' as u8 && byte <= '9' as u8 ||
-        byte >= 'a' as u8 && byte <= 'z' as u8 ||
-        byte >= 'A' as u8 && byte <= 'Z' as u8
+    return byte == '_' ||
+        byte >= '0' && byte <= '9' ||
+        byte >= 'a' && byte <= 'z' ||
+        byte >= 'A' && byte <= 'Z'
 }
 
 /// What the formatter has said about a program.
@@ -343,6 +397,19 @@ fn formatted(program: &Program, out: &Output) -> Formatted fails Trouble {
     if out.code == 0 { return Formatted.Code(out.stdout.copy()) }
     let msg = non_empty_error(&out.stderr, &out.stdout)
     return Formatted.Wrong(msg.replace("<stdin>", &program.file))
+}
+
+/// What the compiler has said about a package. The sandbox ends with 124 after its time limit, and with 123 if there
+/// was too much output.
+fn read_answer(out: &Output) -> PackageRead fails Trouble {
+    if out.timed_out || out.code == 124 {
+        return PackageRead.Wrong("error: it takes too long to read this package")
+    }
+    if out.cut || out.code == 123 {
+        return PackageRead.Wrong("error: the description of this package is too large")
+    }
+    if out.code == 0 { return PackageRead.Json(out.stdout.copy()) }
+    return PackageRead.Wrong(compile_error(out))
 }
 
 // If one of these three does not work, the reason goes to the log of the server.

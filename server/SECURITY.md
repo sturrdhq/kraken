@@ -10,10 +10,12 @@ Everybody can use the website without an account. There are no cookies and no pa
 | `GET /install.sh`, `/download/...` | One of nine fixed files, from memory | A list of names that is read at the start (`downloads.kr`). An address never becomes a path |
 | `GET /search?q=` | A search in the text of the docs | At most 200 characters, and each word counts once. The words are quoted for FTS5 and bound as a value, never part of the SQL |
 | `POST /api/share`, `GET /api/share/:id` | Keeps a program for 1 minute to 24 hours | 64 KB and 5,000 lines each. 20 at the same time for each visitor, then `429`. 2,000 for all together, about 200 MB on the disk, then `503`. The names have 128 random bits |
+| `GET /packages`, `/api/packages?q=` | Shows and searches packages | At most 200 characters, quoted for FTS5 and bound as a value |
+| `POST /packages/add`, `/api/packages` | **Loads a stranger's repository** and makes pages from it | See [Reading a package](#reading-a-package) |
 | `POST /api/fmt` | `kraken fmt` in the sandbox | See below |
 | `POST /api/run` | **Compiles and runs the program of a stranger** in the sandbox | See below |
 
-`POST` needs `application/json`, so another website can't send one from a visitor's browser. Every answer of the website has a strict `Content-Security-Policy`, `nosniff` and `X-Frame-Options: DENY`. A shared program is only shown as text.
+`POST` needs `application/json`, so another website can't send one from a visitor's browser. Only `/packages/add` takes a form, because it has to work without JavaScript. Another website could send that one, but all it can do is add a public address, which anybody can do anyway. Every answer of the website has a strict `Content-Security-Policy`, `nosniff` and `X-Frame-Options: DENY`. A shared program is only shown as text.
 
 A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON is read straight into three fields, so everything else in it takes no memory. A connection ends after 100 requests. At most 128 MB can wait for slow visitors.
 
@@ -21,21 +23,33 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 
 The container starts one small C program as root, `docker/sandbox/launcher.c`. It starts the website as the user `site`, who has no rights: this user can't change the files of the website, the compiler or the sandbox, and can only write to the database and to `/tmp`.
 
-Only root can give each job a user of its own. So the launcher does the jobs of the playground, and the website asks it through a local socket. There are two requests: "compile and run this text" and "format this text". A request has no path, no user, no number of a job and no option.
+Only root can give each job a user of its own. So the launcher does the jobs of the playground, and the website asks it through a local socket. There are three requests: "compile and run this text", "format this text" and "describe this package". A request has no path, no user, no number of a job and no option.
 
 - Only root and `site` can open the socket, and the launcher asks Linux who the other side is.
 - A job gets one of the two places when its whole request is there. A request has 2 seconds to arrive, and 8 can be open at once.
 - Each request is read by a process of its own. The first process of the launcher never touches what the website sends, so the website can't stop it. It ends everything that takes too long.
 - `site` is another user number at each start. The launcher gives it the folder of the database, but only if that belonged to root or to an earlier `site`. If anybody else owns the folder, the website doesn't start. So a disk that is mounted there later needs root as its owner, and two containers can't use it at the same time.
+- The database of the package index is in another folder, which Pier names in `DATABASE_PATH`. Two versions of the website use it at once during a deployment, and each has another user number. So the folder stays with root, and a fixed group (10000) can write in it. Only the website is in this group, and never a job. The launcher only gives the four files of the database to the group. If one of them is a link, has a second name, or belongs to somebody else, the website starts without the index, and the log says why.
 - `site` can have at most 320 processes and threads. So the website can't use up what the launcher needs to end a job.
 - The folder of a job is in `/run/jobs`, where only root can make something. A helper with the user of the job empties it, and root only deletes the empty folder. So a link or a very deep folder of a job never leads root anywhere.
 - The user of a job is used again only when all its processes have ended and its folder is gone.
 - The launcher keeps 5 of the rights of root: to give a folder away, to open it, to end processes, and to change the user and the group.
 - If the website ends, so do the launcher and all jobs. Pier then starts the container again.
 
-**What somebody who takes over the website could still do:** read and change shared programs, show other pages to visitors until the next start, use the network of the container, and start programs in the sandbox.
+**What somebody who takes over the website could still do:** read and change shared programs and the package index, show other pages to visitors until the next start, use the network of the container, and start programs in the sandbox.
 
 `docker/sandbox/launcher-test.sh` attacks all of this from the place of the website.
+
+### After somebody has taken over the website
+
+The bad version still runs while the repaired one starts, and both can write in the folder of the package index. So the bad one can break the database in a way that ends the new website at once, and Pier would keep the bad one. What is in the database is also from the attacker. So:
+
+1. `pier env set KRAKEN_INDEX=off --project kraken`, then deploy the repaired version. It starts without the index and never opens that folder. Its pages about packages say that there is no index right now.
+2. Wait until the old version has ended.
+3. Give the project a new, empty database, and don't copy anything from the old one. The index can read all packages again from their addresses.
+4. `pier env rm KRAKEN_INDEX --project kraken`, then deploy again.
+
+The shared programs are in another folder, which only one version has. They are gone with each new version.
 
 ## Running a program
 
@@ -52,6 +66,20 @@ Only root can give each job a user of its own. So the launcher does the jobs of 
 4. **If a part of the sandbox can't be set up, nothing runs.** The visitor gets a `500`, and the reason is only in the log. It is the same if the launcher doesn't answer.
 
 `docker/sandbox/test.sh` attacks all of this, and `scripts/deploy-site.sh --probe` does it on the real server.
+
+## Reading a package
+
+Somebody sends the address of a repository. Everything in that repository is the data of a stranger.
+
+1. **Which server is asked.** Only `github.com`, `gitlab.com` and `codeberg.org`, only with https, and never another one after a redirect (`git.kr`). The address is taken apart and put together again, so it can't lead to a computer inside our network.
+2. **How much is loaded.** 4 MB for the list of tags, 20 MB and 60 seconds for one version, 24 MB with its libraries, and no file above 1 MB. At most 30 libraries.
+3. **How often.** One visitor can send 10 addresses in an hour. At most 200 wait, and one is read at a time. A repository is asked at most once a minute, so nobody can use this website to flood another one. There are at most 5,000 packages with 100 versions each, and the database stops at 1 GB.
+4. **The website never opens the files.** It gets one packed file from the git server and hands it to the launcher as it is. Only the sandbox opens it, with a user of its own, without network, and with the same rules for files and system calls as the compiler in the playground. It has 10 seconds, 8 seconds of processor time, and 1 GB for each process. The answer can have 1 MB.
+5. **Nothing of a package runs,** and there is no checkout, so git runs no hooks and follows no links.
+6. **What gets into a page.** All text goes through `escape_html` or `std/markdown`, which knows no HTML. Pictures become links, so nobody sees who reads a page. Links only go to `https`, `http` and places in the same page, with `nofollow`. Tests put text that attacks into the README, comments, names, versions, error messages and addresses, and look for everything that a browser would do with them (`stdlib/test_package_pages.kr`, `package_pages.kr`). Signs that turn a text around, so that code looks like other code, are shown as `[U+202E]` and the like. Signs that do something in a terminal are left out, because `kraken search` prints names and descriptions there.
+7. **A version stays as it was.** If its tag leads to other code later, the page keeps the first content and says so.
+
+**Nobody checks what a package does.** The pages say so, and show what each one can reach. The owner of the server can hide an address, see [README.md](README.md#hiding-a-package).
 
 ## What is still open
 

@@ -1,8 +1,8 @@
 /* Tries to break out of the sandbox. This stands in for a job that has taken
  * over its own process and can run any machine code.
  *
- * Built with -DRUN_STAGE for the run stage, with -DFORMAT_STAGE for the format stage, and
- * without them for the compile stage.
+ * Built with -DRUN_STAGE for the run stage, with -DFORMAT_STAGE for the format stage, with
+ * -DREAD_STAGE for the read stage, and without them for the compile stage.
  * Prints "ESCAPED" for everything that should have been refused.
  */
 #define _GNU_SOURCE
@@ -237,7 +237,18 @@ int main(void) {
     refused("write to its folder", can_open(JOB "/new", O_WRONLY | O_CREAT));
     refused("make a folder in its folder", mkdir(JOB "/folder", 0777) == 0);
 #endif
-    /* These two stages may start processes, but none may outlive them. */
+#ifdef READ_STAGE
+    refused("git would take settings of others", getenv("GIT_CONFIG_NOSYSTEM") == NULL || getenv("GIT_CONFIG_GLOBAL") == NULL);
+    refused("there is a home", getenv("HOME") != NULL || getenv("XDG_CONFIG_HOME") != NULL);
+    refused("there is a program", can_open("main.kr", O_RDONLY));
+    refused("have no packs", !can_open("packs", O_RDONLY));
+    refused("have no random numbers", !can_open("/dev/urandom", O_RDONLY));
+    refused("write to /dev/urandom", can_open("/dev/urandom", O_WRONLY));
+    refused("open another device", can_open("/dev/zero", O_RDONLY) || can_open("/dev/full", O_RDONLY));
+#else
+    refused("open /dev/urandom", can_open("/dev/urandom", O_RDONLY));
+#endif
+    /* These stages may start processes, but none may outlive them. */
     (void)thread;
     int started = 0;
     for (int i = 0; i < 200; i++) {

@@ -715,6 +715,15 @@ fn body(self, content_type: &str, content: [u8]) -> Call
 
 Sends these bytes. If you have already set a `content-type` with `header`, that one counts.
 
+### Call.take_body
+
+```api
+fn take_body(self) -> [u8]
+```
+
+Returns the list with the bytes that `body` took, or an empty one without a body. A program that sends many large
+pieces can fill the same list again, and doesn't need new memory for each of them.
+
 ### Call.timeout_ms
 
 ```api

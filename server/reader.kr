@@ -1,0 +1,518 @@
+import { Address, Tag, Version, pack, tags } from "git"
+import { Facts, MOST_VERSIONS, Packages, Release } from "packages"
+import { PackageRead, Runner } from "runner"
+import "std/clock"
+import { Package, harmless } from "std/docs"
+import "std/json"
+import "std/os"
+import { Shared } from "std/sync"
+import { Trouble } from "website"
+
+/// How many new versions of a package are read in one go. The clock comes back for the others.
+const MOST_NEW: int = 5
+
+/// How often the compiler can ask for more libraries of a package, and how many it can have in all.
+const MOST_ROUNDS: int = 5
+const MOST_LIBRARIES: usize = 30
+
+/// How large all packs together can be, for a package with its libraries.
+const MOST_PACKS_BYTES: usize = 25165824
+
+/// The pause between two packages that nobody has asked for.
+const PAUSE_SECONDS: int = 15
+
+/// How much of a README the search looks at, and how much of an error the author gets.
+const MOST_README_BYTES: usize = 20000
+const MOST_ERROR_BYTES: usize = 4000
+const MOST_SUMMARY_BYTES: usize = 300
+
+/// What reading a package needs from outside of this server. The tests have another one.
+trait Outside {
+    fn tags(&self, address: &Address) -> [Tag] fails str
+    fn pack(&self, address: &Address, id: &str) -> [u8] fails str
+    fn describe(&self, packs: [u8]) -> PackageRead fails Trouble
+}
+
+struct Real { runner: Shared[Runner] }
+
+impl Outside for Real {
+    fn tags(&self, address: &Address) -> [Tag] fails str { return try tags(address) }
+
+    fn pack(&self, address: &Address, id: &str) -> [u8] fails str { return try pack(address, id) }
+
+    fn describe(&self, packs: [u8]) -> PackageRead fails Trouble {
+        return try self.runner.get().read_package(packs)
+    }
+}
+
+/// Reads packages one after the other, as long as the server runs. It has a connection to the database of its own, so
+/// that what it changes together isn't mixed with the requests of visitors.
+pub fn keep_reading(packages: Packages, runner: Shared[Runner]) {
+    let outside = Real(runner: runner)
+    packages.start_again() else err { os.eprint(&f"packages: {err}") }
+    let mut last = 0
+    while true {
+        let now = clock.now_ms() / 1000
+        let did = read_next(&packages, &outside, now, now - last >= PAUSE_SECONDS) else err {
+            os.eprint(&f"packages: {err}")
+            false
+        }
+        if did { last = clock.now_ms() / 1000 }
+        clock.sleep_ms(did ? 200 : 1000)
+    }
+}
+
+/// Does the next piece of work, and says if there was any.
+fn read_next[O: Outside](
+    packages: &Packages,
+    outside: &O,
+    now: int,
+    with_clock: bool,
+) -> bool fails str {
+    let work = (try packages.take(now, with_clock)) else { return false }
+    let address = try Address.read(&work.address)
+    let started = clock.monotonic_ns()
+    let done = read_package(packages, outside, &address, work.is_asked, now) else why {
+        when why {
+            Author(text) { try packages.finish_failed(&address, &short(&text), false, now) }
+            Gone(text) { try packages.finish_failed(&address, &short(&text), true, now) }
+            Ours(text) {
+                os.eprint(&f"packages: {address.text()}: {text}")
+                try packages.put_back(&address, now)
+            }
+        }
+        return true
+    }
+    try packages.finish(&address, now)
+    if done.has_more { try packages.come_back(&address, now) }
+    if done.count > 0 {
+        os.eprint(
+            &f"packages: {address.text()}: {done.count} new, {(clock.monotonic_ns() - started) / 1000000}ms",
+        )
+    }
+    return true
+}
+
+/// Why a package couldn't be read.
+enum Why {
+    // The author has to change something, and gets this text.
+    Author(text: str)
+    // The repository isn't there, or isn't public any more.
+    Gone(text: str)
+    // Something in this server or in the network didn't work. It goes into the log, and the package is tried again.
+    Ours(text: str)
+}
+
+struct Done { count: int, has_more: bool }
+
+fn read_package[O: Outside](
+    packages: &Packages,
+    outside: &O,
+    address: &Address,
+    is_asked: bool,
+    now: int,
+) -> Done fails Why {
+    let found = outside.tags(address) else err {
+        if err.starts_with("there is no") { fail Why.Gone(err) }
+        fail Why.Author(err)
+    }
+    if found.is_empty() {
+        fail Why.Author(
+            f"{address.text()} has no version yet. Push a tag such as v0.1.0, with the same number as in kraken.toml",
+        )
+    }
+    let key = address.key()
+    let known = packages.releases(&key) else err { fail Why.Ours(err) }
+    let newest_first = found[..found.len().min(MOST_VERSIONS as usize)]
+    let mut done = Done(count: 0, has_more: false)
+    for i, tag in newest_first {
+        let version = tag.version.text()
+        let before = known.find(|one| one.version == version)
+        if !is_new(before, tag, is_asked) {
+            if let one = before {
+                if one.tag_id != tag.id && one.error.is_empty() {
+                    packages.mark_moved(address, &version, now) else err { fail Why.Ours(err) }
+                }
+            }
+            continue
+        }
+        if done.count >= MOST_NEW { return Done(count: done.count, has_more: true) }
+        let content = read_version(outside, address, tag) else why {
+            // Whoever has asked waits for the newest version. A mistake in an older one isn't news.
+            when why {
+                Author(text) {
+                    packages.add_broken(address, tag, &short(&text), now) else err {
+                        fail Why.Ours(err)
+                    }
+                    if i == 0 && is_asked { fail Why.Author(text) }
+                    continue
+                }
+                _ { fail why }
+            }
+        }
+        packages.add(address, tag, &content.facts, &content.json, now) else err {
+            fail Why.Ours(err)
+        }
+        done.count += 1
+    }
+    return done
+}
+
+/// Whether this version has to be read. A broken one is read again if its tag has moved, or if its author asks for it.
+fn is_new(before: &Release?, tag: &Tag, is_asked: bool) -> bool {
+    let one = before else { return true }
+    return !one.error.is_empty() && (one.tag_id != tag.id || is_asked)
+}
+
+struct Content { json: str, facts: Facts }
+
+/// Loads one version, and the libraries that it needs, and lets the compiler describe it.
+fn read_version[O: Outside](outside: &O, address: &Address, tag: &Tag) -> Content fails Why {
+    let mut packs: [u8] = []
+    try add_pack(&mut packs, outside, address, &tag.version, &tag.id)
+    let mut have: [str] = [f"{address.key()} {tag.version.text()}"]
+    for _ in 0..MOST_ROUNDS {
+        let answer = when outside.describe(packs.copy()) else trouble {
+            fail Why.Ours(said_of(&trouble))
+        } {
+            Json(text) { text }
+            Wrong(error) { fail Why.Author(error) }
+        }
+        let needs: Needs = json.parse(&answer) else err {
+            fail Why.Ours(f"the compiler gave wrong JSON: {err}")
+        }
+        if needs.needs.is_empty() { return try check(answer, address, tag) }
+        for need in &needs.needs {
+            let library = Address.read(&need.address) else err {
+                fail Why.Author(f"a library that it needs can't be read: {err}")
+            }
+            let version = Version.read(&need.version) else {
+                fail Why.Author(
+                    f"it needs a version of {library.text()} that isn't one: {need.version}",
+                )
+            }
+            let name = f"{library.key()} {version.text()}"
+            if have.contains(&name) { fail Why.Ours(f"the compiler asks for {name} again") }
+            if have.len() > MOST_LIBRARIES {
+                fail Why.Author(f"it needs more than {MOST_LIBRARIES} libraries")
+            }
+            let all = outside.tags(&library) else err {
+                fail Why.Author(f"a library that it needs can't be read: {err}")
+            }
+            let found = all.find(|one| one.version.text() == version.text()) else {
+                fail Why.Author(
+                    f"it needs {library.text()} {version.text()}, and there is no tag v{version.text()}",
+                )
+            }
+            try add_pack(&mut packs, outside, &library, &version, &found.id)
+            have.push(name)
+        }
+    }
+    fail Why.Author("its libraries need libraries that need others, more than five times")
+}
+
+/// Adds the files of one version, with a line before them that says what they are.
+fn add_pack[O: Outside](
+    packs: &mut [u8],
+    outside: &O,
+    address: &Address,
+    version: &Version,
+    id: &str,
+) fails Why {
+    let files = outside.pack(address, id) else err { fail Why.Author(err) }
+    if packs.len() + files.len() > MOST_PACKS_BYTES {
+        fail Why.Author("it is too large, together with its libraries")
+    }
+    packs.extend(f"{address.text()} {version.text()} {id} {files.len()}\n".bytes())
+    packs.extend(&files)
+}
+
+/// The part of the JSON that says which libraries are missing.
+struct Needs { needs: [Need] = [] }
+
+struct Need { address: str, version: str }
+
+/// Makes sure that the JSON is about this version of this package. It comes from a compiler that has read the code of a
+/// stranger.
+fn check(json: str, address: &Address, tag: &Tag) -> Content fails Why {
+    let package = Package.read(&json) else err {
+        fail Why.Author(f"its description can't be read: {err}")
+    }
+    // All links to the source are made from it.
+    let about = &package
+    if (about.address else "") != address.text() {
+        fail Why.Author("its description is about another package")
+    }
+    if package.version != tag.version.text() {
+        fail Why.Author(f"the tag is v{tag.version.text()}, and kraken.toml says {package.version}")
+    }
+    let facts = Facts(
+        name: package.name.copy(),
+        description: summary(&package.summary()),
+        is_listed: package.listed,
+        names: cut(&package.names(), MOST_README_BYTES),
+        readme: cut(&package.readme, MOST_README_BYTES),
+    )
+    return Content(json: json, facts: facts)
+}
+
+fn said_of(trouble: &Trouble) -> str {
+    return str(
+        when trouble {
+            Busy { "there was no place to read it" }
+            TooMany { "another package is being read" }
+            Broken { "the compiler couldn't be started" }
+        },
+    )
+}
+
+/// At most so many bytes of a text, and never half of a letter.
+fn cut(text: &str, most: usize) -> str {
+    let mut end = text.len().min(most)
+    while end > 0 {
+        if let part = text.slice(0, end) { return part.copy() }
+        end -= 1
+    }
+    return str("")
+}
+
+fn short(text: &str) -> str { return cut(harmless(text).trim(), MOST_ERROR_BYTES) }
+
+/// A description that isn't too long. It ends after a whole word.
+fn summary(text: &str) -> str {
+    if text.len() <= MOST_SUMMARY_BYTES { return str(text) }
+    let part = cut(text, MOST_SUMMARY_BYTES - 3)
+    let mut words = part.split(" ")
+    if words.len() > 1 { let _ = words.pop() }
+    return f"{words.join(" ")}…"
+}
+
+// ---- Tests, with git servers and a compiler that only exist here ----
+
+struct Fake {
+    /// The versions of each repository, such as `1.0.0=aaa 1.1.0=bbb`, where `aaa` is what the tag leads to.
+    tags: [str: str]
+    /// What the compiler says about a version, by what its tag leads to. Without an entry, all is well.
+    wrong: [str: str]
+    /// The libraries that a version needs, by what its tag leads to, such as `github.com/ada/log 0.2.0`.
+    needs: [str: [str]]
+}
+
+impl Outside for Fake {
+    fn tags(&self, address: &Address) -> [Tag] fails str {
+        let text = self.tags.get(&address.text()) else {
+            fail f"there is no public repository at {address.text()}"
+        }
+        let mut out: [Tag] = []
+        for one in text.split(" ") {
+            if one.is_empty() { continue }
+            let parts = one.split("=")
+            out.push(Tag(version: Version.read(parts[0]) else { continue }, id: str(parts[1])))
+        }
+        out.sort_by(|a, b| a.version.is_after(&b.version))
+        return out
+    }
+
+    fn pack(&self, _address: &Address, id: &str) -> [u8] fails str { return id.bytes().copy() }
+
+    /// Reads the lines between the packs, as the compiler does.
+    fn describe(&self, packs: [u8]) -> PackageRead fails Trouble {
+        let text = packs.text() else ""
+        let first = text[..(text.find("\n") else text.len())].split(" ")
+        let id = first[2]
+        if let error = self.wrong.get(id) {
+            if error == "busy" { fail Trouble.Busy }
+            return PackageRead.Wrong(error.copy())
+        }
+        let none_needed: [str] = []
+        let missing = (self.needs.get(id) else &none_needed).filter(
+            |one| !text.contains(&f"{one} "),
+        )
+        let needs = missing.map(|one| {
+            let parts = one.split(" ")
+            return f"{{\"address\": \"{parts[0]}\", \"version\": \"{parts[1]}\"}}"
+        })
+        return PackageRead.Json(
+            f"{{\"name\": \"p\", \"address\": \"{id == "elsewhere" ? "github.com/x/y" : first[0]}\", \"version\": \"{first[1]}\", \"readme\": \"{id}\", \"modules\": [], \"needs\": [{needs.join(", ")}]}}",
+        )
+    }
+}
+
+const PG: &str = "github.com/ada/pg"
+
+fn test_fake(tags: &str) -> Fake { return Fake(tags: [str(PG): str(tags)], wrong: [:], needs: [:]) }
+
+/// Lets a visitor ask for the package, reads it, and says what is known then: each version, `!` for a broken one and
+/// `~` for a moved tag, and the error.
+fn read_once(packages: &Packages, fake: &Fake, now: int) -> str fails str {
+    let address = try Address.read(PG)
+    let _ = try packages.send(&address, "1.1.1.1", now)
+    let did = try read_next(packages, fake, now, false)
+    assert(did)
+    return try show(packages)
+}
+
+fn show(packages: &Packages) -> str fails str {
+    let address = try Address.read(PG)
+    let mut out = str("")
+    for one in try packages.releases(PG) {
+        out.push_str(
+            &f"{one.version}{one.error.is_empty() ? "" : "!"}{one.moved_at.is_some() ? "~" : ""} ",
+        )
+    }
+    when try packages.state(&address) {
+        Failed(why) { out.push_str(&f"failed: {why}") }
+        Waiting(_) { out.push_str("waiting") }
+        Ready(version) { out.push_str(&f"ready {version}") }
+        _ {}
+    }
+    return out
+}
+
+fn check_reading() fails str {
+    let packages = try Packages.open(":memory:")
+    let mut fake = test_fake("1.0.0=a 1.1.0=b")
+    assert(
+        (try read_once(&packages, &fake, 1000)) == "1.1.0 1.0.0 ready 1.1.0",
+        &(try show(&packages)),
+    )
+
+    // A new version, and an old tag that has moved.
+    fake.tags[str(PG)] = str("1.0.0=x 1.1.0=b 1.2.0=c")
+    assert(
+        (try read_once(&packages, &fake, 2000)) == "1.2.0 1.1.0 1.0.0~ ready 1.2.0",
+        &(try show(&packages)),
+    )
+    assert(
+        ((try packages.content(PG, "1.0.0")) else "").contains("\"readme\": \"a\""),
+        "the first content stays",
+    )
+
+    // The newest one is broken. Then its author repairs it and moves the tag, which nobody has seen in a good state.
+    fake.tags[str(PG)] = str("1.0.0=a 1.1.0=b 1.2.0=c 1.3.0=d")
+    fake.wrong[str("d")] = str("\u{1b}error: no name")
+    assert(
+        (try read_once(&packages, &fake, 3000)) ==
+            "1.3.0! 1.2.0 1.1.0 1.0.0~ failed: error: no name",
+        &(try show(&packages)),
+    )
+    fake.tags[str(PG)] = str("1.3.0=e")
+    assert(
+        (try read_once(&packages, &fake, 4000)) == "1.3.0 1.2.0 1.1.0 1.0.0~ ready 1.3.0",
+        &(try show(&packages)),
+    )
+}
+
+test "reads new versions, and keeps the old ones as they were" {
+    check_reading() else err { assert(false, &err) }
+}
+
+fn check_problems() fails str {
+    let none_there = try Packages.open(":memory:")
+    let mut fake = Fake(tags: [:], wrong: [:], needs: [:])
+    assert(
+        (try read_once(&none_there, &fake, 1000)) ==
+            "failed: there is no public repository at github.com/ada/pg",
+    )
+    fake.tags[str(PG)] = str("")
+    assert((try read_once(&none_there, &fake, 2000)).starts_with(
+        "failed: github.com/ada/pg has no version yet.",
+    ))
+    fake.tags[str(PG)] = str("1.0.0=a")
+    fake.wrong[str("a")] = str("busy")
+    assert((try read_once(&none_there, &fake, 3000)) == "waiting", "if the fault is here, it waits")
+    assert(!(try read_next(&none_there, &fake, 3010, true)), "but not at once")
+    let _ = fake.wrong.remove("a")
+    assert(
+        (try read_next(&none_there, &fake, 3100, true)) &&
+            (try show(&none_there)) == "1.0.0 ready 1.0.0",
+    )
+
+    // Links to the source of another package would look as if they were ours.
+    let other = try Packages.open(":memory:")
+    fake.tags[str(PG)] = str("1.0.0=elsewhere")
+    assert(
+        (try read_once(&other, &fake, 3000)) == "failed: its description is about another package",
+        &(try show(&other)),
+    )
+    fake.tags[str(PG)] = str("1.0.0=a")
+
+    // A package that is here already doesn't go away.
+    let _ = fake.tags.remove(PG)
+    assert((try read_once(&none_there, &fake, 4000)).starts_with(
+        "1.0.0 failed: there is no public repository",
+    ))
+}
+
+test "says what is wrong, and tries again if the fault is here" {
+    check_problems() else err { assert(false, &err) }
+}
+
+fn check_many() fails str {
+    let packages = try Packages.open(":memory:")
+    let mut tags = str("")
+    for i in 0..12 { tags.push_str(&f"0.{i}.0=a{i} ") }
+    let fake = test_fake(&tags)
+    assert(
+        (try read_once(&packages, &fake, 1000)) == "0.11.0 0.10.0 0.9.0 0.8.0 0.7.0 ready 0.11.0",
+        &(try show(&packages)),
+    )
+    assert(!(try read_next(&packages, &fake, 1010, true)), "the other server gets a pause")
+    assert(try read_next(&packages, &fake, 1060, true))
+    assert(try read_next(&packages, &fake, 1120, true))
+    assert((try packages.releases(PG)).len() == 12)
+    assert(!(try read_next(&packages, &fake, 1180, true)), "then it is done")
+}
+
+test "many versions come in several rounds" { check_many() else err { assert(false, &err) } }
+
+fn check_libraries() fails str {
+    let packages = try Packages.open(":memory:")
+    let mut fake = test_fake("1.0.0=a")
+    fake.tags[str("github.com/ada/log")] = str("0.2.0=log")
+    fake.tags[str("github.com/ada/io")] = str("0.1.0=io")
+    fake.needs[str("a")] = [str("github.com/ada/log 0.2.0"), str("github.com/ada/io 0.1.0")]
+    assert((try read_once(&packages, &fake, 1000)) == "1.0.0 ready 1.0.0", &(try show(&packages)))
+
+    let other = try Packages.open(":memory:")
+    fake.needs[str("a")] = [str("github.com/ada/log 0.3.0")]
+    assert(
+        (try read_once(&other, &fake, 1000)) ==
+            "failed: it needs github.com/ada/log 0.3.0, and there is no tag v0.3.0",
+        &(try show(&other)),
+    )
+    fake.needs[str("a")] = [str("localhost/ada/log 0.3.0")]
+    assert(
+        (try read_once(&other, &fake, 2000)).contains(
+            "a library that it needs can't be read: packages can be on github.com",
+        ),
+        &(try show(&other)),
+    )
+    fake.needs[str("a")] = [str("github.com/ada/log newest")]
+    assert(
+        (try read_once(&other, &fake, 3000)).contains(
+            "it needs a version of github.com/ada/log that isn't one: newest",
+        ),
+        &(try show(&other)),
+    )
+}
+
+test "loads the libraries that a package needs, and only from the known servers" {
+    check_libraries() else err { assert(false, &err) }
+}
+
+test "a text is never cut inside of a letter" {
+    assert(cut("aé", 2) == "a" && cut("aé", 3) == "aé" && cut("", 2) == "" && cut("é", 1) == "")
+}
+
+test "a long description ends after a word" {
+    assert(summary("A client") == "A client")
+    let mut long = str("")
+    for _ in 0..40 { long.push_str("COPY IN/COPY OUT, ") }
+    let made = summary(&long)
+    assert(made.len() <= MOST_SUMMARY_BYTES, &made)
+    assert(made.ends_with("COPY…") || made.ends_with("IN/COPY…") || made.ends_with("OUT,…"), &made)
+    let mut one_word = str("")
+    for _ in 0..200 { one_word.push_str("é") }
+    assert(summary(&one_word).len() <= MOST_SUMMARY_BYTES)
+}

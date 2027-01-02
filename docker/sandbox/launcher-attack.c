@@ -4,6 +4,7 @@
  *   launcher-attack requests    sends broken, half, silent and huge requests, and a thousand at once. For the user of
  *                               the website, while the launcher runs
  *   launcher-attack stuck       sends files along that can't be closed in peace, again and again for 20 s
+ *   launcher-attack journal FILE  makes the file and deletes it again all the time, as the SQLite of another version can
  *   launcher-attack ask         connects once. For users that must not be able to. Ends with 0 if it got an answer.
  *
  * Prints "ESCAPED" for everything that should have been refused, and "FAILED" for what should have worked. */
@@ -101,8 +102,16 @@ static void rights(void) {
     uid_t me = getuid();
     works("the user is one of the website", me >= 10001 && me < 19001 && geteuid() == me);
     works("the group is the one of the website", getgid() == me && getegid() == me);
+    /* With a package index, there is the one group that can use its database. */
     gid_t groups[8];
-    works("there are no more groups", getgroups(8, groups) == 0);
+    bool index = getenv("DATABASE_PATH") != NULL;
+    int more = getgroups(8, groups);
+    works("there are no more groups", index ? more == 1 && groups[0] == 10000 : more == 0);
+    if (index) {
+        works("it can use the database", can_open(getenv("DATABASE_PATH"), O_RDWR));
+        refused("open the database for everybody", chmod(getenv("DATABASE_PATH"), 0666) == 0);
+        refused("take the database", chown(getenv("DATABASE_PATH"), getuid(), getgid()) == 0);
+    }
     static const char* const NONE[] = {"CapInh", "CapPrm", "CapEff", "CapAmb"};
     char value[64];
     for (size_t i = 0; i < 4; i++) {
@@ -354,7 +363,7 @@ static void requests(void) {
     wrong("other letters", "GET / HTTP/1.1\r\n\r\n", 18, true);
     wrong("other letters that go on", "GET / HTTP/1.1\r\n\r\n", 18, false);
     for (int kind = 0; kind < 256; kind++) {
-        if (kind == TO_RUN || kind == TO_FORMAT) continue;
+        if (most_for((unsigned char)kind) != 0) continue;
         with_length(big, (char)kind, 0);
         wrong("another kind of job", big, ASK_HEAD, true);
     }
@@ -369,6 +378,16 @@ static void requests(void) {
         wrong("a length that is too large", big, ASK_HEAD, false);
         wrong("a length that is too large, with much text", big, sizeof(big), false);
     }
+    static const uint32_t MORE[] = {MOST_PACKS + 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xfffffff7};
+    for (size_t i = 0; i < 5; i++) {
+        with_length(big, TO_READ, MORE[i]);
+        wrong("a package that is too large", big, ASK_HEAD, false);
+        wrong("a package that is too large, with much text", big, sizeof(big), false);
+    }
+    with_length(big, TO_READ, MOST_PACKS);
+    wrong("less of a package than promised", big, sizeof(big), true);
+    with_length(big, TO_READ, 10);
+    wrong("more of a package than promised", big, ASK_HEAD + 11, true);
     /* Silent ones: they are closed after 2 s. */
     with_length(big, TO_RUN, 10);
     double before = now();
@@ -470,6 +489,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "stuck") == 0) {
         for (double until = now() + 20; now() < until; usleep(500000)) send_stuck(8);
         return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "journal") == 0) {
+        for (;;) {
+            close(open(argv[2], O_WRONLY | O_CREAT | O_CLOEXEC, 0660));
+            unlink(argv[2]);
+        }
     }
     if (argc == 2 && strcmp(argv[1], "rights") == 0) {
         rights();

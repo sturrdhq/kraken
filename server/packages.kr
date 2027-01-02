@@ -1,0 +1,879 @@
+import { Address, Tag, Version } from "git"
+import { gunzip, gzip } from "std/compress"
+import { encode_base64_url } from "std/encoding"
+import sha256_hex from "std/hash"
+import "std/os"
+import "std/sqlite"
+
+/// How many packages there can be, and how many versions of one.
+pub const MOST_PACKAGES: int = 5000
+pub const MOST_VERSIONS: int = 100
+
+/// How many packages can wait to be read.
+pub const MOST_WAITING: int = 200
+
+/// How many addresses one visitor can send in an hour.
+pub const MOST_SENT: int = 10
+
+/// How large the description of one version can be. The compiler has the same limit.
+pub const MOST_CONTENT_BYTES: usize = 1048576
+
+/// How large the whole database can get, in pages of 4 KiB: 1 GiB. Other programs use the same disk.
+const MOST_DB_PAGES: int = 262144
+
+/// A repository isn't asked again before this time is over, whoever wants it.
+const SECONDS_BETWEEN_READS: int = 60
+
+pub const DAY: int = 86400
+
+/// What came of an address that somebody has sent in.
+pub enum Sent {
+    // It waits, and this many others are before it.
+    Waiting(before: int)
+    // This visitor has sent too many.
+    TooMany
+    // There is no room for anybody.
+    Full
+    // The owner of the website doesn't show this one.
+    Hidden
+}
+
+/// How far the index is with a package.
+pub enum State {
+    Unknown
+    Waiting(before: int)
+    Reading
+    Ready(version: str)
+    Failed(why: str)
+}
+
+/// What the lists of packages show.
+pub struct Entry {
+    pub address: str
+    pub version: str
+    pub name: str
+    pub description: str
+}
+
+/// A package, without its versions.
+pub struct Known {
+    pub address: str
+    /// The newest version that could be read. It is empty if there is none.
+    pub newest: str
+    /// False if the author has taken it out with `listed = false`.
+    pub is_listed: bool
+    /// Since when the repository can't be found any more, in Unix seconds.
+    pub gone_since: int?
+    pub checked_at: int?
+}
+
+/// One version, without its content.
+pub struct Release {
+    pub version: str
+    pub tag_id: str
+    pub found_at: int
+    /// When its tag was seen at another place than at first.
+    pub moved_at: int?
+    /// Why it couldn't be read. It is empty if it could.
+    pub error: str
+}
+
+/// What the lists and the search need to know about a version, apart from its content.
+pub struct Facts {
+    pub name: str
+    pub description: str
+    /// False if `kraken.toml` has `listed = false`.
+    pub is_listed: bool
+    /// The names of its functions and types.
+    pub names: str
+    pub readme: str
+}
+
+/// A package that the background task has to look at.
+pub struct Work {
+    pub address: str
+    /// Whether somebody has asked for it, and not only the clock.
+    pub is_asked: bool
+}
+
+/// The packages, in a database of its own. It stays when the website is replaced by a newer one, and for a moment both
+/// use it.
+pub struct Packages {
+    db: sqlite.Db
+    // The database has no addresses of visitors, only a hash that nobody can turn back without this.
+    secret: str
+
+    pub fn open(path: &str) -> Packages fails str {
+        let db = try sqlite.Db.open(path)
+        try db.exec(
+            &f"PRAGMA journal_mode = WAL;\nPRAGMA busy_timeout = 5000;\nPRAGMA foreign_keys = ON;\nPRAGMA max_page_count = {MOST_DB_PAGES};",
+        )
+        try db.exec("""
+            CREATE TABLE IF NOT EXISTS packages (
+                key TEXT PRIMARY KEY,
+                address TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                newest TEXT NOT NULL DEFAULT '',
+                listed INTEGER NOT NULL DEFAULT 1,
+                changed_at INTEGER NOT NULL DEFAULT 0,
+                checked_at INTEGER,
+                gone_since INTEGER,
+                next_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS packages_next ON packages(next_at);
+            CREATE INDEX IF NOT EXISTS packages_changed ON packages(changed_at);
+            CREATE TABLE IF NOT EXISTS versions (
+                key TEXT NOT NULL REFERENCES packages(key) ON DELETE CASCADE,
+                version TEXT NOT NULL,
+                place TEXT NOT NULL,
+                tag_id TEXT NOT NULL,
+                found_at INTEGER NOT NULL,
+                moved_at INTEGER,
+                error TEXT NOT NULL DEFAULT '',
+                content BLOB,
+                UNIQUE (key, version)
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+                key TEXT PRIMARY KEY,
+                address TEXT NOT NULL,
+                state TEXT NOT NULL,
+                error TEXT NOT NULL DEFAULT '',
+                since INTEGER NOT NULL,
+                not_before INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sent (visitor TEXT NOT NULL, at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS sent_visitor ON sent(visitor);
+            CREATE TABLE IF NOT EXISTS hidden (key TEXT PRIMARY KEY, why TEXT NOT NULL);
+            CREATE VIRTUAL TABLE IF NOT EXISTS packages_fts USING fts5(
+                key UNINDEXED, address, name, description, names, readme, tokenize = 'porter unicode61'
+            );
+            """)
+        return Packages(db: db, secret: encode_base64_url(&os.random_bytes(16)))
+    }
+
+    // ---- What visitors send ----
+
+    /// Puts an address into the queue, if it isn't there already. The caller has to hold a lock, so that no two
+    /// visitors count the same free place.
+    pub fn send(&self, address: &Address, visitor: &str, now: int) -> Sent fails str {
+        let key = address.key()
+        if try self.has("SELECT 1 FROM hidden WHERE key = ?1", &[Value.Text(key.copy())]) {
+            return Sent.Hidden
+        }
+        let who = sha256_hex(f"{self.secret} {visitor}".bytes())
+        try self.change("DELETE FROM sent WHERE at <= ?1", &[Value.Int(now - 3600)])
+        let sent = try self.number(
+            "SELECT COUNT(*) FROM sent WHERE visitor = ?1",
+            &[Value.Text(who.copy())],
+        )
+        if sent >= MOST_SENT { return Sent.TooMany }
+        try self.change(
+            "INSERT INTO sent (visitor, at) VALUES (?1, ?2)",
+            &[Value.Text(who), Value.Int(now)],
+        )
+        if let before = try self.place_in_queue(&key) { return Sent.Waiting(before) }
+
+        let waiting = try self.number(
+            "SELECT COUNT(*) FROM jobs WHERE state IN ('waiting', 'reading')",
+            &[],
+        )
+        let known = try self.known(&key)
+        if waiting >= MOST_WAITING { return Sent.Full }
+        if known.is_none() && (try self.count()) >= MOST_PACKAGES { return Sent.Full }
+        let checked_at = try self.last_question(&key)
+        let not_before = now.max(checked_at + SECONDS_BETWEEN_READS)
+        try self.change(
+            "INSERT OR REPLACE INTO jobs (key, address, state, since, not_before) VALUES (?1, ?2, 'waiting', ?3, ?4)",
+            &[Value.Text(key), Value.Text(address.text()), Value.Int(now), Value.Int(not_before)],
+        )
+        return Sent.Waiting(waiting)
+    }
+
+    /// When this repository was asked for the last time, or 0. An address that failed counts too.
+    fn last_question(&self, key: &str) -> int fails str {
+        return try self.number(
+            "SELECT MAX(at) FROM (SELECT 0 AS at UNION ALL SELECT checked_at FROM packages WHERE key = ?1 UNION ALL SELECT since FROM jobs WHERE key = ?1 AND state = 'failed')",
+            &[Value.Text(str(key))],
+        )
+    }
+
+    /// How many are before this one, or none if it doesn't wait. The one that is read right now has none before it.
+    fn place_in_queue(&self, key: &str) -> int? fails str {
+        let mut query = try self.query(
+            "SELECT state, since FROM jobs WHERE key = ?1",
+            &[Value.Text(str(key))],
+        )
+        if !(try query.step()) { return none }
+        let state = try query.column_text(0)
+        if state == "reading" { return 0 }
+        if state != "waiting" { return none }
+        return try self.number(
+            "SELECT COUNT(*) FROM jobs WHERE state IN ('waiting', 'reading') AND key != ?1 AND since <= ?2",
+            &[Value.Text(str(key)), Value.Int(try query.column_int(1))],
+        )
+    }
+
+    pub fn state(&self, address: &Address) -> State fails str {
+        let key = address.key()
+        let mut query = try self.query(
+            "SELECT state, error FROM jobs WHERE key = ?1",
+            &[Value.Text(key.copy())],
+        )
+        if try query.step() {
+            let state = try query.column_text(0)
+            if state == "reading" { return State.Reading }
+            if state == "failed" { return State.Failed(try query.column_text(1)) }
+            return State.Waiting((try self.place_in_queue(&key)) else 0)
+        }
+        let known = (try self.known(&key)) else { return State.Unknown }
+        return known.newest.is_empty() ? State.Unknown : State.Ready(known.newest)
+    }
+
+    // ---- What the pages show ----
+
+    /// Returns none for a package that the owner of the website has hidden.
+    pub fn known(&self, key: &str) -> Known? fails str {
+        let mut query = try self.query(
+            "SELECT address, newest, listed, gone_since, checked_at FROM packages WHERE key = ?1 AND key NOT IN (SELECT key FROM hidden)",
+            &[Value.Text(str(key))],
+        )
+        if !(try query.step()) { return none }
+        return Known(
+            address: try query.column_text(0),
+            newest: try query.column_text(1),
+            is_listed: (try query.column_int(2)) == 1,
+            gone_since: query.column_is_null(3) ? none : try query.column_int(3),
+            checked_at: query.column_is_null(4) ? none : try query.column_int(4),
+        )
+    }
+
+    /// All versions, the newest first.
+    pub fn releases(&self, key: &str) -> [Release] fails str {
+        let mut query = try self.query(
+            "SELECT version, tag_id, found_at, moved_at, error FROM versions WHERE key = ?1 ORDER BY place DESC",
+            &[Value.Text(str(key))],
+        )
+        let mut out: [Release] = []
+        while try query.step() {
+            out.push(Release(
+                version: try query.column_text(0),
+                tag_id: try query.column_text(1),
+                found_at: try query.column_int(2),
+                moved_at: query.column_is_null(3) ? none : try query.column_int(3),
+                error: try query.column_text(4),
+            ))
+        }
+        return out
+    }
+
+    /// The JSON of one version, as the compiler has made it.
+    pub fn content(&self, key: &str, version: &str) -> str? fails str {
+        let mut query = try self.query(
+            "SELECT content FROM versions WHERE key = ?1 AND version = ?2 AND content IS NOT NULL",
+            &[Value.Text(str(key)), Value.Text(str(version))],
+        )
+        if !(try query.step()) { return none }
+        let bytes = try gunzip(&(try query.column_bytes(0)), MOST_CONTENT_BYTES)
+        let text = bytes.text() else { fail "the content isn't text" }
+        return text.copy()
+    }
+
+    /// The packages that fit best come first: those with all words in their address, name or description, then those that
+    /// only have them in the code or the README. Without words, it is those that have changed last.
+    pub fn search(&self, words: &str, most: int) -> [Entry] fails str {
+        let asked = for_search(words)
+        if asked.is_empty() {
+            return try self.entries(
+                "SELECT address, newest, name, description FROM packages WHERE listed = 1 AND newest != '' AND key NOT IN (SELECT key FROM hidden) ORDER BY changed_at DESC, key LIMIT ?1",
+                &[Value.Int(most)],
+            )
+        }
+        return try self.entries(
+            "SELECT p.address, p.newest, p.name, p.description FROM packages_fts f JOIN packages p ON p.key = f.key WHERE packages_fts MATCH ?1 AND p.listed = 1 AND p.newest != '' AND p.key NOT IN (SELECT key FROM hidden) ORDER BY f.key IN (SELECT key FROM packages_fts WHERE packages_fts MATCH ?3) DESC, bm25(packages_fts, 0.0, 3.0, 10.0, 5.0, 2.0, 1.0), p.key LIMIT ?2",
+            &[
+                Value.Text(asked.copy()),
+                Value.Int(most),
+                Value.Text(f"{{address name description}} : ({asked})"),
+            ],
+        )
+    }
+
+    fn entries(&self, sql: &str, values: &[Value]) -> [Entry] fails str {
+        let mut query = try self.query(sql, values)
+        let mut out: [Entry] = []
+        while try query.step() {
+            out.push(Entry(
+                address: try query.column_text(0),
+                version: try query.column_text(1),
+                name: try query.column_text(2),
+                description: try query.column_text(3),
+            ))
+        }
+        return out
+    }
+
+    pub fn count(&self) -> int fails str {
+        return try self.number("SELECT COUNT(*) FROM packages", &[])
+    }
+
+    // ---- What the background task does ----
+
+    /// Starts again with what was being read when the server ended.
+    pub fn start_again(&self) fails str {
+        try self.change("UPDATE jobs SET state = 'waiting' WHERE state = 'reading'", &[])
+    }
+
+    /// Takes the next package. What somebody has asked for comes first. `with_clock` says whether one may be taken that
+    /// nobody has asked for.
+    pub fn take(&self, now: int, with_clock: bool) -> Work? fails str {
+        try self.change(
+            "DELETE FROM jobs WHERE state = 'failed' AND since <= ?1",
+            &[Value.Int(now - DAY)],
+        )
+        try self.db.begin_write()
+        let work = self.take_inside(now, with_clock) else err {
+            self.undo()
+            fail err
+        }
+        try self.db.commit()
+        return work
+    }
+
+    fn take_inside(&self, now: int, with_clock: bool) -> Work? fails str {
+        let mut asked = try self.query(
+            "SELECT key, address FROM jobs WHERE state = 'waiting' AND not_before <= ?1 ORDER BY since, key LIMIT 1",
+            &[Value.Int(now)],
+        )
+        if try asked.step() {
+            let key = try asked.column_text(0)
+            try self.change(
+                "UPDATE jobs SET state = 'reading' WHERE key = ?1",
+                &[Value.Text(key.copy())],
+            )
+            // So the clock doesn't ask for it a moment later.
+            try self.change(
+                "UPDATE packages SET next_at = ?2 WHERE key = ?1",
+                &[Value.Text(key), Value.Int(next_day(now))],
+            )
+            return Work(address: try asked.column_text(1), is_asked: true)
+        }
+        if !with_clock { return none }
+        let mut due = try self.query(
+            "SELECT key, address FROM packages WHERE next_at <= ?1 AND key NOT IN (SELECT key FROM hidden) AND key NOT IN (SELECT key FROM jobs WHERE state != 'failed') ORDER BY next_at LIMIT 1",
+            &[Value.Int(now)],
+        )
+        if !(try due.step()) { return none }
+        let key = try due.column_text(0)
+        try self.change(
+            "UPDATE packages SET next_at = ?2 WHERE key = ?1",
+            &[Value.Text(key), Value.Int(next_day(now))],
+        )
+        return Work(address: try due.column_text(1), is_asked: false)
+    }
+
+    /// Saves a version that could be read. The first content of a version stays for ever.
+    pub fn add(
+        &self,
+        address: &Address,
+        tag: &Tag,
+        facts: &Facts,
+        content: &str,
+        now: int,
+    ) fails str {
+        if content.len() > MOST_CONTENT_BYTES { fail "the description of the package is too large" }
+        let packed = gzip(content.bytes())
+        try self.db.begin_write()
+        self.add_inside(address, tag, facts, packed, now) else err {
+            self.undo()
+            fail err
+        }
+        try self.db.commit()
+    }
+
+    fn add_inside(
+        &self,
+        address: &Address,
+        tag: &Tag,
+        facts: &Facts,
+        packed: [u8],
+        now: int,
+    ) fails str {
+        let key = address.key()
+        try self.change(
+            "INSERT OR IGNORE INTO packages (key, address, next_at) VALUES (?1, ?2, ?3)",
+            &[Value.Text(key.copy()), Value.Text(address.text()), Value.Int(next_day(now))],
+        )
+        try self.change(
+            "INSERT INTO versions (key, version, place, tag_id, found_at, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (key, version) DO UPDATE SET tag_id = ?4, found_at = ?5, content = ?6, error = '' WHERE content IS NULL",
+            &[
+                Value.Text(key.copy()),
+                Value.Text(tag.version.text()),
+                Value.Text(place_of(&tag.version)),
+                Value.Text(tag.id.copy()),
+                Value.Int(now),
+                Value.Bytes(packed),
+            ],
+        )
+        try self.change(
+            "DELETE FROM versions WHERE key = ?1 AND place NOT IN (SELECT place FROM versions WHERE key = ?1 ORDER BY place DESC LIMIT ?2)",
+            &[Value.Text(key.copy()), Value.Int(MOST_VERSIONS)],
+        )
+        let newest = try self.text_of(
+            "SELECT version FROM versions WHERE key = ?1 AND content IS NOT NULL ORDER BY place DESC LIMIT 1",
+            &[Value.Text(key.copy())],
+        )
+        if newest != tag.version.text() { return }
+        try self.change(
+            "UPDATE packages SET address = ?2, name = ?3, description = ?4, newest = ?5, listed = ?6, changed_at = ?7 WHERE key = ?1",
+            &[
+                Value.Text(key.copy()),
+                Value.Text(address.text()),
+                Value.Text(facts.name.copy()),
+                Value.Text(facts.description.copy()),
+                Value.Text(newest),
+                Value.Int(facts.is_listed ? 1 : 0),
+                Value.Int(now),
+            ],
+        )
+        try self.change("DELETE FROM packages_fts WHERE key = ?1", &[Value.Text(key.copy())])
+        if !facts.is_listed { return }
+        try self.change(
+            "INSERT INTO packages_fts (key, address, name, description, names, readme) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &[
+                Value.Text(key),
+                Value.Text(address.text()),
+                Value.Text(facts.name.copy()),
+                Value.Text(facts.description.copy()),
+                Value.Text(facts.names.copy()),
+                Value.Text(facts.readme.copy()),
+            ],
+        )
+    }
+
+    /// Remembers that a version can't be read, so that only the author asks for it again and not the clock. Nothing is
+    /// saved for a package that has no good version yet.
+    pub fn add_broken(&self, address: &Address, tag: &Tag, error: &str, now: int) fails str {
+        try self.change(
+            "INSERT INTO versions (key, version, place, tag_id, found_at, error) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM packages WHERE key = ?1) ON CONFLICT (key, version) DO UPDATE SET tag_id = ?4, error = ?6 WHERE content IS NULL",
+            &[
+                Value.Text(address.key()),
+                Value.Text(tag.version.text()),
+                Value.Text(place_of(&tag.version)),
+                Value.Text(tag.id.copy()),
+                Value.Int(now),
+                Value.Text(str(error)),
+            ],
+        )
+    }
+
+    /// Remembers that the tag of a version isn't where it was at first. Its first content stays.
+    pub fn mark_moved(&self, address: &Address, version: &str, now: int) fails str {
+        try self.change(
+            "UPDATE versions SET moved_at = ?3 WHERE key = ?1 AND version = ?2 AND moved_at IS NULL AND content IS NOT NULL",
+            &[Value.Text(address.key()), Value.Text(str(version)), Value.Int(now)],
+        )
+    }
+
+    /// Ends the work on a package that could be read.
+    pub fn finish(&self, address: &Address, now: int) fails str {
+        let key = address.key()
+        try self.change(
+            "DELETE FROM jobs WHERE key = ?1 AND state = 'reading'",
+            &[Value.Text(key.copy())],
+        )
+        try self.change(
+            "UPDATE packages SET checked_at = ?2, gone_since = NULL WHERE key = ?1",
+            &[Value.Text(key), Value.Int(now)],
+        )
+    }
+
+    /// Ends the work on a package that couldn't be read. `is_gone` says that the repository isn't there.
+    pub fn finish_failed(&self, address: &Address, error: &str, is_gone: bool, now: int) fails str {
+        let key = address.key()
+        try self.change(
+            "UPDATE jobs SET state = 'failed', error = ?2, since = ?3 WHERE key = ?1 AND state = 'reading'",
+            &[Value.Text(key.copy()), Value.Text(str(error)), Value.Int(now)],
+        )
+        try self.change(
+            "UPDATE packages SET checked_at = ?2 WHERE key = ?1",
+            &[Value.Text(key.copy()), Value.Int(now)],
+        )
+        if !is_gone { return }
+        // It can be a mistake of the other server, so for a week the question comes every day, and then once a week.
+        try self.change(
+            "UPDATE packages SET gone_since = COALESCE(gone_since, ?2), next_at = CASE WHEN gone_since < ?3 THEN ?4 ELSE next_at END WHERE key = ?1",
+            &[Value.Text(key), Value.Int(now), Value.Int(now - 7 * DAY), Value.Int(now + 7 * DAY)],
+        )
+    }
+
+    /// Puts a package back, because this server had no time for it or something broke here.
+    pub fn put_back(&self, address: &Address, now: int) fails str {
+        try self.change(
+            "UPDATE jobs SET state = 'waiting', not_before = ?2 WHERE key = ?1 AND state = 'reading'",
+            &[Value.Text(address.key()), Value.Int(now + SECONDS_BETWEEN_READS)],
+        )
+    }
+
+    /// Lets the clock come back to this package soon, because it has more versions than one round can read.
+    pub fn come_back(&self, address: &Address, now: int) fails str {
+        try self.change(
+            "UPDATE packages SET next_at = ?2 WHERE key = ?1",
+            &[Value.Text(address.key()), Value.Int(now + SECONDS_BETWEEN_READS)],
+        )
+    }
+
+    // ---- Small helpers ----
+
+    fn query(&self, sql: &str, values: &[Value]) -> sqlite.Stmt fails str {
+        let mut statement = try self.db.prepare(sql)
+        let mut place = 1
+        for value in values {
+            when value {
+                Text(text) { try statement.bind_text(place, text) }
+                Int(number) { try statement.bind_int(place, number) }
+                Bytes(bytes) { try statement.bind_bytes(place, bytes) }
+            }
+            place += 1
+        }
+        return statement
+    }
+
+    fn change(&self, sql: &str, values: &[Value]) fails str {
+        let mut statement = try self.query(sql, values)
+        let _ = try statement.step()
+    }
+
+    fn has(&self, sql: &str, values: &[Value]) -> bool fails str {
+        let mut query = try self.query(sql, values)
+        return try query.step()
+    }
+
+    fn number(&self, sql: &str, values: &[Value]) -> int fails str {
+        let mut query = try self.query(sql, values)
+        let has_row = try query.step()
+        return has_row && !query.column_is_null(0) ? try query.column_int(0) : 0
+    }
+
+    fn text_of(&self, sql: &str, values: &[Value]) -> str fails str {
+        let mut query = try self.query(sql, values)
+        let has_row = try query.step()
+        return has_row && !query.column_is_null(0) ? try query.column_text(0) : str("")
+    }
+
+    fn undo(&self) { self.db.rollback() else _ { return } }
+}
+
+/// A value for a place such as `?1`.
+enum Value {
+    Text(text: str)
+    Int(number: int)
+    Bytes(bytes: [u8])
+}
+
+/// About a day later, and for each package at another time, so that the questions are spread over the day.
+fn next_day(now: int) -> int {
+    let random = os.random_bytes(4)
+    let number = random.read_u32_le(0) as int
+    return now + DAY * 3 / 4 + number % (DAY / 2)
+}
+
+/// A text that sorts like the version.
+fn place_of(version: &Version) -> str {
+    return f"{version.major:09}.{version.minor:09}.{version.patch:09}"
+}
+
+/// The words in the form that the search needs. The last one can be the start of a longer word.
+fn for_search(words: &str) -> str {
+    let quoted = sqlite.fts5_quote(words)
+    let trimmed = quoted.trim()
+    return trimmed.is_empty() ? str("") : f"{trimmed}*"
+}
+
+// ---- Tests ----
+
+fn test_packages() -> Packages fails str { return try Packages.open(":memory:") }
+
+fn test_address(text: &str) -> Address fails str { return try Address.read(text) }
+
+fn test_tag(version: &str, id: &str) -> Tag fails str {
+    return Tag(version: Version.read(version) else { fail "no version" }, id: str(id))
+}
+
+fn test_facts(name: &str, description: &str) -> Facts {
+    return Facts(
+        name: str(name),
+        description: str(description),
+        is_listed: true,
+        names: str(""),
+        readme: str(""),
+    )
+}
+
+fn check_1() fails str {
+    let all = try test_packages()
+    let pg = try test_address("github.com/Ada/pg")
+    assert((try all.state(&pg)) == State.Unknown)
+    assert((try all.send(&pg, "1.1.1.1", 1000)) == Sent.Waiting(0))
+    assert((try all.send(&pg, "2.2.2.2", 1001)) == Sent.Waiting(0), "twice is once")
+    assert(
+        (try all.send(&(try test_address("github.com/ada/log")), "1.1.1.1", 1002)) ==
+            Sent.Waiting(1),
+    )
+
+    let work = (try all.take(1002, false)) else { fail "no work" }
+    assert(work.address == "github.com/Ada/pg" && work.is_asked)
+    assert((try all.state(&pg)) == State.Reading)
+    try all.add(
+        &pg,
+        &(try test_tag("0.3.1", "aaaa")),
+        &test_facts("pg", "A client for Postgres"),
+        "{\"a\": 1}",
+        1003,
+    )
+    try all.finish(&pg, 1003)
+    assert((try all.state(&pg)) == State.Ready("0.3.1"))
+    // Large and small letters are the same package.
+    assert(((try all.content("github.com/ada/pg", "0.3.1")) else "") == "{\"a\": 1}")
+    assert((try all.content("github.com/ada/pg", "0.3.2")).is_none())
+}
+
+test "an address waits, is read, and is ready" { check_1() else err { assert(false, &err) } }
+
+fn check_2() fails str {
+    let all = try test_packages()
+    let pg = try test_address("github.com/ada/pg")
+    for version in ["0.10.0", "0.9.0", "0.2.0"] {
+        try all.add(
+            &pg,
+            &(try test_tag(version, version)),
+            &test_facts("pg", version),
+            version,
+            1000,
+        )
+    }
+    let known = (try all.known("github.com/ada/pg")) else { fail "unknown" }
+    assert(known.newest == "0.10.0" && known.is_listed)
+    let releases = try all.releases("github.com/ada/pg")
+    assert(releases.map(|r| r.version.copy()).join(" ") == "0.10.0 0.9.0 0.2.0")
+    let found = try all.search("", 20)
+    assert(found.len() == 1 && found[0].description == "0.10.0")
+}
+
+test "the newest version counts, in whatever order they come" {
+    check_2() else err { assert(false, &err) }
+}
+
+fn check_3() fails str {
+    let all = try test_packages()
+    let pg = try test_address("github.com/ada/pg")
+    try all.add(&pg, &(try test_tag("1.0.0", "first")), &test_facts("pg", ""), "first", 1000)
+    try all.add(&pg, &(try test_tag("1.0.0", "second")), &test_facts("pg", ""), "second", 2000)
+    try all.mark_moved(&pg, "1.0.0", 3000)
+    try all.mark_moved(&pg, "1.0.0", 4000)
+    let releases = try all.releases("github.com/ada/pg")
+    assert(
+        releases.len() == 1 &&
+            releases[0].tag_id == "first" &&
+            (releases[0].moved_at else 0) == 3000,
+    )
+    assert(((try all.content("github.com/ada/pg", "1.0.0")) else "") == "first")
+}
+
+test "the first content of a version stays, and a moved tag is remembered once" {
+    check_3() else err { assert(false, &err) }
+}
+
+fn check_4() fails str {
+    let all = try test_packages()
+    let pg = try test_address("github.com/ada/pg")
+    try all.add_broken(&pg, &(try test_tag("1.0.0", "a")), "no name", 900)
+    assert((try all.releases("github.com/ada/pg")).is_empty(), "nothing for an unknown package")
+    try all.add(&pg, &(try test_tag("1.0.0", "a")), &test_facts("pg", ""), "good", 1000)
+    try all.add_broken(&pg, &(try test_tag("1.1.0", "b")), "a mistake", 1000)
+    try all.add_broken(&pg, &(try test_tag("1.0.0", "a")), "a mistake", 1000)
+    let before = try all.releases("github.com/ada/pg")
+    assert(before[0].error == "a mistake" && before[1].error.is_empty())
+    assert((try all.state(&pg)) == State.Ready("1.0.0"))
+    try all.add(&pg, &(try test_tag("1.1.0", "c")), &test_facts("pg", ""), "repaired", 2000)
+    let after = try all.releases("github.com/ada/pg")
+    assert(after[0].error.is_empty() && after[0].tag_id == "c" && after[0].moved_at.is_none())
+}
+
+test "a broken version can be repaired, and never hides a good one" {
+    check_4() else err { assert(false, &err) }
+}
+
+fn check_5() fails str {
+    let all = try test_packages()
+    for i in 0..MOST_SENT {
+        let sent = try all.send(&(try test_address(&f"github.com/a/p{i}")), "1.1.1.1", 1000)
+        assert(sent == Sent.Waiting(i))
+    }
+    assert(
+        (try all.send(&(try test_address("github.com/a/more")), "1.1.1.1", 1000)) == Sent.TooMany,
+    )
+    assert(
+        (try all.send(&(try test_address("github.com/a/more")), "1.1.1.1", 4700)) ==
+            Sent.Waiting(MOST_SENT),
+    )
+    for i in MOST_SENT + 1..MOST_WAITING {
+        let _ = try all.send(&(try test_address(&f"github.com/b/p{i}")), &f"v{i}", 5000)
+    }
+    assert((try all.send(&(try test_address("github.com/c/p")), "3.3.3.3", 5000)) == Sent.Full)
+}
+
+test "one visitor can only send some, and the queue has an end" {
+    check_5() else err { assert(false, &err) }
+}
+
+fn check_6() fails str {
+    let all = try test_packages()
+    let pg = try test_address("github.com/ada/pg")
+    let _ = try all.send(&pg, "1.1.1.1", 1000)
+    let _ = try all.take(1000, false)
+    try all.finish_failed(&pg, "there is no version yet", false, 1005)
+    assert((try all.state(&pg)) == State.Failed("there is no version yet"))
+    let _ = try all.send(&pg, "1.1.1.1", 1010)
+    assert((try all.take(1064, false)).is_none())
+    assert((try all.take(1065, false)).is_some())
+}
+
+test "a repository has a minute between two questions, also after a failure" {
+    check_6() else err { assert(false, &err) }
+}
+
+fn check_7() fails str {
+    let all = try test_packages()
+    for i in 0..40 {
+        let address = try test_address(&f"github.com/a/p{i}")
+        try all.add(&address, &(try test_tag("1.0.0", "a")), &test_facts("p", ""), "x", 1000)
+    }
+    assert((try all.take(1000 + DAY / 2, true)).is_none())
+    let mut early = 0
+    while (try all.take(1000 + DAY, true)).is_some() { early += 1 }
+    assert(early > 5 && early < 35, &f"{early} of 40 after exactly a day")
+    let _ = try all.send(&(try test_address("github.com/b/new")), "1.1.1.1", 200000)
+    let work = (try all.take(200000, true)) else { fail "no work" }
+    assert(work.is_asked && work.address == "github.com/b/new")
+    assert((try all.take(1000 + DAY * 2, false)).is_none(), "not without the clock")
+}
+
+test "the clock asks once a day, at different times, and only if nobody waits" {
+    check_7() else err { assert(false, &err) }
+}
+
+fn check_8() fails str {
+    let all = try test_packages()
+    let pg = try test_address("github.com/ada/pg")
+    try all.add(&pg, &(try test_tag("1.0.0", "a")), &test_facts("pg", "Postgres"), "x", 1000)
+    try all.finish_failed(&pg, "it isn't there", true, 2000)
+    try all.finish_failed(&pg, "it isn't there", true, 3000)
+    assert(
+        (((try all.known("github.com/ada/pg")) else { fail "unknown" }).gone_since else 0) == 2000,
+    )
+    try all.finish(&pg, 4000)
+    assert(((try all.known("github.com/ada/pg")) else { fail "unknown" }).gone_since.is_none())
+
+    let mut facts = test_facts("pg", "Postgres")
+    facts.is_listed = false
+    try all.add(&pg, &(try test_tag("1.0.1", "b")), &facts, "x", 5000)
+    assert((try all.search("postgres", 20)).is_empty())
+    assert((try all.search("", 20)).is_empty())
+    try all.add(&pg, &(try test_tag("1.0.2", "c")), &test_facts("pg", "Postgres"), "x", 6000)
+    assert((try all.search("postgres", 20)).len() == 1)
+
+    try all.db.exec("INSERT INTO hidden (key, why) VALUES ('github.com/ada/pg', 'spam')")
+    assert((try all.search("postgres", 20)).is_empty())
+    assert((try all.search("", 20)).is_empty())
+    assert((try all.known("github.com/ada/pg")).is_none())
+    assert((try all.send(&pg, "1.1.1.1", 7000)) == Sent.Hidden)
+    assert((try all.take(900000, true)).is_none())
+}
+
+test "a package can go, come back, and be hidden" { check_8() else err { assert(false, &err) } }
+
+fn check_9() fails str {
+    let all = try test_packages()
+    let mut web = test_facts("web", "Pages for the browser")
+    web.readme = str("It can use a postgres database.")
+    try all.add(
+        &(try test_address("github.com/a/web")),
+        &(try test_tag("1.0.0", "a")),
+        &web,
+        "x",
+        1000,
+    )
+    let pg = test_facts("postgres", "A client")
+    try all.add(
+        &(try test_address("github.com/a/kraken-pg")),
+        &(try test_tag("1.0.0", "a")),
+        &pg,
+        "x",
+        1000,
+    )
+    let show = |words: &str| (try all.search(words, 20)).map(|e| e.name.copy()).join(" ")
+    assert((try show("postgres")) == "postgres web")
+    assert((try show("postg")) == "postgres web")
+    assert((try show("github.com/a/kraken-pg")) == "postgres")
+    assert((try show("nothing")).is_empty())
+    for odd in ["\"", "'", "*", "a\" OR \"b", "NEAR(", "-", "name:web", "^web", "((", "\0"] {
+        let _ = try show(odd)
+    }
+}
+
+test "the search finds names first, and the start of a word" {
+    check_9() else err { assert(false, &err) }
+}
+
+fn check_10() fails str {
+    let all = try test_packages()
+    let pg = try test_address("github.com/ada/pg")
+    for i in 0..MOST_VERSIONS + 5 {
+        try all.add(&pg, &(try test_tag(&f"0.{i}.0", "a")), &test_facts("pg", ""), "x", 1000 + i)
+    }
+    let releases = try all.releases("github.com/ada/pg")
+    assert(
+        releases.len() as int == MOST_VERSIONS && releases[0].version == f"0.{MOST_VERSIONS + 4}.0",
+    )
+}
+
+test "only the newest versions are kept, and a new one always has room" {
+    check_10() else err { assert(false, &err) }
+}
+
+fn check_order() fails str {
+    let all = try test_packages()
+    let mut orm = test_facts("orm", "Tables as structs")
+    orm.names = str("postgres postgres_config postgres_url")
+    orm.readme = str("Works with postgres. For postgres, call orm.postgres.")
+    let mut long = str("A client for PostgreSQL")
+    for i in 0..60 { long.push_str(&f" and{i}") }
+    let mut pg = test_facts("pg", &long)
+    for i in 0..400 { pg.readme.push_str(&f" word{i}") }
+    let content = "{\"name\": \"x\"}"
+    try all.add(
+        &(try test_address("github.com/ada/orm")),
+        &(try test_tag("1.0.0", "a")),
+        &orm,
+        content,
+        1000,
+    )
+    try all.add(
+        &(try test_address("github.com/ada/pg")),
+        &(try test_tag("1.0.0", "b")),
+        &pg,
+        content,
+        1000,
+    )
+    let found = try all.search("post", 20)
+    assert(found.len() == 2 && found[0].name == "pg" && found[1].name == "orm", &f"{found.len()}")
+    // These words are signs of the search language, and have to be only text.
+    for words in [
+        "name : x", "post) OR (x", "\"", "{", "}", "post NOT pg", "NEAR(", "*", "-post", "^post",
+    ] { let _ = try all.search(words, 20) }
+}
+
+test "what a package is for counts more than what its code mentions" {
+    check_order() else err { assert(false, &err) }
+}

@@ -2,7 +2,7 @@ import { Request, Response, Status } from "std/http"
 import escape_html from "std/markdown"
 import { Values, fill } from "std/template"
 
-fn redirect(address: &str) -> Response {
+pub fn redirect(address: &str) -> Response {
     let mut response = Response.redirect(Status.Found, address) else _ {
         return Response.error(Status.InternalServerError)
     }
@@ -11,7 +11,7 @@ fn redirect(address: &str) -> Response {
 }
 
 /// Attaches security headers to every response.
-fn add_safety(response: &mut Response) {
+pub fn add_safety(response: &mut Response) {
     let rules = [
         "default-src 'none'", "script-src 'self'", "style-src 'self'",
         "style-src-attr 'unsafe-inline'", "img-src 'self'", "font-src 'self'", "connect-src 'self'",
@@ -28,14 +28,14 @@ fn add_safety(response: &mut Response) {
     add_header(response, "referrer-policy", "same-origin")
 }
 
-fn html_answer(status: Status, html: &str) -> Response {
+pub fn html_answer(status: Status, html: &str) -> Response {
     let mut response = Response.html(status, html)
     add_header(&mut response, "cache-control", "no-store")
     return response
 }
 
 /// Renders an error page for browser routes, or JSON for `/api/*` routes.
-fn error_page(request: &Request, status: Status) -> Response {
+pub fn error_page(request: &Request, status: Status) -> Response {
     let reason = status.reason()
     if request.path.starts_with("/api/") { return api_error(status, reason) }
     let help = when status {
@@ -69,7 +69,7 @@ fn result_item(address: &str, found: &Found) -> str {
 }
 
 /// Builds a standalone search or error page matching `site/css/docs.css`.
-fn simple_page(to_top: &str, title: &str, words: &str, body: &str) -> str {
+pub fn simple_page(to_top: &str, title: &str, words: &str, body: &str) -> str {
     let lines = [
         "<!doctype html>", "<html lang=\"en\">", "<head>", "  <meta charset=\"utf-8\">",
         "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",

@@ -1,0 +1,849 @@
+import { Address, Tag, Version } from "git"
+import { DAY, Entry, Facts, Known, MOST_SENT, Packages, Release, Sent, State } from "packages"
+import "std/clock"
+import { Method, Request, Response, Router, Status, parse_query, percent_encode } from "std/http"
+import { Json } from "std/json"
+import "std/json"
+import { Package, PackageLinks, PackagePage, PagePlace, harmless } from "std/docs"
+import escape_html from "std/markdown"
+import "std/os"
+import "std/sync"
+import { Mutex } from "std/sync"
+import { Values, fill } from "std/template"
+import { api_answer, api_error, error_page, html_answer, redirect } from "website"
+
+/// How many packages a list shows, and an answer for `kraken search`.
+const MOST_SHOWN: int = 50
+const MOST_FOUND: int = 20
+
+const MOST_WORDS_BYTES: usize = 200
+
+/// How many versions stand on the first page of a package.
+const MOST_OLD: usize = 30
+
+/// What is at an address.
+enum Goal {
+    List
+    ToList
+    AddPage
+    Add
+    Package
+    Find
+    Publish
+    State
+}
+
+/// Everything below `/packages` and `/api/packages`.
+pub struct PackagePages {
+    packages: Packages
+    router: Router[Goal]
+    // Somebody who sends an address counts the free places first, so only one at a time can do that.
+    sending: Mutex[int]
+    page_template: str
+    list_template: str
+    github: str
+    /// The public address of this website, for the answers to `kraken`.
+    home: str
+
+    pub fn new(
+        packages: Packages,
+        page_template: str,
+        list_template: str,
+        github: &str,
+        home: &str,
+    ) -> PackagePages fails str {
+        let mut router = Router[Goal].new()
+        try router.add(Method.Get, "/packages", Goal.List)
+        try router.add(Method.Get, "/packages/", Goal.ToList)
+        try router.add(Method.Get, "/packages/add", Goal.AddPage)
+        try router.add(Method.Post, "/packages/add", Goal.Add)
+        try router.add(Method.Get, "/packages/*path", Goal.Package)
+        try router.add(Method.Get, "/api/packages", Goal.Find)
+        try router.add(Method.Post, "/api/packages", Goal.Publish)
+        try router.add(Method.Get, "/api/packages/state", Goal.State)
+        return PackagePages(
+            packages: packages,
+            router: router,
+            sending: sync.mutex(0),
+            page_template: page_template,
+            list_template: list_template,
+            github: str(github),
+            home: str(home),
+        )
+    }
+
+    /// Returns none for a request that isn't about packages.
+    pub fn answer(&self, request: &Request, visitor: &str, now: int) -> Response? {
+        if !request.path.starts_with("/packages") && !request.path.starts_with("/api/packages") {
+            return none
+        }
+        return when self.router.find(request) {
+            Route(goal, params) {
+                let done = self.answer_for(
+                    goal,
+                    request,
+                    params.get("path") else "",
+                    visitor,
+                    now,
+                ) else err {
+                    os.eprint(&f"packages: {err}")
+                    return error_page(request, Status.InternalServerError)
+                }
+                done
+            }
+            WrongMethod(_) { error_page(request, Status.MethodNotAllowed) }
+            NotFound { none }
+        }
+    }
+
+    fn answer_for(
+        &self,
+        goal: &Goal,
+        request: &Request,
+        path: &str,
+        visitor: &str,
+        now: int,
+    ) -> Response fails str {
+        return when goal {
+            List { try self.list(request) }
+            ToList { redirect("../packages") }
+            AddPage { self.add_page(Status.Ok, "", "") }
+            Add { try self.add(request, visitor, now) }
+            Package { try self.package(request, path, now) }
+            Find { try self.find(request) }
+            Publish { try self.publish(request, visitor, now) }
+            State { try self.state(request) }
+        }
+    }
+
+    // ---- The list, and adding a package ----
+
+    fn list(&self, request: &Request) -> Response fails str {
+        let params = request.query() else { return error_page(request, Status.BadRequest) }
+        let words = (params.get("q") else "").trim()
+        if words.len() > MOST_WORDS_BYTES { return error_page(request, Status.BadRequest) }
+        let found = try self.packages.search(words, MOST_SHOWN)
+        let mut body = str("<h1>Packages</h1>\n")
+        if words.is_empty() {
+            body.push_str(
+                "<p>Libraries for Kraken, straight from git. The newest ones come first.</p>\n",
+            )
+        } else {
+            body.push_str(
+                &f"<p>{found.len() as int == MOST_SHOWN ? "The best" : "All"} results for “{escape_html(words)}”.</p>\n",
+            )
+        }
+        body.push_str(
+            "<div class=\"go\"><a class=\"btn\" href=\"packages/add\">Add a package</a></div>\n",
+        )
+        if found.is_empty() {
+            body.push_str(
+                words.is_empty() ?
+                    "<p>There is no package yet.</p>\n" :
+                    "<p>Nothing found. Try another word, or the start of one.</p>\n",
+            )
+        } else {
+            body.push_str(
+                &f"<ul class=\"found\">\n{found.map(|one| entry_html(one)).join("")}</ul>\n",
+            )
+        }
+        return self.simple(Status.Ok, "", "Packages", words, "", &body)
+    }
+
+    /// The form for an address. `problem` is why the last try didn't work, and `address` what was in the form then.
+    fn add_page(&self, status: Status, problem: &str, address: &str) -> Response {
+        let mut body = str(
+            "<h1>Add a package</h1>\n<p>Paste the address of its repository. You don't need an account.</p>\n",
+        )
+        if !problem.is_empty() {
+            body.push_str(
+                &f"<blockquote class=\"bad\"><p>{escape_html(problem)}</p></blockquote>\n",
+            )
+        }
+        body.push_str(&address_form("", address, "Add"))
+        body.push_str("""
+            <h2>What it needs</h2>
+            <ul>
+            <li><p>It is public, on github.com, gitlab.com or codeberg.org.</p></li>
+            <li><p>In its top folder is a <code>kraken.toml</code>, and <code>kraken check</code> finds no mistake.</p></li>
+            <li><p>It has a tag for its version, such as <code>v1.0.0</code>. The same number stands in <code>kraken.toml</code>.</p></li>
+            </ul>
+            <p>The page of the package is made from its code and its README. For a new version, push a new tag. This website looks for new ones once a day, or at once if you add the same address again. To take a package out, write <code>listed = false</code> under <code>[package]</code> and push a new version.</p>
+
+            """)
+        return self.simple(status, "../", "Add a package", "", "", &body)
+    }
+
+    fn add(&self, request: &Request, visitor: &str, now: int) -> Response fails str {
+        let kind = request.headers.get("content-type") else ""
+        if !kind.starts_with("application/x-www-form-urlencoded") {
+            return error_page(request, Status.UnsupportedMediaType)
+        }
+        let sent = request.text() else { return error_page(request, Status.BadRequest) }
+        let params = parse_query(&sent) else { return error_page(request, Status.BadRequest) }
+        let text = params.get("address") else ""
+        let address = Address.read(text) else err {
+            return self.add_page(Status.BadRequest, &err, short(text))
+        }
+        return when try self.send(&address, visitor, now) {
+            Waiting(_) { see_other(&address.text()) }
+            TooMany { self.add_page(Status.TooManyRequests, &too_many(), text) }
+            Full { self.add_page(Status.ServiceUnavailable, FULL, text) }
+            Hidden { self.add_page(Status.Forbidden, HIDDEN, text) }
+        }
+    }
+
+    fn send(&self, address: &Address, visitor: &str, now: int) -> Sent fails str {
+        return try self.sending.with_lock(|_count| try self.packages.send(address, visitor, now))
+    }
+
+    // ---- A package ----
+
+    /// `path` is the address of the package, and then maybe a version and a module:
+    /// `github.com/ada/colors/1.2.0/colors/names`.
+    fn package(&self, request: &Request, path: &str, now: int) -> Response fails str {
+        let wanted = Wanted.read(path) else { return error_page(request, Status.NotFound) }
+        let up = to_top(request)
+        let key = wanted.address.key()
+        let state = try self.packages.state(&wanted.address)
+        let known = (try self.packages.known(&key)) else {
+            return self.not_there(&up, &wanted.address, &state)
+        }
+        if !known.is_listed { return self.gone(&up, &known) }
+        let version = wanted.version.is_empty() ? known.newest.copy() : wanted.version.copy()
+        let releases = try self.packages.releases(&key)
+        let release = releases.find(|one| one.version == version) else {
+            return error_page(request, Status.NotFound)
+        }
+        let content = (try self.packages.content(&key, &version)) else {
+            return self.broken(&up, &known, release)
+        }
+        let package = try Package.read(&content)
+        let own = f"{up}packages/{known.address}/{version}/"
+        let links = PackageLinks(
+            docs: f"{up}docs/",
+            packages: f"{up}packages/",
+            first: str(own.strip_suffix("/") else &own),
+            own: own.copy(),
+        )
+        let shown = Shown(
+            package: &package,
+            known: &known,
+            releases: &releases,
+            links: &links,
+            up: &up,
+            now: now,
+        )
+        if wanted.module.is_empty() {
+            let mut page = package.overview(
+                &links,
+                &shown.notes(release, &state),
+                &shown.versions(),
+            )
+            page.places.push(PagePlace(id: str("-versions"), title: str("Versions")))
+            return try self.package_page(&shown, &page, "", is_busy(&state))
+        }
+        let page = package.module(&wanted.module, &links) else {
+            return error_page(request, Status.NotFound)
+        }
+        // With the name of a file, such as in a link from another package. The browser keeps what is behind the `#`.
+        if page.module != wanted.module { return redirect(&f"{own}{page.module}") }
+        return try self.package_page(&shown, &page, &page.module, false)
+    }
+
+    fn package_page(
+        &self,
+        shown: &Shown,
+        page: &PackagePage,
+        here: &str,
+        is_busy: bool,
+    ) -> Response fails str {
+        let mut values = Values.new()
+        values.html("refresh", is_busy ? REFRESH : "")
+        // The whole address is always there, because anybody can call a package like another one.
+        values.text("title", &f"{page.title} · {shown.known.address}")
+        values.text("top", shown.up)
+        values.text("github", &self.github)
+        values.text("name", &shown.package.name)
+        values.text("here", here.is_empty() ? "Overview" : here)
+        values.html("sidebar", &shown.package.sidebar(shown.links, here))
+        values.html("intro", &page.intro)
+        values.html("content", &page.content)
+        values.html(
+            "toc",
+            &page.places.map(|one| f"<li><a href=\"#{one.id}\">{one.title}</a></li>\n").join(""),
+        )
+        return html_answer(Status.Ok, &harmless(&(try fill(&self.page_template, &values))))
+    }
+
+    /// The page of an address that has no package, or none yet.
+    fn not_there(&self, up: &str, address: &Address, state: &State) -> Response {
+        let name = address.text()
+        let mut body = f"<h1>{escape_html(&name)}</h1>\n"
+        let mut status = Status.Ok
+        when state {
+            Waiting(before) {
+                let others = before == 0 ?
+                    str("It is the next one.") :
+                    f"{before} {before == 1 ? "other is" : "others are"} before it."
+                body.push_str(
+                    &f"<p>This package waits until it is read. {others} This page looks again by itself.</p>\n",
+                )
+            }
+            Reading {
+                body.push_str(
+                    "<p>This package is being read. This page looks again by itself.</p>\n",
+                )
+            }
+            Failed(why) {
+                status = Status.NotFound
+                body.push_str("<p>This package couldn't be read:</p>\n")
+                body.push_str(
+                    &f"<pre><code class=\"language-text\">{escape_html(why)}\n</code></pre>\n",
+                )
+                body.push_str(&address_form(&f"{up}packages/", &name, "Try again"))
+            }
+            _ {
+                status = Status.NotFound
+                body.push_str(
+                    "<p>This package isn't here yet. Is it yours, or do you use it?</p>\n",
+                )
+                body.push_str(&address_form(&f"{up}packages/", &name, "Add it"))
+            }
+        }
+        return self.simple(status, up, &name, "", is_busy(state) ? REFRESH : "", &body)
+    }
+
+    /// The page of a package that its author has taken out.
+    fn gone(&self, up: &str, known: &Known) -> Response {
+        let name = escape_html(&known.address)
+        let body = f"<h1>{name}</h1>\n<p>The author has taken this package out of the index. Programs that use it still work, because <code>kraken</code> gets it from the repository.</p>\n"
+        return self.simple(Status.Gone, up, &known.address, "", "", &body)
+    }
+
+    /// The page of a version that the compiler refuses.
+    fn broken(&self, up: &str, known: &Known, release: &Release) -> Response {
+        let name = escape_html(&f"{known.address} {release.version}")
+        let newest = known.newest.is_empty() ?
+            str("") :
+            f"<p><a href=\"{up}packages/{escape_html(&known.address)}\">Go to version {escape_html(&known.newest)}</a></p>\n"
+        let body = f"<h1>{name}</h1>\n<p>This version couldn't be read:</p>\n<pre><code class=\"language-text\">{escape_html(&release.error)}\n</code></pre>\n{newest}"
+        return self.simple(
+            Status.NotFound,
+            up,
+            &f"{known.address} {release.version}",
+            "",
+            "",
+            &body,
+        )
+    }
+
+    fn simple(
+        &self,
+        status: Status,
+        up: &str,
+        title: &str,
+        words: &str,
+        refresh: &str,
+        body: &str,
+    ) -> Response {
+        let mut values = Values.new()
+        values.html("refresh", refresh)
+        values.text("title", title)
+        values.text("top", up)
+        values.text("github", &self.github)
+        values.text("words", words)
+        values.html("body", body)
+        let html = fill(&self.list_template, &values) else err {
+            os.eprint(&f"packages: {err}")
+            return Response.error(Status.InternalServerError)
+        }
+        return html_answer(status, &harmless(&html))
+    }
+
+    // ---- Answers for `kraken` ----
+
+    fn find(&self, request: &Request) -> Response fails str {
+        let params = request.query() else {
+            return api_error(Status.BadRequest, "the address can't be read")
+        }
+        let words = (params.get("q") else "").trim()
+        if words.len() > MOST_WORDS_BYTES {
+            return api_error(Status.BadRequest, "the search is too long")
+        }
+        let mut found = try self.packages.search(words, MOST_FOUND + 1)
+        let has_more = found.len() as int > MOST_FOUND
+        found.truncate(MOST_FOUND as usize)
+        let list: [Json] = found.map(
+            |one| [
+                "address": one.address.copy(),
+                "version": one.version.copy(),
+                "description": one.description.copy(),
+            ],
+        )
+        return api_answer(Status.Ok, ["packages": list, "more": has_more])
+    }
+
+    fn publish(&self, request: &Request, visitor: &str, now: int) -> Response fails str {
+        let kind = request.headers.get("content-type") else ""
+        if kind.split(";")[0].trim().to_lower() != "application/json" {
+            return api_error(
+                Status.UnsupportedMediaType,
+                "the content type has to be application/json",
+            )
+        }
+        let text = request.text() else {
+            return api_error(Status.BadRequest, "the text isn't valid UTF-8")
+        }
+        let sent: SentAddress = json.parse(&text) else err {
+            return api_error(Status.BadRequest, &err.to_text())
+        }
+        let address = Address.read(&sent.address) else err {
+            return api_error(Status.BadRequest, &err)
+        }
+        return when try self.send(&address, visitor, now) {
+            Waiting(before) {
+                api_answer(
+                    Status.Accepted,
+                    [
+                        "state": "waiting",
+                        "address": address.text(),
+                        "before": before,
+                        "page": self.page_of(&address),
+                    ],
+                )
+            }
+            TooMany { api_error(Status.TooManyRequests, &too_many()) }
+            Full { api_error(Status.ServiceUnavailable, FULL) }
+            Hidden { api_error(Status.Forbidden, HIDDEN) }
+        }
+    }
+
+    fn state(&self, request: &Request) -> Response fails str {
+        let params = request.query() else {
+            return api_error(Status.BadRequest, "the address can't be read")
+        }
+        let address = Address.read(params.get("address") else "") else err {
+            return api_error(Status.BadRequest, &err)
+        }
+        let mut out: Json = ["state": "unknown", "address": address.text()]
+        let state = try self.packages.state(&address)
+        when &state {
+            Unknown {}
+            Waiting(before) {
+                out.set("state", "waiting")
+                out.add("before", before)
+            }
+            Reading { out.set("state", "reading") }
+            Ready(version) {
+                out.set("state", "ready")
+                out.add("version", version.copy())
+                out.add("page", self.page_of(&address))
+            }
+            Failed(why) {
+                out.set("state", "failed")
+                out.add("error", why.copy())
+            }
+        }
+        return api_answer(Status.Ok, out)
+    }
+
+    fn page_of(&self, address: &Address) -> str { return f"{self.home}/packages/{address.text()}" }
+}
+
+/// What `kraken publish` sends.
+struct SentAddress { address: str }
+
+const FULL: &str = "Too many packages wait right now. Try it again later."
+
+const HIDDEN: &str = "This package isn't shown here."
+
+/// A page with this loads itself again. That also works without JavaScript.
+const REFRESH: &str = "<meta http-equiv=\"refresh\" content=\"3\">\n  "
+
+fn too_many() -> str {
+    return f"You have sent {MOST_SENT} addresses in the last hour. Try it again later."
+}
+
+fn is_busy(state: &State) -> bool {
+    return when state {
+        Waiting(_) { true }
+        Reading { true }
+        _ { false }
+    }
+}
+
+/// What a path below `/packages/` asks for.
+struct Wanted {
+    address: Address
+    // Empty for the newest one.
+    version: str
+    // Empty for the first page of the package.
+    module: str
+
+    fn read(path: &str) -> Wanted? {
+        let parts = path.split("/")
+        for i in 3..parts.len() {
+            if Version.read(parts[i]).is_none() { continue }
+            let address = Address.read(&parts[..i].join("/")) else _ { return none }
+            return Wanted(
+                address: address,
+                version: str(parts[i]),
+                module: parts[i + 1..].join("/"),
+            )
+        }
+        let address = Address.read(path) else _ { return none }
+        return Wanted(address: address, version: str(""), module: str(""))
+    }
+}
+
+/// What all pages of one version need.
+struct Shown {
+    package: &Package
+    known: &Known
+    releases: &[Release]
+    links: &PackageLinks
+    up: &str
+    now: int
+
+    /// What somebody has to know before they use this version.
+    fn notes(&self, release: &Release, state: &State) -> str {
+        let mut out = str("")
+        let address = escape_html(&self.known.address)
+        if let moved = release.moved_at {
+            out.push_str(
+                &bad_note(
+                    &f"Its tag has been changed: since {day_of(moved)}, <code>v{escape_html(&release.version)}</code> leads to other code. This page shows the code from before. Ask the author why, before you use it.",
+                ),
+            )
+        }
+        if let since = self.known.gone_since {
+            // Once can be a mistake of the other server.
+            if self.now - since >= DAY / 2 {
+                out.push_str(
+                    &bad_note(
+                        &f"The repository can't be found any more, since {day_of(since)}. So <code>kraken add</code> doesn't work.",
+                    ),
+                )
+            }
+        }
+        if release.version != self.known.newest {
+            let newest = escape_html(&self.known.newest)
+            out.push_str(
+                &f"<blockquote><p>There is a newer version: <a href=\"{self.up}packages/{address}\">{newest}</a>.</p></blockquote>\n",
+            )
+        }
+        when state {
+            Waiting(_) {
+                out.push_str(
+                    "<blockquote><p>It waits until somebody looks for new versions.</p></blockquote>\n",
+                )
+            }
+            Reading {
+                out.push_str(
+                    "<blockquote><p>New versions are being read right now.</p></blockquote>\n",
+                )
+            }
+            Failed(why) {
+                out.push_str(&failed_note("The last try to find new versions didn't work:", why))
+            }
+            _ {}
+        }
+        return out
+    }
+
+    /// All versions, and a button that looks for new ones.
+    fn versions(&self) -> str {
+        let mut rows = str("")
+        for release in self.releases[..self.releases.len().min(MOST_OLD)] {
+            let version = escape_html(&release.version)
+            let mut note = str("")
+            if !release.error.is_empty() { note = str("couldn't be read") }
+            if release.moved_at.is_some() { note = str("its tag has been changed") }
+            rows.push_str(
+                &f"<tr><td><a href=\"{self.up}packages/{escape_html(&self.known.address)}/{version}\">{version}</a></td><td>{day_of(release.found_at)}</td><td>{note}</td></tr>\n",
+            )
+        }
+        let button = address_button(
+            &f"{self.up}packages/",
+            &self.known.address,
+            "Look for new versions",
+        )
+        return f"<h2 id=\"-versions\">Versions</h2>\n<table>\n<thead><tr><th>Version</th><th>Here since</th><th></th></tr></thead>\n<tbody>\n{rows}</tbody>\n</table>\n{button}"
+    }
+}
+
+fn bad_note(html: &str) -> str { return f"<blockquote class=\"bad\"><p>{html}</p></blockquote>\n" }
+
+fn failed_note(title: &str, why: &str) -> str {
+    return f"<blockquote class=\"bad\"><p>{title}</p>\n<pre><code class=\"language-text\">{escape_html(why)}\n</code></pre></blockquote>\n"
+}
+
+fn day_of(seconds: int) -> str { return str(clock.iso_text(seconds * 1000).split("T")[0]) }
+
+fn entry_html(one: &Entry) -> str {
+    let address = escape_html(&one.address)
+    return f"<li><a href=\"packages/{address}\">{escape_html(&one.name)}</a> <small>{escape_html(&one.version)}</small><p>{escape_html(&one.description)}</p><p class=\"at\">{address}</p></li>\n"
+}
+
+fn address_form(folder: &str, address: &str, button: &str) -> str {
+    return f"<form class=\"add\" action=\"{folder}add\" method=\"post\"><input type=\"text\" name=\"address\" value=\"{escape_html(address)}\" maxlength=\"300\" required placeholder=\"github.com/ada/colors\" aria-label=\"Address of the repository\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn main\" type=\"submit\">{button}</button></form>\n"
+}
+
+fn address_button(folder: &str, address: &str, button: &str) -> str {
+    return f"<form class=\"add\" action=\"{folder}add\" method=\"post\"><input type=\"hidden\" name=\"address\" value=\"{escape_html(address)}\"><button class=\"btn\" type=\"submit\">{button}</button></form>\n"
+}
+
+/// At most the start of what somebody has typed.
+fn short(text: &str) -> &str from text { return text.len() <= 300 ? text : "" }
+
+/// The way from the address of this request to the top of the website, such as `../../`.
+fn to_top(request: &Request) -> str {
+    let mut out = str("")
+    for _ in 2..request.raw_path.split("/").len() { out.push_str("../") }
+    return out
+}
+
+fn see_other(address: &str) -> Response {
+    return Response.redirect(Status.SeeOther, address) else _ {
+        Response.error(Status.InternalServerError)
+    }
+}
+
+// ---- Tests ----
+
+/// The same as in package.kr: text that would do something if it got into a page as it is.
+const ATTACKS: [&str; 7] = [
+    "<script>alert(1)</script>", "\"><svg onload=alert(1)>", "\" onfocus=\"alert(1)\" autofocus=\"",
+    "' onmouseover='alert(1)", "</code></pre><script>alert(1)</script>", "{{github}}", "<!--",
+]
+
+/// The tags of a page with the names of their attributes, but without any text. It has to be the same for every text
+/// of a stranger.
+fn skeleton(html: &str) -> str {
+    let mut out = str("")
+    let mut is_first = true
+    for part in html.split("<") {
+        if !is_first {
+            let tag = part[..(part.find(">") else part.len())]
+            for i, piece in tag.split("\"") {
+                if i % 2 == 0 { out.push_str(piece) }
+            }
+            out.push_str(">")
+        }
+        is_first = false
+    }
+    return out
+}
+
+fn test_pages() -> PackagePages fails str {
+    return try PackagePages.new(
+        try Packages.open(":memory:"),
+        "<title>{{title}}</title>{{refresh}}{{top}}{{github}}{{name}}{{here}}{{sidebar}}{{intro}}{{content}}{{toc}}",
+        "<title>{{title}}</title>{{refresh}}{{top}}{{github}}<input value=\"{{words}}\">{{body}}",
+        "https://github.com/x",
+        "https://home.example",
+    )
+}
+
+fn ask(
+    pages: &PackagePages,
+    method: Method,
+    address: &str,
+    kind: &str,
+    body: &str,
+) -> Response fails str {
+    let mut request = try Request.new(method, address)
+    if !kind.is_empty() { try request.headers.set("content-type", kind) }
+    request.body = body.bytes().copy()
+    return pages.answer(&request, "1.1.1.1", 1000) else { fail f"{address} isn't about packages" }
+}
+
+fn page_of(pages: &PackagePages, address: &str) -> str fails str {
+    let answer = try ask(pages, Method.Get, address, "", "")
+    return str(answer.body.bytes().text() else "")
+}
+
+fn test_tag() -> Tag fails str {
+    return Tag(version: Version(major: 1, minor: 0, patch: 0), id: str("abc"))
+}
+
+/// All pages that show something from the database, with `text` in every place that isn't checked before it gets there.
+fn all_pages(text: &str) -> [str] fails str {
+    let pages = try test_pages()
+    let facts = Facts(
+        name: str(text),
+        description: str(text),
+        is_listed: true,
+        names: str(text),
+        readme: str(text),
+    )
+    let good = try Address.read("github.com/ada/good")
+    let content = f"{{\"name\": \"good\", \"version\": \"1.0.0\", \"description\": {json.stringify(&str(text))}, \"modules\": []}}"
+    try pages.packages.add(&good, &(try test_tag()), &facts, &content, 1000)
+    let next = Tag(version: Version(major: 1, minor: 1, patch: 0), id: str("abc"))
+    try pages.packages.add_broken(&good, &next, text, 1000)
+    let bad = try Address.read("github.com/ada/bad")
+    for address in [&good, &bad] {
+        let _ = try pages.packages.send(address, "1.1.1.1", 1000)
+        let _ = try pages.packages.take(1000, false)
+        try pages.packages.finish_failed(address, text, false, 1000)
+    }
+    let asked = percent_encode(text)
+    let form = "application/x-www-form-urlencoded"
+    let refused = try ask(&pages, Method.Post, "/packages/add", form, &f"address={asked}")
+    return [
+        try page_of(&pages, "/packages"),
+        try page_of(&pages, &f"/packages?q={asked}"),
+        try page_of(&pages, "/packages/github.com/ada/good"),
+        try page_of(&pages, "/packages/github.com/ada/good/1.1.0"),
+        try page_of(&pages, "/packages/github.com/ada/bad"),
+        str(refused.body.bytes().text() else ""),
+    ]
+}
+
+fn check_pages() fails str {
+    let plain = try all_pages("harmless")
+    for page in plain { assert(page.contains("harmless"), page) }
+    for text in ATTACKS {
+        for i, page in try all_pages(text) {
+            // Nothing is found for these words, so that page has no list.
+            if i == 1 {
+                assert(
+                    !page.contains("<script") &&
+                        !page.contains("<svg") &&
+                        !page.contains("\" onfocus"),
+                    page,
+                )
+                continue
+            }
+            assert(skeleton(page) == skeleton(&plain[i]), &f"{i} with {text}: {page}")
+        }
+    }
+}
+
+test "nothing from the database does anything in a page" {
+    check_pages() else err { assert(false, &err) }
+}
+
+fn status_of(
+    pages: &PackagePages,
+    method: Method,
+    address: &str,
+    kind: &str,
+    body: &str,
+) -> int fails str {
+    return (try ask(pages, method, address, kind, body)).status.code()
+}
+
+fn check_answers() fails str {
+    let pages = try test_pages()
+    let form = "application/x-www-form-urlencoded"
+    let sent = try ask(
+        &pages,
+        Method.Post,
+        "/packages/add",
+        form,
+        "address=https%3A%2F%2Fgithub.com%2FAda%2Fcolors.git",
+    )
+    assert(
+        sent.status.code() == 303 &&
+            (sent.headers.get("location") else "") == "github.com/Ada/colors",
+    )
+    let waiting = try page_of(&pages, "/packages/github.com/ada/colors")
+    assert(
+        waiting.contains("It is the next one.") && waiting.contains("http-equiv=\"refresh\""),
+        &waiting,
+    )
+    let said = try page_of(&pages, "/api/packages/state?address=github.com/ada/colors")
+    assert(
+        said == "{\"state\":\"waiting\",\"address\":\"github.com/ada/colors\",\"before\":0}",
+        &said,
+    )
+    let known = try ask(
+        &pages,
+        Method.Post,
+        "/api/packages",
+        "application/json",
+        "{\"address\": \"github.com/ada/colors\"}",
+    )
+    assert(known.status.code() == 202)
+
+    for body in [
+        "", "{}", "{\"address\": 1}", "{\"address\": \"localhost/a/b\"}", "[",
+        "{\"address\": \"\"}",
+    ] {
+        assert(
+            (try status_of(&pages, Method.Post, "/api/packages", "application/json", body)) == 400,
+            body,
+        )
+    }
+    assert((try status_of(&pages, Method.Post, "/api/packages", "text/plain", "{}")) == 415)
+    assert((try status_of(&pages, Method.Post, "/packages/add", "text/plain", "address=x")) == 415)
+    assert((try status_of(&pages, Method.Post, "/packages", form, "")) == 405)
+    for address in [
+        "/packages/x", "/packages/github.com/ada", "/packages/example.com/a/b",
+        "/packages/github.com/ada/none", "/packages/github.com/a/b/1.0.0",
+        "/packages/github.com/a/b/x", "/packages//", "/packages/..%2f..%2fetc/passwd",
+    ] { assert((try status_of(&pages, Method.Get, address, "", "")) == 404, address) }
+    let mut long = str("/packages?q=")
+    for _ in 0..201 { long.push('a') }
+    assert((try status_of(&pages, Method.Get, &long, "", "")) == 400)
+    let odd = pages.answer(&(try Request.new(Method.Get, "/packagesx")), "1.1.1.1", 1000)
+    assert(odd.is_none())
+}
+
+test "each address has its answer" { check_answers() else err { assert(false, &err) } }
+
+fn check_versions() fails str {
+    let pages = try test_pages()
+    let address = try Address.read("github.com/ada/colors")
+    for version in ["1.0.0", "1.2.0"] {
+        let tag = Tag(version: Version.read(version) else { fail "no version" }, id: str("a"))
+        let facts = Facts(
+            name: str("colors"),
+            description: str(""),
+            is_listed: true,
+            names: str(""),
+            readme: str(""),
+        )
+        let content = f"{{\"name\": \"colors\", \"version\": \"{version}\", \"modules\": [{{\"import\": \"colors/names\", \"items\": [{{\"kind\": \"fn\", \"name\": \"find\", \"file\": \"src/names/names.kr\", \"code\": \"fn find()\"}}]}}]}}"
+        try pages.packages.add(&address, &tag, &facts, &content, 1000)
+    }
+    let first = try page_of(&pages, "/packages/github.com/ada/colors")
+    assert(first.contains("<small>1.2.0</small>") && !first.contains("newer version"), &first)
+    assert(
+        first.contains("href=\"../../../packages/github.com/ada/colors/1.2.0/colors/names\""),
+        &first,
+    )
+    let old = try page_of(&pages, "/packages/github.com/ada/colors/1.0.0")
+    assert(
+        old.contains(
+            "There is a newer version: <a href=\"../../../../packages/github.com/ada/colors\">1.2.0</a>",
+        ),
+        &old,
+    )
+    let module = try page_of(&pages, "/packages/github.com/ada/colors/1.2.0/colors/names")
+    assert(module.contains("<h3 id=\"find\">find"), &module)
+    let by_file = try ask(
+        &pages,
+        Method.Get,
+        "/packages/github.com/ada/colors/1.2.0/src/names/names.kr",
+        "",
+        "",
+    )
+    assert(by_file.status.code() == 302, "a file leads to its module")
+    assert(
+        (by_file.headers.get("location") else "") ==
+            "../../../../../../../packages/github.com/ada/colors/1.2.0/colors/names",
+        by_file.headers.get("location") else "",
+    )
+    try pages.packages.mark_moved(&address, "1.2.0", 90000)
+    assert((try page_of(&pages, "/packages/github.com/ada/colors")).contains(
+        "Its tag has been changed: since 1970-01-02",
+    ))
+}
+
+test "a package has a page for each version and module" {
+    check_versions() else err { assert(false, &err) }
+}

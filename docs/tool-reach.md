@@ -45,7 +45,7 @@ The compiler makes the list, and nothing of it is in the finished program. If th
 - **The list only helps before the first run of a program.** Nothing holds a library back while the program runs. So read the list first, and then run the program.
 - **What a program gives to a library isn't on the list of the library**, if the library only calls it. That can be a closure that reads a file, or an open database behind a [trait](ref-traits.md). It is on the list of your own module. If the library names the type itself, such as `sqlite.Db`, its list has files too.
 - **It doesn't say which** files, or which servers.
-- **C code can do everything**, so the list only says that there is some.
+- **C code can do everything**, so the list only says that there is some. That is why `kraken add` [asks first](libraries.md#c-code-in-a-library).
 
 ## When a library wants something new
 
