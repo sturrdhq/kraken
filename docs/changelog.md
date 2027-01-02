@@ -4,6 +4,103 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.9.0
+
+JSON is written as it looks, libraries can have C code, and there is a list of libraries that everybody can search. `kraken check` needs much less work for most programs. Three changes break programs, and all of them are about JSON.
+
+### Changes that break programs
+
+- **`==` of two `Json` ignores the order of the names in an object**: `["ok": true, "id": 1] == ["id": 1, "ok": true]` is true now. Of a name that is there twice, only the last value counts, as in `get`. The order in a list still counts. If your program needs the order, compare the texts: `a.to_text() == b.to_text()`.
+- **`print` shows a `Json` as JSON**: `print(data)` and `f"{data}"` give `{"ok":true}`, and no longer `Json.Object([Member(..)])`. A struct with a `Json` in it shows JSON there too: `Page(id: 1, more: {"ok":true})`.
+- **`Response.json` takes a `Json`**, and a text that is JSON already goes to `Response.json_text`. Before: `Response.json(Status.Ok, &text)`. Now: `Response.json_text(Status.Ok, &text)`, or with the values themselves: `Response.json(Status.Ok, ["ok": true])`. A text in `Response.json` is an error that shows the new line, because it would be sent in quotes.
+
+### New
+
+**JSON is written as it looks.** Where a `Json` is needed, `["ok": true]` is an object, `[1, "a"]` an array, and `none` is null. Numbers, texts, lists, maps, optionals and your own structs and enums become the same JSON that `json.stringify` writes for them. The names keep their order, the values can have different types, and the same name twice is an error:
+
+```kraken
+import { Json } from "std/json"
+
+struct User { id: int, name: str }
+
+fn answer(user: User, tags: &[str]) -> Json {
+    return ["ok": true, "count": tags.len(), "user": user, "tags": tags.copy(), "note": none]
+}
+
+fn main() {
+    print(answer(User(id: 1, name: "Ada"), &["a", "b"]).to_text())
+}
+```
+
+Each value moves into the JSON, as into a list. So a text or a list from a variable that you still need gets a `.copy()`. Without a type that says `Json`, `["a": 1]` stays a map. The long form with `Json.Object([Member(..)])` still works in this version, and goes away in the one after it. `kraken lint` says so at each place (`old-json`), and `kraken lint --fix` writes the short form wherever the program does exactly the same with it.
+
+It works in closures, in comparisons and in `json.stringify` too:
+
+```kraken
+import { Json } from "std/json"
+import "std/json"
+
+struct User { id: int, name: str }
+
+fn main() {
+    let users = [User(id: 1, name: "Ada")]
+    let page: Json = ["users": users.map(|u| ["id": u.id, "name": u.name.copy()])]
+    print(page == ["users": [["id": 1, "name": "Ada"]]])
+    print(json.stringify(&["ok": true, "count": users.len()]))
+}
+```
+
+If a map has values of different types and nothing says `Json`, the message shows where to write it. `kraken lint` has a new hint, `json-of-text`, for a text in a variable that becomes a whole `Json`: it is one JSON text, and isn't read as JSON.
+
+A function of your own can have `Json` as the type for a value that nothing else says anything about: with `fn show[T = Json](value: &T)`, `show(&["a": 1])` now gets a `Json` and no map. So a `print` in it shows the JSON, and the names keep their order.
+
+**JSON is read and changed without `Json.Object`.** `items()` gives the values of an array, and `members()` the names and values of an object. For anything else there are none, so a loop over them needs no check before it. `set`, `add`, `push`, `remove`, `get_mut` and `at_mut` change a value where it is:
+
+```kraken
+import { Json } from "std/json"
+
+fn main() {
+    let mut config: Json = ["port": 80, "hosts": ["a"]]
+    config.set("port", 8080)
+    if let hosts = config.get_mut("hosts") { hosts.push("b") }
+    for member in config.members() { print(member.name, member.value) }
+    print(config)
+}
+```
+
+`kind()` is for a `when` over everything that a value can be, such as `when data.kind() { Int(n) { .. } Str(text) { .. } _ { .. } }`. `set`, `add` and `push` stop the program if the value is of another kind, as an index that is too large does. So ask `kind()` first if the JSON comes from somewhere else. `when data { Object(members) { .. } }` still works in this version, and `kraken lint --fix` writes the `kind()` into a `when` that only reads.
+
+- **A library can have C code.** `[c]` in its `kraken.toml` and `extern "C"` work as in a program, so a library can bring C files, or use a C library of the system. Each one is built with its own headers. Everything in the folders of `sources` and `include` belongs to it, and these have to be inside of its own folder. `folders` is only for its own tests and examples: a program that uses the library says itself where a C library is.
+  - C code can do everything, and Kraken can't check it. So `kraken add` and `kraken update` ask before they bring it into your program for the first time, also if another library needs it. Without a terminal, they need `--allow c`. `kraken.lock` and `kraken reach` show which library has C code. No part of a library runs while you build.
+  - The C functions of each library are only for the library itself. So two libraries can have functions with the same names, or both bring the same C files, such as `stb_image.h`. A default that a library offers with `__attribute__((weak))` can be replaced by the C files of your program, as in C.
+- **C code of a program can use the same C libraries as Kraken.** Kraken has copies of AWS-LC for `https`, of SQLite and of libdeflate. If a C file of your program had a function with the same name, such as `SHA256_Init`, or if you used the OpenSSL of the system, the program could call the wrong one and stop without a message. The functions in Kraken's copies now have names of their own.
+- **`kraken docs --json`** writes everything about a library that a page about it needs: its public names with their exact code and comments, its README and license, and what it can reach. Nothing of the library runs for that.
+- **`kraken docs --html`** makes the pages about your library from its code and its README, in `target/docs`. So you can read them before you publish it. What needs the address of the library is only on the website: links to the source, the line for `kraken add`, and relative links and pictures of the README.
+- **`kraken search postgres`** finds libraries in the list at kraken.thesunset.live/packages, and **`kraken publish`** puts your own one there. You need no account. `kraken publish` checks that everything is there, runs the tests, and compares your files with the version that `kraken add` downloads. Then it sends the address of your repository, and nothing else. Kraken works without the list, too.
+- **`take_body` of a `Call`** in `std/http` gives back the list that `body` took. So a program that sends many large pieces can fill the same list again, and needs much less memory.
+- **A list of libraries at kraken.thesunset.live/packages**, with a page for each version. The pages are made from the code: everything public with its comments, the README, the license, and what the library can reach. Nothing of a library runs for that.
+- **`std/docs` makes the same pages on your computer.** `package_pages` turns the output of `kraken docs --json` into HTML files that need nothing else.
+- **`description`, `license` and `listed` in `[package]`** are for people who look for a library.
+- **Whole numbers have `count_ones`, `leading_zeros` and `trailing_zeros`**, which count bits. The result has the type of the number, so `n >> n.trailing_zeros()` needs no conversion. If a trait of your own gives whole numbers a method with one of these names, a call now takes the built-in one, as with `abs`.
+- **`kraken add example.com/ada/colors@2.0.0` changes the version** if your program has this library already. Before, it said that another library has that name.
+- **`brew` and `apt` in `[c]`** name the packages with a C library, as in `brew = ["raylib"]` and `apt = ["libraylib-dev"]`. If it is missing, the message shows the command that installs it. On a Mac, Kraken also finds the headers and libraries of these Homebrew packages by itself, so nobody has to set `CPATH` and `LIBRARY_PATH`.
+
+### Faster
+
+- **Checking and building a program only looks at the functions of the library that it can call.** On a Mac with an M1 Pro, `kraken check` needs about 60% fewer instructions for a program with one HTTP call, 65% fewer for one that only sorts, 30% fewer for the server of our website, and 15% fewer for a small one that reads JSON. `kraken build` saves the same work before it starts `clang`. A program that uses nearly all of `std/json` needs up to 3% more, because that module has more functions now. The number of functions in `ok:` is smaller, because it only counts these.
+
+### Repaired
+
+- `xs.map(..)` in a call of a generic function gives what the parameter needs: `take(1, &[1, 2].map(|x| 3))` works if `take[T](v: T, xs: &[u8])` needs a `&[u8]`. Until now, this was an error about `&[int]`.
+- **A trait with the name of a struct or an enum, or a built-in name such as `int`, no longer stops the compiler itself** if the program has another trait with a body. The message is that there are two types with this name.
+- **A mistake in the `kraken.toml` of a library is shown in its tests and examples.** Until now, they only said that the module with the name of the library can't be found.
+- The help for a function with default values that is used as a value shows a closure that works: with the name as the program writes it, and with a method called on its value.
+- "Gone too early" marks the value that something still points into, also if the same value is copied next to it, and one mistake gives one message.
+- **A value with `else` works as the argument of each call.** `str.from_utf8(load() else [])`, `data.contains(part else other)` with several bytes, a pointer for C with an `else`, and `total(&(two() else other))` with fixed lists for a `&[int]` stopped the build with an internal error.
+- **A `Call` with a condition isn't sent a second time by itself.** If a server closes a connection that was used before, `PUT` and `DELETE` go out again over a new one. With a header such as `if-none-match` or `if-match`, the second one could fail because the first one had worked, and a program took its own file for one of somebody else. Now the call fails with `CallError.Broken`, as a `POST` does.
+- **`a.equals(b)` works in generic code for every type that `T: Equatable` takes.** For a `Json`, a `Deque`, a `BTreeMap`, or a struct of another module with an `equals` without `pub`, it was an error that `equals` is private. `a == b` worked before, too.
+- **In generic code, `T: Equatable` and `T: Debug` mean their own `equals` and `string`.** If a program also has a trait of its own with one of these names, `a.equals(b)` or `a.string()` could call the function of that trait, without an error.
+
 ## 0.8.0
 
 Parameters and fields can have default values, `if let` works with functions that can fail, lists have `sum()`, `min()` and `max()`, and JSON and fixed lists are faster. One change breaks programs: a closure with a body in `{ }` needs `return` for its value.
