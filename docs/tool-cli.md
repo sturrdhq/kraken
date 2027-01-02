@@ -111,7 +111,7 @@ Run it in the folder of a library, after you have pushed the tag of a version. I
 - `description` and `license` in [`kraken.toml`](tool-project.md#package), a `README.md`, and a file `LICENSE` with the whole text
 - no library that is only a `path` on your computer
 - no errors, and all tests pass
-- the tag, such as `v1.4.0`, is on the git server, and the code behind it is the same as in your folder
+- the tag, such as `v1.4.0`, is on the git server, and the code, the README and the licence there are the same as in your folder
 
 Then it sends the address of the repository to this website, and nothing else. It waits until the page is there, or says why there can't be one. See [Publish your own](libraries.md#publish-your-own).
 
