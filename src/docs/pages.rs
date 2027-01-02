@@ -24,7 +24,7 @@ import \"std/os\"
 
 fn main() fails str {
     let args = os.args()
-    let json = try fs.read_file(args[1])
+    let json = try fs.read_file(&args[1])
     for name, html in try package_pages(&json) {
         try fs.write_file(f\"{args[2]}/{name}\", html)
     }
