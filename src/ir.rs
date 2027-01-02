@@ -9982,7 +9982,9 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
 
-        let out_ty = expected.cloned().unwrap_or(ok_ty.clone());
+        // In `total(&(two() else other))`, a `&[int; 2]` can be the `&[int]` that is wanted, but the fixed list is no list.
+        let is_fixed = matches!((expected, &ok_ty), (Some(Type::List(_)), Type::Array(..)));
+        let out_ty = expected.filter(|_| !is_fixed).unwrap_or(&ok_ty).clone();
         let dst = self.new_local("_else_val", out_ty.clone());
         self.terminate(branch);
 
