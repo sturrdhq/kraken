@@ -283,6 +283,10 @@ pub fn check(library: &Manifest) -> Result<(Texts, BTreeSet<PathBuf>), Problem> 
         let inside = library.root.join(&folder);
         c_files.extend(names(&folder, Which::All)?.iter().map(|file| inside.join(file)));
     }
+    let inside = c_files.iter().filter_map(|file| file.strip_prefix(&library.root).ok()?.to_str());
+    if let Some(why) = same_on_a_mac([SOURCES].into_iter().chain(inside)) {
+        return Err(problem("library-files", &library.root.join(manifest::FILE), why));
+    }
     // A Mac also finds `c/names.c` if it is called `c/Names.c`, and Linux doesn't.
     if let Some(source) = library.c.sources.iter().find(|source| !c_files.contains(*source)) {
         let message = format!("the file `{}` in `sources` does not exist", source.display());
@@ -439,6 +443,20 @@ pub fn wrong_names(mut names: Vec<String>) -> Option<String> {
     names.sort_by_key(|name| (module(name), name.clone()));
     let same = names.windows(2).find(|two| module(&two[0]) == module(&two[1]))?;
     Some(format!("a library can't have both `{}` and `{}`", same[0], same[1]))
+}
+
+/// Looks for two paths that lead to the same place on a Mac, such as `C/red.c` and `c/red.c`, and says so.
+pub fn same_on_a_mac<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut known: BTreeMap<String, &str> = BTreeMap::new();
+    for path in paths {
+        for end in path.match_indices('/').map(|(at, _)| at).chain([path.len()]) {
+            let first = *known.entry(path[..end].to_ascii_lowercase()).or_insert(&path[..end]);
+            if *first != path[..end] {
+                return Some(format!("a library can't have both `{first}` and `{}`, because they are the same on a Mac", &path[..end]));
+            }
+        }
+    }
+    None
 }
 
 /// The headers after `extern "C" from` in a file, each with its place.

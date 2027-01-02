@@ -968,7 +968,7 @@ fn add_update_and_remove() {
     computer.write("shop/src/main.kr", "import \"paint\"\nfn main() { print(paint.red()) }\n");
     computer.kraken("run").is("old\n");
     computer.kraken("update").is(
-        "paint 1.0.0: 1.2.0 is there. `kraken update paint` takes it\npaint 1.0.0: 2.0.0 is there, with changes that can break this program\n",
+        "paint 1.0.0: 1.2.0 is there. `kraken update paint` takes it\npaint 1.0.0: 2.0.0 is there, with changes that can break this program. `kraken add github.com/ada/colors@2.0.0` takes it\n",
     );
     computer.kraken("update paint").is("added github.com/ada/names 1.0.0\nchanged github.com/ada/colors from 1.0.0 to 1.2.0\n");
     computer.kraken("run").is("1.0.0\n");
@@ -981,6 +981,15 @@ fn add_update_and_remove() {
     computer.kraken("add github.com/ada/colors --as=colors").says(&["this library is there already: `paint` is github.com/ada/colors 1.2.0"]);
     computer.kraken("add github.com/ada/colors@2.0.0 --as=colors").is("added github.com/ada/colors 2.0.0\n`import \"colors\"` leads to it\n");
     computer.kraken("update").is("github.com/ada/names 1.0.0: 1.1.0 is there. `kraken add github.com/ada/names@1.1.0` takes it\n");
+
+    // Another version of the same library: the one in the same line changes, or the only one.
+    computer.kraken("add github.com/ada/colors@1.0.0").is("changed github.com/ada/colors from 1.2.0 to 1.0.0\n");
+    computer.kraken("run").is("old\n");
+    computer.kraken("add github.com/ada/colors@1.0.0").says(&["this library is there already: `paint` is github.com/ada/colors 1.0.0"]);
+    computer.kraken("remove colors").is("removed github.com/ada/colors 2.0.0\nremoved github.com/ada/names 1.0.0\n");
+    computer.kraken("add github.com/ada/colors@2.0.0").is("added github.com/ada/colors 2.0.0\nadded github.com/ada/names 1.0.0\nremoved github.com/ada/colors 1.0.0\n");
+    assert_eq!(toml(), format!("{SHOP}\n[dependencies]\npaint = {{ git = \"github.com/ada/colors\", version = \"2.0.0\" }}\n"));
+    computer.kraken("run").is("1.0.0\n");
 }
 
 /// After an error, both files are as before.
@@ -1021,7 +1030,7 @@ fn add_that_does_not_work() {
         ("add github.com/ada/early", "write `github.com/ada/early@1.0.0-rc.1`"),
         ("add github.com/ada/colors", "this library is there already: `colors` is github.com/ada/colors 1.0.0"),
         ("add ssh://git@github.com/ada/colors", "this library is there already: `colors` is github.com/ada/colors 1.0.0"),
-        ("add github.com/ada/colors@1.2.0", "run `kraken update colors` for the newest one"),
+        ("add github.com/ada/colors@1.0.0", "run `kraken update colors`. For another one, write it behind an `@`, as in `github.com/ada/colors@1.4.0`"),
         ("add github.com/ada/names --as colors", "another library is called `colors` there"),
         ("add github.com/ada/names --as Colors", "another library is called `colors` there"),
         ("add github.com/ada/tools", "the name `tools` is taken by `src/tools`"),
@@ -1535,6 +1544,17 @@ fn c_files_from_git() {
         }
         computer.kraken("update colors --allow c").says(&[message]);
     }
+    // The same for two folders.
+    publish_with_c(&computer, address, "1.5.0", "", "1");
+    let toml = computer.read(&format!("servers/{address}/kraken.toml"));
+    assert!(toml.contains("\"c/red.c\""), "{toml}");
+    computer.write(&format!("servers/{address}/kraken.toml"), &toml.replace("\"c/red.c\"", "\"c/red.c\", \"C/red.c\""));
+    let blob = computer.git(address, "hash-object -w c/red.c");
+    computer.git(address, "add kraken.toml");
+    computer.git(address, &format!("update-index --add --cacheinfo 100644,{blob},C/red.c"));
+    computer.git(address, "commit --quiet -m more");
+    computer.git(address, "tag --force v1.5.0");
+    computer.kraken("update colors --allow c").says(&["a library can't have both `c` and `C`, because they are the same on a Mac"]);
     assert!(computer.lock().contains("version = \"1.4.0\""), "{}", computer.lock());
 }
 

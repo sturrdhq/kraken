@@ -25,7 +25,7 @@ pub fn lock(project: &Manifest, allowed: &Allowed) -> Result<Said, Problem> {
 }
 
 /// Adds a library: `example.com/ada/colors`, `example.com/ada/colors@1.4.0` or `../colors`. `word` is what it is called in
-/// this project. Without one, that is its own name.
+/// this project. Without one, that is its own name, or the one that it has already if only the version is another.
 pub fn add(project: &Manifest, typed: &str, word: Option<&str>, allowed: &Allowed) -> Result<Said, Problem> {
     let file = project.root.join(manifest::FILE);
     let wrong = |message: String, help: Option<String>| Problem::Other {
@@ -65,11 +65,16 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>, allowed: &Allowe
             Version::parse(plain).ok_or_else(|| wrong(format!("`{version}` is not a version"), Some(help.to_string())))
         });
         let version = version.transpose()?;
-        if let Some(same) = same_library(project, &address, version.as_ref()) {
+        if let Some(same) = same_library(project, &address, version.as_ref(), word) {
             // It can be written in another way there, such as without `ssh://`.
             let From::Git(address, there) = &same.from else { unreachable!("it comes from git") };
-            let help = format!("change its version there and run `kraken add`, or run `kraken update {}` for the newest one", same.name);
-            return Err(wrong(format!("this library is there already: `{}` is {address} {there}", same.name), Some(help)));
+            return match version {
+                Some(version) if word.is_none() && version != *there => take_version(project, same, address, version, allowed),
+                _ => {
+                    let help = format!("for the newest version that fits, run `kraken update {}`. For another one, write it behind an `@`, as in `{address}@1.4.0`", same.name);
+                    Err(wrong(format!("this library is there already: `{}` is {address} {there}", same.name), Some(help)))
+                }
+            };
         }
         let store = Store::open().map_err(|why| problem("library-cache", &file, why))?;
         let version = match version {
@@ -111,6 +116,17 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>, allowed: &Allowe
     let mut said = change(project, &wanted, |text| edit::add(text, word, &value), &by_hand, &known, allowed)?;
     said.push(format!("`import \"{word}\"` leads to it"));
     Ok(said)
+}
+
+/// Gives a library that is there already another version, also one that can break the program.
+fn take_version(project: &Manifest, library: &Dependency, address: &Address, version: Version, allowed: &Allowed) -> Result<Said, Problem> {
+    let word = &library.name;
+    let mut wanted = project.dependencies.clone();
+    for one in wanted.iter_mut().filter(|one| one.name == *word) {
+        one.from = From::Git(address.clone(), version.clone());
+    }
+    let edit = |text: &str| edit::set_version(text, word, &version.to_string());
+    change(project, &wanted, edit, "change the version by hand, and then run `kraken add`", &Known::new(), allowed)
 }
 
 /// Removes libraries by the words for them.
@@ -192,7 +208,7 @@ pub fn news(project: &Manifest) -> Result<Said, Problem> {
         // Another line can break the program, so nothing takes it by itself. Behind another library, nobody can take it.
         let is_there = |new: &Version| all.iter().any(|(_, other, version)| other.key() == address.key() && version.line() == new.line());
         if let Some(new) = newest(false).filter(|new| word.is_some() && !is_there(new)) {
-            said.push(format!("{name} {now}: {new} is there, with changes that can break this program"));
+            said.push(format!("{name} {now}: {new} is there, with changes that can break this program. `kraken add {address}@{new}` takes it"));
         }
     }
     if said.is_empty() {
@@ -275,12 +291,16 @@ fn find<'a>(project: &'a Manifest, word: &str) -> Result<&'a Dependency, Problem
     })
 }
 
-/// The library that is there already in the same line of versions. Another line is another library.
-fn same_library<'a>(project: &'a Manifest, address: &Address, version: Option<&Version>) -> Option<&'a Dependency> {
-    project.dependencies.iter().find(|one| match &one.from {
-        From::Git(there, now) => there.key() == address.key() && version.is_none_or(|version| version.line() == now.line()),
-        From::Folder(_) => false,
-    })
+/// The library that is there already. With another name, one in another line of versions is another library, so a program can
+/// have both.
+fn same_library<'a>(project: &'a Manifest, address: &Address, version: Option<&Version>, word: Option<&str>) -> Option<&'a Dependency> {
+    let all = project.dependencies.iter().filter_map(|one| match &one.from {
+        From::Git(there, now) if there.key() == address.key() => Some((one, now)),
+        _ => None,
+    });
+    let all: Vec<_> = all.collect();
+    let same_line = all.iter().find(|(_, now)| version.is_none_or(|version| version.line() == now.line()));
+    same_line.or(all.first().filter(|_| all.len() == 1 && word.is_none())).map(|(one, _)| *one)
 }
 
 /// Early versions such as 1.0.0-beta.2 are only for somebody who already has an early 1.0.0.

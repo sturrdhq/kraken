@@ -106,7 +106,7 @@ struct Usage {
 
 const COMMANDS: [Usage; 18] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
-    Usage { name: "docs", text: "usage: kraken docs [<name>] [--page [<page>]]", options: &["--page"] },
+    Usage { name: "docs", text: "usage: kraken docs [<name>] [--page [<page>]]\n       kraken docs --json [--packs <file>]", options: &["--page", "--json", "--packs"] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
     Usage {
@@ -242,6 +242,17 @@ fn run_command() {
 }
 
 fn run_docs(args: &[String]) {
+    if args.iter().any(|arg| arg == "--json" || arg == "--packs") {
+        // This is for programs, so it takes nothing else.
+        let json = match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["--json"] => docs::package::in_folder(&open_project("docs", ErrorFormat::Human)),
+            ["--json", "--packs", file] => docs::package::in_packs(file),
+            _ => usage("docs"),
+        };
+        let json = json.unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human));
+        drop(io::stdout().write_all(json.as_bytes()));
+        return;
+    }
     if let Some(option) = args.iter().find(|arg| arg.starts_with("--") && *arg != "--page") {
         stop(unknown_option("docs", option));
     }

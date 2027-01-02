@@ -9,13 +9,14 @@ use std::thread;
 
 use crate::diagnostics::why_unreadable;
 use crate::git::{self, Entry, Fetched, Kind, Problem as Refused};
-use crate::libraries::{self, MAX_BYTES, SHOWN, Texts, Which, problem};
+use crate::libraries::{self, Library, MAX_BYTES, SHOWN, Texts, Which, problem};
 use crate::lock::{self, Content, Locked};
 use crate::manifest::{self, Dependency, From, Manifest, Problem, SOURCES, in_file};
 use crate::modules;
 use crate::names;
 use crate::reach::{self, Part};
-use crate::store::{Files, Store};
+use crate::span::Span;
+use crate::store::{self, Files, Store};
 use crate::versions::{self, Address, Chosen, Release, Version};
 
 /// A library from git that the project or one of its folders asks for.
@@ -522,6 +523,101 @@ pub fn download(store: &Store, address: &Address, version: &Version) -> Result<(
     Ok((content, files))
 }
 
+/// A version of a library that somebody else has downloaded.
+pub struct Pack<'a> {
+    pub address: Address,
+    pub version: Version,
+    /// What its tag leads to: the commit, or an object with the tag itself.
+    pub tag: &'a str,
+    pub pack: &'a [u8],
+}
+
+/// A library from packs, with all others that it needs.
+pub struct Unpacked {
+    pub manifest: Manifest,
+    pub commit: String,
+    /// None if the content of a file that counts is missing.
+    pub checksum: Option<String>,
+    pub readme: String,
+    pub files: Files,
+    /// All files of the repository that have no content in the pack.
+    pub left_out: Vec<String>,
+    /// Every library, and the package itself as the first one.
+    pub libraries: Vec<Library>,
+    /// The address of each library from git, as somebody wrote it.
+    pub addresses: HashMap<String, Address>,
+    /// What is missing for the whole program.
+    pub needs: Vec<(Address, Version)>,
+}
+
+/// Reads a library and everything that it needs from packs, the first of which is the library itself. `folder` has to be
+/// new. Nothing uses the network, and nothing stays on this computer.
+pub fn from_packs(packs: &[Pack], folder: &Path) -> Result<Unpacked, Problem> {
+    let first = &packs[0];
+    let wrong = |why: String| problem("library-files", Path::new(&format!("{} {}", first.address, first.version)), why);
+    let release = (first.address.key(), first.version.clone());
+    let mut addresses = HashMap::from([(release.0.clone(), first.address.clone())]);
+    let mut needs = Vec::new();
+    let mut known: HashMap<Release, Files> = HashMap::new();
+    let mut about = None;
+    let chosen = versions::choose(std::slice::from_ref(&release), |new| {
+        let mut all_needs = Vec::new();
+        for (library, version) in new {
+            let Some(at) = packs.iter().position(|pack| pack.address.key() == *library && pack.version == *version) else {
+                needs.push((addresses[library].clone(), version.clone()));
+                all_needs.push(Vec::new());
+                continue;
+            };
+            let (Pack { tag, pack, .. }, name) = (&packs[at], format!("{library} {version}"));
+            let inside = folder.join(at.to_string());
+            let fetched = fs::create_dir(&inside).map_err(|err| err.to_string()).and_then(|()| git::unpack(pack, tag, &inside));
+            let fetched = fetched.map_err(|why| wrong(format!("could not read {name}: {why}")))?;
+            let files = files_of(&fetched, &name).map_err(wrong)?;
+            let left_out = fetched.left_out().map_err(|why| wrong(format!("{name} can't be used: {why}")))?;
+            if let Some(path) = left_out.iter().find(|path| files.contains_key(*path) && (path.ends_with(".kr") || *path == manifest::FILE)) {
+                return Err(wrong(format!("`{path}` of {name} is larger than 1 MB")));
+            }
+            let root = if at == 0 { PathBuf::new() } else { PathBuf::from(&name) };
+            let (says, needs) = needs_of(root, &files, library)?;
+            if says.as_ref() != Some(version) {
+                let says = says.map_or("no version".to_string(), |says| says.to_string());
+                return Err(wrong(format!("the tag is `v{version}`, but `{}` says {says}", manifest::FILE)));
+            }
+            let needs = needs.into_iter().filter_map(|need| if let From::Git(address, version) = need.from { Some((address, version)) } else { None });
+            all_needs.push(needs.map(|(address, version)| {
+                let key = address.key();
+                addresses.entry(key.clone()).or_insert(address);
+                (key, version)
+            }).collect());
+            if at == 0 {
+                let top = fetched.entries(None).map_err(wrong)?;
+                let readme = top.iter().find(|entry| entry.path.eq_ignore_ascii_case("README.md") && matches!(entry.kind, Kind::File(length) if length < MAX_BYTES));
+                let readme = fetched.read(&Vec::from_iter(readme)).map_err(wrong)?.pop().unwrap_or_default();
+                about = Some((fetched.commit.clone(), String::from_utf8_lossy(&readme).into_owned(), left_out));
+            }
+            known.insert((library.clone(), version.clone()), files);
+        }
+        Ok(all_needs)
+    })?;
+    let mut built = Vec::new();
+    for release in chosen.built.iter().filter(|release| known.contains_key(release)) {
+        let (files, name) = (&known[release], format!("{} {}", release.0, release.1));
+        let root = if release.0 == first.address.key() { PathBuf::new() } else { PathBuf::from(&name) };
+        let (manifest, texts) = open(root, files, &release.0, &name)?;
+        built.push(Built { release: release.clone(), manifest, texts, uses: None });
+    }
+    let files = known.remove(&release).unwrap_or_default();
+    let text = text_of(&files, manifest::FILE).map_err(wrong)?;
+    let manifest = manifest::read_from_git(PathBuf::new(), &files, text, &release.0)?;
+    // A program that needs nothing else than this one.
+    let need = Dependency { name: manifest.word(), from: From::Git(first.address.clone(), first.version.clone()), span: Span::new(0, 0) };
+    let program = Manifest { dependencies: vec![need], entry: Some(PathBuf::new()), ..manifest::read_from_git(PathBuf::new(), &files, text, &release.0)? };
+    let (_, libraries) = libraries::with(&program, Found { chosen, built }).map_err(|(_, problem)| problem)?;
+    let (commit, readme, left_out) = about.unwrap_or_default();
+    let checksum = (!left_out.iter().any(|path| files.contains_key(path))).then(|| store::checksum(&files));
+    Ok(Unpacked { manifest, commit, checksum, readme, files, left_out, libraries, addresses, needs })
+}
+
 /// Takes the files that count from a commit. All names and lengths are checked before a file is read.
 fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     let unusable = |why: String| format!("{library} can't be used: {why}");
@@ -565,6 +661,9 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     let mut wanted: Vec<&Entry> = std::iter::once(toml).chain(licenses).collect();
     wanted.extend(code.iter().filter_map(|path| below.iter().find(|entry| entry.path[start.len()..] == **path)));
     wanted.extend(with_c.iter().filter(|entry| !code.iter().any(|path| entry.path.strip_prefix(&start) == Some(*path))));
+    if let Some(why) = libraries::same_on_a_mac(wanted.iter().map(|entry| &entry.path[..])) {
+        return is_wrong(why);
+    }
     let length = |entry: &&Entry| if let Kind::File(length) = entry.kind { length } else { 0 };
     if wanted.iter().map(length).sum::<u64>() > MAX_BYTES {
         return is_wrong(format!("it is larger than {} MB", MAX_BYTES / 1_000_000));

@@ -1,0 +1,49 @@
+--- kraken.toml
+[package]
+name = "log"
+version = "0.2.0"
+kraken = "$THIS"
+description = "Writes lines to a file"
+license = "MIT"
+--- README.md
+# log
+
+Writes lines.
+--- LICENSE
+MIT License
+--- src/log.kr
+/// Writes lines to a file.
+///
+/// Each line has a level.
+
+// This is not for the users.
+
+import "std/fs"
+
+/// How important a line is.
+pub enum Level {
+    Info
+    /// Somebody has to look at it.
+    Warning(reason: str)
+}
+
+/// Whether there is a file already.
+pub fn is_there(path: &str) -> bool {
+    let file = fs.File.open(path) else _ { return false }
+    return file.exists
+}
+
+pub fn loudest(a: Level, b: Level) -> Level {
+    return if is_loud(&a) { a } else { b }
+}
+
+fn is_loud(level: &Level) -> bool {
+    return when level {
+        Level.Info { false }
+        Level.Warning(_) { true }
+    }
+}
+--- src/log_test.kr
+test "nobody sees this" {
+    assert true
+}
