@@ -199,9 +199,9 @@ link, and a link leads to the web or into the repository of the library.
 | :--- | :--- |
 | `name: str` | Such as `colors`. |
 | `version: str` | Such as `1.2.0`. |
-| `description: str = ""` | One sentence from its `kraken.toml`, or nothing. |
-| `listed: bool = true` | False if the author doesn't want it in lists. |
-| `readme: str = ""` | Its README, as Markdown. |
+| `description: str` | One sentence from its `kraken.toml`, or nothing. |
+| `listed: bool` | False if the author doesn't want it in lists. |
+| `readme: str` | Its README, as Markdown. |
 
 ### Package.read
 

@@ -11,19 +11,19 @@ pub struct Package {
     /// Such as `1.2.0`.
     pub version: str
     /// One sentence from its `kraken.toml`, or nothing.
-    pub description: str = ""
+    pub description: str
     /// False if the author doesn't want it in lists.
-    pub listed: bool = true
+    pub listed: bool
     /// Its README, as Markdown.
-    pub readme: str = ""
-    license: str = ""
-    license_text: str = ""
+    pub readme: str
+    license: str
+    license_text: str
     // The oldest Kraken that works with it.
-    kraken: str = ""
+    kraken: str
     // Such as `github.com/ada/colors`. It is none for a folder on this computer.
     address: str?
     commit: str?
-    dependencies: [Dependency] = []
+    dependencies: [Dependency]
     // What it can use outside of the program: `files`, `net`, `programs`, `c` and `env`. It is none if nobody knows.
     reach: [str]?
     c: CCode?
@@ -32,7 +32,23 @@ pub struct Package {
     /// Reads the JSON. It fails if that isn't from `kraken docs --json`: names have only the signs that they can have in
     /// Kraken.
     pub fn read(text: &str) -> Package fails str {
-        let package: Package = json.parse(text) else err { fail err.to_text() }
+        let given: Described = json.parse(text) else err { fail err.to_text() }
+        let package = Package(
+            name: given.name,
+            version: given.version,
+            description: given.description,
+            listed: given.listed,
+            readme: given.readme,
+            license: given.license,
+            license_text: given.license_text,
+            kraken: given.kraken,
+            address: given.address,
+            commit: given.commit,
+            dependencies: given.dependencies,
+            reach: given.reach,
+            c: given.c,
+            modules: given.modules,
+        )
         if !is_word(&package.name, "-") { fail "the name of the package has other signs in it" }
         if !is_word(&package.version, ".") { fail "the version has other signs in it" }
         for module in &package.modules {
@@ -398,19 +414,38 @@ pub struct Package {
     }
 }
 
+// What is in the JSON. A type of the library that hides some of its fields can't be read from JSON, so this one and those
+// in it hide none.
+struct Described {
+    pub name: str
+    pub version: str
+    pub description: str = ""
+    pub listed: bool = true
+    pub readme: str = ""
+    pub license: str = ""
+    pub license_text: str = ""
+    pub kraken: str = ""
+    pub address: str?
+    pub commit: str?
+    pub dependencies: [Dependency] = []
+    pub reach: [str]?
+    pub c: CCode?
+    pub modules: [Module]
+}
+
 // A library that it uses. One that is only a folder has no address and no version.
 struct Dependency {
-    name: str
-    address: str?
-    version: str?
+    pub name: str
+    pub address: str?
+    pub version: str?
 }
 
 struct CCode {
-    sources: [str] = []
-    link: [str] = []
-    frameworks: [str] = []
-    brew: [str] = []
-    apt: [str] = []
+    pub sources: [str] = []
+    pub link: [str] = []
+    pub frameworks: [str] = []
+    pub brew: [str] = []
+    pub apt: [str] = []
 
     fn text(&self) -> str {
         let mut out = str(self.sources.is_empty() ? "it calls C" : "it has C code of its own")
@@ -428,9 +463,9 @@ struct CCode {
 
 struct Module {
     // How a program imports it, such as `colors/names`.
-    path: str
-    text: str = ""
-    items: [Item]
+    pub path: str
+    pub text: str = ""
+    pub items: [Item]
 }
 
 impl json.Codable for Module {
@@ -440,29 +475,29 @@ impl json.Codable for Module {
 // A function, type, trait or constant.
 struct Item {
     // `fn`, `struct`, `enum`, `trait` or `const`.
-    kind: str
-    name: str
-    file: str = ""
-    line: int = 0
+    pub kind: str
+    pub name: str
+    pub file: str = ""
+    pub line: int = 0
     // The declaration, without its body.
-    code: str
+    pub code: str
     // The comment above it.
-    text: str = ""
-    traits: [str] = []
+    pub text: str = ""
+    pub traits: [str] = []
     // Where the types in `code` come from, such as `std/http` for `Call`.
-    types: [str: str] = [:]
-    parts: [Part] = []
+    pub types: [str: str] = [:]
+    pub parts: [Part] = []
 }
 
 // Something in a type.
 struct Part {
     // `field`, `variant`, `method` or `fn`.
-    kind: str
-    name: str
-    line: int = 0
-    code: str
-    text: str = ""
-    types: [str: str] = [:]
+    pub kind: str
+    pub name: str
+    pub line: int = 0
+    pub code: str
+    pub text: str = ""
+    pub types: [str: str] = [:]
 }
 
 /// Where the links on the pages of a library lead.
