@@ -2024,6 +2024,45 @@ pub(crate) mod tests {
         assert!(lints.is_empty(), "{lints:?}");
     }
 
+    /// The names in a program lead to all functions of a type, but only the ones that something calls are checked.
+    #[test]
+    fn a_function_of_the_library_is_checked_once_something_calls_it() {
+        let checked = |rest: &str| {
+            let project = project_in(&format!("--- main.kr\nimport {{ Json }} from \"std/json\"\nimport \"std/json\"\n{rest}"));
+            let (program, registry, errors) = project.check();
+            assert!(errors.is_empty(), "{errors:?}");
+            // The last stage looks at everything that the program runs.
+            let mut module = crate::ir::lower(&program, &registry);
+            assert!(crate::unused::remove_unused_std(&mut module, &registry), "{rest}");
+            move |name: &str| !registry.left_out.contains(&format!("std/json::{name}"))
+        };
+        let read = checked("fn main() fails json.ParseError {\n    let data = try json.parse(\"[1]\")\n    print(data.to_text())\n}");
+        assert!(read("Json.to_text") && read("write") && read("any_value") && read("syntax_error"));
+        for other in ["Json.set", "Json.remove", "wrong_kind", "Json.equals", "are_equal", "object_of", "Parser.variant", "write_pretty"] {
+            assert!(!read(other), "{other}");
+        }
+        let set = checked("fn change(data: &mut Json) { data.set(\"a\", 1) }\nfn main() {}");
+        assert!(set("Json.set") && set("wrong_kind") && set("int_of") && !set("Json.add") && !set("are_equal") && !set("any_value"));
+        // Each of these compares two of them.
+        for compares in [
+            "fn same(a: &Json, b: &Json) -> bool { return *a == *b }",
+            "fn same(a: &Json, b: &Json) -> bool { return a.equals(b) }",
+            "fn same(a: &Json?, b: &Json?) -> bool { return a != b }",
+            "fn same(a: &[Json], b: &Json) -> bool { return a.contains(b) }",
+            "fn same(a: &[Json], b: &Json) -> bool { return (a.index_of(b) else 9) == 9 }",
+            "fn same(a: &[Json; 2], b: &Json) -> bool { return a.contains(b) }",
+            "fn same(a: &[str: Json], b: &[str: Json]) -> bool { return a == b }",
+            "struct Two { one: Json, two: [Json] }\nfn same(a: &Two, b: &Two) -> bool { return a == b }",
+            "fn is_in[T: Equatable](all: &[T], one: &T) -> bool { return all.contains(one) }\nfn same(a: &[Json], b: &Json) -> bool { return is_in(a, b) }",
+        ] {
+            let has = checked(&format!("{compares}\nfn main() {{}}"));
+            assert!(has("Json.equals") && has("are_equal") && !has("Json.set"), "{compares}");
+        }
+        // A function counts also as a value.
+        let value = checked("fn main() {\n    let show: fn(&Json) -> str = Json.to_pretty\n    print(show(&Json.Null))\n}");
+        assert!(value("write_pretty") && !value("Json.set"));
+    }
+
     /// A program is only checked with the functions of the library that it can call, so a mistake in another one is found here.
     #[test]
     fn every_function_of_the_library_is_right() {
@@ -2033,11 +2072,12 @@ pub(crate) mod tests {
         let project = project_in(&format!("--- main.kr\n{imports}fn main() {{}}"));
         let (program, registry, errors) = project.check_all();
         assert!(errors.is_empty() && project.errors().next().is_none(), "{errors:?}");
-        assert!(program.left_out.is_empty() && registry.left_out.is_empty());
+        assert!(program.left_out.is_none() && registry.left_out.is_empty());
         // The same program without them leaves out nearly everything.
         let (program, ..) = project.check();
         let all: usize = program.items.iter().map(|item| item.functions().len()).sum();
-        assert!(program.left_out.len() > all / 2, "{} of {all}", program.left_out.len());
+        let left_out = program.left_out.map_or(0, |functions| functions.len());
+        assert!(left_out > all / 2, "{left_out} of {all}");
     }
 
     /// If nothing leads from the public names of the library to one of its functions, only the compiler can call that one. Then
@@ -2071,7 +2111,7 @@ pub(crate) mod tests {
         let project = project_in(&format!("--- main.kr\n{rest}"));
         let (mut program, items, errors) = names::join_with_names(&project, false);
         let in_library = items.iter().filter(|item| project.files[item.file].path.starts_with("<std>"));
-        program.left_out = in_library.flat_map(|item| &item.functions).copied().collect();
+        program.left_out = Some(in_library.flat_map(|item| &item.functions).copied().collect());
         let (program, registry, errors) = project.check_joined(program, errors);
         assert!(errors.is_empty(), "{errors:?}");
         (program, registry)
@@ -2098,7 +2138,8 @@ pub(crate) mod tests {
         let left_out = |rest: &str| {
             let (program, registry, errors) = project_in(&format!("--- main.kr\n{rest}")).check();
             assert!(errors.is_empty() && registry.missed.is_none(), "{errors:?}");
-            let functions = program.items.iter().flat_map(Item::functions).filter(|f| program.left_out.contains(&f.span));
+            let left_out = program.left_out.as_ref().expect("the program imports something");
+            let functions = program.items.iter().flat_map(Item::functions).filter(|f| left_out.contains(&f.span));
             functions.map(|f| names::with_shown_paths(&f.key())).collect::<Vec<_>>()
         };
         let sort = left_out("import { sort } from \"std/collections\"\nfn main() {\n    let mut a = [2, 1]\n    sort(&mut a)\n}");
