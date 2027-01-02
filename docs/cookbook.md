@@ -95,8 +95,7 @@ fn main() {
         return
     }
 
-    let mut best = 0
-    for score in player.scores { best = best.max(score) }
+    let best = player.scores.max() else 0
     print(json.stringify(&Best(user: player.name, best: best)))
 }
 //> {"user":"Ada","best":100}

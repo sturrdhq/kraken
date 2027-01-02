@@ -1084,3 +1084,421 @@ fn main() {
 //> [2, 3, 0] 2
 //> [1, 2, 4, 8, 16]
 //> 36
+=== sum_min_and_max_of_every_kind_of_number
+fn main() {
+    let xs = [3, -7, 12, 0, 12]
+    print(xs.sum(), xs.min(), xs.max())
+    let one = [5]
+    print(one.sum(), one.min(), one.max())
+    let none_yet: [int] = []
+    print(none_yet.sum(), none_yet.min(), none_yet.max())
+    let bytes: [u8] = [200, 0, 55, 255]
+    print(bytes[..3].sum(), bytes.min(), bytes.max())
+    let small: [i8] = [i8.max, i8.min, 1]
+    print(small.sum(), small.min(), small.max())
+    let shorts: [i16] = [i16.min, i16.max]
+    print(shorts.sum(), shorts.min(), shorts.max())
+    let wide: [u64] = [1, u64.max - 1]
+    print(wide.sum(), wide.min(), wide.max())
+    let long: [i128] = [i128.min, i128.max]
+    print(long.sum(), long.min(), long.max())
+    let longest: [u128] = [u128.max - 5, 5]
+    print(longest.sum() == u128.max, longest.min(), longest.max())
+    let few: [u32] = [u32.max, 0]
+    print(few.sum(), few.min(), few.max())
+    let halves: [f32] = [0.5, 1.5, -2.25]
+    print(halves.sum(), halves.min(), halves.max())
+    let letters = ['n', 'é', 'a']
+    print(letters.min(), letters.max())
+}
+//> 20 -7 12
+//> 5 5 5
+//> 0 none none
+//> 255 0 255
+//> 0 -128 127
+//> -1 -32768 32767
+//> 18446744073709551615 1 18446744073709551614
+//> -1 -170141183460469231731687303715884105728 170141183460469231731687303715884105727
+//> true 5 340282366920938463463374607431768211450
+//> 4294967295 0 4294967295
+//> -0.25 -2.25 1.5
+//> 'a' 'é'
+=== the_largest_number_of_lists_of_every_length
+// ARM has a form of its own for short lists, where some items are looked at twice.
+fn wrong(xs: &[int]) -> int {
+    let mut most = xs.first().copy() else 0
+    let mut least = most
+    for x in xs {
+        if x > most { most = x }
+        if x < least { least = x }
+    }
+    let mut wrong = 0
+    if (xs.max() else 0) != most || (xs.min() else 0) != least { wrong += 1 }
+    let mut a: [i32] = []
+    let mut b: [u32] = []
+    let mut c: [u64] = []
+    let mut d: [usize] = []
+    let mut e: [i64] = []
+    for x in xs {
+        a.push(x as i32)
+        b.push((x + 1000) as u32)
+        c.push((x + 1000) as u64)
+        d.push((x + 1000) as usize)
+        e.push(x * 5000000000)
+    }
+    if (a.max() else 0) != most as i32 || (a.min() else 0) != least as i32 { wrong += 1 }
+    if (b.max() else 0) != (most + 1000) as u32 || (b.min() else 0) != (least + 1000) as u32 {
+        wrong += 1
+    }
+    if (c.max() else 0) != (most + 1000) as u64 || (c.min() else 0) != (least + 1000) as u64 {
+        wrong += 1
+    }
+    if (d.max() else 0) != (most + 1000) as usize || (d.min() else 0) != (least + 1000) as usize {
+        wrong += 1
+    }
+    if (e.max() else 0) != most * 5000000000 || (e.min() else 0) != least * 5000000000 {
+        wrong += 1
+    }
+    return wrong
+}
+
+fn main() {
+    let mut all = 0
+    let mut tried = 0
+    let mut seed = 1
+    for len in 1..40 {
+        // The largest and the smallest one stand at every place once.
+        for at in 0..len {
+            let mut xs: [int] = []
+            for _ in 0..len {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                xs.push(seed / 65536 % 1000 - 500)
+            }
+            xs[at] = 700
+            all += wrong(&xs)
+            xs[at] = -700
+            all += wrong(&xs)
+            tried += 2
+        }
+    }
+    print(tried, all)
+    // Above the largest number with a sign.
+    let big: [u32] = [1, 4000000000, 3, 2, 5]
+    let large: [u64] = [1, 18446744073709551615, 3]
+    print(
+        big.max(),
+        big.min(),
+        large.max(),
+        large.min(),
+        ['c', 'a', 'é', 'b', 'd'].max(),
+        ['c', 'a', 'é', 'b', 'd'].min(),
+    )
+}
+//> 1560 0
+//> 4000000000 1 18446744073709551615 1 'é' 'a'
+
+=== the_largest_float_of_lists_of_every_length
+fn by_hand(xs: &[f64], most: bool) -> f64? {
+    let mut best = xs.first().copy() else { return none }
+    for x in xs[1..] { best = if most { best.max(x) } else { best.min(x) } }
+    return best
+}
+
+fn wide(x: f32?) -> f64? {
+    let x = x else { return none }
+    return x as f64
+}
+
+fn same(a: f64?, b: f64?) -> bool {
+    let a = a else { return b.is_none() }
+    let b = b else { return false }
+    if a.is_nan() || b.is_nan() { return a.is_nan() && b.is_nan() }
+    // 1 / 0.0 and 1 / -0.0 are different.
+    return a == b && 1.0 / a == 1.0 / b
+}
+
+fn main() {
+    let special = [f64.nan, f64.inf, -f64.inf, 0.0, -0.0, 1.0, -1.0]
+    let mut wrong = 0
+    let mut tried = 0
+    let mut seed: u64 = 1
+    for len in 0..70 {
+        for kind in 0..14 {
+            let mut xs: [f64] = []
+            for _ in 0..len {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let pick = (seed / 65536) as usize
+                // Only one of the special numbers, two of them, all, or few among many others.
+                // At the end, one of the two zeros is the smallest number of all, and then the largest.
+                xs.push(
+                    if kind < 7 {
+                        special[kind]
+                    } else if kind == 7 {
+                        special[3 + pick % 2]
+                    } else if kind == 8 {
+                        special[pick % 7]
+                    } else if kind == 9 && pick % 9 == 0 {
+                        special[0]
+                    } else if kind >= 12 && pick % 7 == 0 {
+                        special[3 + pick / 7 % 2]
+                    } else if kind >= 12 {
+                        if kind == 12 { pick as f64 + 1.0 } else { -1.0 - pick as f64 }
+                    } else {
+                        pick as f64 - 16000.0
+                    },
+                )
+            }
+            tried += 1
+            let most = by_hand(&xs, true)
+            let least = by_hand(&xs, false)
+            if !same(xs.max(), most) || !same(xs.min(), least) { wrong += 1 }
+            let mut small: [f32] = []
+            for x in xs { small.push(x as f32) }
+            if !same(wide(small.max()), most) || !same(wide(small.min()), least) { wrong += 1 }
+        }
+    }
+    print(tried, wrong)
+    print([-0.0, 0.0].max(), [0.0, -0.0].min(), [f64.nan, 2.0, f64.nan].min(), [f64.nan].max())
+    let mut zeros: [f32; 40] = [-0.0; 40]
+    print(zeros.max(), zeros.min())
+    zeros[39] = 0.0
+    print(zeros.max(), zeros.min(), zeros.sum())
+}
+//> 980 0
+//> 0 -0 2 nan
+//> -0 -0
+//> 0 -0 0
+=== the_two_zeros_in_every_order_with_nan_between
+/// 0 for 0.0, 1 for -0.0, and 2 for anything else.
+fn which(x: f64?) -> int {
+    let x = x else { return 2 }
+    if x != 0.0 { return 2 }
+    return if 1.0 / x > 0.0 { 0 } else { 1 }
+}
+
+fn wide(x: f32?) -> f64? {
+    let x = x else { return none }
+    return x as f64
+}
+
+fn main() {
+    let zeros = [0.0, -0.0]
+    let mut wrong = 0
+    let mut tried = 0
+    // Up to 16 of an `f32` and 8 of an `f64` go side by side, so 50 are three rounds and a rest.
+    for len in [1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 50] {
+        for at in 0..len {
+            for one in 0..2 {
+                for nans in 0..3 {
+                    // One zero is at `at`. The others are the other zero, half of them nan, or all of them.
+                    let mut xs = [zeros[1 - one]; 50]
+                    for i in 0..len {
+                        if nans == 2 || nans == 1 && i % 2 == 0 { xs[i] = f64.nan }
+                    }
+                    xs[at] = zeros[one]
+                    let list = xs[..len]
+                    let both = len > 1 && (nans == 0 || nans == 1 && (len > 2 || at == 0))
+                    let least = if both { 1 } else { one }
+                    let most = if both { 0 } else { one }
+                    let small = list.map(|x| x as f32)
+                    tried += 1
+                    if which(list.min()) != least || which(list.max()) != most { wrong += 1 }
+                    if which(wide(small.min())) != least || which(wide(small.max())) != most {
+                        wrong += 1
+                    }
+                }
+            }
+        }
+    }
+    print(tried, wrong)
+}
+//> 1326 0
+=== the_first_and_the_last_text
+struct Team { names: [str], points: [int; 3] }
+
+fn longest(words: &[&str]) -> usize {
+    let mut lengths: [usize] = []
+    for word in words { lengths.push(word.len()) }
+    return lengths.max() else 0
+}
+
+fn first_name(team: &Team) -> &str { return team.names.min() else "nobody" }
+
+fn main() {
+    let mut team = Team(names: ["kai", "ada", "mo"], points: [3, 9, 4])
+    print(first_name(&team), team.names.max(), team.points.max(), team.points.sum())
+    print(longest(&["a", "abc", ""]), longest(&[]))
+    let words = "to be or not".split(" ")
+    print(words.min(), words.max() else "nothing")
+    if let last = words.max() { print(last.len()) }
+    let lines: [&[u8]] = ["b".bytes(), "ab".bytes()]
+    print(lines.min() == lines.last(), lines.max() == lines.first())
+    team.names.clear()
+    print(first_name(&team), team.names.min() == none)
+}
+//> ada "mo" 9 16
+//> 3 0
+//> "be" to
+//> 2
+//> true true
+//> nobody true
+=== totals_of_parts_arrays_pointers_and_results
+fn made(n: int) -> [int] {
+    let mut all: [int] = []
+    for i in 0..n { all.push(i * i % 7) }
+    return all
+}
+
+fn grow(xs: &mut [int]) -> int {
+    xs[0] = xs.max() else 0
+    xs[1] += xs.sum()
+    return xs.min() else -1
+}
+
+const PRIMES: [int; 4] = [2, 3, 5, 7]
+
+fn main() {
+    let xs = [4, 8, 1, 9, 2]
+    print(xs[1..3].sum(), xs[1..3].min(), xs[..0].max(), xs[4..].sum())
+    print(made(6).max(), made(6).sum(), made(0).min(), PRIMES.sum(), PRIMES.max())
+    let mut fixed = [6, 5, 4]
+    print(grow(&mut fixed), fixed)
+    let table = [[1, 2], [3, 4]]
+    let mut all = 0
+    for row in table { all += row.sum() }
+    print(all, table[1].max(), [0; 0].sum())
+    let p = &xs
+    let pp = &p
+    print(p.max(), pp.sum())
+    let mut own = made(20)
+    let mut rounds = 0
+    while own.sum() > 0 {
+        let most = own.max() else { break }
+        let at = own.index_of(most) else { break }
+        own.remove(at)
+        rounds += 1
+    }
+    print(rounds, own.len())
+    let total = |ys: &[int]| ys.sum()
+    print(total(&xs), xs.min() else 0 + 1)
+}
+//> 9 1 none 2
+//> 4 13 none 17 7
+//> 4 [6, 20, 4]
+//> 10 4 0
+//> 9 24
+//> 17 3
+//> 24 1
+=== totals_behind_filters
+struct Item { name: str, price: float, count: int }
+
+fn numbers() -> [int] { return [7, 0, -3, 12, 0, 5] }
+
+fn main() {
+    let xs = numbers()
+    // Only the filter keeps this from dividing by zero.
+    print(
+        xs.filter(|x| x != 0).map(|x| 100 / x).max(),
+        xs.filter(|x| x != 0).map(|x| 100 / x).min(),
+    )
+    print(
+        xs.filter(|x| x > 100).max(),
+        xs.filter(|x| x > 100).map(|x| x * 2).min() else -1,
+        xs[..0].filter(|x| x > 0).max(),
+    )
+    print(xs.filter(|x| x > 0).filter(|x| x < 10).map(|x| x + 1).filter(|x| x % 2 == 0).max())
+    // The number that the loop starts with is a number like any other.
+    let ends = [i64.min, i64.max]
+    print(ends.filter(|x| x < 0).max(), ends.filter(|x| x > 0).min(), ends.filter(|x| x == 0).max())
+    let small: [u8] = [0, 255, 7]
+    print(
+        small.filter(|x| x == 0).max(),
+        small.filter(|x| x == 255).min(),
+        small.filter(|x| x > 0).min(),
+    )
+    let nan = 0.0 / 0.0
+    let floats = [nan, 1.5, -2.5, nan, 0.5]
+    print(
+        floats.filter(|x| x < 1.0).max(),
+        floats.filter(|x| x > 100.0).max(),
+        floats.filter(|x| x.is_nan()).max(),
+    )
+    print(
+        floats.map(|x| x * 2.0).max(),
+        floats.map(|x| x * 2.0).min(),
+        floats.filter(|x| x != 1.5).min(),
+    )
+    let zeros = [-0.0, 0.0, -0.0]
+    print(
+        1.0 / (zeros.map(|x| x).max() else 1.0),
+        1.0 / (zeros.filter(|x| x == 0.0).min() else 1.0),
+    )
+    print(
+        1.0 / (zeros.filter(|x| x == 0.0).max() else 1.0),
+        1.0 / (zeros[..1].filter(|x| x == 0.0).max() else 1.0),
+    )
+    let mut asked = 0
+    let mut taken = 0
+    let best = xs
+        .filter(|x| {
+            asked += 1
+            return x > 4
+        })
+        .map(|x| {
+            taken += 1
+            return x * 10
+        })
+        .max()
+    print(best, asked, taken)
+    let items = [
+        Item(name: "pen", price: 1.5, count: 3),
+        Item(name: "ink", price: 9.25, count: 0),
+        Item(name: "cup", price: 4.0, count: 8),
+    ]
+    let wanted = "cup pen"
+    let rate = 2.0
+    print(
+        items.filter(|i| wanted.contains(&i.name)).map(|i| i.price * rate).max(),
+        items.filter(|i| i.count > 0).map(|i| i.name.len()).min(),
+    )
+    print(items.filter(|i| i.count > 5).map(|i| (i.name.byte(0) else 0) as int).max(), wanted, rate)
+}
+//> 20 -33
+//> none -1 none
+//> 8
+//> -9223372036854775808 9223372036854775807 none
+//> 0 255 7
+//> 0.5 none nan
+//> 3 -5 -2.5
+//> inf -inf
+//> inf -inf
+//> 120 6 3
+//> 8 3
+//> 99 cup pen 2
+=== totals_in_generic_code
+fn largest[T](xs: &[T]) -> &T? { return xs.max() }
+
+fn smallest[T](xs: &[T; 3]) -> &T? { return xs.min() }
+
+fn all[T](xs: &[T]) -> T { return xs.sum() }
+
+fn counted[T](xs: &[T], ns: &[int]) -> int {
+    let most: int? = ns.max()
+    return xs.len() as int + (most else 0)
+}
+
+fn main() {
+    let xs = [3, 9, 9, 1]
+    let top = largest(&xs) else { return }
+    print(top, same_place(top, &xs[1]), largest(&["b", "c", "a"]), largest(&['x', 'y']))
+    print(
+        smallest(&[2.5, f64.nan, -1.0]),
+        smallest(&[f64.nan, 0.0, -0.0]),
+        largest(&[f64.nan, -0.0, 0.0]),
+        largest(&[0; 0]),
+    )
+    print(all(&xs), all(&[0.5, 0.25]), counted(&["a"], &xs))
+}
+//> 9 true "c" 'y'
+//> -1 -0 0 none
+//> 22 0.75 10

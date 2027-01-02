@@ -25,7 +25,7 @@ use crate::types::{
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 24] = [
+const OF_LIBRARY: [&str; 29] = [
     "Json",
     "Items",
     "Members",
@@ -33,6 +33,7 @@ const OF_LIBRARY: [&str; 24] = [
     "skip_members",
     "reader",
     "read_value",
+    "any_value",
     "write_value",
     "pretty_value",
     "read_variant",
@@ -50,6 +51,10 @@ const OF_LIBRARY: [&str; 24] = [
     "whole_name",
     "too_deep",
     "is_blank",
+    "room_of",
+    "list_room",
+    "fit_text",
+    "fit_open",
 ];
 /// What the name of an `encode` or `decode` starts with in the code. See `Code::own`.
 const OWN: &str = "own_";
@@ -76,6 +81,10 @@ const MOST_VARIANTS: usize = 8;
 /// place on the stack for each of its variables: about 300 bytes for a value here. A value inside of another one needs all
 /// of that again, and there can be 128 levels in a text. In one function, the program is smaller.
 const MOST_IN_ONE: usize = 32;
+/// A text never starts with more bytes than this for its type, and as many for each list in it.
+const MOST_ROOM: usize = 1 << 20;
+/// Only so many items of a list count for the memory at the start.
+const MOST_COUNTED: usize = 8192;
 
 /// A function of the library whose body is made here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +92,10 @@ pub(super) enum Made {
     Parse,
     Read,
     ReadName,
+    /// How much memory a text starts with.
+    Room,
+    /// Whether it gives some of it back.
+    Fit,
     Write,
     WritePretty,
     /// These are for one variant of an enum.
@@ -97,6 +110,8 @@ impl Made {
             "parse" => Self::Parse,
             "read_value" => Self::Read,
             "read_name" => Self::ReadName,
+            "room_for" => Self::Room,
+            "fit_for" => Self::Fit,
             "write_value" => Self::Write,
             "pretty_value" => Self::WritePretty,
             "read_variant" => Self::ReadVariant,
@@ -109,7 +124,7 @@ impl Made {
     pub(super) fn way(self) -> Way {
         match self {
             Self::Parse | Self::Read | Self::ReadName | Self::ReadVariant => Way::Read,
-            Self::Write | Self::WritePretty | Self::WriteVariant | Self::PrettyVariant => Way::Write,
+            Self::Room | Self::Fit | Self::Write | Self::WritePretty | Self::WriteVariant | Self::PrettyVariant => Way::Write,
         }
     }
 }
@@ -371,6 +386,99 @@ fn escaped(name: &str) -> String {
         }
     }
     out
+}
+
+/// What `ty` points to, and its place instead of the pointer's.
+fn behind<'t>(mut ty: &'t Type, place: &mut String) -> &'t Type {
+    while let Type::Ref { inner, .. } = ty {
+        *place = format!("(*{place})");
+        ty = inner;
+    }
+    ty
+}
+
+/// Whether the JSON for `ty` can have a list, a map or a `Json` in it, so that it can be much longer than usual. `seen` has the
+/// names of the types that were looked at already.
+fn has_list(registry: &TypeRegistry, ty: &Type, seen: &mut HashSet<String>) -> bool {
+    match ty {
+        Type::Bool | Type::Int(_) | Type::Float(_) | Type::Char | Type::Str | Type::StrView => false,
+        Type::Enum(_) if is_json(ty) => true,
+        Type::Array(of, _) | Type::Ref { inner: of, .. } | Type::Optional(of) => has_list(registry, of, seen),
+        Type::Struct(name) | Type::Enum(name) => {
+            if !seen.insert(name.clone()) {
+                return false;
+            }
+            match own(registry, name, Way::Write) {
+                Some(Own::By(_, Shape::Value(of))) => has_list(registry, &of, seen),
+                Some(_) => true,
+                None if matches!(ty, Type::Struct(_)) => {
+                    members(registry, name).iter().any(|member| !member.is_omitted && has_list(registry, member.ty, seen))
+                }
+                None => variants(registry, name)
+                    .iter()
+                    .any(|variant| variant.members.iter().any(|member| member.types().any(|ty| has_list(registry, ty, seen)))),
+            }
+        }
+        _ => true,
+    }
+}
+
+/// How long the JSON for a value of the type `ty` usually is, on one line: a whole number has 5 digits, or 3 if it is one byte,
+/// a text 8 letters, a list or map 8 characters inside, and an enum the average of its variants. What can be left out isn't
+/// there.
+/// `known` has the types that are done, and 0 for one that is still being worked out, because it contains itself.
+pub(super) fn usual_length(registry: &TypeRegistry, ty: &Type, known: &mut HashMap<String, usize>) -> usize {
+    let brackets = "[]".len();
+    let named = |member: &Member, value: usize| escaped(member.name).len() + "\"\":".len() + value;
+    let with_commas = |all: Vec<usize>| all.iter().fold(all.len().saturating_sub(1), |sum, one| sum.saturating_add(*one));
+    let average = |all: Vec<usize>| all.iter().fold(0, |sum: usize, one| sum.saturating_add(*one)) / all.len().max(1);
+    match ty {
+        Type::Bool => "false".len(),
+        Type::Int(int) if int.bits() == 8 => "123".len(),
+        Type::Int(_) => "12345".len(),
+        Type::Float(_) => "12.3456".len(),
+        Type::Char => "\"a\"".len(),
+        Type::Enum(_) if is_json(ty) => "null".len(),
+        Type::Array(_, 0) => brackets,
+        Type::Str | Type::StrView | Type::List(_) | Type::Map(..) => "\"abcdefgh\"".len(),
+        Type::Array(item, many) => usual_length(registry, item, known).saturating_add(1).saturating_mul(*many).saturating_add(1),
+        Type::Ref { inner, .. } => usual_length(registry, inner, known),
+        Type::Optional(inner) => usual_length(registry, inner, known).min("null".len()),
+        Type::Struct(name) | Type::Enum(name) => {
+            if let Some(done) = known.get(name) {
+                return *done;
+            }
+            known.insert(name.clone(), 0);
+            let length = match own(registry, name, Way::Write) {
+                Some(Own::By(_, Shape::Value(of))) => usual_length(registry, &of, known),
+                Some(Own::By(_, Shape::Items(_) | Shape::Members { .. })) => "[12345678]".len(),
+                Some(Own::OnlyOther | Own::Wrong) => 0,
+                None if matches!(ty, Type::Struct(_)) => {
+                    let mut all = members(registry, name);
+                    all.retain(|member| !member.is_omitted && member.leave_out == LeaveOut::Never);
+                    let all = all.iter().map(|member| named(member, usual_length(registry, member.ty, known))).collect();
+                    with_commas(all).saturating_add(brackets)
+                }
+                None if is_only_names(registry, name) => {
+                    average(variants(registry, name).iter().map(|variant| escaped(variant.name).len() + "\"\"".len()).collect())
+                }
+                None => {
+                    let of_variant = |variant: &Variant| {
+                        let kind = escaped(TYPE).len() + "\"\":\"\"".len() + escaped(variant.name).len();
+                        let values = variant.members.iter().map(|member| {
+                            let all: Vec<usize> = member.types().map(|ty| usual_length(registry, ty, known)).collect();
+                            named(member, if member.is_list() { with_commas(all).saturating_add(brackets) } else { all[0] })
+                        });
+                        with_commas(std::iter::once(kind).chain(values).collect()).saturating_add(brackets)
+                    };
+                    average(variants(registry, name).iter().map(of_variant).collect())
+                }
+            };
+            known.insert(name.clone(), length);
+            length
+        }
+        _ => 0,
+    }
 }
 
 /// Why a type has no JSON.
@@ -968,6 +1076,8 @@ pub(super) fn body<'r>(
             let key = code.read_key(ty)?;
             code.line(&format!("return {key}"));
         }
+        Made::Room => code.room_for(ty),
+        Made::Fit => code.fit_for(ty),
         Made::Write | Made::WritePretty => {
             code.write_whole(ty);
             code.flush();
@@ -1185,7 +1295,7 @@ impl<'r> Code<'r> {
             Type::Char => ("parser.character()".to_string(), None),
             Type::Float(FloatType::F64) => ("parser.float()".to_string(), None),
             Type::Float(FloatType::F32) => ("parser.float32()".to_string(), None),
-            Type::Enum(_) if is_json(ty) => (format!("parser.value(level + {depth})"), None),
+            Type::Enum(_) if is_json(ty) => (format!("any_value(parser, level + {depth})"), None),
             Type::Int(int) => {
                 let what = literal(&described(*int));
                 match (int, range_of(*int)) {
@@ -1743,6 +1853,50 @@ impl<'r> Code<'r> {
                 self.write(key, place, 0);
                 self.add("\"");
             }
+        }
+    }
+
+    /// The body that says how much memory the text for a value of the type `ty` starts with: what the type usually needs, and
+    /// what the texts and lists in it need. It looks into the value itself and into its fields, but no deeper, because that
+    /// would take longer than it saves.
+    fn room_for(&mut self, ty: &Type) {
+        let registry = self.registry;
+        let mut known = HashMap::new();
+        let mut room = if is_json(ty) { 0 } else { usual_length(registry, ty, &mut known).min(MOST_ROOM) };
+        let mut counted = String::new();
+        let mut add = |ty: &Type, mut place: String, is_sure: bool| match behind(ty, &mut place) {
+            of if is_json(of) => write!(counted, " + room_of(&{place})").expect("a string"),
+            Type::Str | Type::StrView => write!(counted, " + {place}.len()").expect("a string"),
+            Type::List(item) => {
+                let each = usual_length(registry, item, &mut known).saturating_add(1).min(MOST_ROOM / MOST_COUNTED);
+                write!(counted, " + {place}.len().min({MOST_COUNTED}) * {each}").expect("a string");
+                // What is in the list is counted now, so only the brackets are left of its usual length.
+                if is_sure {
+                    room = room.saturating_sub("abcdefgh".len());
+                }
+            }
+            _ => {}
+        };
+        match ty {
+            Type::Struct(name) if own(registry, name, Way::Write).is_none() => {
+                for field in members(registry, name).iter().filter(|field| !field.is_omitted) {
+                    add(field.ty, format!("value.{}", field.field), field.leave_out == LeaveOut::Never);
+                }
+            }
+            _ => add(ty, "(*value)".to_string(), true),
+        }
+        // A guess of up to 24 bytes is as often too large as too small, and a block of 16 is enough for most.
+        let room = if counted.is_empty() && room <= 24 { 16 } else { room };
+        self.line(&match has_list(registry, ty, &mut HashSet::new()) {
+            true => format!("return list_room({room}{counted})"),
+            false => format!("return {room}{counted}"),
+        });
+    }
+
+    /// A text on its own has the same block as without a guess, so it stays there.
+    fn fit_for(&mut self, ty: &Type) {
+        if !matches!(behind(ty, &mut String::new()), Type::Str | Type::StrView) {
+            self.line(if has_list(self.registry, ty, &mut HashSet::new()) { "fit_open(out)" } else { "fit_text(out)" });
         }
     }
 

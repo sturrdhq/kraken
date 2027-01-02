@@ -1411,7 +1411,8 @@ pub struct Receiver[T] {
         return none
     }
 
-    /// Takes the next value if there is one now. If not, the error says why: see `NotReceived`.
+    /// Takes the next value if there is one now. If not, the error says why: see `NotReceived`. To do nothing then, write
+    /// `if let x = c.receiver.try_recv() { ... } else _ {}`.
     pub fn try_recv(&self) -> T fails NotReceived {
         while true {}
     }

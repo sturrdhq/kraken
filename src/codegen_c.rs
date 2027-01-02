@@ -43,7 +43,7 @@ use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
 use crate::types::{
     ARGUMENT_BY_ADDRESS, CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp,
-    RESULT_BY_ADDRESS, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, is_nullable_pointer, is_shown_in_steps, is_view,
+    RESULT_BY_ADDRESS, TEXT_OF, TextOp, TotalOp, Type, TypeRegistry, bytes_view, is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
 mod made_keys;
@@ -723,6 +723,8 @@ struct OfFunction<'a> {
     skipped_alias_defs: HashSet<LocalId>,
     /// The locals that say where a loop over a map is.
     map_loops: HashSet<LocalId>,
+    /// How many tables it has so far. They are counted for each function, so its code doesn't depend on those before it.
+    tables: usize,
     kept_branches: HashSet<BlockId>,
     /// The blocks of memory that the function uses twice.
     kept: Kept,
@@ -1691,6 +1693,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListLen { elem_ty, .. }
             | IrInst::ListGet { elem_ty, .. }
             | IrInst::ListEnd { elem_ty, .. }
+            | IrInst::ListTotal { elem_ty, array: None, .. }
             | IrInst::ListContains { elem_ty, .. }
             | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
@@ -1713,6 +1716,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::ArrayRepeat { elem_ty, len, .. }
             | IrInst::ArrayGet { elem_ty, len, .. }
             | IrInst::ArrayContains { elem_ty, len, .. }
+            | IrInst::ListTotal { elem_ty, array: Some(len), .. }
             | IrInst::ArraySwap { elem_ty, len, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), *len));
             }
@@ -2676,8 +2680,12 @@ impl<'a> CGenerator<'a> {
     /// the next node of a `BTreeMap`, which would be a part of `next`. Also for the function that makes the text of an error
     /// for a `try`: without it, every `try` would have a copy.
     fn never_inline(&self, name: &str) -> &'static str {
-        // Without this, it would depend on the cuts between the parts whether each point of the curve gets a copy of it.
-        if self.sharded && name == "std/crypto::fe_times" {
+        // Without this, it would depend on the cuts between the parts whether each point of the curve gets a copy of it. And
+        // the entry of the JSON reader would move to its only caller, and take the room of functions that run more often. It has to
+        // be short, because `true` would wait for all that a list prepares, so what it calls stays a call too.
+        let stays_a_call =
+            ["std/crypto::fe_times", "std/json::any_value", "std/json::open_value", "std/json::single_value"].contains(&name);
+        if self.sharded && stays_a_call {
             return "KR_NOINLINE ";
         }
         match self.registry.written_from.get(name).map(String::as_str) {
@@ -3493,6 +3501,83 @@ impl<'a> CGenerator<'a> {
             format!("v{dst} = {found} != SIZE_MAX;")
         };
         writeln!(self.out, "    {code}").unwrap();
+    }
+
+    /// Writes `xs.sum()`, `xs.min()` or `xs.max()` as a loop at its place, for the `len` items at `data`.
+    fn emit_total(&mut self, dst: LocalId, op: TotalOp, (data, len): (&str, &str), item: &Type, at: Span) {
+        let ct = self.c_type(item);
+        let items = format!("const {ct}* _xs = {data}; size_t _n = {len};");
+        if op == TotalOp::Sum {
+            let next = match item {
+                Type::Int(it) if self.check_overflow => format!("kr_add_{}(_sum, _xs[_i], {})", it.as_str(), self.at(at)),
+                _ => format!("({ct})(_sum + _xs[_i])"),
+            };
+            writeln!(self.out, "    {{ {items} {ct} _sum = 0; for (size_t _i = 0; _i < _n; _i++) _sum = {next}; v{dst} = _sum; }}").unwrap();
+            return;
+        }
+        let (name, sign) = if op == TotalOp::Min { ("min", "<") } else { ("max", ">") };
+        // Where the best item so far is, for a value that isn't a number: these are compared by a function.
+        let is_better = match item {
+            Type::Str => Some(format!("kr_str_cmp(_xs[_i], *_best) {sign} 0")),
+            Type::StrView => Some(format!("kr_strview_cmp(_xs[_i], *_best) {sign} 0")),
+            ty if *ty == bytes_view() => {
+                let text = |bytes: &str| format!("(KrStrView){{ {bytes}.data, {bytes}.len }}");
+                Some(format!("kr_strview_cmp({}, {}) {sign} 0", text("_xs[_i]"), text("(*_best)")))
+            }
+            _ => None,
+        };
+        let opt = self.local_type(dst).clone();
+        let place = format!("v{dst}");
+        // In generic code, a number comes as a pointer too.
+        let by_value = opt == Type::Optional(Box::new(item.clone()));
+        let is_better = is_better.or_else(|| (!by_value).then(|| match item {
+            // As `kr_max_f64`: a number is better than a nan, and 0.0 is larger than -0.0.
+            Type::Float(_) => {
+                let (minus, plus) = if op == TotalOp::Min { ("_xs[_i]", "*_best") } else { ("*_best", "_xs[_i]") };
+                let is_better_zero = format!("_xs[_i] == *_best && signbit({minus}) && !signbit({plus})");
+                format!("_xs[_i] {sign} *_best || (*_best != *_best && _xs[_i] == _xs[_i]) || ({is_better_zero})")
+            }
+            _ => format!("_xs[_i] {sign} *_best"),
+        }));
+        let (best, some) = match (&is_better, item) {
+            (Some(is_better), _) => {
+                let some = if is_nullable_pointer(&opt) {
+                    format!("{place} = _best;")
+                } else {
+                    let value = match item {
+                        _ if by_value => "*_best".to_string(),
+                        Type::Str => "kr_str_as_view(_best)".to_string(),
+                        _ => self.ref_to(item, "*_best"),
+                    };
+                    self.put_some(&opt, &place, &value)
+                };
+                (format!("const {ct}* _best = &_xs[0]; for (size_t _i = 1; _i < _n; _i++) if ({is_better}) _best = &_xs[_i];"), some)
+            }
+            (None, Type::Float(ty)) => {
+                (format!("{ct} _best = kr_{name}_of_{}(_xs, _n);", ty.as_str()), self.put_some(&opt, &place, "_best"))
+            }
+            (None, _) => {
+                let next = format!("_best = _xs[_i] {sign} _best ? _xs[_i] : _best;");
+                let some = self.put_some(&opt, &place, "_best");
+                let one_by_one = if ct == "int64_t" || ct == "uint64_t" || ct == "size_t" { "KR_ONE_BY_ONE " } else { "" };
+                let short = match &*ct {
+                    "int32_t" => format!("KR_IF_SHORT({name}, i32, 4) "),
+                    "uint32_t" => format!("KR_IF_SHORT({name}, u32, 4) "),
+                    "int64_t" => format!("KR_IF_SHORT({name}, i64, 2) "),
+                    "uint64_t" | "size_t" => format!("KR_IF_SHORT({name}, u64, 2) "),
+                    _ => String::new(),
+                };
+                (format!("{ct} _best = _xs[0]; {short}{one_by_one}for (size_t _i = KR_FIRST(_n); _i < _n; _i++) {next}"), some)
+            }
+        };
+        let none = match &opt {
+            opt if is_nullable_pointer(opt) => format!("{place} = NULL;"),
+            opt if *opt == Type::Optional(Box::new(Type::StrView)) => {
+                format!("{place}.val.ptr = NULL; {}", self.put_none(opt, &place))
+            }
+            opt => self.put_none(opt, &place),
+        };
+        writeln!(self.out, "    {{ {items} if (_n > 0) {{ {best} {some} }} else {{ {none} }} }}").unwrap();
     }
 
     fn emit_list_join(&mut self, elem: &Type) {
@@ -7378,7 +7463,14 @@ impl<'a> CGenerator<'a> {
             params.join(", ")
         };
         let linkage = self.linkage_of(f, self.linkage());
-        let hint = if is_short_closure(f) { "inline " } else { "" };
+        let hint = if is_short_closure(f) {
+            "inline "
+        } else if !self.sharded && f.name == "std/json::Parser.rest_of_float" {
+            // Two functions read numbers, and with two callers clang makes a call out of it. In several files it is one anyway.
+            "inline __attribute__((always_inline)) "
+        } else {
+            ""
+        };
         let (never_inline, keeps_caller) = (self.never_inline(&f.name), self.keeps_caller(f));
         format!("{never_inline}{keeps_caller}{linkage}{hint}{ret_ct} {}({plist})", c_fn_name(&f.name))
     }
@@ -9171,6 +9263,13 @@ impl<'a> CGenerator<'a> {
             } else {
                 self.emit_inst(f, inst);
             }
+            if let IrInst::Binary { dst: id, .. } = inst
+                && f.in_registers.contains(id)
+            {
+                // This has no instruction. clang only can't have the value in a vector register here.
+                let line = format!("__asm__(\"\" : \"+r\"(v{id}));");
+                writeln!(self.out, "#if defined(__aarch64__)\n    {line}\n#endif").unwrap();
+            }
             if self.func.comes_back.contains(&(bb.id, idx)) {
                 self.out.push_str("    KR_COMES_BACK;\n");
             }
@@ -9952,10 +10051,19 @@ impl<'a> CGenerator<'a> {
                 let m = self.mangle(elem_ty);
                 writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
             }
+            IrInst::ListConst { dst, elem_ty, values, fixed: true } => {
+                let name = format!("_kr_table_{}", self.func.tables);
+                self.func.tables += 1;
+                self.out.push_str("    {\n");
+                let list = self.emit_table(&name, elem_ty, values);
+                let m = self.mangle(elem_ty);
+                writeln!(self.out, "        v{dst} = (KrList_{m}){list};\n    }}").unwrap();
+            }
             IrInst::ListConst {
                 dst,
                 elem_ty,
                 values,
+                fixed: false,
             } => {
                 if values.is_empty() {
                     let m = self.mangle(elem_ty);
@@ -10112,6 +10220,20 @@ impl<'a> CGenerator<'a> {
                     (some, self.put_none(&opt, &format!("v{dst}")))
                 };
                 writeln!(self.out, "    if ({len} > 0) {{ {some} }} else {{ {none} }}").unwrap();
+            }
+            IrInst::ListTotal { dst, op, list, array, elem_ty, is_ref, at } => {
+                let hoisted = self.func.hoisted_bufs.get(list).filter(|hb| array.is_none() && !hb.is_str && hb.is_ref == *is_ref);
+                let (data, len) = match (array, hoisted) {
+                    // In C, an array without items has no `data`.
+                    (Some(0), _) => ("NULL".to_string(), "0".to_string()),
+                    (Some(len), _) => (format!("v{list}->data"), len.to_string()),
+                    (None, Some(hb)) => (hb.ptr_name.clone(), hb.len_name.clone()),
+                    (None, None) => {
+                        let list = self.fields_of(*list, *is_ref);
+                        (format!("{list}data"), format!("{list}len"))
+                    }
+                };
+                self.emit_total(*dst, *op, (&data, &len), elem_ty, *at);
             }
             IrInst::ListContains {
                 dst,
@@ -10887,13 +11009,25 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    KR_UNUSED KrStr v{dst} = {{NULL, 0, 0}};").unwrap();
             }
             IrInst::Format { dst, parts } => {
-                self.emit_format(&format!("&v{dst}"), None, parts);
+                self.emit_format(&format!("&v{dst}"), None, parts, false);
             }
             IrInst::AddFormat { text, parts, printed } => {
                 if parts.iter().any(IrFormatPart::has_steps) {
                     self.emit_show_parts(*text, parts, *printed);
                 } else {
-                    self.emit_format(&format!("v{text}"), Some(*printed), parts);
+                    let groups = Self::groups(parts, *printed);
+                    // Without optimizations, clang gives the array of each group a place of its own on the stack. A type with
+                    // many fields that contains itself would need too much of it.
+                    let shares = groups.len() > 1;
+                    if shares {
+                        writeln!(self.out, "    {{ KR_UNUSED uint8_t t[{MOST_IN_GROUP}];").unwrap();
+                    }
+                    for group in groups {
+                        self.emit_format(&format!("v{text}"), Some(*printed), group, shares);
+                    }
+                    if shares {
+                        writeln!(self.out, "    }}").unwrap();
+                    }
                 }
             }
             IrInst::Drop { local, flag } => {
@@ -10947,6 +11081,50 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// Writes the items of a list that stays in the program, and gives the value of the list itself. The lists inside of it
+    /// come first, each with a name of its own.
+    fn emit_table(&mut self, name: &str, elem_ty: &Type, values: &[IrConst]) -> String {
+        if values.is_empty() {
+            return "{ 0 }".into();
+        }
+        let mut count = 0;
+        let items: Vec<String> = values.iter().map(|value| self.table_value(name, &mut count, elem_ty, value)).collect();
+        let ct = self.c_type(elem_ty);
+        let len = items.len();
+        write!(self.out, "        static const {ct} {name}[{len}] = {{\n        ").unwrap();
+        for (i, line) in items.chunks(16).enumerate() {
+            let comma = if i > 0 { ",\n        " } else { "" };
+            write!(self.out, "{comma}{}", line.join(", ")).unwrap();
+        }
+        self.out.push_str("\n        };\n");
+        // Nothing writes through this pointer, or the list would have memory of its own.
+        format!("{{ ({ct}*){name}, {len}u, {len}u }}")
+    }
+
+    /// The start value of an item in the table `name`. `count` is the number of lists in the table so far.
+    fn table_value(&mut self, name: &str, count: &mut usize, ty: &Type, value: &IrConst) -> String {
+        match (value, ty) {
+            (IrConst::List(values), Type::List(elem_ty)) => {
+                *count += 1;
+                self.emit_table(&format!("{name}_{count}"), elem_ty, values)
+            }
+            (IrConst::Array(values), Type::Array(elem_ty, _)) if !values.is_empty() => {
+                let items: Vec<String> =
+                    values.iter().map(|value| self.table_value(name, count, elem_ty, value)).collect();
+                format!("{{ {{ {} }} }}", items.join(", "))
+            }
+            (IrConst::Struct(values), Type::Struct(struct_name)) if !values.is_empty() => {
+                let fields = &self.structs_by_name[struct_name.as_str()].fields;
+                let items = fields.iter().zip(values).map(|((field, ty), value)| {
+                    format!(".f_{field} = {}", self.table_value(name, count, ty, value))
+                });
+                format!("{{ {} }}", items.collect::<Vec<_>>().join(", "))
+            }
+            (IrConst::Array(_) | IrConst::Struct(_), _) => "{ 0 }".into(),
+            _ => self.emit_static_const_elem(value),
+        }
+    }
+
     fn emit_static_const_items(&mut self, values: &[IrConst]) {
         for (i, v) in values.iter().enumerate() {
             if i > 0 {
@@ -10981,6 +11159,7 @@ impl<'a> CGenerator<'a> {
             IrConst::Function(name) if is_way_from_c(name) => format!("(void*){}", c_fn_name(name)),
             IrConst::Function(name) => c_fn_name(name),
             IrConst::StrViewPlace(_) => unreachable!("`emit_inst` writes the text first"),
+            IrConst::List(_) | IrConst::Array(_) | IrConst::Struct(_) => unreachable!("`table_value` writes them"),
             IrConst::NumericMin(ty) => match ty {
                 Type::Int(IntType::I8) => "INT8_MIN".into(),
                 Type::Int(IntType::I16) => "INT16_MIN".into(),
@@ -11184,15 +11363,43 @@ impl<'a> CGenerator<'a> {
             Type::Int(_) => ("u64", INT_MOST),
             Type::Float(FloatType::F32) => ("f32", MOST),
             Type::Float(FloatType::F64) => ("f64", MOST),
-            Type::Bool => ("bool", INT_MOST),
-            Type::Char => ("char", INT_MOST),
+            // It always writes all 5 bytes of `false`.
+            Type::Bool => ("bool", "false".len()),
+            Type::Char => ("char", 4),
             other => panic!("compiler bug: `{other}` in formatted text"),
         };
         Some((format!("kr_fmt_{name}({value}, "), most))
     }
 
-    /// Puts the parts at the end of the text behind the pointer `to`, or makes a new text of them there.
-    fn emit_format(&mut self, to: &str, added: Option<Printed>, parts: &[IrFormatPart]) {
+    /// The parts in groups that need at most `MOST_IN_GROUP` bytes each. All parts stay together if a text is among them,
+    /// because that can have any length, or if they are printed.
+    fn groups(parts: &[IrFormatPart], printed: Printed) -> Vec<&[IrFormatPart]> {
+        if printed != Printed::No {
+            return vec![parts];
+        }
+        let (mut groups, mut start, mut room) = (Vec::new(), 0, 0);
+        for (i, part) in parts.iter().enumerate() {
+            let name = part.value().and_then(|(_, ty)| shown_by_name(behind_refs(ty)));
+            let most = match part {
+                IrFormatPart::Text(text) => Some(text.len()),
+                _ if name.is_some() => name.map(|name| name.len()),
+                IrFormatPart::Value(_, ty, spec) => Self::format_writer("", behind_refs(ty), *spec).map(|(_, most)| most),
+                IrFormatPart::Item(..) => None,
+            };
+            let Some(most) = most else { return vec![parts] };
+            if room + most > MOST_IN_GROUP && i > start {
+                groups.push(&parts[start..i]);
+                (start, room) = (i, 0);
+            }
+            room += most;
+        }
+        groups.push(&parts[start..]);
+        groups
+    }
+
+    /// Puts the parts at the end of the text behind the pointer `to`, or makes a new text of them there. With `shares`, the array
+    /// `t` with `MOST_IN_GROUP` bytes is there already.
+    fn emit_format(&mut self, to: &str, added: Option<Printed>, parts: &[IrFormatPart], shares: bool) {
         let is_new = added.is_none();
         if is_new && parts.is_empty() {
             writeln!(self.out, "    *{to} = (KrStr){{NULL, 0, 0}};").unwrap();
@@ -11200,10 +11407,14 @@ impl<'a> CGenerator<'a> {
         }
         /// More than this doesn't go on the stack first.
         const MOST_ON_STACK: usize = 256;
+        /// With more numbers, there is hardly ever room for 8 bytes for each one, but not for the most that they can need.
+        const MOST_SHORT: usize = 3;
         // What the parts need at most: the bytes that are known here, and the lengths of the texts among them.
         let mut room = 0usize;
         let mut fixed = 0usize;
         let mut lengths = String::new();
+        // The whole numbers, or nothing if there are other values.
+        let mut numbers = Some(Vec::new());
         // The code that writes each part at `at`, where there is room for all of them, and the code that adds it.
         let mut writes = String::new();
         let mut adds = Vec::new();
@@ -11232,6 +11443,7 @@ impl<'a> CGenerator<'a> {
             let spec = *spec;
             let (value, ty) = (value_behind(*id, ty), behind_refs(ty));
             let Some((writer, most)) = Self::format_writer(&value, ty, spec) else {
+                numbers = None;
                 write!(lengths, " + {value}.len").unwrap();
                 let view = if *ty == Type::Str { format!("kr_str_as_view(&{value})") } else { value };
                 write!(writes, "at = kr_text_write(at, {view}); ").unwrap();
@@ -11240,6 +11452,10 @@ impl<'a> CGenerator<'a> {
                 continue;
             };
             room += most;
+            match numbers.as_mut().filter(|_| spec.is_none() && matches!(ty, Type::Int(ty) if ty.bits() <= 64)) {
+                Some(numbers) => numbers.push(format!("(uint64_t){value}")),
+                None => numbers = None,
+            }
             write!(writes, "at += {writer}at); ").unwrap();
             write!(made, "size_t n{on_stack} = {writer}t + {on_stack}); ").unwrap();
             write!(copies, "at = kr_text_write(at, (KrStrView){{t + {on_stack}, n{on_stack}}}); ").unwrap();
@@ -11278,9 +11494,15 @@ impl<'a> CGenerator<'a> {
         // One check for all parts. While nothing has to grow, a part can also be a piece of this same text.
         let at_once = !is_new && (has_texts || parts.len() > 1);
         if at_once {
+            // A whole number below 2^26 has 8 digits at most, and writes no more than 8 bytes. So a few of those often fit
+            // where there is no room for the longest ones, such as in `{"id":7}`.
+            let short = match numbers.filter(|all| (1..=MOST_SHORT).contains(&all.len())) {
+                Some(all) => format!(" || (({to})->cap - ({to})->len >= {}u && ({}) >> 26 == 0)", fixed + 8 * all.len(), all.join(" | ")),
+                None => String::new(),
+            };
             writeln!(
                 self.out,
-                "    if (KR_LIKELY(({to})->cap - ({to})->len >= {room}u{lengths})) {{ uint8_t* at = ({to})->ptr + ({to})->len; {writes}({to})->len = (size_t)(at - ({to})->ptr); }} else {{"
+                "    if (KR_LIKELY(({to})->cap - ({to})->len >= {room}u{lengths}{short})) {{ uint8_t* at = ({to})->ptr + ({to})->len; {writes}({to})->len = (size_t)(at - ({to})->ptr); }} else {{"
             )
             .unwrap();
         }
@@ -11288,8 +11510,17 @@ impl<'a> CGenerator<'a> {
             self.emit_show_parts(to.trim_start_matches('v').parse().expect("a variable"), parts, printed);
         } else if !is_new && has_texts {
             writeln!(self.out, "    KrStr made;").unwrap();
-            self.emit_format("&made", None, parts);
+            self.emit_format("&made", None, parts, false);
             writeln!(self.out, "    kr_text_add({to}, kr_str_as_view(&made)); kr_str_drop(&made);").unwrap();
+        } else if at_once && room <= MOST_IN_GROUP {
+            // Most values need far less than the most that they can need, so they often still fit, and then the text doesn't
+            // grow. One copy is also faster than a check for each value.
+            let array = if shares { String::new() } else { format!("uint8_t t[{room}]; ") };
+            writeln!(
+                self.out,
+                "    {array}uint8_t* at = t; {writes}kr_text_add({to}, (KrStrView){{t, (size_t)(at - t)}});"
+            )
+            .unwrap();
         } else {
             if fixed > 0 && adds.len() > 1 || has_texts {
                 writeln!(self.out, "    kr_text_reserve({to}, {fixed}u{lengths});").unwrap();
@@ -12352,6 +12583,58 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                  \x20   kr_shared_keep((void*)(uintptr_t)out.f_raw);\n\
                  \x20   kr_sys_unlock(&lock);\n\
                  \x20   return out;\n\
+                 }}\n",
+                self.fn_sig_string(f)
+            )
+            .unwrap();
+            return true;
+        }
+        if template == "std/json::put" {
+            // In whole parts, as in `taken`: what reads the value next would wait for pieces of another size.
+            // On x86-64, the function gets the address of a value that is this large. See `param`.
+            let value = if self.is_given_by_address(&f.params[1].2) { format!("*p{}", p(1)) } else { format!("v{}", p(1)) };
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   uint64_t part[4];\n\
+                 \x20   _Static_assert(sizeof({value}) == sizeof(part), \"four parts\");\n\
+                 \x20   memcpy(part, &{value}, sizeof(part));\n\
+                 \x20   __asm__(\"\" : \"+r\"(part[0]), \"+r\"(part[1]), \"+r\"(part[2]), \"+r\"(part[3]));\n\
+                 \x20   memcpy(v{}, part, sizeof(part));\n\
+                 }}\n",
+                self.fn_sig_string(f),
+                p(0)
+            )
+            .unwrap();
+            return true;
+        }
+        if template == "std/json::taken" {
+            // Without the line of assembler, clang makes pieces of 16 bytes out of it.
+            let from = if self.is_given_by_address(&f.params[0].2) { format!("p{}", p(0)) } else { format!("&v{}", p(0)) };
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   {ret_ct} out;\n\
+                 \x20   uint64_t part[4];\n\
+                 \x20   _Static_assert(sizeof(out) == sizeof(part), \"four parts\");\n\
+                 \x20   memcpy(part, {from}, sizeof(part));\n\
+                 \x20   __asm__(\"\" : \"+r\"(part[0]), \"+r\"(part[1]), \"+r\"(part[2]), \"+r\"(part[3]));\n\
+                 \x20   memcpy(&out, part, sizeof(part));\n\
+                 \x20   return out;\n\
+                 }}\n",
+                self.fn_sig_string(f)
+            )
+            .unwrap();
+            return true;
+        }
+        if template == "std/json::give_back" {
+            let list = p(0);
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   if (v{list}->len == 0 || v{list}->len >= v{list}->cap || v{list}->cap > 32u) return;\n\
+                 \x20   v{list}->data = kr_xrealloc(v{list}->data, v{list}->cap * sizeof(*v{list}->data), v{list}->len * sizeof(*v{list}->data));\n\
+                 \x20   v{list}->cap = v{list}->len;\n\
                  }}\n",
                 self.fn_sig_string(f)
             )
@@ -14310,17 +14593,36 @@ const SHA512_FAST: &str = "std/crypto::sha512_fast";
 /// The functions of the library that hide a number from clang, so that it makes no jump that depends on a secret.
 const HIDDEN: [&str; 2] = ["std/crypto::hidden", "std/hash::hidden"];
 
+/// So many bytes at most are written on the stack before they are added to a text. A type that contains itself can have
+/// 5,000 levels in JSON, each with such a group, and the smallest stack is 8 MB.
+const MOST_IN_GROUP: usize = 512;
+
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
     Some(match template {
         "std/json::nearest_float" => "return kr_float_of_digits",
         "std/json::plain_end" => "return kr_text_plain_end",
+        "std/json::with_room" => "return kr_text_with_room",
+        "std/json::list_room" => "return kr_text_power",
+        "std/json::fit_text" => "kr_text_fit",
+        "std/json::fit_open" => "kr_text_fit_open",
+        "std/json::add_text" => "return kr_json_add_text",
+        "std/json::add_name" => "kr_json_add_name",
+        "std/json::short_text" => "return kr_json_short",
+        "std/json::next_after_spaces" => "return kr_json_spaces_end",
         "std/json::write_text" => "kr_text_add_quoted",
         "std/csv::next_of" | "std/markdown::next_of" => "return kr_text_next_of",
         "std/csv::add_doubled" => "kr_text_add_doubled",
         "std/markdown::add_escaped" => "kr_text_add_html",
         _ => return None,
     })
+}
+
+/// Whether the body of this function of the library is only a line or two of C, mostly a call of a function in a header.
+pub(crate) fn is_a_line_of_c(name: &str) -> bool {
+    let template = name.split('[').next().unwrap_or(name);
+    in_text_h(template).is_some()
+        || matches!(template, "std/json::put" | "std/json::taken" | "std/json::give_back" | "std/json::take_copy")
 }
 
 /// True for the names that C can't have: a version of something generic, such as `Stack[i64]`, or an
@@ -16049,6 +16351,22 @@ fn classify_inst_for_hoist(
                 tracker.disqualify(root);
             }
         }
+        IrInst::ListTotal { dst, list, array: None, is_ref, .. } => {
+            disq!(*dst);
+            let root = resolve_alias(*list, alias_to_root);
+            if shapes
+                .get(&root)
+                .is_some_and(|&(_, s_ref, _, is_str)| !is_str && s_ref == *is_ref)
+            {
+                tracker.mark_access(root, false);
+            } else {
+                tracker.disqualify(root);
+            }
+        }
+        IrInst::ListTotal { dst, list, array: Some(_), .. } => {
+            disq!(*dst);
+            disq!(*list);
+        }
         IrInst::ListGet {
             dst,
             list,
@@ -16529,6 +16847,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ListLen { dst, .. }
         | IrInst::ListGet { dst, .. }
         | IrInst::ListEnd { dst, .. }
+        | IrInst::ListTotal { dst, .. }
         | IrInst::ListContains { dst, .. }
         | IrInst::ListJoin { dst, .. }
         | IrInst::ArrayInit { dst, .. }
@@ -17823,7 +18142,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             visit_place_reads(object, on_read);
             on_read(*more);
         }
-        IrInst::ListLen { list, .. } | IrInst::ListEnd { list, .. } => on_read(*list),
+        IrInst::ListLen { list, .. } | IrInst::ListEnd { list, .. } | IrInst::ListTotal { list, .. } => on_read(*list),
         IrInst::ListGet { list, index, .. } => {
             on_read(*list);
             on_read(*index);
@@ -18196,6 +18515,8 @@ fn analyze_fn_folding(
                 continue;
             }
             let candidate: Option<(LocalId, Vec<LocalId>)> = match inst {
+                // It has to stay in a variable of its own.
+                IrInst::Binary { dst, .. } if f.in_registers.contains(dst) => None,
                 IrInst::Const { dst, value }
                     if !matches!(value, IrConst::StrView(_) | IrConst::StrViewPlace(_))
                         && is_foldable_scalar(&f.locals[*dst].ty) =>
@@ -18649,7 +18970,7 @@ fn main() {
 
     #[test]
     fn if_with_a_variable_runs() {
-        run_programs(include_str!("../tests/programs/if_let_run.txt"), 15);
+        run_programs(include_str!("../tests/programs/if_let_run.txt"), 20);
         // The `xs` in the block has another length.
         let src = "fn one() -> [int]? { return [7] }\nfn main() {\n    let xs = [1, 2, 3]\n    let k = xs.len()\n    \
                    if let xs = one() { for i in 0..k { print(xs[i]) } }\n}";
@@ -19089,6 +19410,46 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             for c in c_of("print(net.stopping_ms())", in_test) {
                 assert!(c.contains("#define KR_STOP_TIME 1"));
             }
+        }
+    }
+
+    /// What clang puts inside of what when it reads JSON. `never_inline` and `fn_sig_string` know these functions of the library by
+    /// their names, and without the marks reading took up to 10 % longer.
+    #[test]
+    fn the_reader_of_a_json_has_its_marks() {
+        let src = "--- main.kr\nimport \"std/json\"\nfn main() {\n let x: json.Json = json.parse(\"[1.5]\") else _ { return }\n print(x)\n}\n";
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let module = ir::lower(&program, &registry);
+        let parts = emit_c_sharded(&module, &registry, false, false, true, "", "");
+        let marks = |c: &str, name: &str| {
+            let has_name = |line: &&str| line.ends_with('{') && line.contains(&format!(" {name}("));
+            let line = c.lines().find(has_name).unwrap_or_else(|| panic!("no {name}"));
+            (line.contains("KR_NOINLINE"), line.contains("always_inline"))
+        };
+        let entries = ["any__value", "open__value", "single__value"].map(|name| format!("kr_g_std_Fjson_K_K{name}"));
+        let number = "kr_g_std_Fjson_K_KParser_Mrest__of__float";
+        let one = emit_c(&module, &registry);
+        let several = parts.std_main_shard.iter().chain(&parts.user_shards).cloned().collect::<String>();
+        for entry in &entries {
+            assert_eq!([marks(&one, entry), marks(&several, entry)], [(false, false), (true, false)], "{entry}");
+        }
+        assert_eq!([marks(&one, number), marks(&several, number)], [(false, true), (false, false)]);
+    }
+
+    /// A `Json` is written and copied in four parts of 8 bytes. When clang wrote the first one in smaller pieces, a program that read
+    /// it at once waited for that, and reading only `{}` took up to 40 % longer.
+    #[test]
+    fn a_json_goes_from_place_to_place_in_whole_parts() {
+        let src = "--- main.kr\nimport \"std/json\"\nfn main() {\n let x: json.Json = json.parse(\"[1.5]\") else _ { return }\n print(x)\n}\n";
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let c = emit_c(&ir::lower(&program, &registry), &registry);
+        for name in ["put", "taken"] {
+            let start = c.lines().position(|line| line.ends_with('{') && line.contains(&format!(" kr_g_std_Fjson_K_K{name}(")));
+            let body: Vec<&str> = c.lines().skip(start.expect(name)).take_while(|line| *line != "}").collect();
+            assert!(body.iter().any(|line| line.contains("uint64_t part[4];")), "{body:?}");
+            assert!(body.iter().any(|line| line.contains("__asm__(\"\" : \"+r\"(part[0])")), "{body:?}");
         }
     }
 

@@ -4,6 +4,7 @@ use std::fmt::Write;
 use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
+use crate::fixed_tables::FixedTables;
 use crate::joined::join;
 use crate::checker::{BUILTIN_ASSERT, block_reads, copied_by, index_has_parts, is_key_to_read, only_reads, reads, stmts_read, wants_view, with_names};
 use crate::handed_on::hand_on;
@@ -11,7 +12,7 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE, SAME_PLACE, RESULT_BY_ADDRESS,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE, SAME_PLACE, RESULT_BY_ADDRESS, TotalOp,
     SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, has_unknown_ty, is_bytes, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
@@ -107,6 +108,8 @@ pub struct IrFunction {
     pub declared_at: Option<usize>,
     /// Set if this runs another function in a way that only C code can.
     pub starts: Option<IrStart>,
+    /// The variables that clang has to keep in a normal register on ARM, see `divisors`.
+    pub in_registers: HashSet<LocalId>,
 }
 
 /// What a function does that runs the closure of `sync.spawn(|| ..)` or `sync.catch_panic(|| ..)`. In its body is only the
@@ -230,6 +233,11 @@ pub enum IrConst {
     FloatNan(FloatType),
     /// A function as a value, by its full name.
     Function(String),
+    /// These three are only in a table that stays in the program, see `fixed_tables`.
+    List(Vec<IrConst>),
+    Array(Vec<IrConst>),
+    /// With a value for each field.
+    Struct(Vec<IrConst>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,6 +566,8 @@ pub enum IrInst {
         dst: LocalId,
         elem_ty: Type,
         values: Vec<IrConst>,
+        /// True if the list is the same table in the program at each call, see `fixed_tables`. Then nothing closes it.
+        fixed: bool,
     },
     ListInit {
         dst: LocalId,
@@ -614,6 +624,16 @@ pub enum IrInst {
         last: bool,
         elem_ty: Type,
         is_ref: bool,
+    },
+    /// `list.sum()`, `list.min()` or `list.max()`. For an array, `list` is a pointer to it, and `array` is how many items it has.
+    ListTotal {
+        dst: LocalId,
+        op: TotalOp,
+        list: LocalId,
+        array: Option<usize>,
+        elem_ty: Type,
+        is_ref: bool,
+        at: Span,
     },
     /// `list.contains(val)`, or `list.index_of(val)` if `position` is true.
     ListContains {
@@ -1027,9 +1047,13 @@ pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
     lower_with_tests(program, registry, false)
 }
 
-/// The place of the operator between two values: the first text after `left` that isn't a space.
+/// The place of the operator between two values: the first text after `left` that isn't a space. In code that the checker
+/// has written, as for `xs.map(f).sum()`, it is the place that the code was written for.
 fn operator_between(left: &Expr, right: &Expr) -> Span {
-    Span::new(left.span.end, right.span.start)
+    match left.span.is_hidden() {
+        true => left.span.shown(),
+        false => Span::new(left.span.end, right.span.start),
+    }
 }
 
 /// Lowers a validated Kraken AST including top-level `test` blocks for `kraken test`.
@@ -1143,6 +1167,9 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         hand_on(f);
         join(f, registry);
     });
+    let tables = FixedTables::new(registry, &consts, &functions);
+    let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
+    all.for_each(|f| tables.keep(f));
 
     if RESULT_BY_ADDRESS {
         let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
@@ -1349,6 +1376,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     }
                     | IrInst::ListLen { dst, list: src, .. }
                     | IrInst::ListEnd { dst, list: src, .. }
+                    | IrInst::ListTotal { dst, list: src, .. }
                     | IrInst::MapLen { dst, map: src, .. }
                     | IrInst::StrFromView { dst, view: src }
                     | IrInst::ViewAsStr { dst, view: src }
@@ -1845,16 +1873,18 @@ fn fmt_inst(inst: &IrInst) -> String {
             dst,
             elem_ty,
             values,
+            fixed,
         } => {
+            let kind = if *fixed { "fixed_list" } else { "list_const" };
             if values.len() <= 8 {
                 let vs: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
                 format!(
-                    "%{dst} = list_const<{elem_ty}; {}>([{}])",
+                    "%{dst} = {kind}<{elem_ty}; {}>([{}])",
                     values.len(),
                     vs.join(", ")
                 )
             } else {
-                format!("%{dst} = list_const<{elem_ty}; {}>([...])", values.len())
+                format!("%{dst} = {kind}<{elem_ty}; {}>([...])", values.len())
             }
         }
         IrInst::ListInit {
@@ -1878,6 +1908,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             let name = if *last { "last" } else { "first" };
             format!("%{dst} = list_{name}(%{list})")
         }
+        IrInst::ListTotal { dst, op, list, .. } => format!("%{dst} = list_{}(%{list})", op.name()),
         IrInst::ListGet {
             dst, list, index, ..
         } => format!("%{dst} = list_get(%{list}, %{index})"),
@@ -2167,6 +2198,17 @@ struct SafeIndexRule {
 enum BeforeElse {
     Place(IrPlace, Type),
     Value(LocalId),
+}
+
+/// When the new values made for `f(..)` in `f(..) else ..` close, if the part after `else` runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Closes {
+    /// Nothing in the part can point into them.
+    BeforeElse,
+    /// The error can point into them, and nothing after the part does.
+    AfterElse,
+    /// With everything else in the statement.
+    Later,
 }
 
 /// A field of an enum's variant, and the variable that a `when` arm has for it.
@@ -2532,6 +2574,7 @@ impl<'a> FnLowerer<'a> {
             declared_at: self.declared_at,
             closure: self.closure,
             starts: None,
+            in_registers: HashSet::new(),
         };
         reassociate_loop_carried_minmax(&mut f);
         f
@@ -5567,6 +5610,7 @@ impl<'a> FnLowerer<'a> {
                 dst,
                 elem_ty: ety,
                 values,
+                fixed: false,
             });
             self.register_temp(dst);
             return Some(dst);
@@ -6227,7 +6271,7 @@ impl<'a> FnLowerer<'a> {
         self.push_scope();
         let other = |me: &mut Self| {
             let value = match else_branch {
-                Some(ElseBranch::Block(b)) => me.lower_block_stmts(b, expected, in_value_pos),
+                Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => me.lower_block_stmts(b, expected, in_value_pos),
                 Some(ElseBranch::If(nested)) => me.lower_expr_with_mode(nested, expected, in_value_pos),
                 None => None,
             };
@@ -6236,7 +6280,11 @@ impl<'a> FnLowerer<'a> {
         let (then, other, merge_bb) = if let ExprKind::Let { name, ty, value, .. } = &cond.kind {
             let mut of_else = None;
             let empty = self.flag_of_variable(value, |_| true);
-            let found = self.lower_or_else(value, None, true, |me| {
+            let (error, closes) = match else_branch {
+                Some(ElseBranch::Named(name, _)) => (Some(name), Closes::AfterElse),
+                _ => (None, Closes::BeforeElse),
+            };
+            let found = self.lower_or_else(value, error, closes, |me| {
                 if let Some(flag) = empty {
                     me.emit(IrInst::SetFlag { flag, active: true });
                 }
@@ -6249,20 +6297,25 @@ impl<'a> FnLowerer<'a> {
                 me.pop_scope();
                 of_else = Some((value, is_over, end));
             });
-            let (Some(found), Some(of_else)) = (found, of_else) else {
+            // In this version of a generic function, `value` can fail but gives nothing, or it can't fail.
+            let gives_nothing = found.is_none() && of_else.is_some();
+            if found.is_none() && !gives_nothing {
                 self.pop_scope();
                 return None;
-            };
-            let mut dummy_diag = Vec::new();
-            let annotated = ty.as_ref().map(|t| resolve_type_for_ir(self.registry, t, &mut dummy_diag));
-            let ty = annotated.unwrap_or_else(|| self.locals[found].ty.clone());
+            }
             self.push_scope();
-            let variable = self.keep_value(name, ty, found);
-            self.add_variable(name, variable);
+            if let Some(found) = found {
+                let mut dummy_diag = Vec::new();
+                let annotated = ty.as_ref().map(|t| resolve_type_for_ir(self.registry, t, &mut dummy_diag));
+                let ty = annotated.unwrap_or_else(|| self.locals[found].ty.clone());
+                let variable = self.keep_value(name, ty, found);
+                self.add_variable(name, variable);
+            }
             let value = self.lower_block_stmts(then_branch, expected, in_value_pos);
             self.pop_scope();
             self.pop_scope();
-            ((value, self.terminated, self.cur_bb), of_else, self.new_block())
+            let never = (None, true, self.cur_bb);
+            ((value, self.terminated, self.cur_bb), of_else.unwrap_or(never), self.new_block())
         } else {
             self.needs_branch = else_branch.is_none() && self.counts_bytes(cond, &then_branch.stmts);
             let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
@@ -8408,9 +8461,9 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        // Place-based read methods (`.get`, `.first`, `.last`, `.slice`, `.len`, `.is_empty`) on fixed arrays must borrow the
+        // Place-based read methods (`.get`, `.first`, `.last`, `.slice`, `.len`, `.is_empty`, `.sum`, `.min`, `.max`) on fixed arrays must borrow the
         // original storage directly (never copy a stack array by value before taking `&arr->data[i]`).
-        if matches!(method.name.as_str(), "get" | "first" | "last" | "slice" | "len" | "is_empty")
+        if matches!(method.name.as_str(), "get" | "first" | "last" | "slice" | "len" | "is_empty" | "sum" | "min" | "max")
             && is_place_expr(object)
             && let Some((place, pty, _)) = self.lower_place_with_ty(object)
         {
@@ -8467,7 +8520,7 @@ impl<'a> FnLowerer<'a> {
                         return Some(dst);
                     }
                     "slice" => return self.lower_slice(place, pty, args),
-                    "get" | "first" | "last" => {
+                    "get" | "first" | "last" | "sum" | "min" | "max" => {
                         let arr_ptr = if ref_depth == 0 {
                             let p = self.new_local(
                                 "_arr_ptr",
@@ -8499,6 +8552,9 @@ impl<'a> FnLowerer<'a> {
                             }
                             cur
                         };
+                        if let Some(op) = TotalOp::method(&method.name) {
+                            return Some(self.lower_total(op, method, arr_ptr, Some(len), *elem_ty, true));
+                        }
                         let idx = self.lower_position_in_array(method, args, len)?;
                         let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                         let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
@@ -8549,6 +8605,22 @@ impl<'a> FnLowerer<'a> {
         self.terminate(IrTerm::Jump(done_bb));
         self.switch_to(done_bb);
         self.register_temp(dst);
+        dst
+    }
+
+    /// `xs.sum()`, `xs.min()` or `xs.max()`, for a list or for a pointer to an array of `array` items.
+    fn lower_total(
+        &mut self,
+        op: TotalOp,
+        method: &Ident,
+        list: LocalId,
+        array: Option<usize>,
+        elem_ty: Type,
+        is_ref: bool,
+    ) -> LocalId {
+        let copies = self.registry.copies_item(&elem_ty, method.span.hidden(0));
+        let dst = self.new_local("_total", op.result(&elem_ty, copies));
+        self.emit(IrInst::ListTotal { dst, op, list, array, elem_ty, is_ref, at: method.span });
         dst
     }
 
@@ -8918,6 +8990,10 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
+                name if TotalOp::method(name).is_some() => {
+                    let op = TotalOp::method(name).expect("asked just now");
+                    Some(self.lower_total(op, method, recv, None, *elem_ty, is_ref))
+                }
                 "contains" | "index_of" => {
                     let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
                     let position = method.name == "index_of";
@@ -8969,7 +9045,7 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
-                "get" | "first" | "last" => {
+                "get" | "first" | "last" | "sum" | "min" | "max" => {
                     let arr_ptr = if is_ref {
                         recv
                     } else {
@@ -8987,6 +9063,9 @@ impl<'a> FnLowerer<'a> {
                         });
                         p
                     };
+                    if let Some(op) = TotalOp::method(&method.name) {
+                        return Some(self.lower_total(op, method, arr_ptr, Some(len), *elem_ty, true));
+                    }
                     let idx = self.lower_position_in_array(method, args, len)?;
                     let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                     let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
@@ -9945,19 +10024,20 @@ impl<'a> FnLowerer<'a> {
         Some(dst)
     }
 
-    /// Closes the new values made for `let x = value else { .. }`, because the block can't use them any more. They are
-    /// still there when the block is left out, so they have to go back into the scope after it.
-    fn close_before_else(&mut self, closes: bool) -> Vec<(LocalId, Option<LocalId>)> {
-        if !closes {
-            return Vec::new();
-        }
+    /// Lowers the part after `else` with `other`. The new values made for the value before it close as `closes` says. They
+    /// are still there when the part is left out, so they stay in the scope.
+    fn in_else(&mut self, closes: Closes, other: impl FnOnce(&mut Self)) {
         let scope = self.scopes.len() - 1;
-        self.emit_scope_cleanup(scope);
-        std::mem::take(&mut self.scopes[scope].drops)
-    }
-
-    fn reopen_after_else(&mut self, closed: Vec<(LocalId, Option<LocalId>)>) {
-        self.scopes.last_mut().unwrap().drops.extend(closed);
+        let mut closed = Vec::new();
+        if closes == Closes::BeforeElse {
+            self.emit_scope_cleanup(scope);
+            closed = std::mem::take(&mut self.scopes[scope].drops);
+        }
+        other(self);
+        if closes == Closes::AfterElse && !self.terminated {
+            self.emit_scope_cleanup(scope);
+        }
+        self.scopes[scope].drops.extend(closed);
     }
 
     /// The flag that says if `value` has to be freed, if it is a variable and `is_used` is true for its name.
@@ -10012,7 +10092,7 @@ impl<'a> FnLowerer<'a> {
         block: &Block,
         going_on: Option<Type>,
     ) -> Option<LocalId> {
-        let closes = self.let_else == Some(block.span);
+        let closes = if self.let_else == Some(block.span) { Closes::BeforeElse } else { Closes::Later };
         let empty = self.flag_of_variable(inner, |name| block_reads(block, name));
         let ty = going_on.clone().filter(|ty| *ty != Type::Void);
         let mut of_else = None;
@@ -10054,19 +10134,17 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// The value in `inner`, which can be `none` or an error. Then `other` comes in its place, with the error in
-    /// `binding`. New values made for `inner` go away before `other` if `closes` is true.
+    /// `binding`. `closes` says when the new values made for `inner` go away.
     fn lower_or_else(
         &mut self,
         inner: &Expr,
         binding: Option<&Ident>,
-        closes: bool,
+        closes: Closes,
         other: impl FnOnce(&mut Self),
     ) -> Option<LocalId> {
         if let Some(found) = self.lower_mut_optional(inner) {
             self.switch_to(found.none_bb);
-            let closed = self.close_before_else(closes);
-            other(self);
-            self.reopen_after_else(closed);
+            self.in_else(closes, other);
             self.switch_to(found.some_bb);
             return Some(found.pointer);
         }
@@ -10097,9 +10175,7 @@ impl<'a> FnLowerer<'a> {
                 else_bb: err_bb,
             });
             self.switch_to(err_bb);
-            let closed = self.close_before_else(closes);
-            other(self);
-            self.reopen_after_else(closed);
+            self.in_else(closes, other);
             self.switch_to(ok_bb);
             let whole = self.registry.pointer_sites.contains(&inner.span);
             match opt_inner.as_ref() {
@@ -10184,43 +10260,43 @@ impl<'a> FnLowerer<'a> {
         });
 
         self.switch_to(err_bb);
-        let closed = self.close_before_else(closes);
-        self.push_scope();
-        if let (Some(b), Some(ety)) = (binding, err_ty) {
-            self.consume_temp(scr_id);
-            let err_local = self.new_local(&b.name, ety.clone());
-            self.emit(IrInst::UnwrapErr {
-                dst: err_local,
-                res: scr_id,
-                res_ty: scr_ty.clone(),
-            });
-            let drop_flag = if self.needs_drop(&ety) {
-                let fl = self.new_local(format!("_drop_{}", b.name), Type::Bool);
-                self.emit(IrInst::SetFlag {
-                    flag: fl,
-                    active: true,
+        self.in_else(closes, |me| {
+            me.push_scope();
+            if let (Some(b), Some(ety)) = (binding, err_ty) {
+                me.consume_temp(scr_id);
+                let err_local = me.new_local(&b.name, ety.clone());
+                me.emit(IrInst::UnwrapErr {
+                    dst: err_local,
+                    res: scr_id,
+                    res_ty: scr_ty.clone(),
                 });
-                self.scopes
+                let drop_flag = if me.needs_drop(&ety) {
+                    let fl = me.new_local(format!("_drop_{}", b.name), Type::Bool);
+                    me.emit(IrInst::SetFlag {
+                        flag: fl,
+                        active: true,
+                    });
+                    me.scopes
+                        .last_mut()
+                        .unwrap()
+                        .drops
+                        .push((err_local, Some(fl)));
+                    Some(fl)
+                } else {
+                    None
+                };
+                me.scopes
                     .last_mut()
                     .unwrap()
-                    .drops
-                    .push((err_local, Some(fl)));
-                Some(fl)
+                    .vars
+                    .insert(b.name.clone(), (err_local, drop_flag));
             } else {
-                None
-            };
-            self.scopes
-                .last_mut()
-                .unwrap()
-                .vars
-                .insert(b.name.clone(), (err_local, drop_flag));
-        } else {
-            // Unbound error payload: free immediately before entering the handler block.
-            self.drop_temp_now(scr_id);
-        }
-        other(self);
-        self.pop_scope();
-        self.reopen_after_else(closed);
+                // Unbound error payload: free immediately before entering the handler block.
+                me.drop_temp_now(scr_id);
+            }
+            other(me);
+            me.pop_scope();
+        });
 
         self.switch_to(ok_bb);
         self.consume_temp(scr_id);
@@ -10582,7 +10658,7 @@ fn gives_back(kind: &mut ExprKind) -> bool {
         ExprKind::If { then_branch, else_branch: Some(other), .. } => {
             of_block(then_branch)
                 && match &mut **other {
-                    ElseBranch::Block(block) => of_block(block),
+                    ElseBranch::Block(block) | ElseBranch::Named(_, block) => of_block(block),
                     ElseBranch::If(expr) => gives_back(&mut expr.kind),
                 }
         }
@@ -10621,7 +10697,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
                 matches!(
                     name,
                     "len" | "is_empty" | "get" | "first" | "last" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
-                        | "text"
+                        | "text" | "sum" | "min" | "max"
                 ) || NumberOp::method(name).is_some()
             };
             if let ExprKind::Field { object, field } = &callee.kind
@@ -10661,7 +10737,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             expr_may_mutate_var(cond, var_name)
                 || block_may_mutate_var(then_branch, var_name)
                 || match else_branch.as_deref() {
-                    Some(ElseBranch::Block(b)) => block_may_mutate_var(b, var_name),
+                    Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => block_may_mutate_var(b, var_name),
                     Some(ElseBranch::If(e)) => expr_may_mutate_var(e, var_name),
                     None => false,
                 }
@@ -10808,7 +10884,7 @@ fn expr_has_loops(expr: &Expr) -> bool {
             expr_has_loops(cond)
                 || block_has_loops(then_branch)
                 || match else_branch.as_deref() {
-                    Some(ElseBranch::Block(b)) => block_has_loops(b),
+                    Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => block_has_loops(b),
                     Some(ElseBranch::If(e)) => expr_has_loops(e),
                     None => false,
                 }
@@ -10854,7 +10930,7 @@ fn expr_nested_stmt_count(expr: &Expr) -> usize {
             expr_nested_stmt_count(cond)
                 + block_stmt_count(then_branch)
                 + match else_branch.as_deref() {
-                    Some(ElseBranch::Block(b)) => block_stmt_count(b),
+                    Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => block_stmt_count(b),
                     Some(ElseBranch::If(e)) => 1 + expr_nested_stmt_count(e),
                     None => 0,
                 }
@@ -10951,6 +11027,7 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
                 || block_shadows_var(then_branch, var_name)
                 || match else_branch.as_deref() {
                     Some(ElseBranch::Block(b)) => block_shadows_var(b, var_name),
+                    Some(ElseBranch::Named(name, b)) => name.name == var_name || block_shadows_var(b, var_name),
                     Some(ElseBranch::If(e)) => expr_shadows_var(e, var_name),
                     None => false,
                 }
@@ -11145,7 +11222,7 @@ fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<Ra
             collect_expr_index_accesses(cond, binding_name, out);
             collect_loop_index_accesses(then_branch, binding_name, out);
             match else_branch.as_deref() {
-                Some(ElseBranch::Block(b)) => collect_loop_index_accesses(b, binding_name, out),
+                Some(ElseBranch::Block(b) | ElseBranch::Named(_, b)) => collect_loop_index_accesses(b, binding_name, out),
                 Some(ElseBranch::If(e)) => collect_expr_index_accesses(e, binding_name, out),
                 None => {}
             }

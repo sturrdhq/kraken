@@ -274,7 +274,15 @@ fn member_of<'e, 't>(
 ) -> Result<(Vec<&'e Entry<'t>>, String), Option<Failure>> {
     // A fixed array has only some of the methods of a list.
     if let Some(item) = item_of_array(owner) {
-        let is_for_arrays = |on: On| matches!(on, On::Array | On::Items | On::Any | On::Value) || on == On::Bytes && item == "u8";
+        let is_number = own_type(item).is_some_and(|(_, own)| matches!(*own, "int" | "float"));
+        let is_for_arrays = |on: On| match on {
+            On::Array | On::Items | On::Any | On::Value => true,
+            On::Bytes => item == "u8",
+            On::Numbers => is_number,
+            On::Ordered => is_number || item == "char",
+            On::Texts => matches!(item, "str" | "&str"),
+            _ => false,
+        };
         if METHODS.iter().any(|method| method.name == member && is_for_arrays(method.on)) {
             return member_of(entries, if item == "u8" { "bytes" } else { "list" }, member, all, is_std);
         }
@@ -1001,6 +1009,11 @@ fn parse_int(&self) -> int?
             ("[str: [int]].get", "map.get"),
             ("[int; 4].len", "list.len"),
             ("[int; 4].push", ""),
+            ("[i32; 4].sum", "list.sum"),
+            ("[str; 4].max", "list.max"),
+            ("[str; 4].sum", ""),
+            ("[char; 4].sum", ""),
+            ("[User; 4].min", ""),
             ("[u8; 4].push", ""),
             ("[int; 4].read_u16_le", ""),
             ("[[int; 4]].push", "list.push"),
@@ -1035,6 +1048,9 @@ fn parse_int(&self) -> int?
                 On::List => &["list", "bytes"],
                 On::Array | On::Items => &["list", "bytes", "[int; 4]", "[u8; 4]"],
                 On::TextList => &["list"],
+                On::Numbers => &["list", "bytes", "[int; 4]", "[u8; 4]", "[f32; 4]"],
+                On::Ordered => &["list", "bytes", "[int; 4]", "[u8; 4]", "[f32; 4]", "[char; 4]"],
+                On::Texts => &["list", "[str; 4]", "[&str; 4]"],
                 On::Bytes => &["bytes", "[u8; 4]"],
                 On::Map => &["map"],
                 On::Optional => &["optional"],

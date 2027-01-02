@@ -15,7 +15,7 @@ pub(super) struct Fit {
 }
 
 impl Fit {
-    fn new(help: impl Into<String>, change: Edits) -> Self {
+    pub(super) fn new(help: impl Into<String>, change: Edits) -> Self {
         Self { help: help.into(), change }
     }
 
@@ -61,7 +61,7 @@ fn as_text(value: &Expr) -> Edits {
 }
 
 /// A value that stands for nothing, such as `0`.
-fn nothing(ty: &Type) -> Option<&'static str> {
+pub(super) fn nothing(ty: &Type) -> Option<&'static str> {
     Some(match ty {
         Type::Int(_) => "0",
         Type::Float(_) => "0.0",
@@ -531,7 +531,7 @@ impl FnChecker<'_> {
                 }
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => self.open_branch(nested, wanted),
-                    Some(ElseBranch::Block(block)) => is_open(&block).then(|| self.open_end(block, wanted)),
+                    Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => is_open(&block).then(|| self.open_end(block, wanted)),
                     None => {
                         let what = match &cond.kind {
                             ExprKind::Let { .. } => "if this is `none`, nothing is returned",
@@ -610,33 +610,18 @@ impl FnChecker<'_> {
                 let (leave, why) = leave?;
                 Some(Fit::new(format!("say what happens if no value comes. With this, {why}"), behind_it(value, &leave)))
             }
-            StmtKind::Expr { expr: Expr { kind: ExprKind::If { cond, else_branch, .. }, .. }, .. } => {
-                let ExprKind::Let { mutable, name, value: found, .. } = &cond.kind else { return None };
-                if !whole(found) {
-                    return None;
-                }
-                let start = format!("{} {} =", if *mutable { "let mut" } else { "let" }, name.name);
-                // What stands after the `if` or in its `else` would not run any more.
-                let is_all = after.is_empty() && else_branch.is_none() && is_outermost;
-                let line = leave.filter(|_| is_all).zip(value.text_with(None));
-                Some(match line {
-                    Some(((leave, _), call)) => {
-                        let help = "take the value before the `if`, and leave here if none comes";
-                        Fit::new(format!("{help}:\n{start} {call} {leave}"), Vec::new())
-                    }
-                    None => {
-                        let help = "take the value before the `if`, and say there what happens if none comes";
-                        Fit::new(format!("{help}: `{start} ... {otherwise} {{ ... }}`"), Vec::new())
-                    }
-                })
-            }
             _ => None,
         }
     }
 
+    /// True for the body of a generic function with the types of one call. The line can be wrong for another call.
+    pub(super) fn is_version(&self) -> bool {
+        !self.env.is_empty()
+    }
+
     /// What to write for a call that gives an `ok` or fails with `err`.
     pub(super) fn if_it_fails(&self, ok: &Type, err: &Type, value: &Expr) -> Option<Fit> {
-        if !self.env.is_empty() || self.is_open(ok) || self.is_open(err) {
+        if self.is_version() || self.is_open(ok) || self.is_open(err) {
             return None;
         }
         let is_alone = self.stands_alone(value);
@@ -645,19 +630,21 @@ impl FnChecker<'_> {
             let help = format!("handle it here with `else err {{ ... }}`, or give it to whoever calls {name} {TO_CALLER}");
             return Some(Fit::new(help, if is_alone { around(value, "try ", "") } else { around(value, "(try ", ")") }));
         }
+        if let Some(fit) = self.before_condition(ok, err, value) {
+            return Some(fit);
+        }
         if self.is_not_received(err) {
             let words = "say behind the call what happens if no value comes, such as `else _ { return }` or `else err { ... }`";
             return self.if_nothing_comes(ok, value).or_else(|| Some(Fit::new(words, Vec::new())));
         }
         let can_declare = self.error_type.is_none() && self.fn_name != "main" && !self.is_test() && !self.in_closure();
         let or = if can_declare { format!(", or add `fails {err}` to {name} and write `try` here") } else { String::new() };
-        let block = if can_be_shown(err) { "err { print(err)" } else { "_ {" };
         let is_let = matches!(self.remaining_scopes.last()?.remaining.first()?.kind, StmtKind::Let { .. });
         let after = match nothing(ok) {
-            _ if *ok == Type::Void => format!(" else {block} }}"),
+            _ if *ok == Type::Void => " else err { print(err) }".to_string(),
             Some(value) => format!(" else {value}"),
             None if is_let && is_alone && self.return_type == Type::Void && !self.in_closure() => {
-                format!(" else {block}{} return }}", if can_be_shown(err) { ";" } else { "" })
+                " else err { print(err); return }".to_string()
             }
             None => return None,
         };

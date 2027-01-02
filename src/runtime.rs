@@ -2742,10 +2742,135 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
         memcpy(&a, &x, sizeof(a));                                            \
         return a;                                                             \
     }
+/* In front of the loop that looks for the smallest or largest number of 64 bits. x86-64 can't compare two of them side by
+ * side in one instruction, but clang does it with several, which takes 5 times as long as one number after the other.
+ * `KR_FIRST` is where that loop starts. Item 0 is the best one already. With an even length, ARM takes it again, so that no
+ * item is left over behind the loop: that saves up to half the time. On x86-64 it would take up to 4 times as long. */
+#if defined(__x86_64__)
+#define KR_ONE_BY_ONE _Pragma("clang loop vectorize(disable)")
+#define KR_FIRST(n) 1
+#else
+#define KR_ONE_BY_ONE
+#define KR_FIRST(n) ((n) & 1)
+#endif
+/* `KR_IF_SHORT(max, i32, 4)` goes in front of that loop, for numbers of 32 and 64 bits. In a short list, clang takes one item
+ * after the other. ARM is faster with 4 or 2 side by side there too: the last ones of the list first, then all from the start
+ * on, so some can be in it twice. */
+#if defined(__aarch64__)
+#define KR_IF_SHORT(op, name, lanes) if (_n >= lanes && _n < 8 * lanes) _best = kr_short_##op##_##name((const void*)_xs, _n); else
+#define KR_SHORT_OF(name, type, lanes, op)                                    \
+    KR_UNUSED static inline type name(const type* xs, size_t n) {             \
+        typedef type V __attribute__((vector_size(16)));                      \
+        V best, x;                                                            \
+        memcpy(&best, xs + (n - lanes), sizeof(V));                           \
+        _Pragma("clang loop vectorize(disable) interleave(disable) unroll(disable)") \
+        for (size_t i = 0; i + lanes < n; i += lanes) {                       \
+            memcpy(&x, xs + i, sizeof(V));                                    \
+            best = __builtin_elementwise_##op(best, x);                       \
+        }                                                                     \
+        return __builtin_reduce_##op(best);                                   \
+    }
+KR_SHORT_OF(kr_short_min_i32, int32_t, 4, min)
+KR_SHORT_OF(kr_short_max_i32, int32_t, 4, max)
+KR_SHORT_OF(kr_short_min_u32, uint32_t, 4, min)
+KR_SHORT_OF(kr_short_max_u32, uint32_t, 4, max)
+KR_SHORT_OF(kr_short_min_i64, int64_t, 2, min)
+KR_SHORT_OF(kr_short_max_i64, int64_t, 2, max)
+KR_SHORT_OF(kr_short_min_u64, uint64_t, 2, min)
+KR_SHORT_OF(kr_short_max_u64, uint64_t, 2, max)
+#else
+#define KR_IF_SHORT(op, name, lanes)
+#endif
 KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
 KR_MIN_MAX(kr_max_f32, float, uint32_t, &, fmaxf)
 KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
 KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
+/* `xs.min()` and `xs.max()` for floats, with at least one item: the same as `x.min(y)` for one item after the other. In a
+ * long list, several items go side by side, and the last ones can be in it twice. */
+#if defined(__aarch64__)
+/* ARM has that as one instruction. It is written by hand for two reasons: up to clang 18, a loop with `fmax` takes one item
+ * at a time, which takes 2.5 to 5 times as long, and if clang knows the numbers, it gives the wrong zero (see above). */
+#define KR_MIN_MAX_OF(name, type, lanes, v, s, op, across)                    \
+    KR_UNUSED static type name(const type* xs, size_t n) {                    \
+        typedef type V __attribute__((vector_size(16)));                      \
+        type best = xs[0];                                                    \
+        if (lanes == 4 && n >= 4 && n < 16) {                                 \
+            V last, one;                                                      \
+            memcpy(&last, xs + (n - 4), sizeof(V));                           \
+            for (size_t i = 0; i + 4 < n; i += 4) {                           \
+                memcpy(&one, xs + i, sizeof(V));                              \
+                __asm__(op " %0." v ", %0." v ", %1." v : "+w"(last) : "w"(one)); \
+            }                                                                 \
+            __asm__(across " %" s "0, %1." v : "=w"(best) : "w"(last));       \
+            return best;                                                      \
+        }                                                                     \
+        if (n < 4 * lanes) {                                                  \
+            for (size_t i = 1; i < n; i++) __asm__(op " %" s "0, %" s "0, %" s "1" : "+w"(best) : "w"(xs[i])); \
+            return best;                                                      \
+        }                                                                     \
+        V m[4], x[4];                                                         \
+        memcpy(m, xs, sizeof(m));                                             \
+        for (size_t i = 4 * lanes; i < n; i += 4 * lanes) {                   \
+            memcpy(x, xs + (n - i >= 4 * lanes ? i : n - 4 * lanes), sizeof(x)); \
+            for (size_t j = 0; j < 4; j++) __asm__(op " %0." v ", %0." v ", %1." v : "+w"(m[j]) : "w"(x[j])); \
+        }                                                                     \
+        for (size_t j = 1; j < 4; j++) __asm__(op " %0." v ", %0." v ", %1." v : "+w"(m[0]) : "w"(m[j])); \
+        __asm__(across " %" s "0, %1." v : "=w"(best) : "w"(m[0]));           \
+        return best;                                                          \
+    }
+KR_MIN_MAX_OF(kr_min_of_f32, float, 4, "4s", "s", "fminnm", "fminnmv")
+KR_MIN_MAX_OF(kr_max_of_f32, float, 4, "4s", "s", "fmaxnm", "fmaxnmv")
+KR_MIN_MAX_OF(kr_min_of_f64, double, 2, "2d", "d", "fminnm", "fminnmp")
+KR_MIN_MAX_OF(kr_max_of_f64, double, 2, "2d", "d", "fmaxnm", "fmaxnmp")
+#else
+/* x86-64 needs several instructions for it, so it uses `x < m ? x : m`, which is one and keeps `m` if `x` is a nan. It can't
+ * tell -0.0 from 0.0, and `worst` is also what is left if all are nan. For these two results, `_zero` and `_worst` look at all
+ * items once more, several at once. The empty `__asm__` keeps the two questions apart: clang makes one test with 20
+ * instructions out of them, which took longer than a list with 3 items. A short list has its loop at the place of the call. */
+#define KR_MIN_MAX_OF(name, type, bits, k, sign, worst, one)                 \
+    KR_UNUSED static __attribute__((noinline)) type name##_zero(const type* xs, size_t n) { \
+        const type zero = one((type)0.0, (type)-0.0);                        \
+        bits want;                                                           \
+        bool any = false;                                                    \
+        memcpy(&want, &zero, sizeof(want));                                  \
+        for (size_t i = 0; i < n; i++) {                                     \
+            bits x;                                                          \
+            memcpy(&x, &xs[i], sizeof(x));                                   \
+            any |= x == want;                                                \
+        }                                                                    \
+        return any ? zero : -zero;                                           \
+    }                                                                        \
+    KR_UNUSED static __attribute__((noinline)) type name##_worst(const type* xs, size_t n) { \
+        bool none = true;                                                    \
+        for (size_t i = 0; i < n; i++) none &= xs[i] != worst;               \
+        return none ? xs[0] : worst;                                         \
+    }                                                                        \
+    KR_UNUSED static inline type name##_sure(const type* xs, size_t n, type best) { \
+        if (best == 0) return name##_zero(xs, n);                            \
+        __asm__("" : "+x"(best));                                            \
+        return best == worst ? name##_worst(xs, n) : best;                   \
+    }                                                                        \
+    KR_UNUSED static __attribute__((noinline)) type name##_wide(const type* xs, size_t n) { \
+        type m[k];                                                           \
+        for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
+        for (size_t i = k; i < n; i += k) {                                  \
+            const type* x = xs + (n - i >= k ? i : n - k);                   \
+            for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
+        }                                                                    \
+        for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0];  \
+        return name##_sure(xs, n, m[0]);                                     \
+    }                                                                        \
+    KR_UNUSED static inline type name(const type* xs, size_t n) {            \
+        if (n >= 2 * k) return name##_wide(xs, n);                           \
+        type best = worst;                                                   \
+        for (size_t i = 0; i < n; i++) best = xs[i] sign best ? xs[i] : best; \
+        return name##_sure(xs, n, best);                                     \
+    }
+KR_MIN_MAX_OF(kr_min_of_f32, float, uint32_t, 16, <, INFINITY, kr_min_f32)
+KR_MIN_MAX_OF(kr_max_of_f32, float, uint32_t, 16, >, -INFINITY, kr_max_f32)
+KR_MIN_MAX_OF(kr_min_of_f64, double, uint64_t, 8, <, INFINITY, kr_min_f64)
+KR_MIN_MAX_OF(kr_max_of_f64, double, uint64_t, 8, >, -INFINITY, kr_max_f64)
+#endif
 
 /* ============================================================================
  * Printing Helpers (space-separated values + newline)
@@ -3185,7 +3310,7 @@ pub static KRAKEN_WIDE_H: &str = include_str!("runtime/wide.h");
 
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
+pub static KRAKEN_TEXT_H: &str = concat!(include_str!("runtime/text.h"), include_str!("runtime/json.h"));
 
 /// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
 pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");

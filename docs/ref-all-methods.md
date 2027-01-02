@@ -45,6 +45,9 @@ Text, lists, bytes, maps, optionals, numbers and characters have these methods w
 | [`.get`](ref-lists.md#get) | A pointer to the item at a position, or none if there is no such item. |
 | [`.first`](ref-lists.md#first) | A pointer to the first item, or none if the list is empty. |
 | [`.last`](ref-lists.md#last) | A pointer to the last item, or none if the list is empty. |
+| [`.sum`](ref-lists.md#sum) | All items added up, for a list of numbers. |
+| [`.min`](ref-lists.md#min) | The smallest item, or none if the list is empty. |
+| [`.max`](ref-lists.md#max) | The largest item, or none if the list is empty. |
 | [`.index_of`](ref-lists.md#index_of) | The position of the first equal item, or none. |
 | [`.join`](ref-lists.md#join) | All items in one text, with separator between them. |
 | [`.filter`](ref-lists.md#filter) | A list with the items that f says yes to. |
@@ -245,6 +248,7 @@ Text, lists, bytes, maps, optionals, numbers and characters have these methods w
 
 | For | What it does |
 | :--- | :--- |
+| [Lists](ref-lists.md#max) | The largest item, or none if the list is empty. |
 | [Integers](ref-integers.md#max) | The larger one of two numbers. |
 | [Floats](ref-floats.md#max) | The larger one of two numbers. |
 
@@ -252,6 +256,7 @@ Text, lists, bytes, maps, optionals, numbers and characters have these methods w
 
 | For | What it does |
 | :--- | :--- |
+| [Lists](ref-lists.md#min) | The smallest item, or none if the list is empty. |
 | [Integers](ref-integers.md#min) | The smaller one of two numbers. |
 | [Floats](ref-floats.md#min) | The smaller one of two numbers. |
 

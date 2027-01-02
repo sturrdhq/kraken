@@ -176,7 +176,7 @@ impl Ways {
             ExprKind::If { cond, then_branch, else_branch } => self.expr(cond).then(|| {
                 let other = match else_branch.as_deref() {
                     Some(ElseBranch::If(other)) => self.expr(other),
-                    Some(ElseBranch::Block(other)) => self.block(other),
+                    Some(ElseBranch::Block(other) | ElseBranch::Named(_, other)) => self.block(other),
                     None => Way::GoesOn,
                 };
                 self.block(then_branch).or(other)

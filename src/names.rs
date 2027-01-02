@@ -1754,6 +1754,7 @@ impl Names<'_> {
                 match else_branch.as_deref_mut() {
                     Some(ElseBranch::If(e)) => self.expr(e),
                     Some(ElseBranch::Block(b)) => self.block(b),
+                    Some(ElseBranch::Named(name, b)) => self.block_with(b, std::slice::from_ref(name)),
                     None => {}
                 }
             }

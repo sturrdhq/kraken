@@ -23,7 +23,9 @@ use crate::cache::{self, Needed};
 use crate::clang::{self, clang};
 use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
-use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
+use crate::codegen_c::{
+    self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_a_line_of_c, is_std_runtime_fn_name,
+};
 use crate::cpu::Cpu;
 use crate::diagnostics::{AT_LIMIT, Failure, NO_MEMORY, why};
 use crate::ir::IrModule;
@@ -49,13 +51,13 @@ pub struct BuildStats {
     pub runtime_cached: bool,
 }
 
-/// Counts user/library functions (excluding C-backed `std/os|clock|fs|exec|net|sqlite` wrappers).
+/// Counts user/library functions (excluding C-backed `std/os|clock|fs|exec|net|sqlite` wrappers, and the ones that are a line of C).
 pub fn non_runtime_fn_count(module: &IrModule) -> usize {
     module
         .functions
         .iter()
         .chain(module.tests.iter().map(|t| &t.func))
-        .filter(|f| !is_std_runtime_fn_name(&f.name))
+        .filter(|f| !is_std_runtime_fn_name(&f.name) && !is_a_line_of_c(&f.name))
         .count()
 }
 
@@ -1289,6 +1291,10 @@ KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
 KR_CALM extern KrParse kr_rt_parse_float(KrStrView s, double* out);
 KR_CALM extern double kr_rt_float_of_digits(uint64_t digits, size_t behind);
 KR_CALM extern KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out);
+KR_CALM extern size_t kr_rt_json_add_text(KrStrView s, size_t at, KrStr* b);
+KR_CALM extern void kr_rt_json_add_name(KrStr* b, uint8_t before, KrStrView name);
+KR_CALM extern size_t kr_rt_json_short(KrStrView s, size_t start, KrStr* out);
+KR_CALM extern size_t kr_rt_json_spaces_end(KrStrView s, size_t at);
 
 KR_CALM extern void kr_rt_stack_guard_start(void);
 KR_CALM extern void kr_rt_stack_guard_end(void);
@@ -1422,6 +1428,10 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #define kr_parse_float kr_rt_parse_float
 #define kr_float_of_digits kr_rt_float_of_digits
 #define kr_parse_digits kr_rt_parse_digits
+#define kr_json_add_text kr_rt_json_add_text
+#define kr_json_add_name kr_rt_json_add_name
+#define kr_json_short kr_rt_json_short
+#define kr_json_spaces_end kr_rt_json_spaces_end
 #define kr_stack_guard_start kr_rt_stack_guard_start
 #define kr_stack_guard_end kr_rt_stack_guard_end
 
@@ -1485,6 +1495,36 @@ KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
     if (v.len == 0) { s.ptr = NULL; }
     else { s.ptr = (uint8_t*)kr_xmalloc(v.len); memcpy(s.ptr, v.ptr, v.len); }
     return s;
+}
+KR_UNUSED static inline KrStr kr_text_with_room(size_t bytes) {
+    if (KR_UNLIKELY(bytes > 32768u)) return (KrStr){NULL, 0, 0};
+    size_t cap = bytes > 16u ? (bytes + 15u) & ~(size_t)15u : 16u;
+    return (KrStr){(uint8_t*)kr_xmalloc(cap), 0, cap};
+}
+KR_UNUSED static inline size_t kr_text_power(size_t bytes) {
+    if (bytes <= 24u) return 16u;
+    return bytes > 32768u ? bytes : (size_t)1 << (64 - __builtin_clzll(bytes - 1u));
+}
+KR_UNUSED KR_NOINLINE static void kr_text_shrink(KrStr* b) {
+    size_t cap = b->len > 16u ? (b->len + 15u) & ~(size_t)15u : 16u;
+    if (b->cap > 512u) {
+        b->ptr = (uint8_t*)kr_xrealloc(b->ptr, b->cap, cap);
+    } else {
+        uint8_t* p = (uint8_t*)kr_xmalloc(cap);
+        for (size_t i = 0; i < cap; i += 16u) {
+            memcpy(p + i, b->ptr + i, 16);
+            __asm__("" : "+r"(p));
+        }
+        kr_free(b->ptr, b->cap);
+        b->ptr = p;
+    }
+    b->cap = cap;
+}
+KR_UNUSED static inline void kr_text_fit(KrStr* b) {
+    if (b->cap > 16u && b->cap <= 65536u && b->len <= (size_t)1 << (63 - __builtin_clzll(b->cap - 1u))) kr_text_shrink(b);
+}
+KR_UNUSED static inline void kr_text_fit_open(KrStr* b) {
+    if (b->len <= b->cap / 2u && b->cap > 16u && b->cap <= 65536u && (b->cap & (b->cap - 1u)) == 0) kr_text_shrink(b);
 }
 KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
     return kr_str_from_view(kr_str_as_view(&s));
@@ -1751,10 +1791,135 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
         memcpy(&a, &x, sizeof(a));                                            \
         return a;                                                             \
     }
+/* In front of the loop that looks for the smallest or largest number of 64 bits. x86-64 can't compare two of them side by
+ * side in one instruction, but clang does it with several, which takes 5 times as long as one number after the other.
+ * `KR_FIRST` is where that loop starts. Item 0 is the best one already. With an even length, ARM takes it again, so that no
+ * item is left over behind the loop: that saves up to half the time. On x86-64 it would take up to 4 times as long. */
+#if defined(__x86_64__)
+#define KR_ONE_BY_ONE _Pragma("clang loop vectorize(disable)")
+#define KR_FIRST(n) 1
+#else
+#define KR_ONE_BY_ONE
+#define KR_FIRST(n) ((n) & 1)
+#endif
+/* `KR_IF_SHORT(max, i32, 4)` goes in front of that loop, for numbers of 32 and 64 bits. In a short list, clang takes one item
+ * after the other. ARM is faster with 4 or 2 side by side there too: the last ones of the list first, then all from the start
+ * on, so some can be in it twice. */
+#if defined(__aarch64__)
+#define KR_IF_SHORT(op, name, lanes) if (_n >= lanes && _n < 8 * lanes) _best = kr_short_##op##_##name((const void*)_xs, _n); else
+#define KR_SHORT_OF(name, type, lanes, op)                                    \
+    KR_UNUSED static inline type name(const type* xs, size_t n) {             \
+        typedef type V __attribute__((vector_size(16)));                      \
+        V best, x;                                                            \
+        memcpy(&best, xs + (n - lanes), sizeof(V));                           \
+        _Pragma("clang loop vectorize(disable) interleave(disable) unroll(disable)") \
+        for (size_t i = 0; i + lanes < n; i += lanes) {                       \
+            memcpy(&x, xs + i, sizeof(V));                                    \
+            best = __builtin_elementwise_##op(best, x);                       \
+        }                                                                     \
+        return __builtin_reduce_##op(best);                                   \
+    }
+KR_SHORT_OF(kr_short_min_i32, int32_t, 4, min)
+KR_SHORT_OF(kr_short_max_i32, int32_t, 4, max)
+KR_SHORT_OF(kr_short_min_u32, uint32_t, 4, min)
+KR_SHORT_OF(kr_short_max_u32, uint32_t, 4, max)
+KR_SHORT_OF(kr_short_min_i64, int64_t, 2, min)
+KR_SHORT_OF(kr_short_max_i64, int64_t, 2, max)
+KR_SHORT_OF(kr_short_min_u64, uint64_t, 2, min)
+KR_SHORT_OF(kr_short_max_u64, uint64_t, 2, max)
+#else
+#define KR_IF_SHORT(op, name, lanes)
+#endif
 KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
 KR_MIN_MAX(kr_max_f32, float, uint32_t, &, fmaxf)
 KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
 KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
+/* `xs.min()` and `xs.max()` for floats, with at least one item: the same as `x.min(y)` for one item after the other. In a
+ * long list, several items go side by side, and the last ones can be in it twice. */
+#if defined(__aarch64__)
+/* ARM has that as one instruction. It is written by hand for two reasons: up to clang 18, a loop with `fmax` takes one item
+ * at a time, which takes 2.5 to 5 times as long, and if clang knows the numbers, it gives the wrong zero (see above). */
+#define KR_MIN_MAX_OF(name, type, lanes, v, s, op, across)                    \
+    KR_UNUSED static type name(const type* xs, size_t n) {                    \
+        typedef type V __attribute__((vector_size(16)));                      \
+        type best = xs[0];                                                    \
+        if (lanes == 4 && n >= 4 && n < 16) {                                 \
+            V last, one;                                                      \
+            memcpy(&last, xs + (n - 4), sizeof(V));                           \
+            for (size_t i = 0; i + 4 < n; i += 4) {                           \
+                memcpy(&one, xs + i, sizeof(V));                              \
+                __asm__(op " %0." v ", %0." v ", %1." v : "+w"(last) : "w"(one)); \
+            }                                                                 \
+            __asm__(across " %" s "0, %1." v : "=w"(best) : "w"(last));       \
+            return best;                                                      \
+        }                                                                     \
+        if (n < 4 * lanes) {                                                  \
+            for (size_t i = 1; i < n; i++) __asm__(op " %" s "0, %" s "0, %" s "1" : "+w"(best) : "w"(xs[i])); \
+            return best;                                                      \
+        }                                                                     \
+        V m[4], x[4];                                                         \
+        memcpy(m, xs, sizeof(m));                                             \
+        for (size_t i = 4 * lanes; i < n; i += 4 * lanes) {                   \
+            memcpy(x, xs + (n - i >= 4 * lanes ? i : n - 4 * lanes), sizeof(x)); \
+            for (size_t j = 0; j < 4; j++) __asm__(op " %0." v ", %0." v ", %1." v : "+w"(m[j]) : "w"(x[j])); \
+        }                                                                     \
+        for (size_t j = 1; j < 4; j++) __asm__(op " %0." v ", %0." v ", %1." v : "+w"(m[0]) : "w"(m[j])); \
+        __asm__(across " %" s "0, %1." v : "=w"(best) : "w"(m[0]));           \
+        return best;                                                          \
+    }
+KR_MIN_MAX_OF(kr_min_of_f32, float, 4, "4s", "s", "fminnm", "fminnmv")
+KR_MIN_MAX_OF(kr_max_of_f32, float, 4, "4s", "s", "fmaxnm", "fmaxnmv")
+KR_MIN_MAX_OF(kr_min_of_f64, double, 2, "2d", "d", "fminnm", "fminnmp")
+KR_MIN_MAX_OF(kr_max_of_f64, double, 2, "2d", "d", "fmaxnm", "fmaxnmp")
+#else
+/* x86-64 needs several instructions for it, so it uses `x < m ? x : m`, which is one and keeps `m` if `x` is a nan. It can't
+ * tell -0.0 from 0.0, and `worst` is also what is left if all are nan. For these two results, `_zero` and `_worst` look at all
+ * items once more, several at once. The empty `__asm__` keeps the two questions apart: clang makes one test with 20
+ * instructions out of them, which took longer than a list with 3 items. A short list has its loop at the place of the call. */
+#define KR_MIN_MAX_OF(name, type, bits, k, sign, worst, one)                 \
+    KR_UNUSED static __attribute__((noinline)) type name##_zero(const type* xs, size_t n) { \
+        const type zero = one((type)0.0, (type)-0.0);                        \
+        bits want;                                                           \
+        bool any = false;                                                    \
+        memcpy(&want, &zero, sizeof(want));                                  \
+        for (size_t i = 0; i < n; i++) {                                     \
+            bits x;                                                          \
+            memcpy(&x, &xs[i], sizeof(x));                                   \
+            any |= x == want;                                                \
+        }                                                                    \
+        return any ? zero : -zero;                                           \
+    }                                                                        \
+    KR_UNUSED static __attribute__((noinline)) type name##_worst(const type* xs, size_t n) { \
+        bool none = true;                                                    \
+        for (size_t i = 0; i < n; i++) none &= xs[i] != worst;               \
+        return none ? xs[0] : worst;                                         \
+    }                                                                        \
+    KR_UNUSED static inline type name##_sure(const type* xs, size_t n, type best) { \
+        if (best == 0) return name##_zero(xs, n);                            \
+        __asm__("" : "+x"(best));                                            \
+        return best == worst ? name##_worst(xs, n) : best;                   \
+    }                                                                        \
+    KR_UNUSED static __attribute__((noinline)) type name##_wide(const type* xs, size_t n) { \
+        type m[k];                                                           \
+        for (size_t j = 0; j < k; j++) m[j] = xs[j] sign worst ? xs[j] : worst; \
+        for (size_t i = k; i < n; i += k) {                                  \
+            const type* x = xs + (n - i >= k ? i : n - k);                   \
+            for (size_t j = 0; j < k; j++) m[j] = x[j] sign m[j] ? x[j] : m[j]; \
+        }                                                                    \
+        for (size_t j = 1; j < k; j++) m[0] = m[j] sign m[0] ? m[j] : m[0];  \
+        return name##_sure(xs, n, m[0]);                                     \
+    }                                                                        \
+    KR_UNUSED static inline type name(const type* xs, size_t n) {            \
+        if (n >= 2 * k) return name##_wide(xs, n);                           \
+        type best = worst;                                                   \
+        for (size_t i = 0; i < n; i++) best = xs[i] sign best ? xs[i] : best; \
+        return name##_sure(xs, n, best);                                     \
+    }
+KR_MIN_MAX_OF(kr_min_of_f32, float, uint32_t, 16, <, INFINITY, kr_min_f32)
+KR_MIN_MAX_OF(kr_max_of_f32, float, uint32_t, 16, >, -INFINITY, kr_max_f32)
+KR_MIN_MAX_OF(kr_min_of_f64, double, uint64_t, 8, <, INFINITY, kr_min_f64)
+KR_MIN_MAX_OF(kr_max_of_f64, double, uint64_t, 8, >, -INFINITY, kr_max_f64)
+#endif
 KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
     if (v >= 0) return kr_fmt_u64((uint64_t)v, out);
     out[0] = '-';
@@ -1846,7 +2011,7 @@ KR_UNUSED static inline uint8_t* kr_text_write(uint8_t* at, KrStrView s) {
     kr_text_copy(at, s);
     return at + s.len;
 }
-#define KR_TEXT_ADD(name, type)                                               \
+#define KR_TEXT_ADD(name, type, is_short)                                     \
     static void kr_text_add_grow_##name(KrStr* b, type v);                    \
     KR_UNUSED static void kr_text_add_##name(KrStr* b, type v) {              \
         if (KR_LIKELY(b->cap - b->len >= KR_FMT_MOST)) {                      \
@@ -1856,17 +2021,21 @@ KR_UNUSED static inline uint8_t* kr_text_write(uint8_t* at, KrStrView s) {
         }                                                                     \
     }                                                                         \
     KR_UNUSED KR_NOINLINE static void kr_text_add_grow_##name(KrStr* b, type v) { \
+        if ((is_short) && b->cap - b->len >= 8u) {                            \
+            b->len += kr_fmt_##name(v, b->ptr + b->len);                      \
+            return;                                                           \
+        }                                                                     \
         uint8_t text[KR_FMT_MOST];                                            \
         KrStr made = {text, 0, KR_FMT_MOST};                                  \
         kr_text_add_##name(&made, v);                                         \
         kr_text_add(b, (KrStrView){text, made.len});                          \
     }
-KR_TEXT_ADD(i64, int64_t)
-KR_TEXT_ADD(u64, uint64_t)
-KR_TEXT_ADD(i128, kr_i128)
-KR_TEXT_ADD(u128, kr_u128)
-KR_TEXT_ADD(f32, float)
-KR_TEXT_ADD(f64, double)
+KR_TEXT_ADD(i64, int64_t, (uint64_t)v < 100000000u)
+KR_TEXT_ADD(u64, uint64_t, v < 100000000u)
+KR_TEXT_ADD(i128, kr_i128, false)
+KR_TEXT_ADD(u128, kr_u128, false)
+KR_TEXT_ADD(f32, float, false)
+KR_TEXT_ADD(f64, double, false)
 
 KR_UNUSED static inline void kr_text_add_bool(KrStr* b, bool v) {
     kr_text_add(b, v ? (KrStrView){(const uint8_t*)"true", 4} : (KrStrView){(const uint8_t*)"false", 5});
@@ -1988,7 +2157,7 @@ void kr_rt_text_add_html(KrStr* b, KrStrView s) { kr_text_add_html(b, s); }
 #if defined(__APPLE__)
 void kr_rt_text_copy_few(uint8_t* to, const uint8_t* from, size_t len) { kr_text_copy_few(to, from, len); }
 #endif
-void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted(b, s); }
+void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted_here(b, s); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
 bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) { return kr_split_part(s, separator, at, part); }
 KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }
@@ -1997,6 +2166,10 @@ KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
 KrParse kr_rt_parse_float(KrStrView s, double* out) { return kr_parse_float(s, out); }
 double kr_rt_float_of_digits(uint64_t digits, size_t behind) { return kr_float_of_digits(digits, behind); }
 KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out) { return kr_parse_digits(at, n, negative, out); }
+size_t kr_rt_json_add_text(KrStrView s, size_t at, KrStr* b) { return kr_json_add_text(s, at, b); }
+void kr_rt_json_add_name(KrStr* b, uint8_t before, KrStrView name) { kr_json_add_name(b, before, name); }
+size_t kr_rt_json_short(KrStrView s, size_t start, KrStr* out) { return kr_json_short(s, start, out); }
+size_t kr_rt_json_spaces_end(KrStrView s, size_t at) { return kr_json_spaces_end(s, at); }
 
 void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }
 void kr_rt_stack_guard_end(void) { kr_stack_guard_end(); }
@@ -2022,6 +2195,19 @@ mod tests {
         KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
         KRAKEN_WRITER_H, sixteen_h,
     };
+
+    /// Clang has no work with these, so a small program that reads a `Json` stays in one file. In several, it can be slower.
+    #[test]
+    fn functions_that_are_a_line_of_c_do_not_count() {
+        let names =
+            ["std/json::add_name", "std/json::put", "std/json::taken", "std/json::give_back[std/json::Member]", "std/csv::next_of"];
+        for name in names {
+            assert!(is_a_line_of_c(name), "{name}");
+        }
+        for name in ["std/json::value_at", "std/json::give_back_more", "put", "give_back[int]", "add_name", "main"] {
+            assert!(!is_a_line_of_c(name), "{name}");
+        }
+    }
 
     /// The parts take and free small blocks with the lists of the runtime, see `kr_short_xmalloc`.
     #[test]
@@ -2050,8 +2236,8 @@ mod tests {
         assert!(!rt.contains("static KrHashKeys kr_hash_keys;"));
     }
 
-    /// The functions in C code, by name, as words and signs without comments. `KR_MIN_MAX(kr_min_f32, ..)` makes
-    /// one too.
+    /// The functions in C code, by name, as words and signs without comments. `KR_MIN_MAX(kr_min_f32, ..)` and
+    /// `KR_MIN_MAX_OF(..)` and `KR_SHORT_OF(..)` make one too.
     fn c_functions(c: &str) -> HashMap<String, Vec<String>> {
         let mut code = String::new();
         let mut rest = c;
@@ -2080,7 +2266,8 @@ mod tests {
         for line in code.split_inclusive('\n') {
             let start = at;
             at += line.len();
-            if let Some(name) = line.strip_prefix("KR_MIN_MAX(").and_then(|args| args.split(',').next()) {
+            let args = ["KR_MIN_MAX(", "KR_MIN_MAX_OF(", "KR_SHORT_OF("].iter().find_map(|name| line.strip_prefix(name));
+            if let Some(name) = args.and_then(|args| args.split(',').next()) {
                 found.insert(name.to_string(), words(line));
                 continue;
             }
@@ -2105,8 +2292,8 @@ mod tests {
     /// The header for the parts of a large program is written by hand. It needs each function of the runtime that
     /// the generated code can call, and its copies have to do the same as the ones in small programs.
     ///
-    /// This doesn't see a function that is made by another macro than `KR_MIN_MAX`, a new `#define` that the generated
-    /// code writes, and names that begin with a piece, such as `kr_{op}_f64`.
+    /// This doesn't see a function that is made by another macro than these three, a new `#define` that the generated
+    /// code writes, and names that begin with a piece, such as `kr_{op}_f64` or `kr_short_##op`.
     #[test]
     fn the_shared_header_has_what_large_programs_need() {
         let runtime = c_functions(&[KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, SHOW_HELPERS].concat());
@@ -2118,7 +2305,7 @@ mod tests {
         assert_eq!(different, ["kr_short_free", "kr_short_xmalloc"], "not the same as in the runtime");
         let min_and_max = |c: &'static str| {
             let start = c.find("#if defined(__aarch64__)\n#define KR_IS_KNOWN_MINUS_ZERO").expect("the start of the macro");
-            let end = c[start..].find("\nKR_MIN_MAX(").expect("its first use");
+            let end = c[start..].find("\nKR_MIN_MAX_OF(kr_max_of_f64, double, uint64_t").expect("the last use");
             &c[start..start + end]
         };
         assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));
@@ -2157,6 +2344,7 @@ mod tests {
             "kr_shown_here",
             "kr_show_is_open",
             "kr_crash",
+            "kr_text_add_quoted_here",
         ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.
@@ -2770,10 +2958,21 @@ fn main() {
         }
     }
 
-    /// `never_inline` in `codegen_c.rs` knows this function by its name.
+    /// `never_inline` in `codegen_c.rs` knows these functions by their names.
     #[test]
-    fn the_multiplication_that_stays_a_call_is_in_the_library() {
+    fn the_functions_that_stay_a_call_are_in_the_library() {
         assert!(include_str!("../stdlib/crypto/ed25519.kr").contains("\nfn fe_times("));
+        for name in ["any_value", "open_value", "single_value"] {
+            assert!(include_str!("../stdlib/json/tree.kr").contains(&format!("\nfn {name}(")), "{name}");
+        }
+    }
+
+    /// `kr_json_add_name` calls it too. With only a call in the function for the other files, each text that is written would take a
+    /// jump more.
+    #[test]
+    fn the_function_that_writes_a_text_in_quotes_has_its_own_code() {
+        let c = build_runtime_c(false, false, false);
+        assert!(c.contains("\nvoid kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted_here(b, s); }\n"));
     }
 
     #[test]

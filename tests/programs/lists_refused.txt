@@ -768,3 +768,77 @@ fn main() {
 fn main() { let ages = ["Ada": 36]
 print(ages.last()) }
 //> `[&str: int]` has no method `last`
+
+=== sum_of_texts
+fn main() { print(["a", "b"].sum()) }
+//> `.sum()` adds up numbers, and the items of this list are `&str`
+
+=== sum_of_answers
+fn main() { print([true, false].sum()) }
+//> `.sum()` adds up numbers, and the items of this list are `bool`
+
+=== sum_of_users
+struct User { age: int }
+fn main() { print([User(age: 1)].sum()) }
+//> `.sum()` adds up numbers, and the items of this list are `User`
+
+=== largest_user
+struct User { age: int }
+fn main() { print([User(age: 1)].max() == none) }
+//> `.max()` works for numbers, `char` and text, and `User` has no order
+
+=== smallest_answer
+fn main() { print([true].min()) }
+//> `.min()` works for numbers, `char` and text, and `bool` has no order
+
+=== largest_of_a_list_and_a_number
+fn main() { print([1, 2].max(5)) }
+//> `.max()` of a list takes no arguments
+
+=== sum_from_a_start
+fn main() { print([1, 2].sum(0)) }
+//> `.sum()` of a list takes no arguments
+
+=== largest_of_nothing
+fn main() { print([].max()) }
+//> nothing says what could be here instead of `none`
+
+=== sum_of_nothing
+fn main() { print([].sum()) }
+//> nothing says what type of number this list has
+
+=== smallest_letter_as_a_pointer
+fn main() {
+    let letters = ['b', 'a']
+    let first: &char? = letters.min()
+    print(first)
+}
+//> type mismatch: expected `&char?`, found `char?`
+
+=== largest_text_while_the_list_changes
+fn main() {
+    let mut names = [str("a"), str("b")]
+    let last = names.max()
+    names.clear()
+    print(last)
+}
+//> cannot clear `names` while it is borrowed
+
+=== largest_text_of_a_list_that_is_gone
+fn top() -> &str? {
+    let names = [str("a")]
+    return names.max()
+}
+fn main() { print(top()) }
+//> cannot return a borrow of local variable `names`
+
+=== largest_in_generic_code_without_an_order
+struct User { age: int }
+fn largest[T](xs: &[T]) -> &T? { return xs.max() }
+fn main() { print(largest(&[User(age: 1)]) == none) }
+//> `.max()` works for numbers, `char` and text, and `User` has no order
+
+=== largest_of_a_map
+fn main() { let ages = ["Ada": 36]
+print(ages.max()) }
+//> `[&str: int]` has no method `max`

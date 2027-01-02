@@ -1788,6 +1788,7 @@ impl<'a> Printer<'a> {
                     Some((first, nested)) => self.if_expr(Some(first), nested, style),
                     None => self.block(block, style),
                 },
+                ElseBranch::Named(_, block) => concat(vec![self.tok(), text(" "), self.block(block, style)]),
             });
         }
         concat(docs)
@@ -2042,6 +2043,7 @@ fn short_if(expr: &Expr) -> bool {
                 Some((_, nested)) => short_if(nested),
                 None => block.stmts.len() <= 1,
             },
+            Some(ElseBranch::Named(_, block)) => block.stmts.len() <= 1,
             None => true,
         }
 }

@@ -1087,6 +1087,8 @@ impl fmt::Display for FormatSpec {
 pub enum ElseBranch {
     If(Expr),
     Block(Block),
+    /// `else err { .. }` after `if let x = f() { .. }`. With `else _ { .. }`, the error doesn't matter.
+    Named(Ident, Block),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1707,6 +1709,11 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
                 match eb.as_ref() {
                     ElseBranch::If(e) => fmt_expr(out, e, indent + 2),
                     ElseBranch::Block(b) => fmt_block(out, b, indent + 2),
+                    ElseBranch::Named(name, b) => {
+                        pad(out, indent + 2);
+                        writeln!(out, "Error: {}", name.name).unwrap();
+                        fmt_block(out, b, indent + 2);
+                    }
                 }
             }
         }
@@ -1902,7 +1909,7 @@ pub fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
             in_block(then_branch, look);
             match else_branch.as_deref() {
                 Some(ElseBranch::If(other)) => in_expr(other, look),
-                Some(ElseBranch::Block(block)) => in_block(block, look),
+                Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => in_block(block, look),
                 None => {}
             }
         }

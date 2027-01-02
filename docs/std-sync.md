@@ -562,7 +562,8 @@ To read everything, write `for x in c.receiver`.
 fn try_recv(&self) -> T fails NotReceived
 ```
 
-Takes the next value if there is one now. If not, the error says why: see `NotReceived`.
+Takes the next value if there is one now. If not, the error says why: see `NotReceived`. To do nothing then, write
+`if let x = c.receiver.try_recv() { ... } else _ {}`.
 
 ### Receiver.recv_timeout
 

@@ -426,7 +426,6 @@ fn main() {
 //> round 13 log12
 //> close log12
 //> close log14
-
 === pointers_to_the_inside
 struct Log { name: str }
 
@@ -585,7 +584,6 @@ fn main() {
 //> 0 50
 //> error bad
 //> bad again bad
-
 === else__leaves_the_value_in_its_variable
 struct Note {
     text: str
@@ -685,3 +683,324 @@ fn main() {
 //> close note 10, a text for the heap
 //> end
 //> close note 12, a text for the heap
+=== a_value_or_an_error
+fn half(n: int) -> int fails str {
+    if n % 2 == 1 { fail f"{n} is odd" }
+    return n / 2
+}
+
+enum Why { Small, Large(int) }
+
+fn level(n: int) -> str fails Why {
+    if n < 0 { fail Why.Small }
+    if n > 9 { fail Why.Large(n - 9) }
+    return f"level {n}"
+}
+
+fn name(n: int) -> str {
+    if let text = level(n) {
+        return text
+    } else why {
+        when why {
+            Small { return "too small" }
+            Large(by) { return f"too large by {by}" }
+        }
+    }
+}
+
+fn first(n: int) -> int {
+    if let mut x = half(n) {
+        x += 1
+        return x
+    } else {
+        return -1
+    }
+}
+
+fn main() {
+    for n in 3..5 {
+        if let x = half(n) { print("half", x) } else err { print("no:", err) }
+        if let x = half(n) { print("half", x) } else _ { print("odd") }
+        if let x = half(n) { print("half", x) } else _ {}
+        print(if let x = half(n) { x } else _ { 0 })
+        let text = if let x = half(n) { f"{x}" } else err { err }
+        print(text, first(n))
+    }
+    print(name(-1), name(4), name(12))
+    if let x: float = (half(8) else 0) as float; x > 3.5 { print(x) }
+    if false {
+        print("no")
+    } else if let x = half(7) {
+        print(x)
+    } else err {
+        print("at the end:", err)
+    }
+    if let x = half(6) {
+        if let y = half(x) { print(y) } else err { print("inner:", err, x) }
+    } else err {
+        print("outer:", err)
+    }
+    if let x = half(5) {
+        print(x)
+    } else err {
+        if let y = half(6) { print(err, "and", y) } else _ {}
+    }
+}
+//> no: 3 is odd
+//> odd
+//> 0
+//> 3 is odd -1
+//> half 2
+//> half 2
+//> half 2
+//> 2
+//> 2 3
+//> too small level 4 too large by 3
+//> 4
+//> at the end: 7 is odd
+//> inner: 3 is odd 3
+//> 5 is odd and 3
+=== a_value_or_an_error_closes
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn log(name: &str) -> Log { return Log(name: str(name)) }
+
+fn make(n: int) -> Log fails Log {
+    if n == 0 { fail log("error") }
+    return log("value")
+}
+
+fn from(part: &Log, n: int) -> Log fails Log {
+    print("with", part.name)
+    return try make(n)
+}
+
+fn leave(n: int) {
+    if let x = make(n) {
+        print("got", x.name)
+    } else {
+        print("leave")
+        return
+    }
+    print("after")
+}
+
+fn leave_early(n: int) -> int {
+    if let x = from(&log("part"), n) {
+        if n == 1 { return x.name.len() as int }
+    } else err {
+        if n == 0 { return err.name.len() as int }
+    }
+    return 0
+}
+
+fn eat(x: Log) { print("eat", x.name) }
+
+fn main() {
+    for n in 0..2 {
+        print("round", n)
+        if let x = make(n) { print("got", x.name) } else err { print("failed", err.name) }
+        if let x = make(n) { print("got", x.name) } else _ { print("failed") }
+        if let x = from(&log("part"), n) {
+            print("got", x.name)
+        } else err {
+            print("failed", err.name)
+        }
+        if let x = from(&log("part"), n) { print("got", x.name) } else _ { print("failed") }
+        if let x = make(n) { eat(x) } else err { eat(err) }
+        if let _ = make(n) { print("some") } else _ { print("none") }
+        leave(n)
+        print(leave_early(n))
+        let kept = if let x = make(n) { x } else err { err }
+        print("kept", kept.name)
+    }
+    for n in 0..4 {
+        if let x = from(&log("part"), n % 2) {
+            if n == 1 { continue }
+            print("got", x.name)
+            break
+        } else err {
+            if n == 0 { continue }
+            print("failed", err.name)
+        }
+        print("end of", n)
+    }
+    print("end")
+}
+//> round 0
+//> failed error
+//> close error
+//> failed
+//> close error
+//> with part
+//> failed error
+//> close error
+//> close part
+//> with part
+//> failed
+//> close error
+//> close part
+//> eat error
+//> close error
+//> none
+//> close error
+//> close error
+//> leave
+//> with part
+//> close error
+//> close part
+//> 5
+//> kept error
+//> close error
+//> round 1
+//> got value
+//> close value
+//> got value
+//> close value
+//> with part
+//> got value
+//> close value
+//> close part
+//> with part
+//> got value
+//> close value
+//> close part
+//> eat value
+//> close value
+//> some
+//> close value
+//> got value
+//> close value
+//> after
+//> with part
+//> close value
+//> close part
+//> 5
+//> kept value
+//> close value
+//> with part
+//> close error
+//> close part
+//> with part
+//> close value
+//> close part
+//> with part
+//> failed error
+//> close error
+//> close part
+//> end of 2
+//> with part
+//> got value
+//> close value
+//> close part
+//> end
+=== an_error_that_points_into_the_call
+struct Word { text: str }
+
+struct Wrong { text: &str, at: int }
+
+fn number(text: &str) -> int fails &str from text {
+    return text.parse_int() else { fail text }
+}
+
+fn check(w: &Word) -> &str from w fails Wrong from w {
+    if let at = w.text.find("!") { fail Wrong(text: &w.text, at: at as int) }
+    return &w.text
+}
+
+fn main() {
+    for n in 0..2 {
+        let mark = if n == 0 { "" } else { "!" }
+        if let x = number(&f"a long text with the number {n}") {
+            print(x)
+        } else err {
+            print("no number:", err)
+        }
+        if let x = number(&f"{n}{n}") { print(x) } else err { print("no number:", err) }
+        if let w = check(&Word(text: f"another text that is long{mark}")) {
+            print("right:", w)
+        } else e {
+            print("wrong:", e.text, e.at)
+        }
+        let kept: str = if let w = check(&Word(text: f"one more long text for you{mark}")) {
+            w.copy()
+        } else e {
+            e.text.copy()
+        }
+        print(kept)
+    }
+}
+//> no number: a long text with the number 0
+//> 0
+//> right: another text that is long
+//> one more long text for you
+//> no number: a long text with the number 1
+//> 11
+//> wrong: another text that is long! 25
+//> one more long text for you!
+=== what_moves_into_a_value_or_an_error
+struct Big { name: str, numbers: [int] }
+
+fn make(n: int) -> Big fails str {
+    if n == 0 { fail "zero is not allowed here at all" }
+    return Big(name: f"number {n} with a long name for the heap", numbers: [n, n])
+}
+
+fn eat(text: str) -> int { return text.len() as int }
+
+fn main() {
+    let mut last = "nothing yet, and that is a long text".copy()
+    for n in 0..3 {
+        let text = f"a text that is moved in round {n}, wherever it goes"
+        let mut total = 0
+        if let b = make(n) {
+            total = eat(text) + b.numbers.len() as int
+            last = b.name
+        } else err {
+            total = eat(text) + 1000
+            last = err
+        }
+        print(total, last)
+        let again = f"only one block needs this {n}"
+        if let b = make(n) { print(eat(again), b.name) } else _ { print(again) }
+    }
+}
+//> 1049 zero is not allowed here at all
+//> only one block needs this 0
+//> 51 number 1 with a long name for the heap
+//> 27 number 1 with a long name for the heap
+//> 51 number 2 with a long name for the heap
+//> 27 number 2 with a long name for the heap
+=== a_value_or_an_error_in_a_generic_function
+fn ask[R, E](f: fn() -> R fails E) -> int {
+    if let _ = f() { return 1 } else _ { return 0 }
+}
+
+fn or_else[R, E](f: fn() -> R fails E, other: R) -> R {
+    if let x = f() { return x } else _ { return other }
+}
+
+fn both[R, E](f: fn() -> R fails E, g: fn() -> R, h: fn(E) -> R) -> R {
+    return if let x = f() { x } else err { h(err) }
+}
+
+fn load(n: int) -> int fails str {
+    if n == 0 { fail "zero" }
+    return n
+}
+
+fn main() {
+    print(ask(|| try load(0)), ask(|| try load(1)), ask(|| 5))
+    print(or_else(|| try load(0), 7), or_else(|| try load(1), 7), or_else(|| 5, 7))
+    print(
+        both(|| try load(0), || 1, |e: str| e.len() as int),
+        both(|| try load(3), || 1, |e: str| e.len() as int),
+    )
+}
+//> 0 1 1
+//> 7 1 5
+//> 4 3

@@ -59,7 +59,10 @@ fn methods_and_from_refuse_unsafe_programs() {
 
 fn refused(src: &str) -> Vec<Diagnostic> {
     let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("{e:?}"));
-    let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}"));
+    let prog = match parser::parse(&tokens) {
+        Ok(prog) => prog,
+        Err(errors) => return errors,
+    };
     let mut errors = check(&prog).expect_err(src);
     for error in &mut errors {
         crate::names::show_types_as_written(error, |_| (src, 0));
@@ -4116,4 +4119,56 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
          \"7\".parse_int() else 0\n    let y = if found { 1 } else { 2 }\n    let z = when y {\n        1 { \"one\" }\n        _ { \"other\" }\n    }\n    \
          let add = |a: int| a + y\n    if found { note(6) } else { note(7) }\n    print(z, add(1), twice(2) else 0)\n}\n",
     );
+}
+
+/// The memory of a text starts with this length. These are texts of that length, with 5 digits for a number and 8 letters for a
+/// text. An enum has the average of its variants.
+#[test]
+fn the_usual_length_of_json_is_known() {
+    let src = "import \"std/json\"\nimport { Codable, Encodable, Field, Json } from \"std/json\"\n\
+        struct Id { id: int }\n\
+        struct None {}\n\
+        struct Many { a: str, b: bool, c: float, d: char, e: [int], f: [str: int], g: int?, h: [Id; 2], i: Json, k: Kind }\n\
+        struct Said { long_name: int, left_out: int, maybe: str?, tags: [int] }\n\
+        impl Codable for Said {\n\
+            fn fields() -> [&str: [Field]] {\n\
+                return [\"long_name\": [Field.Name(\"q\\\"\")], \"left_out\": [Field.Omit], \"maybe\": [Field.OmitNone], \"tags\": [Field.OmitEmpty]]\n\
+            }\n\
+        }\n\
+        enum Kind { Large, Small }\n\
+        enum Shape { Circle(radius: int), Line(int, bool), One(Id) }\n\
+        struct Tree { left: [Tree], next: Id?, up: Way }\n\
+        enum Way { Up(tree: [Tree]), Down }\n\
+        struct Day { n: int }\n\
+        impl Encodable for Day { fn encode(&self) -> str { return f\"{self.n}\" } }\n\
+        struct Days { first: Day, by: [Day] }\n\
+        struct Color { of: [u8; 3] }\n\
+        fn main() {}\n";
+    let (_, registry, errors) = project_in(&format!("--- main.kr\n{src}")).check();
+    assert!(errors.is_empty(), "{errors:?}");
+    let usual: [(&str, &[&str]); 10] = [
+        ("Id", &[r#"{"id":12345}"#]),
+        ("None", &["{}"]),
+        ("Many", &[concat!(
+            r#"{"a":"abcdefgh","b":false,"c":12.3456,"d":"a","e":[1,2,3,45],"f":{"a":1234},"g":null,"#,
+            r#""h":[{"id":12345},{"id":12345}],"i":null,"k":"Large"}"#
+        )]),
+        ("Said", &[r#"{"q\"":12345}"#]),
+        ("Kind", &[r#""Large""#, r#""Small""#]),
+        ("Shape", &[
+            r#"{"type":"Circle","radius":12345}"#,
+            r#"{"type":"Line","value":[12345,false]}"#,
+            r#"{"type":"One","value":{"id":12345}}"#,
+        ]),
+        // What is inside of itself counts as nothing.
+        ("Way", &[r#"{"type":"Up","tree":[{},{},{}]}"#, r#"{"type":"Down"}"#]),
+        ("Tree", &[r#"{"left":[{},{},{}],"next":null,"up":{"type":"Down","a":123}}"#]),
+        ("Days", &[r#"{"first":"abcdefgh","by":[1,2,3,45]}"#]),
+        ("Color", &[r#"{"of":[255,128,100]}"#]),
+    ];
+    for (name, texts) in usual {
+        let ty = if registry.structs.contains_key(name) { Type::Struct(name.into()) } else { Type::Enum(name.into()) };
+        let length = texts.iter().map(|text| text.len()).sum::<usize>() / texts.len();
+        assert_eq!(super::json::usual_length(&registry, &ty, &mut HashMap::new()), length, "{name}: {texts:?}");
+    }
 }

@@ -180,6 +180,7 @@ mod tests {
             loop_regions: Vec::new(),
             closure: None,
             starts: None,
+            in_registers: Default::default(),
             with_next: false,
             declared_at: None,
         }

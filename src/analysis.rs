@@ -65,6 +65,12 @@ pub enum On {
     Text,
     List,
     TextList,
+    /// A list or an array of numbers.
+    Numbers,
+    /// A list or an array of numbers or `char`.
+    Ordered,
+    /// A list or an array of `str` or `&str`.
+    Texts,
     /// A list or an array of `u8`.
     Bytes,
     Array,
@@ -345,6 +351,11 @@ pub const METHODS: &[Method] = &[
         false,
         "How many items `f` says yes to.",
     ),
+    method(On::Numbers, "sum", "sum() -> T", false, "All items added up, with `+`. 0 if there are none."),
+    method(On::Ordered, "min", "min() -> T?", false, "The smallest item, or `none` if there are no items. A `nan` doesn't count."),
+    method(On::Ordered, "max", "max() -> T?", false, "The largest item, or `none` if there are no items. A `nan` doesn't count."),
+    method(On::Texts, "min", "min() -> &str?", false, "Borrows the first text in the order of `<`, or `none` if there are no items."),
+    method(On::Texts, "max", "max() -> &str?", false, "Borrows the last text in the order of `<`, or `none` if there are no items."),
     method(
         On::List,
         "retain",
@@ -1004,18 +1015,33 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
                 )
     );
     let is_bytes = is_bytes(ty.target());
+    let item = match ty.target() {
+        Ty::List(item) | Ty::Array(item, _) => Some(&**item),
+        _ => None,
+    };
+    let has_numbers = item.is_some_and(is_number);
+    let has_letters = item.is_some_and(|item| matches!(item, Ty::Named(name) if name == "char"));
+    let has_texts = item.is_some_and(|item| matches!(item, Ty::Named(_) | Ty::Ref { mutable: false, .. }) && item.receiver() == On::Text);
     let is_letter = matches!(ty.target(), Ty::Named(name) if name == "char" || name == "u8");
     let fits = move |m: &&Method| {
         Some(m.on) == on
             || (is_bytes && m.on == On::Bytes)
             || (is_letter && m.on == On::Letter)
             || (is_text_list && m.on == On::TextList)
+            || (has_numbers && matches!(m.on, On::Numbers | On::Ordered))
+            || (has_letters && m.on == On::Ordered)
+            || (has_texts && m.on == On::Texts)
             || (is_value && m.on == On::Any)
             || (is_value && m.on == On::Value && on != Some(On::Optional))
             || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
             || (m.on == On::Items && matches!(on, Some(On::List | On::Array)))
     };
     METHODS.iter().filter(fits)
+}
+
+/// True for a number itself, and not for a pointer to one.
+fn is_number(ty: &Ty) -> bool {
+    !matches!(ty, Ty::Ref { .. }) && matches!(ty.receiver(), On::Float | On::SignedInt | On::UnsignedInt)
 }
 
 /// True for `[u8]` and `[u8; N]`.
@@ -5174,7 +5200,7 @@ impl Walker {
                 self.gives_ascii(then_branch)
                     && match &**other {
                         ElseBranch::If(expr) => self.is_ascii(expr),
-                        ElseBranch::Block(block) => self.gives_ascii(block),
+                        ElseBranch::Block(block) | ElseBranch::Named(_, block) => self.gives_ascii(block),
                     }
             }
             ExprKind::When { arms, .. } => arms.iter().all(|arm| self.gives_ascii(&arm.body)),
@@ -5246,7 +5272,7 @@ impl Walker {
                 has_none(then_branch)
                     || match else_branch.as_deref() {
                         Some(ElseBranch::If(nested)) => self.can_end_without_value(nested),
-                        Some(ElseBranch::Block(block)) => has_none(block),
+                        Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => has_none(block),
                         None => true,
                     }
             }
@@ -5388,8 +5414,9 @@ impl Walker {
         }
     }
 
-    /// Visits `if let x = value { .. }` up to the end of its first block, and returns the type of the block.
-    fn if_let(&mut self, cond: &Expr, block: &Block, is_value: bool) -> Ty {
+    /// Visits `if let x = value { .. }` up to the end of its first block. Returns the type of the block, and the one of
+    /// the error if `value` can fail.
+    fn if_let(&mut self, cond: &Expr, block: &Block, other: Option<&ElseBranch>, is_value: bool) -> (Ty, Option<Ty>) {
         let ExprKind::Let {
             mutable,
             name,
@@ -5399,17 +5426,21 @@ impl Walker {
         else {
             self.expr(cond);
             self.check_constant(cond);
-            return self.block(block, is_value);
+            return (self.block(block, is_value), None);
         };
         self.remember(cond.span, &Ty::named("bool"));
         let found = self.expr(value);
-        self.check_handled(value, &found);
+        if matches!(&found, Ty::Fails(ok, _) if matches!(**ok, Ty::Opt(_))) {
+            self.error("unhandled-error", "this can give `none` and can also fail, so one `if let` isn't enough", value.span);
+            self.help("handle the error first with `else err { ... }`, then ask for the value with `if let`");
+        } else if !matches!(other, Some(ElseBranch::Block(_) | ElseBranch::Named(..))) {
+            self.check_handled(value, &found);
+        }
         self.check_else_length(value);
-        let found = match found {
-            Ty::Fails(ok, _) => *ok,
-            found => found,
+        let (mut found, err) = match found {
+            Ty::Fails(ok, err) => (*ok, Some(*err)),
+            found => (unwrap(value, found), None),
         };
-        let mut found = unwrap(value, found);
         if let Some(ty) = ty {
             self.type_expr(ty);
             found = self.ty(ty);
@@ -5418,6 +5449,21 @@ impl Walker {
         self.scopes.push(HashMap::new());
         self.block_ends.push(block.span.end);
         self.declare_with(name, *mutable, value, cond.span, found);
+        let last = self.block(block, is_value);
+        self.block_ends.pop();
+        self.scopes.pop();
+        (last, err)
+    }
+
+    /// Visits the block of `else err { .. }`.
+    fn block_with_error(&mut self, name: &Ident, block: &Block, err: Ty, is_value: bool) -> Ty {
+        self.scopes.push(HashMap::new());
+        self.block_ends.push(block.span.end);
+        // Without an error, the compiler says that the name has to go.
+        let is_no_error = err == Ty::Unknown;
+        let id = self.declare_local(name, Kind::Binding, name.span, err);
+        self.symbols[id].visible = block.span;
+        self.symbols[id].reads += usize::from(is_no_error);
         let last = self.block(block, is_value);
         self.block_ends.pop();
         self.scopes.pop();
@@ -5605,7 +5651,7 @@ impl Walker {
                 then_branch,
                 else_branch,
             } => {
-                let a = self.if_let(cond, then_branch, is_value);
+                let (a, err) = self.if_let(cond, then_branch, else_branch.as_deref(), is_value);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
                         let b = self.expr_in(nested, is_value);
@@ -5616,6 +5662,16 @@ impl Walker {
                     }
                     Some(ElseBranch::Block(block)) => {
                         let b = self.block(block, is_value);
+                        if err.is_some() && !block_exits(block, &self.function.ends) {
+                            self.check_else_goes_on(block, true, None);
+                        }
+                        if is_value && a.decides() {
+                            self.expect_last(block, &a);
+                        }
+                        either(a, b)
+                    }
+                    Some(ElseBranch::Named(name, block)) => {
+                        let b = self.block_with_error(name, block, err.unwrap_or(Ty::Unknown), is_value);
                         if is_value && a.decides() {
                             self.expect_last(block, &a);
                         }
@@ -5713,19 +5769,11 @@ impl Walker {
                 block,
             } => {
                 let ty = self.expr(expr);
-                self.scopes.push(HashMap::new());
-                self.block_ends.push(block.span.end);
-                if let Some(name) = binding {
-                    let err = match &ty {
-                        Ty::Fails(_, err) => (**err).clone(),
-                        _ => Ty::Unknown,
-                    };
-                    let id = self.declare_local(name, Kind::Binding, name.span, err);
-                    self.symbols[id].visible = block.span;
-                }
-                let other = self.block(block, is_value);
-                self.block_ends.pop();
-                self.scopes.pop();
+                let other = match (binding, &ty) {
+                    (Some(name), Ty::Fails(_, err)) => self.block_with_error(name, block, (**err).clone(), is_value),
+                    (Some(name), _) => self.block_with_error(name, block, Ty::Unknown, is_value),
+                    (None, _) => self.block(block, is_value),
+                };
                 let hides_error = binding.is_none() && matches!(ty, Ty::Fails(..));
                 let given = unwrap(expr, ty);
                 if block_exits(block, &self.function.ends) {
@@ -5881,7 +5929,7 @@ impl Walker {
                 self.tell_last(then_branch, ty);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => self.tell_closures(nested, ty),
-                    Some(ElseBranch::Block(block)) => self.tell_last(block, ty),
+                    Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => self.tell_last(block, ty),
                     None => {}
                 }
             }
@@ -5967,7 +6015,7 @@ impl Walker {
                 self.expect_last(then_branch, ty);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => self.expect(nested, ty),
-                    Some(ElseBranch::Block(block)) => self.expect_last(block, ty),
+                    Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => self.expect_last(block, ty),
                     None => {}
                 }
             }
@@ -7743,6 +7791,12 @@ impl Walker {
             | ("first" | "last", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, *item))
             }
+            ("sum", Ty::List(item) | Ty::Array(item, _)) => item.settled(),
+            ("min" | "max", Ty::List(item) | Ty::Array(item, _)) if is_number(&item) || *item == Ty::named("char") => {
+                Ty::opt(item.settled())
+            }
+            ("min" | "max", Ty::List(item) | Ty::Array(item, _)) if item.receiver() == On::Text => Ty::opt(Ty::view()),
+            ("min" | "max", Ty::List(item) | Ty::Array(item, _)) => Ty::opt(Ty::reference(false, *item)),
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
             ("get_or_insert", Ty::Map(_, value)) => Ty::reference(true, *value),
             ("take", target @ Ty::Opt(_)) => target,
@@ -8393,7 +8447,7 @@ fn has_closure(value: &Expr) -> bool {
             has_last(then_branch)
                 || match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => has_closure(nested),
-                    Some(ElseBranch::Block(block)) => has_last(block),
+                    Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => has_last(block),
                     None => false,
                 }
         }
@@ -9002,7 +9056,7 @@ fn expr_exits(expr: &Expr, ends: &[Span]) -> bool {
             exits(then_branch)
                 && match &**other {
                     ElseBranch::If(nested) => expr_exits(nested, ends),
-                    ElseBranch::Block(block) => exits(block),
+                    ElseBranch::Block(block) | ElseBranch::Named(_, block) => exits(block),
                 }
         }
         ExprKind::When { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| exits(&arm.body)),

@@ -116,6 +116,60 @@ if let newest = xs.last() { print(newest) }
 
 With `.copy()`, you get the number itself and not a pointer to it. For a list of texts, `names.last() else "nobody"` is enough. To take the last item out of the list, use [`pop`](#pop).
 
+### sum
+
+```api
+fn sum(&self) -> T
+```
+
+All items added up, for a list of numbers. An empty list gives 0.
+
+### min
+
+```api
+fn min(&self) -> T?
+```
+
+The smallest item, or `none` if the list is empty.
+
+### max
+
+```api
+fn max(&self) -> T?
+```
+
+The largest item, or `none` if the list is empty.
+
+```kraken body
+let points = [3, 9, 4]
+print(points.sum(), points.min(), points.max())
+print(points[1..].sum(), points.max() else 0)
+
+let names = ["Grace", "Ada", "Kai"]
+print(names.min() else "nobody")
+//> 16 3 9
+//> 13 9
+//> Ada
+```
+
+- `min` and `max` work for numbers, characters and text.
+- `first()` lends you the item in the list, so it is an `&int?`. `max()` gives you the number itself, so it is an `int?`. A text is lent by both: `&str?`.
+- `sum` gives the type of the items. If the result is too large for it, the same happens as with [`+`](ref-integers.md). The sum of a `[u8]` is a `u8`, so for many bytes write `data.map(|b| b as int).sum()`.
+- `min` and `max` leave out `nan`, unless there is nothing else.
+- To put texts together, use [`join`](#join). To compare two values, write `a.max(b)`.
+
+For a list of structs, say which number you mean. No list is made in between:
+
+```kraken
+struct User { name: str, age: int }
+
+fn main() {
+    let users = [User(name: "Ada", age: 36), User(name: "Kai", age: 7)]
+    print(users.map(|u| u.age).max(), users.map(|u| u.age).sum())
+}
+//> 36 43
+```
+
 ### slice
 
 ```api

@@ -1463,9 +1463,11 @@ impl<'a> FnChecker<'a> {
     // -------------------------------------------------------------------------
 
     pub(super) fn reject_unhandled_fallible(&mut self, ty: &Type, expr: &Expr) {
-        if let Type::Fallible { err, .. } = ty {
-            let found = self.unhandled_error(ty, err, expr);
+        if let Type::Fallible { .. } = ty {
+            let found = self.unhandled_error(ty, expr);
             self.report(found);
+            let after = self.remaining_scopes.last().and_then(|scope| if_let(scope.remaining));
+            self.failed_condition = after.map(|(_, nested)| nested.span);
         }
     }
 

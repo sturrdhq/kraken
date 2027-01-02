@@ -255,6 +255,11 @@ struct Reader {
             print(found);
             print(size)
         }
+        if let text = self.load() {
+            print(text)
+        } else err {
+            print(err)
+        }
         if let found = self.text.find(
             "c",
         ) {

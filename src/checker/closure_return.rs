@@ -119,7 +119,7 @@ fn branches(expr: &Expr) -> Vec<&Block> {
             let mut all = vec![then_branch];
             match else_branch.as_deref() {
                 Some(ElseBranch::If(next)) => all.extend(branches(next)),
-                Some(ElseBranch::Block(block)) => all.push(block),
+                Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) => all.push(block),
                 None => {}
             }
             all

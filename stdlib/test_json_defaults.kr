@@ -1,6 +1,6 @@
 // Default values of fields in JSON: a field that is missing in the text gets its default value.
 
-import { Codable, Field } from "std/json"
+import { Codable, Field, Json } from "std/json"
 import "std/json"
 
 const USUAL_PORT: int = 8080
@@ -44,6 +44,24 @@ struct parser { w: int = level }
 /// The code for JSON has variables with the same names.
 struct Same { f0: int = level, seen0: parser = parser(), v1: state = state.end }
 
+/// The library reads a `Json` with a function of the same name.
+fn any_value() -> Json { return Json.Str("mine") }
+
+struct Loose {
+    id: int
+    any: Json = Json.Str("mine")
+    maybe: Json? = Json.Int(3)
+    many: [Json] = [Json.Null, Json.Array([])]
+    left: Json? = Json.Bool(true)
+    empty: [Json] = [Json.Null]
+}
+
+impl Codable for Loose {
+    fn fields() -> [&str: [Field]] {
+        return ["left": [Field.OmitNone], "empty": [Field.OmitEmpty]]
+    }
+}
+
 fn read[T](text: &str) {
     let value: T = json.parse(text) else err {
         print("!", err.to_text())
@@ -83,6 +101,15 @@ fn main() {
     read[Same]("{\"v1\":\"start\",\"seen0\":{},\"f0\":1}")
     read[Box[int]]("{\"item\":1}")
     read[[Box[str]]]("[{\"item\":\"a\",\"more\":[\"b\"]},{\"item\":\"c\",\"other\":\"d\"}]")
+    // A field of an unknown shape: `null` is a value of a `Json`, and `none` for a `Json?`.
+    read[Loose]("{\"id\":1}")
+    read[Loose]("{\"any\":null,\"maybe\":null,\"many\":[],\"left\":null,\"empty\":[1],\"id\":2}")
+    read[Loose]("{\"any\":{\"a\":[1.5,\"b\"]},\"maybe\":[],\"many\":[{}],\"left\":false,\"id\":3}")
+    read[Loose]("{\"any\":[1,]}")
+    read[Loose]("{\"any\":true}")
+    there_and_back(&Loose(id: 4))
+    there_and_back(&Loose(id: 5, any: Json.Null, maybe: none, many: [], left: none, empty: []))
+    print(any_value())
 }
 
 //> Options(host: "a", port: 8080, tls: false, tags: ["new"], limit: 10, retry: Retry(times: 3, wait: 1.5), names: {"a": 1})
@@ -102,3 +129,11 @@ fn main() {
 //> Same(f0: 1, seen0: parser(w: 4), v1: start)
 //> Box(item: 1, more: [], other: none)
 //> [Box(item: "a", more: ["b"], other: none), Box(item: "c", more: [], other: "d")]
+//> Loose(id: 1, any: Str("mine"), maybe: Int(3), many: [Null, Array([])], left: none, empty: [])
+//> Loose(id: 2, any: Null, maybe: none, many: [], left: none, empty: [Int(1)])
+//> Loose(id: 3, any: Object([Member(name: "a", value: Array([Num(1.5), Str("b")]))]), maybe: Array([]), many: [Object([])], left: Bool(false), empty: [])
+//> ! line 1, column 11: expected a value
+//> ! line 1, column 1: `id` is missing
+//> {"id":4,"any":"mine","maybe":3,"many":[null,[]],"left":true,"empty":[null]} true
+//> {"id":5,"any":null,"maybe":null,"many":[]} true
+//> Str("mine")

@@ -791,6 +791,45 @@ impl LetterOp {
     }
 }
 
+/// The methods that go through a list or an array and give one value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TotalOp {
+    /// `xs.sum()`, for numbers. 0 without items.
+    Sum,
+    /// `xs.min()`, for everything with `<`. `none` without items.
+    Min,
+    Max,
+}
+
+impl TotalOp {
+    pub fn method(name: &str) -> Option<Self> {
+        match name {
+            "sum" => Some(Self::Sum),
+            "min" => Some(Self::Min),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sum => "sum",
+            Self::Min => "min",
+            Self::Max => "max",
+        }
+    }
+
+    /// The type of the result for items of the type `item`, which this place copies if `copies`. The smallest number is the
+    /// number itself, and not a pointer into the list as for `first()`: to find its place too takes 4 to 20 times as long.
+    pub fn result(self, item: &Type, copies: bool) -> Type {
+        match (self, item) {
+            (Self::Sum, _) => item.clone(),
+            (_, Type::Int(_) | Type::Float(_) | Type::Char | Type::StrView) if copies => Type::Optional(Box::new(item.clone())),
+            _ => Type::Optional(Box::new(Type::make_ref(false, item.clone()))),
+        }
+    }
+}
+
 /// The methods that change a whole list, and ask a closure about its items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemsOp {
@@ -2385,7 +2424,7 @@ impl TypeRegistry {
     }
 
     /// The types of everything that the struct or enum `name` holds directly.
-    fn parts_of<'r>(&'r self, name: &str) -> impl Iterator<Item = &'r Type> + use<'r> {
+    pub fn parts_of<'r>(&'r self, name: &str) -> impl Iterator<Item = &'r Type> + use<'r> {
         let fields = self.structs.get(name).into_iter().flat_map(|s| &s.fields);
         let variants = self.enums.get(name).into_iter().flat_map(|e| &e.variants);
         let held = variants.flat_map(|v| &v.fields);

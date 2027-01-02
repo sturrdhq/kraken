@@ -648,6 +648,7 @@ fn each_local(inst: &mut IrInst, on: &mut impl FnMut(&mut LocalId)) {
         | IrInst::UnwrapErr { dst, res: val, .. }
         | IrInst::ListLen { dst, list: val, .. }
         | IrInst::ListEnd { dst, list: val, .. }
+        | IrInst::ListTotal { dst, list: val, .. }
         | IrInst::MapLen { dst, map: val, .. }
         | IrInst::StrFromView { dst, view: val }
         | IrInst::ViewAsStr { dst, view: val }
@@ -867,6 +868,7 @@ mod tests {
             with_next: false,
             declared_at: None,
             starts: None,
+            in_registers: Default::default(),
         }
     }
 
