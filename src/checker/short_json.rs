@@ -24,6 +24,10 @@ use super::*;
 
 /// The hidden places of these calls in a function have the numbers from here on. They are larger than all others.
 pub(super) const FIRST_PLACE: usize = 1 << 21;
+
+/// The code of the mistake in `Response.json(status, body)` with a finished text.
+const FINISHED_JSON: &str = "finished-json";
+
 /// The variable with the value before an `else`. No other name has this sign.
 const FOUND: &str = "#found";
 /// The value after `else` in `load() else err { .. }`, if it was needed.
@@ -450,25 +454,28 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Refuses a text for a function that took finished JSON until now, and takes a `Json` since then. See `names::goes_to`.
-    pub(super) fn refuse_finished_text(&mut self, sig: &FnSig, param: &Type, info: &mut ExprInfo, value: &Expr, call: Span) {
+    pub(super) fn refuse_finished_text(&mut self, sig: &FnSig, param: &Type, info: &mut ExprInfo, value: &Expr) {
         let Some(other) = self.registry.text_goes_to.get(&sig.places.name.start) else { return };
         if !wants_json(param) || !info.ty.behind_pointers().is_text() {
             return;
         }
         let name = sig.name.rsplit("::").next().unwrap_or(&sig.name);
-        let (owner, now) = name.rsplit_once('.').map_or(("", name), |(owner, now)| (owner, now));
-        let to_call = if owner.is_empty() { other.clone() } else { format!("{owner}.{other}") };
-        let mut names = self.findings.names.iter().rev();
-        let written = names.find(|(at, used)| at.start >= call.start && at.end <= value.span.start && used == now);
-        let mut change: Edits = written.map(|(at, _)| (*at, other.clone())).into_iter().collect();
-        if info.ty == Type::Str && !gives_text(value) {
-            change.extend(in_front(value, "&"));
-        }
-        let found = Diagnostic::error(format!("this text would become one JSON text, in quotes, because `{name}` takes a `Json`"), value.span)
-            .with_code("finished-json")
-            .with_help(format!("for a text that is JSON already, use `{to_call}`"));
+        let owner = name.rsplit_once('.').map_or(String::new(), |(owner, _)| format!("{owner}."));
+        let message = format!("this text would become one JSON text, in quotes, because `{name}` takes a `Json`");
+        let found = Diagnostic::error(message, value.span)
+            .with_code(FINISHED_JSON)
+            .with_help(format!("for a text that is JSON already, use `{owner}{other}`"));
+        let change = if info.ty == Type::Str && !gives_text(value) { in_front(value, "&") } else { Edits::new() };
         self.report(Diagnostic { change, ..found });
         *info = ExprInfo { diverges: info.diverges, ..ExprInfo::error() };
+    }
+
+    /// Writes the other function at the `name` of the call too, if that mistake is among the ones after `reported`.
+    pub(super) fn name_for_finished_text(&mut self, sig: &FnSig, name: Span, reported: usize) {
+        let Some(other) = self.registry.text_goes_to.get(&sig.places.name.start) else { return };
+        for found in self.diagnostics[reported..].iter_mut().filter(|found| found.code == Some(FINISHED_JSON)) {
+            found.change.insert(0, (name, other.clone()));
+        }
     }
 
     /// True for a struct with a field `copy`, which could be a function of the program.

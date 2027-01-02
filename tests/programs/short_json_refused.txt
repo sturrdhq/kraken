@@ -532,3 +532,34 @@ fn main() {
 }
 //> this block has to give a value of type `std/json.Json`, or leave
 //> such as `else why { ...; none }`
+=== a finished text in an answer
+import { Response, Status } from "std/http"
+
+fn answer(body: &str) -> Response { return Response.json(Status.Ok, body) }
+
+fn main() { print(answer("1").body.len()) }
+//> this text would become one JSON text, in quotes, because `Response.json` takes a `Json`
+//> for a text that is JSON already, use `Response.json_text`
+//> return Response.json_text(Status.Ok, body)
+=== a finished text of its own in an answer
+import { Json } from "std/json"
+import { Response, Status } from "std/http"
+
+fn main() {
+    let data: Json = ["a": 1]
+    let text = data.to_text()
+    print(Response.json(Status.Ok, text).body.len())
+}
+//> print(Response.json_text(Status.Ok, &text).body.len())
+=== a text in quotes in an answer
+import "std/http"
+
+fn main() { print(http.Response.json(http.Status.Ok, "{\"ok\": true}").body.len()) }
+//> print(http.Response.json_text(http.Status.Ok, "{\"ok\": true}").body.len())
+=== a text that was just made in an answer
+import { Response, Status } from "std/http"
+
+fn answer(n: int) -> Response { return Response.json(Status.Ok, f"[{n}]") }
+
+fn main() { print(answer(1).body.len()) }
+//> return Response.json_text(Status.Ok, f"[{n}]")

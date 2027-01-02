@@ -12,6 +12,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **`==` of two `Json` ignores the order of the names in an object**: `["ok": true, "id": 1] == ["id": 1, "ok": true]` is true now. Of a name that is there twice, only the last value counts, as in `get`. The order in a list still counts. If your program needs the order, compare the texts: `a.to_text() == b.to_text()`.
 - **`print` shows a `Json` as JSON**: `print(data)` and `f"{data}"` give `{"ok":true}`, and no longer `Json.Object([Member(..)])`. A struct with a `Json` in it shows JSON there too: `Page(id: 1, more: {"ok":true})`.
+- **`Response.json` takes a `Json`**, and a text that is JSON already goes to `Response.json_text`. Before: `Response.json(Status.Ok, &text)`. Now: `Response.json_text(Status.Ok, &text)`, or with the values themselves: `Response.json(Status.Ok, ["ok": true])`. A text in `Response.json` is an error that shows the new line, because it would be sent in quotes.
 
 ### New
 

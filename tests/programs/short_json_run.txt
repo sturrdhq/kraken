@@ -1391,3 +1391,23 @@ fn main() {
 //> [Str("w"), Int(7), Str("z")]
 //> Int(7) Null
 //> Array([Object([Member(name: "w", value: Int(5)), Member(name: "n", value: Str("w"))])])
+=== an answer with json
+import { Json } from "std/json"
+import { Response, Status } from "std/http"
+
+struct User { id: int, name: str }
+
+fn shown(response: &Response) -> str { return f"{response.body.bytes().len()} {response.headers.get("content-type") else "none"}" }
+
+fn main() {
+    let users = [User(id: 1, name: "Ada")]
+    print(shown(&Response.json(Status.Ok, ["ok": true, "users": users.copy()])))
+    print(shown(&Response.json(Status.Ok, [1, 2])), shown(&Response.json(Status.Ok, none)))
+    let text: Json = "a \"word\""
+    print(shown(&Response.json(Status.Ok, text)))
+    print(shown(&Response.json_text(Status.Ok, "[1,2]")), shown(&Response.json(Status.Ok, users[0].copy())))
+}
+//> 43 application/json
+//> 5 application/json 4 application/json
+//> 12 application/json
+//> 5 application/json 21 application/json

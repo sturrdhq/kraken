@@ -838,7 +838,12 @@ impl<'a> FnChecker<'a> {
             match registry.functions.get(&format!("{name}.{declared}")) {
                 Some(sig) if sig.has_self => has_self(),
                 Some(_) if types.is_some() => no_types(),
-                Some(sig) => return self.check_user_fn_call(sig, None, args, span),
+                Some(sig) => {
+                    let reported = self.diagnostics.len();
+                    let info = self.check_user_fn_call(sig, None, args, span);
+                    self.name_for_finished_text(sig, member.span, reported);
+                    return info;
+                }
                 None if is_enum && types.is_some() => no_types(),
                 None if is_enum => return self.check_enum_ctor(name, member, args, span),
                 None => self.no_function(name, member),
@@ -948,7 +953,7 @@ impl<'a> FnChecker<'a> {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
-            self.refuse_finished_text(sig, pty, &mut info, &arg.value, span);
+            self.refuse_finished_text(sig, pty, &mut info, &arg.value);
             let errors = self.diagnostics.len();
             // After a mistake, `info` has no type any more.
             let given = leaves_out.then(|| info.ty.clone());

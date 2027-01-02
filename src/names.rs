@@ -379,7 +379,7 @@ const TEXT_GOES_TO: &str = "// kraken: a text goes to ";
 fn goes_to(text: &str) -> impl Iterator<Item = (usize, String)> + '_ {
     text.match_indices(TEXT_GOES_TO).filter_map(|(at, mark)| {
         let (name, _) = text[at + mark.len()..].split_once('\n')?;
-        let function = at + text[at..].find("fn ")? + 3;
+        let function = at + text[at..].find("pub fn ")? + "pub fn ".len();
         Some((function, name.trim().to_string()))
     })
 }
