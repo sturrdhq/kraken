@@ -20,8 +20,9 @@ pub struct Package {
     license_text: str
     // The oldest Kraken that works with it.
     kraken: str
-    // Such as `github.com/ada/colors`. It is none for a folder on this computer.
-    address: str?
+    /// Such as `github.com/ada/colors`, or none for a folder on this computer. The links to the source lead there, so a
+    /// website has to make sure that it is the address that it has asked for.
+    pub address: str?
     commit: str?
     dependencies: [Dependency]
     // What it can use outside of the program: `files`, `net`, `programs`, `c` and `env`. It is none if nobody knows.
@@ -51,10 +52,17 @@ pub struct Package {
         )
         if !is_word(&package.name, "-") { fail "the name of the package has other signs in it" }
         if !is_word(&package.version, ".") { fail "the version has other signs in it" }
+        if let commit = &package.commit {
+            if !is_word(commit, "") { fail "the commit has other signs in it" }
+        }
         for module in &package.modules {
             if !is_word(&module.path, "/") { fail "the name of a module has other signs in it" }
             for item in &module.items {
                 if !is_word(&item.name, "") { fail "a name in the code has other signs in it" }
+                // Otherwise a link to the source could lead to another repository.
+                if item.file.split("/").any(|part| *part == "..") {
+                    fail "a file is outside of the package"
+                }
                 for part in &item.parts {
                     if !is_word(&part.name, "") { fail "a name in the code has other signs in it" }
                 }

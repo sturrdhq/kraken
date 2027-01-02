@@ -809,6 +809,11 @@ static bool give_to_group(int in, const char* name, bool make) {
     if (fd < 0) return errno == ENOENT && !make;
     struct stat st;
     bool good = fstat(fd, &st) == 0;
+    /* The other version has deleted it since it was opened, as SQLite does with these files. */
+    if (good && st.st_nlink == 0 && !make) {
+        close(fd);
+        return true;
+    }
     if (good && (!S_ISREG(st.st_mode) || st.st_nlink != 1 || !was_of_site(st.st_uid))) {
         errno = EPERM;
         good = false;
@@ -826,6 +831,14 @@ static bool give_to_group(int in, const char* name, bool make) {
 static void give_packages(void) {
     const char* path = getenv("DATABASE_PATH");
     if (path == NULL) return;
+    /* For a new version after a break-in: whoever has taken over the old one can write in the same folder, and can end
+     * the new one with that. See server/SECURITY.md. */
+    const char* wish = getenv("KRAKEN_INDEX");
+    if (wish != NULL && strcmp(wish, "off") == 0) {
+        say("the package index is switched off");
+        if (unsetenv("DATABASE_PATH") != 0) give_up("unsetenv");
+        return;
+    }
     char folder[512], file[280];
     const char* name = strrchr(path, '/');
     bool good = path[0] == '/' && name != path && name[1] != '\0' && strlen(path) < sizeof(folder) && strlen(name) < 256;
@@ -838,7 +851,8 @@ static void give_packages(void) {
     }
     struct stat st;
     good = in >= 0 && fstat(in, &st) == 0;
-    if (good && st.st_uid != 0) {
+    /* A folder such as /tmp is for everybody, and has to stay that way. */
+    if (good && (st.st_uid != 0 || (st.st_mode & S_ISVTX) != 0)) {
         errno = EPERM;
         good = false;
     }
@@ -846,8 +860,10 @@ static void give_packages(void) {
     gid_t group = PACKAGES_GROUP;
     good = good && setgroups(1, &group) == 0 && fchown(in, 0, group) == 0 && fchmod(in, 02770) == 0;
     static const char* const MORE[] = {"", "-wal", "-shm", "-journal"};
+    const char *what = good ? "" : "the folder of ", *more = "";
     for (size_t i = 0; good && i < COUNT(MORE); i++) {
-        snprintf(file, sizeof(file), "%s%s", name, MORE[i]);
+        more = MORE[i];
+        snprintf(file, sizeof(file), "%s%s", name, more);
         good = give_to_group(in, file, i == 0);
     }
     int why = errno;
@@ -855,7 +871,7 @@ static void give_packages(void) {
     if (setgroups(0, NULL) != 0) give_up("setgroups");
     has_packages = good;
     if (good) return;
-    say("the website has no package index, because of %.200s: %s", path, strerror(why));
+    say("the website has no package index, because of %s%.200s%s: %s", what, path, more, strerror(why));
     if (unsetenv("DATABASE_PATH") != 0) give_up("unsetenv");
 }
 

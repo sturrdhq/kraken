@@ -181,7 +181,7 @@ fn read_version[O: Outside](outside: &O, address: &Address, tag: &Tag) -> Conten
         let needs: Needs = json.parse(&answer) else err {
             fail Why.Ours(f"the compiler gave wrong JSON: {err}")
         }
-        if needs.needs.is_empty() { return try check(answer, tag) }
+        if needs.needs.is_empty() { return try check(answer, address, tag) }
         for need in &needs.needs {
             let library = Address.read(&need.address) else err {
                 fail Why.Author(f"a library that it needs can't be read: {err}")
@@ -232,10 +232,16 @@ struct Needs { needs: [Need] = [] }
 
 struct Need { address: str, version: str }
 
-/// Makes sure that the JSON is about this version. It comes from a compiler that has read the code of a stranger.
-fn check(json: str, tag: &Tag) -> Content fails Why {
+/// Makes sure that the JSON is about this version of this package. It comes from a compiler that has read the code of a
+/// stranger.
+fn check(json: str, address: &Address, tag: &Tag) -> Content fails Why {
     let package = Package.read(&json) else err {
         fail Why.Author(f"its description can't be read: {err}")
+    }
+    // All links to the source are made from it.
+    let about = &package
+    if (about.address else "") != address.text() {
+        fail Why.Author("its description is about another package")
     }
     if package.version != tag.version.text() {
         fail Why.Author(f"the tag is v{tag.version.text()}, and kraken.toml says {package.version}")
@@ -327,7 +333,7 @@ impl Outside for Fake {
             return f"{{\"address\": \"{parts[0]}\", \"version\": \"{parts[1]}\"}}"
         })
         return PackageRead.Json(
-            f"{{\"name\": \"p\", \"version\": \"{first[1]}\", \"readme\": \"{id}\", \"modules\": [], \"needs\": [{needs.join(", ")}]}}",
+            f"{{\"name\": \"p\", \"address\": \"{id == "elsewhere" ? "github.com/x/y" : first[0]}\", \"version\": \"{first[1]}\", \"readme\": \"{id}\", \"modules\": [], \"needs\": [{needs.join(", ")}]}}",
         )
     }
 }
@@ -421,6 +427,16 @@ fn check_problems() fails str {
         (try read_next(&none_there, &fake, 3100, true)) &&
             (try show(&none_there)) == "1.0.0 ready 1.0.0",
     )
+
+    // Links to the source of another package would look as if they were ours.
+    let other = try Packages.open(":memory:")
+    fake.tags[str(PG)] = str("1.0.0=elsewhere")
+    assert(
+        (try read_once(&other, &fake, 3000)) ==
+            "1.0.0! failed: its description is about another package",
+        &(try show(&other)),
+    )
+    fake.tags[str(PG)] = str("1.0.0=a")
 
     // A package that is here already doesn't go away.
     let _ = fake.tags.remove(PG)

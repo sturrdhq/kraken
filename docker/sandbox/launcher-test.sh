@@ -290,17 +290,27 @@ printf '#!/bin/sh\n(cat %s; ls %s) 2>&1 | grep -c "Permission denied"\n' "$index
 check "a job that reads a package can't see it either" "$(reads "$top/packs")" "0 2| read|"
 mv /usr/local/bin/kraken-real /usr/local/bin/kraken
 stop
-no_index() { # NAME PATH: the website starts, but has no index, and nothing outside has changed
+# SQLite deletes the files beside the database and makes them again, and the other version can do that at any moment.
+setpriv --reuid=10005 --regid=10005 --groups=10000 --no-new-privs --inh-caps=-all sh -c "umask 007; while :; do : >$index/data.db-journal; rm -f $index/data.db-journal; done" & changing=$!
+without=0
+for _ in $(seq 60); do DATABASE_PATH=$index/data.db launcher /bin/sh -c '[ -n "${DATABASE_PATH:-}" ]' >>"$top/journal" 2>&1 || without=$((without + 1)); done
+kill "$changing"; wait "$changing" 2>/dev/null; rm -f $index/data.db-journal
+check "60 starts while a journal comes and goes: all have the index" "$without $(head -n 1 "$top/journal")" "0 "
+DATABASE_PATH=$index/data.db KRAKEN_INDEX=off start "${says_path[@]}"
+check "the index can be switched off" "$(of_site) $(grep '^launcher' "$top/log")" " none launcher: the package index is switched off"
+stop
+no_index() { # NAME PATH [WHAT THE LOG HAS TO NAME]: the website starts, but has no index, and nothing outside has changed
     DATABASE_PATH=$2 start "${says_path[@]}"
-    check "$1: a website without an index" "$(of_site) $(grep -c '^launcher: the website has no package index' "$top/log") $(outside)" " none 1 $before"
+    check "$1: a website without an index" "$(of_site) $(grep -cF "launcher: the website has no package index, because of ${3:-the folder of $2}: " "$top/log") $(outside)" " none 1 $before"
     stop
 }
-rm -f $index/data.db-wal; ln -s /srv/outside/b $index/data.db-wal; no_index "a link beside it" $index/data.db
-rm -f $index/data.db-wal; ln /srv/outside/folder/a $index/data.db-wal; no_index "a second name of a file" $index/data.db
-rm -f $index/data.db-wal; mkdir $index/data.db-wal; no_index "a folder beside it" $index/data.db
-rmdir $index/data.db-wal; mkfifo $index/data.db-wal; no_index "a pipe beside it" $index/data.db
-rm -f $index/data.db-wal; echo x >$index/data.db-wal; chown 20001 $index/data.db-wal; no_index "a file of a job" $index/data.db
+rm -f $index/data.db-wal; ln -s /srv/outside/b $index/data.db-wal; no_index "a link beside it" $index/data.db $index/data.db-wal
+rm -f $index/data.db-wal; ln /srv/outside/folder/a $index/data.db-wal; no_index "a second name of a file" $index/data.db $index/data.db-wal
+rm -f $index/data.db-wal; mkdir $index/data.db-wal; no_index "a folder beside it" $index/data.db $index/data.db-wal
+rmdir $index/data.db-wal; mkfifo $index/data.db-wal; no_index "a pipe beside it" $index/data.db $index/data.db-wal
+rm -f $index/data.db-wal; echo x >$index/data.db-wal; chown 20001 $index/data.db-wal; no_index "a file of a job" $index/data.db $index/data.db-wal
 rm -f $index/data.db-wal; chown 1000 $index; no_index "a folder of somebody else" $index/data.db; chown 0 $index
+chmod 1777 $index; no_index "a folder for everybody, such as /tmp" $index/data.db; check "it stays for everybody" "$(stat -c '%a %u:%g' $index)" "1777 0:10000"; chmod 755 $index
 ln -s $index /srv/index-link; no_index "a link to the folder" /srv/index-link/data.db; rm -f /srv/index-link
 for path in "" data.db /data.db $index/ /nowhere/data.db; do no_index "the path '$path'" "$path"; done
 start "${says_path[@]}"
@@ -331,4 +341,4 @@ echo "        one program: $(times direct) ms with the sandbox alone, $(times th
 stop
 
 echo "$good of $((good + red)) passed"
-[ $red = 0 ] && [ $good -ge 94 ]
+[ $red = 0 ] && [ $good -ge 98 ]

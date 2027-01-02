@@ -202,6 +202,7 @@ link, and a link leads to the web or into the repository of the library.
 | `description: str` | One sentence from its `kraken.toml`, or nothing. |
 | `listed: bool` | False if the author doesn't want it in lists. |
 | `readme: str` | Its README, as Markdown. |
+| `address: str?` | Such as `github.com/ada/colors`, or none for a folder on this computer. The links to the source lead there, so a website has to make sure that it is the address that it has asked for. |
 
 ### Package.read
 

@@ -40,6 +40,17 @@ Only root can give each job a user of its own. So the launcher does the jobs of 
 
 `docker/sandbox/launcher-test.sh` attacks all of this from the place of the website.
 
+### After somebody has taken over the website
+
+The bad version still runs while the repaired one starts, and both can write in the folder of the package index. So the bad one can break the database in a way that ends the new website at once, and Pier would keep the bad one. What is in the database is also from the attacker. So:
+
+1. `pier env set KRAKEN_INDEX=off --project kraken`, then deploy the repaired version. It starts without the index and never opens that folder. Its pages about packages say that there is no index right now.
+2. Wait until the old version has ended.
+3. Give the project a new, empty database, and don't copy anything from the old one. The index can read all packages again from their addresses.
+4. `pier env rm KRAKEN_INDEX --project kraken`, then deploy again.
+
+The shared programs are in another folder, which only one version has. They are gone with each new version.
+
 ## Running a program
 
 1. **No C.** A program with the word `extern` anywhere, also in a comment, is refused before the compiler starts (`has_extern` in `runner.kr`). So a program can only do what Kraken and its library allow. That is only as good as the borrow checker: with a mistake in it, a program could do anything also without this word. So don't rely on this step. The sandbox has to hold alone.
