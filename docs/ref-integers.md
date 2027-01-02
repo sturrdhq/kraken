@@ -142,6 +142,50 @@ print(n.checked_add(10), n.wrapping_add(10), n.saturating_add(10))
 //> none 4 255
 ```
 
+### count_ones
+
+```api
+fn count_ones(self) -> T
+```
+
+How many bits of the number are 1. A number above 0 is a power of two if it has only one of them.
+
+### leading_zeros
+
+```api
+fn leading_zeros(self) -> T
+```
+
+How many zeros the number begins with in binary, from its highest bit. For 0, that is all the bits of the type. A negative number begins with a 1, so it has none.
+
+### trailing_zeros
+
+```api
+fn trailing_zeros(self) -> T
+```
+
+How many zeros the number ends with in binary, which is also the place of its lowest 1. For 0, that is all the bits of the type.
+
+```kraken body
+let flags = 0b0010_1000u8
+print(flags.count_ones(), flags.leading_zeros(), flags.trailing_zeros())
+print(0u8.leading_zeros(), (-1i8).count_ones())
+//> 2 2 3
+//> 8 8
+```
+
+The result of all three has the type of the number, so `n >> n.trailing_zeros()` needs no conversion. This goes through all bits that are 1, from the lowest one:
+
+```kraken body
+let mut rest = 0b0010_1000u8
+while rest != 0 {
+    print(rest.trailing_zeros())
+    rest = rest & (rest - 1)    // without its lowest 1
+}
+//> 3
+//> 5
+```
+
 ## See also
 
 - [Conversions](ref-conversions.md) between number types

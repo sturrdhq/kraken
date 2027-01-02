@@ -133,6 +133,9 @@ Text, lists, bytes, maps, optionals, numbers and characters have these methods w
 | [`.saturating_add`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
 | [`.saturating_sub`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
 | [`.saturating_mul`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
+| [`.count_ones`](ref-integers.md#count_ones) | How many bits of the number are 1. |
+| [`.leading_zeros`](ref-integers.md#leading_zeros) | How many zeros the number begins with in binary, from its highest bit. |
+| [`.trailing_zeros`](ref-integers.md#trailing_zeros) | How many zeros the number ends with in binary, which is also the place of its lowest 1. |
 
 ## Floats
 
