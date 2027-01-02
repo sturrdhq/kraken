@@ -66,14 +66,14 @@ kraken add ../colors
 kraken add
 ```
 
-Adds a [library from git](libraries.md#from-git) or from a folder to `kraken.toml`. Without a version, it takes the newest one. Without a library, it downloads what `kraken.toml` names and brings [`kraken.lock`](tool-project.md#krakenlock) in line, so run that after each change by hand.
+Adds a [library from git](libraries.md#from-git) or from a folder to `kraken.toml`. Without a version, it takes the newest one. If the program has the library already, `@1.4.0` changes its version. Without a library, it downloads what `kraken.toml` names and brings [`kraken.lock`](tool-project.md#krakenlock) in line, so run that after each change by hand.
 
 | Option | What it does |
 | :--- | :--- |
 | `--as <name>` | The word for `import`, instead of the name of the library |
 | `--allow <kinds>` | Accepts that a library [wants something new](tool-reach.md#when-a-library-wants-something-new), such as `files,net` |
 
-It needs `git` for a library from git.
+If a library has [C code](libraries.md#c-code-in-a-library), it asks before it adds it. It needs `git` for a library from git.
 
 ## kraken remove
 

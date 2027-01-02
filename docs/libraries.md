@@ -236,9 +236,68 @@ A library can have its own `[dependencies]`. The program doesn't see them. If it
 - If two paths lead to the same folder, it is one library, and its types fit together.
 - Two modules can't import each other, also not in different libraries.
 
+## C code in a library
+
+A library can bring C files, or use a C library of the system. It works as in a program, with [`extern "C"`](ref-c.md) and [`[c]`](tool-project.md#c):
+
+```kraken project
+// file: tally/kraken.toml
+[package]
+name = "tally"
+version = "1.0.0"
+kraken = "0.8"
+
+[c]
+sources = ["c/tally.c"]
+include = ["c"]
+
+// file: tally/c/tally.h
+#include <stdint.h>
+
+int32_t tally_add(int32_t a, int32_t b);
+
+// file: tally/c/tally.c
+#include "tally.h"
+
+int32_t tally_add(int32_t a, int32_t b) { return a + b; }
+
+// file: tally/src/tally.kr
+extern "C" from "tally.h" {
+    fn tally_add(a: i32, b: i32) -> i32
+}
+
+/// The sum of two numbers.
+pub fn add(a: int, b: int) -> int {
+    return tally_add(a as i32, b as i32) as int
+}
+
+// file: app/kraken.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+tally = { path = "../tally" }
+
+// file: app/src/main.kr
+import "tally"
+
+fn main() {
+    print(tally.add(2, 3))
+}
+//> 5
+```
+
+- **You are asked first.** C code can do everything, and Kraken can't check it. So `kraken add` and `kraken update` ask before they bring the first C code of a library into your program, also if another library needs it. Without a terminal, such as on a build server, write `--allow c`.
+- **A folder of its own:** the C files have to be in a folder such as `c`, and not next to `kraken.toml`. Everything in the folders of `sources` and `include` becomes a part of the library.
+- **Names don't collide.** The C functions of a library are only for the library itself. Two libraries can have functions with the same names, or both bring `stb_image.h`.
+- **A C library of the system** goes into `link`, and the program needs nothing for it. Name its packages in [`brew` and `apt`](tool-project.md#c), so that people see how to install it.
+- **`folders`** is only for the library's own tests and examples. A program that needs such a folder names it itself.
+
+[`kraken reach`](tool-reach.md) shows which libraries have C code.
+
 ## What a library can't do
 
-- **Use C:** `extern "C"` and `[c]` are an error for now. Move that file into the program, and give the library what it needs as an argument.
 - **Import from the program.** It only sees its own modules and its own libraries.
 - **Have links** in its folder `src`. All files have to be there themselves.
 - **Decide how it is built.** `[build]` stands in the `kraken.toml` of the program.
