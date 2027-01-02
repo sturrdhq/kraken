@@ -2871,10 +2871,10 @@ fn main() {
         let dir = env::temp_dir().join(format!("kraken_tls_link_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let header = "#include <stdio.h>\nextern const char* OpenSSL_version(int);\n\
-                      extern const void* TLS_method(void);\n";
+        let header = "#include <stdio.h>\nextern const char* kr_own_OpenSSL_version(int);\n\
+                      extern const void* kr_own_TLS_method(void);\n";
         let call = "__attribute__((constructor)) static void use_tls(void) {\n    \
-                    printf(\"%s %d\\n\", OpenSSL_version(0), TLS_method() != NULL);\n    fflush(stdout);\n}\n";
+                    printf(\"%s %d\\n\", kr_own_OpenSSL_version(0), kr_own_TLS_method() != NULL);\n    fflush(stdout);\n}\n";
         let run = |bin: &Path| {
             let out = Command::new(bin).output_in_time().unwrap();
             assert!(out.status.success());
@@ -2902,6 +2902,7 @@ fn main() {
             runtime::KRAKEN_SYNC_H,
             runtime::KRAKEN_NET_H,
             awslc::ASKS_SYSTEM,
+            runtime::TLS_NAMES_H,
             runtime::KRAKEN_TLS_H,
             "int main(void) {\n    KrTlsTrust* trust = NULL;\n    if (kr_tls_trust_system(&trust) == 0) ",
             "kr_tls_trust_drop(&trust);\n    puts(\"asked\");\n    return 0;\n}\n",

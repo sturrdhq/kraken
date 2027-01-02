@@ -800,9 +800,11 @@ mod tests {
         starts.iter().any(|start| name.starts_with(start)) || HARMLESS.split_whitespace().any(|known| known == name)
     }
 
-    /// The name without what a system adds to it: on the Mac `\01_open` and `realpath$DARWIN_EXTSN`.
+    /// The name without what a system adds to it: on the Mac `\01_open` and `realpath$DARWIN_EXTSN`. Also without what
+    /// Kraken adds in its own copies of C libraries.
     fn plain(function: &str) -> &str {
-        function.trim_start_matches("\\01_").split('$').next().unwrap_or(function)
+        let name = function.trim_start_matches("\\01_").split('$').next().unwrap_or(function);
+        name.strip_prefix(crate::objects::OWN_COPY).unwrap_or(name)
     }
 
     /// What the runtime needs to know about the system. These functions only read files with a fixed name, and most of

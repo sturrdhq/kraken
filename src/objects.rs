@@ -90,6 +90,10 @@ pub struct Binary {
     is_elf: bool,
 }
 
+/// How clang starts the names of what it adds for a tool such as the address sanitizer. All files of a program need the same
+/// one of them: `___asan_globals_registered` says that the variables of all files are noted already.
+const OF_TOOLS: [&str; 2] = ["___asan_", "__llvm_"];
+
 /// The same object file with other names for what it has for others or needs from them. `new_name` gives none for a name that
 /// stays. The new names come behind the old ones, and everything else stays where it is.
 pub fn renamed(mut data: Vec<u8>, new_name: impl Fn(&str) -> Option<String>) -> Option<Vec<u8>> {
@@ -136,7 +140,8 @@ pub fn renamed(mut data: Vec<u8>, new_name: impl Fn(&str) -> Option<String>) -> 
         let name = text_at(names.get(..len)?, place(&data, at, 4)?)?;
         // On a Mac, every name of C has a `_` in front.
         let mark = if is_elf { "" } else { "_" };
-        let Some(new) = name.strip_prefix(mark).and_then(&new_name) else { continue };
+        let own = name.strip_prefix(mark).filter(|name| !OF_TOOLS.iter().any(|start| name.starts_with(start)));
+        let Some(new) = own.and_then(&new_name) else { continue };
         let new_place = u32::try_from(names.len()).ok()?;
         names.extend([mark.as_bytes(), new.as_bytes(), b"\0"].concat());
         data.get_mut(at..at + 4)?.copy_from_slice(&new_place.to_le_bytes());
@@ -1163,7 +1168,7 @@ int second(int x) { return first(x) + 1; }
                 let names = |data: &[u8]| {
                     let object = Binary::read(data.to_vec()).expect("is an object file");
                     let sorted = |names: HashSet<&str>| {
-                        let mut names: Vec<String> = names.into_iter().filter(|name| !name.starts_with("__tls")).map(str::to_string).collect();
+                        let mut names: Vec<String> = names.into_iter().filter(|name| !name.starts_with("__tls") && !name.starts_with("_tlv")).map(str::to_string).collect();
                         names.sort();
                         names.join(" ")
                     };
@@ -1173,7 +1178,7 @@ int second(int x) { return first(x) + 1; }
                 assert_eq!(given, "first own_to_each second shared soft", "{system} {flags:?}");
                 assert!(needed.starts_with("asked other"), "{system} {flags:?}: {needed}");
                 // `asked` is from another file of the same library, and `other` from somewhere else.
-                let new = renamed(before.clone(), |name| (name != "other" && name != "maybe").then(|| format!("kr_c.a.{name}"))).expect("is an object file");
+                let new = renamed(before.clone(), |name| (name != "other" && name != "maybe" && !name.starts_with("_tlv")).then(|| format!("kr_c.a.{name}"))).expect("is an object file");
                 let (given, needed) = names(&new);
                 assert_eq!(given, "kr_c.a.first kr_c.a.own_to_each kr_c.a.second kr_c.a.shared kr_c.a.soft", "{system} {flags:?}");
                 assert!(needed.contains("kr_c.a.asked") && needed.contains("other"), "{system} {flags:?}: {needed}");
