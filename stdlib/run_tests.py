@@ -5261,9 +5261,13 @@ def few_bytes_hold_nothing(program):
     others = [server.connect() for _ in range(100)]
     for visitor in others:
         visitor.sendall(b"GET /large/240000 HTTP/1.1\r\nhost: a\r\n\r\n" * 38)
-    end = time.monotonic() + 20
+    # A Mac has little memory for all its connections together. If other checks need it, this takes until they are done.
+    end = time.monotonic() + 100
     while b" 503 " not in server.ask(b"GET /large/240000 HTTP/1.0\r\n\r\n")[:20]:
         if time.monotonic() > end:
+            # While they are connected, the server waits for them for 5 minutes, and then that is what it says.
+            for visitor in others:
+                visitor.close()
             return server.stop() or "100 visitors with large answers don't fill the memory"
         time.sleep(0.05)
     for _ in range(6):
