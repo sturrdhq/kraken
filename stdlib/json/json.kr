@@ -34,7 +34,6 @@ pub enum Json {
     /// Says what this is, and gives what is in it, without a copy. See `Kind`.
     pub fn kind(&self) -> Kind {
         when self {
-            Null { return Kind.Null }
             Bool(value) { return Kind.Bool(value) }
             Int(value) { return Kind.Int(value) }
             BigInt(value) { return Kind.BigInt(value.digits()) }
@@ -42,6 +41,8 @@ pub enum Json {
             Str(text) { return Kind.Str(text) }
             Array(items) { return Kind.Array(items) }
             Object(members) { return Kind.Object(members) }
+            // Only null is left. With its name here, clang makes one more jump for a `when data.kind()` that has a `_`.
+            _ { return Kind.Null }
         }
     }
 
