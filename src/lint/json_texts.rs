@@ -47,7 +47,7 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
 
 /// The names that the file has for a type of `std/json`, such as `Json`, and for `std/json` itself.
 pub(super) struct Names<'a> {
-    of: &'a str,
+    pub(super) of: &'a str,
     pub(super) types: Vec<&'a str>,
     pub(super) modules: Vec<&'a str>,
 }
