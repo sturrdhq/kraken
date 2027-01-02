@@ -18,15 +18,14 @@ pub fn advice(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
         return Vec::new();
     }
     let places = analysis.json_places.iter().copied().collect();
-    let mut old = OldJson { src, analysis, json, member: Names::of(program, "Member"), places, end: 0, lints: Vec::new() };
+    let mut old = OldJson { src, analysis, json, member: Names::of(program, "Member"), places, without_type: HashSet::new(), in_default: false, end: 0, lints: Vec::new() };
     for item in &program.items {
         old.end = 0;
         let mut functions = item.functions();
         match item {
             Item::Test(test) => in_block(&test.body, &mut |node| old.look(node)),
             Item::Struct(s) => {
-                let defaults = s.fields.iter().filter_map(|field| field.default.as_deref());
-                defaults.for_each(|value| in_expr(value, &mut |node| old.look(node)));
+                old.defaults(s.fields.iter().filter_map(|field| field.default.as_deref()));
             }
             Item::Const(c) => c.value.iter().for_each(|value| in_expr(value, &mut |node| old.look(node))),
             Item::Trait(t) => functions = &t.functions,
@@ -34,8 +33,7 @@ pub fn advice(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
         }
         for function in functions {
             old.end = 0;
-            let defaults = function.params.iter().filter_map(|param| param.default.as_deref());
-            defaults.for_each(|value| in_expr(value, &mut |node| old.look(node)));
+            old.defaults(function.params.iter().filter_map(|param| param.default.as_deref()));
             old.loops(&function.body, "return");
             in_block(&function.body, &mut |node| old.look(node));
         }
@@ -50,6 +48,10 @@ struct OldJson<'a> {
     member: Names<'a>,
     /// Where a `Json` is needed, see `Analysis::json_places`.
     places: HashMap<Span, JsonPlace>,
+    /// Values of a list or a map in a `let` without a type. There, `none` could mean two things.
+    without_type: HashSet<Span>,
+    /// Whether this is a default value, which can't use a variable.
+    in_default: bool,
     /// The end of the last value that was looked at as a whole.
     end: usize,
     lints: Vec<Lint>,
@@ -65,7 +67,20 @@ enum Old<'e> {
 type Edits = Vec<(Span, String)>;
 
 impl<'a> OldJson<'a> {
+    fn defaults(&mut self, values: impl Iterator<Item = &'a Expr>) {
+        self.in_default = true;
+        values.for_each(|value| in_expr(value, &mut |node| self.look(node)));
+        self.in_default = false;
+    }
+
     fn look(&mut self, node: Node<'a>) {
+        if let Node::Stmt(Stmt { kind: StmtKind::Let { ty: None, value, .. }, .. }) = node {
+            match &value.kind {
+                ExprKind::List(items) => self.without_type.extend(items.iter().map(|item| item.span)),
+                ExprKind::Map(pairs) => self.without_type.extend(pairs.iter().map(|(_, value)| value.span)),
+                _ => {}
+            }
+        }
         match node {
             Node::Stmt(Stmt { kind: StmtKind::Let { ty: None, name, value, .. }, .. }) if self.old(value).is_some() => {
                 // Without a type, `["ok": true]` would be a map.
@@ -74,6 +89,7 @@ impl<'a> OldJson<'a> {
             }
             Node::Expr(expr) if expr.span.start >= self.end && self.old(expr).is_some() => {
                 let is_right = |old: Old| match (self.places.get(&expr.span), old) {
+                    (_, Old::Null) if self.without_type.contains(&expr.span) => false,
                     (None, _) | (Some(JsonPlace::CanBeNone | JsonPlace::Compared), Old::Null) => false,
                     (Some(JsonPlace::Compared), Old::Of(_, value)) => is_written_out(value),
                     _ => true,
@@ -148,13 +164,27 @@ impl<'a> OldJson<'a> {
         let help = match more {
             _ if is_from_list => "make it with `let mut out: Json = [:]`, and call `out.add(name, value)` where each name goes into the list",
             Some(_) if is_same => "write the value itself, because a `Json` is needed here",
-            _ if matches!(self.old(value), Some(Old::Null)) => {
-                "where a type says `Json`, write `none`. To ask whether a value is null, use `is_null()`"
-            }
+            _ if matches!(self.old(value), Some(Old::Null)) => self.help_for_null(value.span),
             _ => "where a type says `Json`, write the value itself, such as `[\"ok\": true]`, `[1, 2]` or `\"text\"`",
         };
         let message = "this is the long form of JSON, which goes away after this version";
         self.lint(message, value.span, help, Some(fix).filter(|_| is_same && more.is_some()));
+    }
+
+    /// What to do about a `Json.Null` that can't just become a `none`.
+    fn help_for_null(&self, at: Span) -> &'static str {
+        if self.without_type.contains(&at) {
+            return "write the type too, and then `none`, such as `let all: [Json] = [1, none]` or `let all: [str: Json] = ..`";
+        }
+        match self.places.get(&at) {
+            Some(JsonPlace::CanBeNone) if self.in_default => {
+                "a `Json?` is needed here, and there `none` means no value. For null, make the type a `Json`, as in `data: Json = none`"
+            }
+            Some(JsonPlace::CanBeNone) => {
+                "a `Json?` is needed here, and there `none` means no value. For null, write `let empty: Json = none` first, and `empty` here"
+            }
+            _ => "where a type says `Json`, write `none`. To ask whether a value is null, use `is_null()`",
+        }
     }
 
     fn lint(&mut self, message: &str, span: Span, help: &str, fix: Option<Fix>) {
@@ -458,6 +488,31 @@ mod tests {
         ] {
             check_in_body(body, body, left);
         }
+    }
+
+    #[test]
+    fn help_for_null() {
+        let src = format!(
+            "{HEAD}fn opt(data: Json? = Json.Null) -> bool {{ return data == none }}\n\n\
+             fn give(n: int) -> Json? {{ return n > 0 ? Json.Null : none }}\n\n\
+             fn main() {{\n    let a: Json? = Json.Null\n    let b = [Json.Int(1), Json.Null]\n    let c = [\"a\": Json.Int(1), \"b\": Json.Null]\n    \
+             print(a, b, c, opt(Json.Null), give(1), a == Json.Null)\n}}\n"
+        );
+        let found = lints(&src).into_iter().filter(|l| l.rule == RULE && src[l.span.start..l.span.end] == *"Json.Null");
+        let found: Vec<_> = found.map(|l| (l.help.expect("a help"), l.fix.is_some())).collect();
+        let want = [
+            "as in `data: Json = none`", "For null, write `let empty: Json = none` first", "For null, write `let empty: Json = none` first",
+            "write the type too", "write the type too", "For null, write `let empty: Json = none` first", "use `is_null()`",
+        ];
+        assert_eq!(found.len(), want.len(), "{found:?}");
+        for ((help, has_fix), want) in found.iter().zip(want) {
+            assert!(help.contains(want) && !has_fix, "{help}, and not {want}");
+        }
+        // What the help says is right.
+        let after = "fn opt(data: Json = none) -> bool { return data.is_null() }\n\n\
+                     fn main() {\n    let empty: Json = none\n    let a: Json? = empty\n    let b: [Json] = [1, none]\n    \
+                     let c: [str: Json] = [\"a\": 1, \"b\": none]\n    print(a, b, c, opt())\n}";
+        check(after, after, 0);
     }
 
     #[test]
