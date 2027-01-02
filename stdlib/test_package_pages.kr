@@ -318,6 +318,41 @@ fn many() fails str {
     }
 }
 
+// A table has its second column only if somebody has written something for it.
+fn columns() fails str {
+    let ways = [
+        ["struct", "", ""],
+        ["struct", "The first.", ""],
+        ["enum", "", " \\n"],
+        ["enum", "", "The second."],
+    ]
+    for way in &ways {
+        let kind = way[0]
+        let texts = way[1..]
+        let part = kind == "enum" ? "variant" : "field"
+        let parts = texts
+            .map(
+                |text| f"{{\"kind\": \"{part}\", \"name\": \"a\", \"line\": 1, \"code\": \"a\", \"text\": \"{text}\"}}",
+            )
+            .join(",")
+        // The method has a comment, but it isn't in the table.
+        let method = "{\"kind\": \"method\", \"name\": \"b\", \"line\": 1, \"code\": \"b()\", \"text\": \"Does it.\"}"
+        let item = f"{{\"kind\": \"{kind}\", \"name\": \"A\", \"file\": \"a.kr\", \"line\": 1, \"code\": \"A\", \"text\": \"{texts[1]}\", \"parts\": [{parts}, {method}]}}"
+        let files = try package_pages(
+            &f"{{\"name\": \"a\", \"version\": \"1.0.0\", \"modules\": [{{\"import\": \"a\", \"items\": [{item}]}}]}}",
+        )
+        let html = files.get("a.html") else ""
+        for table in html.split("<table>")[1..] {
+            let table = table.split("</table>")[0]
+            let mut line = f"{kind}:"
+            for row in table.split("<tr>")[1..] {
+                line.push_str(&f" {row.split("<th>").len() + row.split("<td>").len() - 2}")
+            }
+            print(line, table.contains("Meaning"), table.contains("What it is"))
+        }
+    }
+}
+
 // A name in the code can have any length. But a page is a file, and on a Mac `Index.html` and `index.html` are the same.
 fn files() {
     let mut long = str("")
@@ -393,6 +428,7 @@ fn main() fails str {
     try signs()
     try numbers()
     try many()
+    try columns()
     files()
     try large()
 }
@@ -478,6 +514,14 @@ fn main() fails str {
 //> 1900 modules: 1901 pages, at most 100 in the list, 102 links, 0 wrong
 //> <li><a href="index.html#-modules">All 1900 modules</a></li>
 //> <h2 id="-modules">Modules</h2>
+//> struct: 1 1 false false
+//> struct: 1 1 1 false false
+//> struct: 1 1 false false
+//> struct: 2 2 2 true false
+//> enum: 1 1 false false
+//> enum: 1 1 1 false false
+//> enum: 2 2 false true
+//> enum: 2 2 2 true false
 //> ["-Index.html true", "index.html false"]
 //> ["-INDEX.html true", "index.html false"]
 //> ["LONG.html true", "index.html false"]
