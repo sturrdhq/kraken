@@ -34,10 +34,11 @@ use crate::kept_blocks::{Blocks, Kept, kept_blocks};
 use crate::kept_branches::kept_branches;
 use crate::names::{module_of, outermost, without_modules};
 use crate::parallel_build::{self, Mode};
+use crate::objects::{OWN_COPY, make_own_copy};
 use crate::runtime::{
-    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
+    COMPRESS_NAMES_H, KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WIDE_H, KRAKEN_WRITER_H, awslc, sixteen_h,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WIDE_H, KRAKEN_WRITER_H, SQLITE_NAMES_H, TLS_NAMES_H, awslc, sixteen_h,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -289,7 +290,7 @@ pub(crate) fn cached_sqlite_object(
     let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
     fnv1a_128_update(&mut h, crate::runtime::sqlite::SOURCE);
     fnv1a_128_update(&mut h, &[0xFF]);
-    for flag in crate::runtime::sqlite::FLAGS {
+    for flag in crate::runtime::sqlite::FLAGS.iter().chain(&[OWN_COPY]) {
         fnv1a_128_update(&mut h, flag.as_bytes());
         fnv1a_128_update(&mut h, &[0]);
     }
@@ -337,7 +338,8 @@ pub(crate) fn cached_sqlite_object(
     let done = clang::run(&mut cmd);
     needed.add_if_gone(&src_path);
     let _ = fs::remove_file(&src_path);
-    if let Err(err) = done {
+    let made = done.and_then(|()| make_own_copy(std::slice::from_ref(&tmp_obj)).inspect_err(|_| needed.add_if_gone(&tmp_obj)));
+    if let Err(err) = made {
         let _ = fs::remove_file(&tmp_obj);
         return Err(format!("could not compile SQLite: {err}"));
     }
@@ -1362,12 +1364,15 @@ impl<'a> CGenerator<'a> {
                 if self.asks_system {
                     self.out.push_str(awslc::ASKS_SYSTEM);
                 }
+                self.out.push_str(TLS_NAMES_H);
                 self.out.push_str(KRAKEN_TLS_H);
             }
             if uses_sqlite {
+                self.out.push_str(SQLITE_NAMES_H);
                 self.out.push_str(KRAKEN_SQLITE_H);
             }
             if uses_compress {
+                self.out.push_str(COMPRESS_NAMES_H);
                 self.out.push_str(KRAKEN_COMPRESS_H);
             }
             if uses_bytes {
@@ -1585,12 +1590,15 @@ impl<'a> CGenerator<'a> {
             if self.asks_system {
                 self.out.push_str(awslc::ASKS_SYSTEM);
             }
+            self.out.push_str(TLS_NAMES_H);
             self.out.push_str(KRAKEN_TLS_H);
         }
         if uses_sqlite {
+            self.out.push_str(SQLITE_NAMES_H);
             self.out.push_str(KRAKEN_SQLITE_H);
         }
         if uses_compress {
+            self.out.push_str(COMPRESS_NAMES_H);
             self.out.push_str(KRAKEN_COMPRESS_H);
         }
         if uses_bytes {
@@ -7653,7 +7661,9 @@ impl<'a> CGenerator<'a> {
         for sig in itself {
             let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| self.c_type(ty)).collect();
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
-            let (result, name) = (self.c_type(&sig.return_type), without_modules(&sig.name));
+            // That of a library can have another name for the linker.
+            let name = self.module.c_names.get(&sig.name).cloned().unwrap_or_else(|| without_modules(&sig.name));
+            let result = self.c_type(&sig.return_type);
             let c_name = c_fn_name(&sig.name);
             writeln!(self.out, "KR_CALM {result} {c_name}({types}) KR_C_NAME(\"{name}\");").unwrap();
             if sig.params.iter().any(|(_, ty, _)| self.goes_by_address(ty)) {

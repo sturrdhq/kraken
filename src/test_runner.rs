@@ -83,6 +83,12 @@ pub fn run(args: &[String]) {
                 continue;
             }
         };
+        // The mistake itself, in place of one for each import.
+        if let Some(problem) = &project.library_problem {
+            eprintln!("{}", problem.render(&err_style));
+            compile_errors += 1;
+            continue;
+        }
         let load_errors: Vec<_> = project.errors().collect();
         if !load_errors.is_empty() {
             for error in load_errors {
@@ -119,7 +125,7 @@ pub fn run(args: &[String]) {
         crate::closure_versions::write_out(&mut module);
 
         let check_overflow = !opts.release;
-        let c_parts = match c_code::build(&project, &registry, &module, opts.release) {
+        let c_parts = match c_code::build(&project, &registry, &mut module, opts.release) {
             Ok(c_parts) => c_parts,
             Err(problem) => {
                 eprint!("{}", problem.render(&project, &err_style));

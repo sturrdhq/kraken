@@ -4172,3 +4172,40 @@ fn the_usual_length_of_json_is_known() {
         assert_eq!(super::json::usual_length(&registry, &ty, &mut HashMap::new()), length, "{name}: {texts:?}");
     }
 }
+
+/// The functions of a trait whose name is taken already don't count. A second trait with a body is checked with the limits
+/// of all traits, and that looks each of them up.
+#[test]
+fn a_trait_with_a_name_that_is_taken() {
+    let types = [
+        "struct Out { n: int }",
+        "struct Out[T] { n: T }",
+        "enum Out { Alone }",
+        "enum Out[T] { Some(T) }",
+        "trait Out { fn go(&mut self) }",
+        "trait Out { fn come(&mut self) {} }",
+        "trait Out { fn show[U: Debug](&self, u: &U) }",
+    ];
+    let others = [
+        "",
+        "trait Visitor { fn opened(&mut self) {} }",
+        "trait Visitor { fn opened(&mut self) {} }\nimpl Visitor for Out { fn opened(&mut self) {} }",
+        "fn same[Self](s: Self) -> Self { return s }",
+        "fn use_it[T: Out](t: &T) {}\nimpl Out for int { fn go(&mut self) {} }",
+    ];
+    let says = |src: &str, expected: &str| {
+        let found = refused(src);
+        assert!(found.iter().any(|d| d.message.starts_with(expected)), "{src}\n{found:?}");
+    };
+    for other in others {
+        for (i, one) in types.iter().enumerate() {
+            for two in &types {
+                says(&format!("{one}\n{two}\n{other}\nfn main() {{}}"), "there are two types called `Out`");
+            }
+            for (name, is_trait) in [("int", i > 3), ("print", i > 3)] {
+                let expected = if is_trait { format!("`{name}` is built in, so a trait can't have that name") } else { "cannot redefine built-in".to_string() };
+                says(&format!("{one}\n{other}\nfn main() {{}}").replace("Out", name), &expected);
+            }
+        }
+    }
+}

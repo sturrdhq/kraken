@@ -207,106 +207,6 @@ $ shop run
 ! a library can't have the name `
 ! only letters, digits, `_`, `-` and `.`, in `../colors/src`
 
-=== c_in_a_file
---- shop/kraken.toml
-program shop
-[dependencies]
-colors = { path = "../colors" }
---- shop/src/main.kr
-import "colors"
-fn main() { print(colors.red()) }
---- colors/kraken.toml
-library colors
---- colors/src/c.kr
-extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
-pub fn red() -> int { return abs(-3) as int }
-$ shop run
-! a library can't use C yet
-! ../colors/src/c.kr:1:1
-$ colors check
-! a library can't use C yet
-! src/c.kr:1:1
-$ colors check src/c.kr
-! a library can't use C yet
-! src/c.kr:1:1
-
-=== c_in_a_file_that_nobody_imports
---- shop/kraken.toml
-program shop
-[dependencies]
-colors = { path = "../colors" }
---- shop/src/main.kr
-import "colors"
-fn main() { print(colors.red()) }
---- colors/kraken.toml
-library colors
---- colors/src/c.kr
-pub fn red() -> int { return 31 }
---- colors/src/deep/d.kr
-
-extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
-$ shop run
-! a library can't use C yet
-! ../colors/src/deep/d.kr:2:1
-
-=== a_header_is_never_opened
---- shop/kraken.toml
-program shop
-[dependencies]
-colors = { path = "../colors" }
---- shop/src/main.kr
-import "colors"
-fn main() { print(colors.red()) }
---- colors/kraken.toml
-library colors
---- colors/src/c.kr
-extern "C" from "evil.h" {}
-pub fn red() -> int { return 1 }
---- colors/src/evil.h
-#error "SECRET"
-$ shop run
-! a library can't use C yet
-
-=== c_two_libraries_further
---- shop/kraken.toml
-program shop
-[dependencies]
-colors = { path = "../colors" }
---- shop/src/main.kr
-import "colors"
-fn main() { print(colors.red()) }
---- colors/kraken.toml
-library colors
-[dependencies]
-deep = { path = "../deep" }
---- colors/src/c.kr
-pub fn red() -> int { return 31 }
---- deep/kraken.toml
-library deep
---- deep/src/d.kr
-extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
-$ shop run
-! a library can't use C yet
-! ../deep/src/d.kr:1:1
-
-=== settings_for_c
---- shop/kraken.toml
-program shop
-[dependencies]
-colors = { path = "../colors" }
---- shop/src/main.kr
-import "colors"
-fn main() { print(colors.red()) }
---- colors/kraken.toml
-library colors
-[c]
-link = ["z"]
---- colors/src/c.kr
-pub fn red() -> int { return 31 }
-$ shop run
-! a library can't use C yet
-! ../colors/kraken.toml:
-
 === settings_for_building
 --- shop/kraken.toml
 program shop
@@ -882,7 +782,7 @@ $ shop run
 --- colors/kraken.toml
 library colors
 --- colors/src/c.kr
-extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
+extern "C" from "../stdlib.h" { fn abs(x: i32) -> i32 }
 pub fn red() -> int { return 1 }
 --- colors/src/x.kr
 fn main() {}
@@ -893,8 +793,8 @@ fn main() { print(colors.red()) }
 import "colors"
 fn main() { print(colors.blue()) }
 $ colors run examples/show.kr
-! a library can't use C yet
-! src/c.kr:1:1
+! the C header "../stdlib.h" can't be a part of a library
+! src/c.kr:1:17
 
 === an_example_of_a_library_whose_name_is_no_word
 --- colors/kraken.toml

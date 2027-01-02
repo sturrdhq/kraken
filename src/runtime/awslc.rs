@@ -7,12 +7,13 @@
 //! Only clang and `ar` are needed. The C++ files use no part of the C++ library that would have
 //! to be linked, so the finished programs only need the system's own library.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::clang::run;
+use crate::objects;
 
 /// The files of the release that are needed, unchanged.
 pub static SOURCE: &[u8] = include_bytes!("awslc/source.tar.gz");
@@ -134,7 +135,7 @@ pub fn key(platform: &str) -> String {
 /// rename it, and nobody sees half of it. `extra` goes to clang for every file.
 ///
 /// It uses all processors, for a few seconds.
-pub fn build(platform: &str, dir: &Path, extra: &[&str], out: &Path) -> Result<(), String> {
+pub fn build(platform: &str, dir: &Path, extra: &[&str], is_own_copy: bool, out: &Path) -> Result<(), String> {
     let mut todo = compiled(platform);
     if todo.is_empty() {
         return Err(format!("TLS is not available for {platform}"));
@@ -184,6 +185,10 @@ pub fn build(platform: &str, dir: &Path, extra: &[&str], out: &Path) -> Result<(
         return Err(error);
     }
 
+    if is_own_copy {
+        let files: Vec<PathBuf> = (0..todo.len()).map(|number| dir.join(format!("{number}.o"))).collect();
+        objects::make_own_copy(&files)?;
+    }
     let made = dir.join("lib.a");
     let mut ar = Command::new("ar");
     ar.current_dir(dir).args(["rcs", "lib.a"]);

@@ -41,6 +41,11 @@ fn sha256(content: &[u8]) -> String {
     sum.hex_digest()
 }
 
+/// The checksum of a library, as in `kraken.lock`.
+pub fn checksum(files: &Files) -> String {
+    sha256(list(files).as_bytes())
+}
+
 /// The folder with all libraries, if this computer has one. This only looks.
 pub fn folder_if_there() -> Option<PathBuf> {
     let folder = cache::folder_if_there()?.ok()?.join(FOLDER);

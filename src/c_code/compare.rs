@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::callbacks::{self, Callback};
-use super::{Answered, Kept, Object, Problem, Settings, Temporary, flags, folder_with};
+use super::{Answered, Kept, Object, Problem, Settings, Temporary, flags, folder_with, missing_header};
 use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, Param, StructDecl, TypeExpr, TypeKind, fmt_type};
 use crate::clang::stopped;
 use crate::codegen_c::c_fn_name;
@@ -55,6 +55,8 @@ const RETURN: &str = "kr_return_in_macro";
 pub struct CFile<'a> {
     /// The folder of the Kraken file.
     pub folder: PathBuf,
+    /// Its library in `Project::libraries`. None for a file of the project itself.
+    pub library: Option<usize>,
     /// The `extern` blocks as they are written.
     written: Vec<&'a str>,
     /// Each header once, because it can have no guard against being included twice.
@@ -283,6 +285,7 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
         }
         let mut found = CFile {
             folder: file.path.parent().unwrap_or(&file.path).to_path_buf(),
+            library: project.modules[file.module].library,
             written: blocks
                 .iter()
                 .map(|b| &file.source.src[b.span.start - file.start..b.span.end - file.start])
@@ -363,6 +366,11 @@ impl CFile<'_> {
     pub fn functions_used(&self) -> impl Iterator<Item = (String, String)> {
         let used = self.functions.iter().filter(|f| f.is_used);
         used.map(|f| (f.decl.name.name.clone(), f.header.name.clone()))
+    }
+
+    /// The ones of them that the program calls by their own names: the full name in Kraken, and the one in C.
+    pub fn called_themselves(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.functions.iter().filter(|f| f.is_used && f.is_called_itself).map(|f| (&f.sig.name[..], &f.decl.name.name[..]))
     }
 
     /// Whether the program needs a C file for it. Constants are only values in the code of Kraken.
@@ -464,7 +472,7 @@ impl CFile<'_> {
                 first_messages.borrow_mut().entry(error.place).or_insert_with(|| error.message.clone());
             }
             if !self.improve(&mut guesses, &errors) {
-                return Err(self.explain(&errors, &first_messages.into_inner(), &guesses, &flags)?);
+                return Err(self.explain(&errors, &first_messages.into_inner(), &guesses, &flags, settings)?);
             }
             lines = self.lines(&guesses);
         }
@@ -643,9 +651,10 @@ impl CFile<'_> {
         first_messages: &HashMap<Option<Place>, String>,
         guesses: &Guesses,
         flags: &[String],
+        settings: &Settings,
     ) -> Result<Problem, Problem> {
         if let Some(error) = errors.iter().find(|error| matches!(error.place, None | Some(Place::Header))) {
-            return Ok(Problem::InProgram(vec![self.wrong_header(error)]));
+            return Ok(Problem::InProgram(vec![self.wrong_header(error, settings)]));
         }
         let mut found = Vec::new();
         let mut done = HashSet::new();
@@ -697,14 +706,24 @@ impl CFile<'_> {
         Ok(Problem::InProgram(found))
     }
 
-    pub fn wrong_header(&self, error: &CError) -> Diagnostic {
-        let named = |header: &&&Ident| error.message.starts_with(&format!("'{}' file not found", header.name));
-        if let Some(header) = self.headers.iter().find(named) {
-            let help = match folder_with(&header.name) {
+    pub fn wrong_header(&self, error: &CError, settings: &Settings) -> Diagnostic {
+        if let Some(missing) = missing_header(&error.message) {
+            let here = if self.library.is_some() { "the `kraken.toml` of this program" } else { "`kraken.toml`" };
+            let help = match folder_with(missing) {
+                _ if settings.is_library && self.folder.join(missing).is_file() => {
+                    "move it to a folder such as `c`, and name that in `include` in `[c]`. A library has no headers next to its `.kr` files".to_string()
+                }
+                _ if settings.how_to_install().is_some() => settings.how_to_install().unwrap_or_default(),
                 Some(folder) => format!("add its folder to `kraken.toml`: `include = [\"{}\"]` in `[c]`", folder.display()),
-                None => "install the library that it belongs to, or add its folder to `include` in `[c]` inside `kraken.toml`".to_string(),
+                None => format!("install the library that it belongs to, or add its folder to `include` in `[c]` inside {here}"),
             };
-            let found = Diagnostic::error(format!("the C header \"{}\" wasn't found", header.name), header.span);
+            let header = self.headers.iter().find(|header| header.name == missing);
+            let message = format!("the C header \"{missing}\" wasn't found");
+            let found = match header {
+                Some(header) => Diagnostic::error(message, header.span),
+                // One of its own headers includes it, and clang says in which line.
+                None => Diagnostic::error(format!("{message}, which {} needs", self.shown_headers()), self.headers[0].span).with_note(error.line.clone()),
+            };
             return found.with_code("c-header").with_help(help);
         }
         let shown = self.shown_headers();

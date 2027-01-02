@@ -3389,15 +3389,18 @@ pub static KRAKEN_NET_H: &str = include_str!("runtime/net.h");
 /// program has to be linked with `sqlite::SOURCE`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_SQLITE_H: &str = include_str!("runtime/sqlite.h");
+pub static SQLITE_NAMES_H: &str = include_str!("runtime/sqlite_names.h");
 
 /// `std/tls`. Needs `KRAKEN_NET_H` and what that needs, and the program has to be linked with
 /// what `awslc::build` makes.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_TLS_H: &str = include_str!("runtime/tls.h");
+pub static TLS_NAMES_H: &str = include_str!("runtime/tls_names.h");
 
 /// `std/compress`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`, and the program has to be linked with
 /// `libdeflate::SOURCE`.
 pub static KRAKEN_COMPRESS_H: &str = include_str!("runtime/compress.h");
+pub static COMPRESS_NAMES_H: &str = include_str!("runtime/compress_names.h");
 
 pub mod sqlite;
 

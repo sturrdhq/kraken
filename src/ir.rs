@@ -41,6 +41,8 @@ pub struct IrModule {
     /// The files, each with the position of its first byte. A message about a failed check needs them to say
     /// where it is, and says nothing about that without them.
     pub sources: Vec<(SourceFile, usize)>,
+    /// The names for the linker of the C functions that have other ones than in C, see `c_code::private`.
+    pub c_names: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1183,6 +1185,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         functions,
         tests,
         sources: Vec::new(),
+        c_names: HashMap::new(),
     }
 }
 
