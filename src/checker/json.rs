@@ -7,6 +7,8 @@
 //!
 //! The code is written as text and parsed. `T0`, `T1` and so on stand for the types in it.
 
+mod value;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -25,7 +27,7 @@ use crate::types::{
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 24] = [
+const OF_LIBRARY: [&str; 39] = [
     "Json",
     "Items",
     "Members",
@@ -50,6 +52,21 @@ const OF_LIBRARY: [&str; 24] = [
     "whole_name",
     "too_deep",
     "is_blank",
+    "take_value",
+    "copy_value",
+    "object_of",
+    "member_of",
+    "array_of",
+    "null_of",
+    "bool_of",
+    "letter_of",
+    "text_of",
+    "int_of",
+    "u64_of",
+    "i128_of",
+    "u128_of",
+    "num_of",
+    "num32_of",
 ];
 /// What the name of an `encode` or `decode` starts with in the code. See `Code::own`.
 const OWN: &str = "own_";
@@ -85,6 +102,11 @@ pub(super) enum Made {
     ReadName,
     Write,
     WritePretty,
+    /// A value as a `Json`: taken apart, or only read.
+    Take,
+    Copy,
+    /// A value as a name in an object.
+    Name,
     /// These are for one variant of an enum.
     ReadVariant,
     WriteVariant,
@@ -99,6 +121,9 @@ impl Made {
             "read_name" => Self::ReadName,
             "write_value" => Self::Write,
             "pretty_value" => Self::WritePretty,
+            "take_value" => Self::Take,
+            "copy_value" => Self::Copy,
+            "name_of" => Self::Name,
             "read_variant" => Self::ReadVariant,
             "write_variant" => Self::WriteVariant,
             "pretty_variant" => Self::PrettyVariant,
@@ -109,7 +134,7 @@ impl Made {
     pub(super) fn way(self) -> Way {
         match self {
             Self::Parse | Self::Read | Self::ReadName | Self::ReadVariant => Way::Read,
-            Self::Write | Self::WritePretty | Self::WriteVariant | Self::PrettyVariant => Way::Write,
+            Self::Write | Self::WritePretty | Self::WriteVariant | Self::PrettyVariant | Self::Take | Self::Copy | Self::Name => Way::Write,
         }
     }
 }
@@ -126,7 +151,7 @@ impl Way {
     pub(super) fn of(template: &str) -> Option<Self> {
         Some(match template {
             "std/json::parse" => Self::Read,
-            "std/json::stringify" | "std/json::pretty" => Self::Write,
+            "std/json::stringify" | "std/json::pretty" | "std/json::value_of" | "std/json::copy_of" => Self::Write,
             _ => return None,
         })
     }
@@ -602,6 +627,15 @@ fn is_text(registry: &TypeRegistry, name: &str, way: Way) -> bool {
     }
 }
 
+/// Whether a `key` can be a name in an object, although it is no text itself.
+pub(super) fn is_name(registry: &TypeRegistry, key: &Type) -> bool {
+    match key.behind_pointers() {
+        key @ Type::Int(_) => !is_large(key),
+        Type::Struct(name) | Type::Enum(name) => is_text(registry, name, Way::Write),
+        _ => false,
+    }
+}
+
 /// True for a number that doesn't fit in an `i64` or a `u64`.
 fn is_large(ty: &Type) -> bool {
     matches!(ty, Type::Int(IntType::I128 | IntType::U128))
@@ -935,7 +969,7 @@ pub(super) fn body<'r>(
     start: usize,
 ) -> Option<Body<'r>> {
     // For one variant, the whole enum was looked at already. And a type that is only a name can have no JSON by itself.
-    if variant.is_none() && (made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() || has_mistake(registry, ty, made.way())) {
+    if variant.is_none() && (!matches!(made, Made::ReadName | Made::Name) && problem(registry, ty, made.way(), &[]).is_some() || has_mistake(registry, ty, made.way())) {
         return None;
     }
     let is_pretty = matches!(made, Made::WritePretty | Made::PrettyVariant);
@@ -966,6 +1000,12 @@ pub(super) fn body<'r>(
         Made::Write | Made::WritePretty => {
             code.write_whole(ty);
             code.flush();
+        }
+        Made::Take => code.value_whole(ty, true),
+        Made::Copy => code.value_whole(ty, false),
+        Made::Name => {
+            let name = code.name(ty, "(*key)", false);
+            code.line(&format!("return {name}"));
         }
         Made::ReadVariant => code.read_variant(ty, &variants(registry, name_in(ty)?)[variant?]),
         Made::WriteVariant | Made::PrettyVariant => {

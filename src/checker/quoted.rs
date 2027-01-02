@@ -159,10 +159,13 @@ fn copy_of(expr: &Expr) -> Edits {
 /// The mistake of an `actual` where a `wanted` is needed, which has a text of its own.
 pub(super) fn needs_copy(wanted: &Type, actual: &Type, expr: &Expr) -> Diagnostic {
     let owner = if wants_json(wanted) { "Json" } else { "str" };
+    let is_text = points_to_text(actual.in_sum());
+    let (has, to, what) = if is_text { ("a text of its own", "one", "the text") } else { ("values of its own", "one", "the value") };
+    let help = if matches!(actual, Type::Optional(_)) { format!("copy {what}, if there is one") } else { format!("copy {what}") };
     let found = Diagnostic::error(format!("type mismatch: expected `{wanted}`, found `{actual}`"), expr.span)
         .with_code("missing-copy")
-        .with_note(format!("a `{owner}` has a text of its own, and a `{actual}` only points to one"))
-        .with_help("copy the text");
+        .with_note(format!("a `{owner}` has {has}, and a `{actual}` only points to {to}"))
+        .with_help(help);
     Diagnostic { change: copy_of(expr), ..found }
 }
 

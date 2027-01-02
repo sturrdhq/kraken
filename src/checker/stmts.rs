@@ -1537,12 +1537,12 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The same for a `value` that is written there.
-    pub(super) fn check_value_type(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr) -> Type {
+    pub(super) fn check_value_type(&mut self, expected: &Type, actual: &mut ExprInfo, value: &'a Expr) -> Type {
         self.check_type(expected, actual, Some(value), value.span, Wanted::Here)
     }
 
     /// The same for a `value` that has to have the type of a parameter or of the result.
-    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr, wanted: Wanted) -> Type {
+    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &'a Expr, wanted: Wanted) -> Type {
         self.check_type(expected, actual, Some(value), value.span, wanted)
     }
 
@@ -1550,7 +1550,7 @@ impl<'a> FnChecker<'a> {
         &mut self,
         expected: &Type,
         actual: &mut ExprInfo,
-        value: Option<&Expr>,
+        value: Option<&'a Expr>,
         span: Span,
         wanted: Wanted,
     ) -> Type {
@@ -1562,7 +1562,7 @@ impl<'a> FnChecker<'a> {
             }
             return expected.clone();
         }
-        if wants_json(expected) && value.is_some_and(|value| self.becomes_json(actual, value)) {
+        if wants_json(expected) && value.is_some_and(|value| self.becomes_json(expected, actual, value)) {
             return expected.clone();
         }
         let after = ExprInfo {

@@ -36,6 +36,10 @@ pub(super) enum Part {
     Null,
     /// The argument of a function.
     Value(Given),
+    /// `value.copy()`, with so many pointers to the value. It is read where it is, without a copy in between.
+    Copied { stars: usize },
+    /// The name of a value in an object, which is no text. It has so many pointers to it.
+    Name { stars: usize },
     /// Both sides of `a else b` for themselves, because they have different types. This is what `a` gives. `b` is noted at
     /// its own place. `fails` is true if `a` has an error and not `none`.
     Else { found: Given, fails: bool },
@@ -49,6 +53,15 @@ pub(super) struct Given {
     cast: Option<&'static str>,
     /// How many pointers lead to the number.
     stars: usize,
+}
+
+/// Whether a value of the type `ty` only points to what it means, also if it can be `none`. Numbers are copied by themselves.
+fn only_points(ty: &Type) -> bool {
+    match ty {
+        Type::Ref { .. } | Type::StrView => number_behind(ty).is_none(),
+        Type::Optional(inner) => only_points(inner),
+        _ => false,
+    }
 }
 
 /// True for a `Json` and a `Json?`, but not for a pointer to one.
@@ -71,9 +84,9 @@ pub(super) fn is_written_json(value: &Expr) -> bool {
     matches!(value.kind, ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Literal(_) | ExprKind::Format(_))
 }
 
-/// Whether a number, a `bool`, a `char` or a `str` of the type `ty` is there where a `Json` is `wanted`.
+/// Whether a value of the type `ty` is there where a `Json` is `wanted`, and becomes one.
 pub(super) fn is_given(wanted: &Type, ty: &Type) -> bool {
-    wants_json(wanted) && Given::of(ty).is_some()
+    wants_json(wanted) && !only_points(ty) && Given::any(ty).is_some()
 }
 
 impl Given {
@@ -81,8 +94,22 @@ impl Given {
         Self { function, cast: None, stars: 0 }
     }
 
-    /// For a value of the type `ty`. None if it needs something else first.
-    fn of(ty: &Type) -> Option<Self> {
+    /// For a value of the type `ty`, which only points to something if it is a number. None if it can't be a `Json`.
+    fn any(ty: &Type) -> Option<Self> {
+        let is_value = !matches!(ty, Type::Void | Type::Never | Type::Fallible { .. } | Type::Unknown | Type::Error);
+        Self::of(ty).or_else(|| is_value.then(|| Self::to("value_of")))
+    }
+
+    /// The expression that makes a `Json` of the number, `char` or `bool` at `place`, as text.
+    pub(super) fn text(&self, place: &str) -> String {
+        match self.cast {
+            Some(ty) => format!("{}({place} as {ty})", self.function),
+            None => format!("{}({place})", self.function),
+        }
+    }
+
+    /// For a single number, `bool`, `char` or text of the type `ty`.
+    pub(super) fn of(ty: &Type) -> Option<Self> {
         let stars = number_behind(ty).map_or(0, |_| count_pointers(ty));
         let (function, cast) = match number_behind(ty).unwrap_or(ty) {
             Type::Bool => ("bool_of", None),
@@ -112,7 +139,25 @@ impl<'a> FnChecker<'a> {
     /// Checks `["name": value]` where a `Json` is needed.
     pub(super) fn check_json_object(&mut self, members: &'a [(Expr, Expr)], span: Span) -> ExprInfo {
         let before = self.diagnostics.len();
-        self.check_map_literal(members, Some(&Type::Map(Box::new(Type::Str), Box::new(json()))), span);
+        let lock_start = self.held();
+        for (name, value) in members {
+            let mut text = self.check_expr(name, Some(&Type::Str));
+            self.needs_value(&mut text, name);
+            if super::json::is_name(self.registry, &text.ty) {
+                // The name is a new text, so the value is only read.
+                self.findings.json.push((name.span, Part::Name { stars: count_pointers(&text.ty) }));
+            } else {
+                self.check_value_type(&Type::Str, &mut text, name);
+                self.consume_value(&text, name.span);
+            }
+            self.hold_argument(&text);
+            let mut info = self.check_expr(value, Some(&json()));
+            self.needs_value(&mut info, value);
+            self.check_value_type(&json(), &mut info, value);
+            self.consume_value(&info, value.span);
+            self.hold_argument(&info);
+        }
+        self.unlock_to(lock_start);
         let mut is_right = true;
         for found in &mut self.diagnostics[before..] {
             if let Some((name, _)) = members.iter().find(|(name, _)| name.span == found.span)
@@ -146,16 +191,16 @@ impl<'a> FnChecker<'a> {
         ExprInfo::primitive(json())
     }
 
-    /// Makes a `Json` of `info`, the value of `expr`, if that is possible. Otherwise, the types don't fit.
-    pub(super) fn becomes_json(&mut self, info: &mut ExprInfo, expr: &Expr) -> bool {
+    /// Makes a `Json` of `info`, the value of `expr`, where a `wanted` is needed. False if the types don't fit.
+    pub(super) fn becomes_json(&mut self, wanted: &Type, info: &mut ExprInfo, expr: &'a Expr) -> bool {
         let part = match &expr.kind {
             ExprKind::Literal(Literal::None) => Part::Null,
             // `word.copy()` is still a pointer if `word` is a `&&str`, and a text of its own where that is needed.
             _ if points_to_text(&info.ty) && (gives_text(expr) || copied_by(expr).is_some()) => Part::Value(Given::to("text_of")),
-            _ => match Given::of(&info.ty) {
-                Some(given) => Part::Value(given),
-                None if points_to_text(&info.ty) => {
-                    self.report(needs_copy(&json(), &info.ty, expr));
+            _ => match self.given(wanted, info, expr) {
+                Some(Ok(part)) => part,
+                Some(Err(found)) => {
+                    self.report(*found);
                     *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(json()) };
                     return true;
                 }
@@ -167,8 +212,33 @@ impl<'a> FnChecker<'a> {
         true
     }
 
+    /// How the value `info` of `expr` is given to `std/json`, or what has to change first. None if it can't be a `Json`.
+    fn given(&mut self, wanted: &Type, info: &ExprInfo, expr: &'a Expr) -> Option<Result<Part, Box<Diagnostic>>> {
+        if let Some(given) = Given::of(&info.ty) {
+            return Some(Ok(Part::Value(given)));
+        }
+        let given = Given::any(&info.ty)?;
+        if matches!(wanted, Type::Optional(_)) && matches!(info.ty, Type::Optional(_)) {
+            return Some(Err(Box::new(two_meanings(wanted, &info.ty, expr))));
+        }
+        if let Some(value) = copied_by(expr).filter(|_| !self.has_field_copy(&info.ty)) {
+            let (ty, _) = self.type_of(value);
+            return Some(Ok(Part::Copied { stars: count_pointers(&ty) }));
+        }
+        if only_points(&info.ty) {
+            return Some(Err(Box::new(needs_copy(&json(), &info.ty, expr))));
+        }
+        Some(Ok(Part::Value(given)))
+    }
+
+    /// True for a struct with a field `copy`, which could be a function of the program.
+    fn has_field_copy(&self, ty: &Type) -> bool {
+        let Type::Struct(name) = ty else { return false };
+        self.registry.structs.get(name).is_some_and(|def| def.fields.iter().any(|(field, ..)| field == "copy"))
+    }
+
     /// The same for the `value` at the end of one arm of an `if`, a `when` or a `? :`. Each arm is a `Json` for itself.
-    pub(super) fn arm_becomes_json(&mut self, expected: Option<&Type>, info: &mut ExprInfo, value: Option<&Expr>) {
+    pub(super) fn arm_becomes_json(&mut self, expected: Option<&Type>, info: &mut ExprInfo, value: Option<&'a Expr>) {
         if let (Some(wanted), Some(value)) = (expected.filter(|ty| wants_json(ty)), value)
             && !info.diverges
             && info.ty != Type::Void
@@ -189,16 +259,16 @@ impl<'a> FnChecker<'a> {
     pub(super) fn sides_become_json(
         &mut self,
         expected: Option<&Type>,
-        (before, found, fails): (&Expr, &ExprInfo, bool),
-        (fallback, other): (&Expr, &mut ExprInfo),
+        (before, found, fails): (&'a Expr, &ExprInfo, bool),
+        (fallback, other): (&'a Expr, &mut ExprInfo),
         span: Span,
     ) -> Option<ExprInfo> {
         let wanted = expected.filter(|ty| wants_json(ty) && !found.ty.is_error() && !wants_json(&found.ty))?;
         if is_assignable(self.registry, &found.ty, &other.ty) {
             return None;
         }
-        let Some(given) = Given::of(&found.ty) else {
-            let wrong = match points_to_text(&found.ty) {
+        let Some(given) = Given::any(&found.ty).filter(|_| !only_points(&found.ty)) else {
+            let wrong = match only_points(&found.ty) {
                 true => needs_copy(&json(), &found.ty, before),
                 false => self.wrong_type(&json(), found, None, before.span, Wanted::Here),
             };
@@ -210,9 +280,28 @@ impl<'a> FnChecker<'a> {
     }
 }
 
+/// The `value` in `value.copy()`.
+fn copied_from(kind: ExprKind) -> Result<Expr, ExprKind> {
+    match kind {
+        ExprKind::Call { callee, args } => match callee.kind {
+            ExprKind::Field { object, .. } => Ok(*object),
+            kind => Err(ExprKind::Call { callee: Box::new(Expr { kind, span: callee.span }), args }),
+        },
+        kind => Err(kind),
+    }
+}
+
 /// Whether `expr` is a text in quotes or formatted text. Both become a `str` where one is needed.
 fn gives_text(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Format(_)) || gives_only_quoted(expr)
+}
+
+/// The mistake of an optional where a `wanted` is needed, which is a `Json?`.
+fn two_meanings(wanted: &Type, actual: &Type, expr: &Expr) -> Diagnostic {
+    Diagnostic::error(format!("type mismatch: expected `{wanted}`, found `{actual}`"), expr.span)
+        .with_code("two-meanings")
+        .with_note("an empty one could mean two things here: no value at all, or a null in the JSON")
+        .with_help("for null, put it into a variable that is a `Json` first. For no value, ask with `if let` whether there is one")
 }
 
 /// Writes the calls into the function.
@@ -242,6 +331,15 @@ impl ShortJson<'_> {
         self.call(given.function, vec![value], of)
     }
 
+    /// `function(&value)`, with so many pointers to the value before.
+    fn read(&mut self, function: &str, mut value: Expr, stars: usize, of: Span) -> Expr {
+        let at = value.span;
+        with_stars(&mut value, stars, at);
+        let pointer = ExprKind::Unary { op: UnaryOp::Ref, expr: Box::new(value) };
+        let pointer = self.expr(pointer, at);
+        self.call(function, vec![pointer], of)
+    }
+
     /// A block that only has this value.
     fn block(&mut self, value: Expr) -> Block {
         let span = self.places.place(value.span);
@@ -258,6 +356,11 @@ impl Rewrite for ShortJson<'_> {
         *expr = match (part, value.kind) {
             (Part::Null, _) => self.call("null_of", Vec::new(), span),
             (Part::Value(given), kind) => self.give(Expr { kind, span }, &given),
+            (Part::Copied { stars }, kind) => match copied_from(kind) {
+                Ok(value) => self.read("copy_of", value, stars, span),
+                Err(kind) => Expr { kind, span },
+            },
+            (Part::Name { stars }, kind) => self.read("name_of", Expr { kind, span }, stars, span),
             (Part::Array, kind) => self.call("array_of", vec![Expr { kind, span }], span),
             (Part::Object, ExprKind::Map(members)) => {
                 let members = members.into_iter().map(|(name, value)| {

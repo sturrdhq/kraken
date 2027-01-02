@@ -54,3 +54,31 @@ fn num32_of(value: f32) -> Json {
     if !value.is_finite() { return Json.Num(value as float) }
     return Json.Num(f"{value}".parse_float() else value as float)
 }
+
+/// Makes a `Json` of any value, and takes it apart for that. So its texts move. The JSON is the same as from `stringify`.
+// lint: allow(unused-function)
+fn value_of[T](value: T) -> Json { return take_value(value, 0) }
+
+/// The same for a value that somebody else still needs: `["user": user.copy()]` copies its texts only once.
+// lint: allow(unused-function)
+fn copy_of[T](value: &T) -> Json { return copy_value(value, 0) }
+
+/// Makes a `Json` of a value inside of another one. `level` is how many are around it.
+// lint: allow(unused-function, unused-parameter)
+fn take_value[T](value: T, level: int) -> Json {
+    // The compiler writes this for each type. See `src/checker/json/value.rs`.
+    return Json.Null
+}
+
+// lint: allow(unused-function, unused-parameter)
+fn copy_value[T](value: &T, level: int) -> Json {
+    // The compiler writes this for each type too.
+    return Json.Null
+}
+
+/// The name that `key` is in an object: a number, or a type that is a text in JSON.
+// lint: allow(unused-function, unused-parameter)
+fn name_of[K](key: &K) -> str {
+    // The compiler writes this for each type.
+    return str("")
+}
