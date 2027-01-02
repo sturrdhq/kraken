@@ -10585,7 +10585,14 @@ fn up() -> Up { return Up(n: 1) }
 
     /// These write JSON as it looks. The compiler knows `Json` by its full name, so that needs the real library and can't be put in
     /// one text. `types_beside_json_match_the_compiler` looks at them.
-    const WITH_SHORT_JSON: [&str; 4] = ["fuzz_server.kr", "test_http.kr", "test_json_changes.kr", "test_json_equal.kr"];
+    const WITH_SHORT_JSON: [&str; 12] = [
+        "fuzz_json.kr", "fuzz_server.kr", "fuzz_website.kr", "test_http.kr", "test_json.kr", "test_json_changes.kr",
+        "test_json_defaults.kr", "test_json_equal.kr", "test_json_fields.kr", "test_json_structs.kr", "test_json_tree.kr",
+        "test_website.kr",
+    ];
+
+    /// Modules that write JSON as it looks. Each is compared as the main file of a project.
+    const MODULES_WITH_SHORT_JSON: [&str; 2] = ["website/api.kr", "website/website.kr"];
 
     /// Every program in `stdlib`, each in one text with the modules that it needs.
     pub fn library() -> Vec<(String, String)> {
@@ -10751,7 +10758,7 @@ fn up() -> Up { return Up(n: 1) }
     fn types_beside_json_match_the_compiler() {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
         let mut all: Vec<(String, Project)> = Vec::new();
-        for name in WITH_SHORT_JSON {
+        for name in WITH_SHORT_JSON.into_iter().chain(MODULES_WITH_SHORT_JSON) {
             let project = modules::load(&folder.join(name), &modules::Unsaved::new()).expect("loads");
             all.push((name.to_string(), project));
         }
