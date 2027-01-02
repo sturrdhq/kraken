@@ -1119,12 +1119,13 @@ fn fix_all(
         for fix in others.iter().filter_map(|lint| lint.fix.as_ref()) {
             add(&mut edits, fix);
         }
-        // The short form of JSON is another program for the checker. If that one isn't right, only those stay that are.
-        let of_json: Vec<&Fix> = of_json.iter().filter_map(|lint| lint.fix.as_ref()).collect();
+        // The short form of JSON is another program for the checker. If that one isn't right, only those stay that are. While
+        // there are errors, nobody can tell, so the JSON stays as it is until the others are repaired.
+        let of_json: Vec<&Fix> = of_json.iter().filter_map(|lint| lint.fix.as_ref()).filter(|_| was_right).collect();
         let before = edits.clone();
         let taken: Vec<&Fix> = of_json.into_iter().filter(|fix| add(&mut edits, fix)).collect();
         let is_right = |edits: &[(Span, String)]| check(&apply(&text, edits.to_vec())).is_ok_and(|lints| !has_errors(&lints));
-        if !taken.is_empty() && was_right && !is_right(&edits) {
+        if !taken.is_empty() && !is_right(&edits) {
             applied -= taken.len();
             edits = before;
             for fix in taken {

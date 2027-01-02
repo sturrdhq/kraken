@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use super::json_texts::Names;
 use super::{Fix, Lint, Severity, apply};
 use crate::analysis::{Analysis, JsonPlace};
-use crate::ast::{BinaryOp, Block, CallArg, Expr, ExprKind, Item, Literal, Node, Pattern, Program, Stmt, StmtKind, UnaryOp, WhenArm, in_block};
+use crate::ast::{BinaryOp, Block, CallArg, Expr, ExprKind, Item, Literal, Node, Pattern, Program, Stmt, StmtKind, UnaryOp, WhenArm, in_block, in_expr};
 use crate::span::Span;
 
 pub const RULE: &str = "old-json";
@@ -20,12 +20,22 @@ pub fn advice(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
     let places = analysis.json_places.iter().copied().collect();
     let mut old = OldJson { src, analysis, json, member: Names::of(program, "Member"), places, end: 0, lints: Vec::new() };
     for item in &program.items {
-        if let Item::Test(test) = item {
-            old.end = 0;
-            in_block(&test.body, &mut |node| old.look(node));
+        old.end = 0;
+        let mut functions = item.functions();
+        match item {
+            Item::Test(test) => in_block(&test.body, &mut |node| old.look(node)),
+            Item::Struct(s) => {
+                let defaults = s.fields.iter().filter_map(|field| field.default.as_deref());
+                defaults.for_each(|value| in_expr(value, &mut |node| old.look(node)));
+            }
+            Item::Const(c) => c.value.iter().for_each(|value| in_expr(value, &mut |node| old.look(node))),
+            Item::Trait(t) => functions = &t.functions,
+            _ => {}
         }
-        for function in item.functions() {
+        for function in functions {
             old.end = 0;
+            let defaults = function.params.iter().filter_map(|param| param.default.as_deref());
+            defaults.for_each(|value| in_expr(value, &mut |node| old.look(node)));
             old.loops(&function.body, "return");
             in_block(&function.body, &mut |node| old.look(node));
         }
@@ -448,6 +458,33 @@ mod tests {
         ] {
             check_in_body(body, body, left);
         }
+    }
+
+    #[test]
+    fn values_outside_of_functions() {
+        let before = "struct Page { id: int, more: Json = Json.Null, rows: Json = Json.Array([]), one: Json? = Json.Null }\n\n\
+                      fn show(data: Json = Json.Object([])) -> str { return data.to_text() }\n\n\
+                      trait Shape {\n    fn json(&self, more: Json = Json.Int(1)) -> Json { return Json.Array([Json.Str(str(\"a\")), more]) }\n}";
+        let after = "struct Page { id: int, more: Json = none, rows: Json = [], one: Json? = Json.Null }\n\n\
+                     fn show(data: Json = [:]) -> str { return data.to_text() }\n\n\
+                     trait Shape {\n    fn json(&self, more: Json = 1) -> Json { return [\"a\", more] }\n}";
+        check(before, after, 1);
+    }
+
+    /// Until the other mistakes are repaired, nobody can tell whether the short form means the same.
+    #[test]
+    fn json_stays_while_there_are_errors() {
+        let program = |given: &str, second: &str| {
+            format!("fn f(n: int) -> int {{ return n }}\n\nfn main() {{\n    let a: Json = {second}\n    print(a, f({given}))\n}}")
+        };
+        let stays = |body: String| {
+            let src = format!("{HEAD}{body}\n");
+            assert_eq!(fix_all(&src, |text| Ok(lints(text))).expect("parses"), (src, 0));
+        };
+        // `Json.Num(1)` needs a `1.0`, and `1` would be another value.
+        stays(program("1", "Json.Num(1)"));
+        stays(program("\"text\"", "Json.Array([Json.Null])"));
+        check(&program("1", "Json.Array([Json.Null])"), &program("1", "[none]"), 0);
     }
 
     #[test]
