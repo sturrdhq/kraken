@@ -5745,9 +5745,13 @@ def crashing_pages(program):
     # The memory checkers also end the program with 1.
     if "Sanitizer" in err or "runtime error" in err:
         bad.append(f"a memory checker found something: {err[-2500:]}")
-    # 15 visitors for each way, those with the wrong JSON, and the one that was caught.
-    if (count := len(re.findall(r"^ +--> .*fuzz_server\.kr:\d+:\d+$", err, re.M))) != 15 * len(ways) + 3 * len(wrong_kinds) + 1:
+    # 15 visitors for each way, and the one that was caught.
+    if (count := len(re.findall(r"^ +--> .*fuzz_server\.kr:\d+:\d+$", err, re.M))) != 15 * len(ways) + 1:
         bad.append(f"{count} messages say where it was: {err[-1500:]}")
+    # With the wrong JSON, the library stops, and the lines below say who called it.
+    in_json = r"^ +--> std/json/json\.kr:\d+:\d+\n +in .*wrong_kind\n +called by .*Json\.set at .*\n +called by crash at .*fuzz_server\.kr:\d+:\d+$"
+    if (count := len(re.findall(in_json, err, re.M))) != 3 * len(wrong_kinds):
+        bad.append(f"{count} messages say who changed the wrong JSON: {err[-1500:]}")
     of_json = [f"`set` needs an object, but this JSON is {kind}" for kind in ("an array", "a number", "a text", "true or false")]
     bad += [f"no message has {text!r}: {err[-1500:]}" for text in [*ways.values(), *of_json] if text not in err]
     # While a `Mutex` is locked, what is in it can be half changed. So this ends the program.
