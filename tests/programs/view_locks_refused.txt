@@ -1521,3 +1521,63 @@ fn main() {
     if m.len() > 0 { print(m[0]) }
 }
 //> cannot mutate `l` while it is borrowed
+
+=== a function gets to a list through a pointer to a pointer, and keeps that pointer
+struct FM { a: &mut [&mut [int]], b: &mut [int] }
+
+struct H { a: [&mut [int]], b: &mut &mut [int] }
+
+fn take(x: FM) { x.a.push(x.b) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far0 = &mut far
+    let mut hs = H(a: [], b: &mut far0)
+    take(make(&mut hs))
+    **hs.b = [7, 8, 9]
+    print(hs.a[0])
+}
+//> cannot store a borrow of `far0` into `far0` itself
+
+=== the same, and it keeps a pointer to an item
+struct FM { a: &mut [&int], b: &mut [int] }
+
+struct H { a: [&int], b: &mut &mut [int] }
+
+fn take(x: FM) { x.a.push(&x.b[0]) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far0 = &mut far
+    let mut hs = H(a: [], b: &mut far0)
+    take(make(&mut hs))
+    **hs.b = [7, 8, 9]
+    print(hs.a[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== the same, and it changes the pointer to the list
+struct FM { a: &mut [&[int]], b: &mut &[int] }
+
+struct H { a: [&[int]], b: &mut &mut &[int] }
+
+fn take(x: FM) { *x.b = x.a[0] }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let first = [1, 2, 3]
+    let mut far: &[int] = &first
+    let mut far0 = &mut far
+    if true {
+        let short = [4, 5, 6]
+        let mut hs = H(a: [&short], b: &mut far0)
+        take(make(&mut hs))
+    }
+    print(far)
+}
+//> `make` may store a borrow of `short` in `far0`, which outlives `short`

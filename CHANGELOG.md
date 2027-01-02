@@ -15,6 +15,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Repaired
 
 - **On a Mac, `kraken test` no longer leaves a folder behind for each file with tests.** They were in the folder for temporary files, with names such as `kraken_test_2592_1798879654211554000_0.dSYM`.
+- **A safe program with a pointer to a pointer is no longer refused.** With a `&mut &mut [int]` in a struct, a function that got a `&mut [int]` from it counted as one that could keep something in the pointer on the way there. It only gets to the numbers, so the struct can be used again after the call. And the result of a method that is called through a pointer out of a list, as in `let x = &texts[0]` and then `x.split(" ")`, no longer keeps that list from changing.
 
 ## 0.9.0
 
