@@ -9223,12 +9223,17 @@ pub(crate) mod tests {
     /// The same for a program that needs the library. What the library itself does isn't compared.
     fn compare_with_library(src: &str) -> Option<Vec<(String, Ty, String)>> {
         let main = Path::new("/nowhere/main.kr");
-        let project = modules::load(main, &[(main.to_path_buf(), src.to_string())].into()).ok()?;
+        compare_project(&modules::load(main, &[(main.to_path_buf(), src.to_string())].into()).ok()?)
+    }
+
+    /// The same for the first file of a project.
+    fn compare_project(project: &Project) -> Option<Vec<(String, Ty, String)>> {
+        let src = &project.files[0].source.src;
         let (program, registry, errors) = project.check();
         if project.errors().next().is_some() || !errors.is_empty() {
             return None;
         }
-        let analysis = Analysis::of_project(&project, &project.files[0].program, |_| true);
+        let analysis = Analysis::of_project(project, &project.files[0].program, |_| true);
         let compared = (&program, &registry, &analysis);
         let all = compare_all(src, compared, |_, ours, _, real| {
             (ours.clone(), real.to_string())
@@ -10527,6 +10532,10 @@ fn up() -> Up { return Up(n: 1) }
         (name, args.iter().map(read).collect())
     }
 
+    /// These write JSON as it looks. The compiler knows `Json` by its full name, so that needs the real library and can't be put in
+    /// one text. `types_beside_json_match_the_compiler` looks at them.
+    const WITH_SHORT_JSON: [&str; 1] = ["test_json_changes.kr"];
+
     /// Every program in `stdlib`, each in one text with the modules that it needs.
     pub fn library() -> Vec<(String, String)> {
         let paths = |folder: &Path| -> Vec<PathBuf> {
@@ -10547,7 +10556,7 @@ fn up() -> Up { return Up(n: 1) }
             read.extend(project.files.iter().map(|file| same(&file.path)));
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             // It is about `encode` and `decode`, see `in_one_text`.
-            if name != "test_json_own.kr" {
+            if name != "test_json_own.kr" && !WITH_SHORT_JSON.contains(&&*name) {
                 programs.push((name.to_string(), in_one_text(&project)));
             }
         }
@@ -10685,6 +10694,37 @@ fn up() -> Up { return Up(n: 1) }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         // `fail "too few"` in a lock gives a `str`.
         assert!(errors > 2, "{errors}");
+    }
+
+    #[test]
+    fn types_beside_json_match_the_compiler() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
+        let mut all: Vec<(String, Project)> = Vec::new();
+        for name in WITH_SHORT_JSON {
+            let project = modules::load(&folder.join(name), &modules::Unsaved::new()).expect("loads");
+            all.push((name.to_string(), project));
+        }
+        for (name, src, _) in programs(include_str!("../tests/programs/short_json_run.txt")) {
+            all.push((name.to_string(), modules::tests::project_in(&format!("--- main.kr\n{src}"))));
+        }
+        // The compiler writes `std/json::Json`, and the editor `Json` or `json.Json`.
+        let bare = |ty: &str| {
+            let words = ty.split_inclusive(|c: char| !c.is_alphanumeric() && !"_/.:".contains(c));
+            let last = |word: &str| word.rsplit(['.', ':']).next().unwrap_or(word).to_string();
+            words.map(last).collect::<String>()
+        };
+        let (mut checked, mut wrong) = (0, Vec::new());
+        for (name, project) in &all {
+            for (var, ty, real) in compare_project(project).unwrap_or_else(|| panic!("{name} has to compile")) {
+                let ours = in_compiler(&ty);
+                checked += 1;
+                if !is_same(&bare(&ours), &bare(&real)) {
+                    wrong.push(format!("{var} in {name}: {ours} and {real}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {checked}:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(checked > 100, "{checked}");
     }
 
     const COPIES: &str = "struct P { n: int }\nfn main() {\n    let p = P(n: 1)\n    let one = &p\n    let two = &one\n    let three = &two\n    let a = p.copy()\n    let b = one.copy()\n    let c = two.copy()\n    let d = three.copy()\n    let e = three.copy().copy()\n    let list = [1, 2]\n    let near = &list\n    let far = &near\n    let f = near.copy()\n    let g = far.copy()\n    let text = \"a\"\n    let seen = &text\n    let h = text.copy()\n    let i = seen.copy()\n    print(a.n, b.n, c.n, d.n, e.n, f.len(), g.len(), h, i)\n}\n";
