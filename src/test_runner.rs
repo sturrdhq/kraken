@@ -21,7 +21,7 @@ use crate::lint::Style;
 use crate::manifest::{self, Manifest};
 use crate::modules::Project;
 use crate::span::Diagnostic;
-use crate::{c_code, ir, lexer, modules, parallel_build, parser, print_usage, unknown_option, unused};
+use crate::{c_code, ir, lexer, lint, modules, parallel_build, parser, print_usage, unknown_option, unused};
 
 struct Options {
     paths: Vec<String>,
@@ -74,6 +74,15 @@ enum Stop {
     Mistakes(Vec<Diagnostic>),
     /// The whole message.
     Other(String),
+}
+
+impl Stop {
+    fn in_c(problem: c_code::Problem, project: &Project, style: &Style) -> Stop {
+        match problem {
+            c_code::Problem::InProgram(mistakes) => Stop::Mistakes(mistakes),
+            problem => Stop::Other(problem.render(project, style)),
+        }
+    }
 }
 
 /// A program that was built for tests or examples. Its file is removed in the end.
@@ -331,8 +340,10 @@ impl Runner<'_> {
             errors.iter().map(|error| format!("{}\n\n", project.render_with(error, style))).collect()
         };
         if goal == Goal::Lint {
-            let errors: Vec<_> = project.errors().cloned().collect();
-            let text = if errors.is_empty() { example.lints(&project).concat() } else { show(&project, &errors, &plain) };
+            let mut errors: Vec<_> = project.errors().cloned().collect();
+            let lints = if errors.is_empty() { lint::lints_of(&project) } else { Vec::new() };
+            example.show_in(&mut project, src, &mut errors);
+            let text = show(&project, &errors, &plain) + &lint::as_text(&lints, &project);
             return if text.is_empty() { Err("`kraken lint` finds nothing in this example".to_string()) } else { example.says_all(&text) };
         }
 
@@ -430,7 +441,7 @@ fn compile(project: &Project, path: &str, with_tests: bool, release: bool, style
             return Err(Stop::Mistakes(check_errors));
         }
         if let Err(problem) = c_code::ask(project, &mut registry, release) {
-            return Err(Stop::Other(problem.render(project, style)));
+            return Err(Stop::in_c(problem, project, style));
         }
         let mut module = if with_tests { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
         module.sources = project.shown_sources();
@@ -450,7 +461,7 @@ fn compile(project: &Project, path: &str, with_tests: bool, release: bool, style
     crate::closures_here::keep_here(&mut module, &registry);
     crate::closure_versions::write_out(&mut module);
 
-    let c_parts = c_code::build(project, &registry, &mut module, release).map_err(|problem| Stop::Other(problem.render(project, style)))?;
+    let c_parts = c_code::build(project, &registry, &mut module, release).map_err(|problem| Stop::in_c(problem, project, style))?;
     let built = Built(temp_binary_path());
     let (check_overflow, cpu) = (!release, Cpu::default());
     match parallel_build::build_native(&module, &registry, &built.0, release, check_overflow, with_tests, false, &c_parts, &cpu) {

@@ -12,7 +12,7 @@ use crate::modules::Project;
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::test_runner::what_happened;
 use crate::token::{Token, TokenKind};
-use crate::{lexer, lint, modules, parser};
+use crate::{lexer, modules, parser};
 
 /// What has to happen with an example.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -224,11 +224,6 @@ impl Example {
     /// The file that the compiler reads.
     pub fn text(&self) -> String {
         self.text.clone()
-    }
-
-    /// What `kraken lint` finds, as text.
-    pub fn lints(&self, project: &Project) -> Vec<String> {
-        lint::in_first_file(project)
     }
 
     /// Shows the lines as they are in the library, with everything around them.
