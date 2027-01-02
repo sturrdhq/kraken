@@ -769,11 +769,13 @@ def number_answers(text, value):
 
 
 def json_equal(a, b):
-    """Compares two values as `==` does in Kraken. Python compares an `int` and a `float` exactly too."""
+    """Compares two values as `==` does in Kraken. Python compares an `int` and a `float` exactly too. The order of the names
+    in an object doesn't count, and of a name that is there twice, only the last one does."""
     if type(a) is not type(b):
         return {type(a), type(b)} == {int, float} and a == b
     if isinstance(a, Members):
-        return len(a) == len(b) and all(m == n and json_equal(v, w) for (m, v), (n, w) in zip(a, b))
+        a, b = dict(a), dict(b)
+        return a.keys() == b.keys() and all(json_equal(value, b[name]) for name, value in a.items())
     if isinstance(a, list):
         return len(a) == len(b) and all(map(json_equal, a, b))
     return a == b
