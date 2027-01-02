@@ -108,6 +108,25 @@ fn main() {
 }
 "#;
 
+/// JSON that is written in a call inside of a call, and in a closure inside of a closure.
+fn json_in_json(depth: usize) -> String {
+    let (mut calls, mut closures) = ("[\"id\": 1, \"name\": \"x\"]".to_string(), "[\"id\": 1, \"name\": \"x\"]".to_string());
+    for i in 0..depth {
+        calls = format!("[\"a\": json.stringify(&{calls}), \"b\": {i}]");
+        closures = format!("[\"a\": maybe(|x{i}| {closures}), \"b\": \"t\"]");
+    }
+    let head = "import { Json } from \"std/json\"\nimport \"std/json\"\n\nfn maybe[U](f: fn(int) -> U?) -> U? { return f(1) }\n\n";
+    head.to_string()
+        + &format!("fn main() {{\n    print(json.stringify(&{calls}).len())\n    let all: Json = {closures}\n    print(all)\n}}\n")
+}
+
+/// A few hundred objects in one value. All of it was one function in C, and clang needed 30 s for that.
+fn large_json(count: usize) -> String {
+    let one = |i: usize| format!("        [\"id\": {i}, \"name\": \"name {i}\", \"ok\": {}, \"tags\": [\"a{i}\", \"b\"]],\n", i % 2 == 0);
+    let all: String = (0..count).map(one).collect();
+    format!("import {{ Json }} from \"std/json\"\n\nfn main() {{\n    let all: Json = [\n{all}    ]\n    print(all.to_text().len())\n}}\n")
+}
+
 // One test, because `used` can't tell two programs apart that run at the same time.
 #[test]
 fn large_functions_and_nested_types_need_little() {
@@ -115,13 +134,15 @@ fn large_functions_and_nested_types_need_little() {
     fs::create_dir_all(&dir).unwrap();
     // The first one needed 315 MB, and 35 MB now. The second one took three times as long with each level, 16 billion
     // instructions for 12 of them, and takes 30 million now. The third one took more than 50 seconds with 12 structs. The
-    // time for the last one grew with the square of its length, to more than 77 seconds.
+    // time for the divisions grew with the square of their length, to more than 77 seconds. The calls in the last one took twice
+    // as long with each level.
     let programs = [
         ("values", many_values(1000), true, 15.0),
         ("nested", nested(14), true, 15.0),
         ("mutual", mutual(15), true, 1.0),
         ("pointers", POINTERS_IN_LOOPS.to_string(), false, 1.0),
         ("divisions", divisions(1500), true, 15.0),
+        ("json_in_json", json_in_json(24), true, 2.0),
     ];
     for (name, source, is_right, limit) in programs {
         let file = dir.join(format!("{name}.kr"));
@@ -134,5 +155,15 @@ fn large_functions_and_nested_types_need_little() {
         assert!(mb < 120, "{name}: {mb} MB");
         assert!(after - before < limit, "{name}: {} s", after - before);
     }
+    // The time of clang counts here. It is 2 s on a fast computer, and was 31 s.
+    let file = dir.join("large_json.kr");
+    fs::write(&file, large_json(400)).unwrap();
+    let (before, _) = used();
+    let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+    let out = kraken.args(["build", "--release"]).arg(&file).arg("-o").arg(dir.join("large_json")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (after, _) = used();
+    println!("large_json: {:.2} s", after - before);
+    assert!(after - before < 20.0, "large_json: {} s", after - before);
     let _ = fs::remove_dir_all(&dir);
 }

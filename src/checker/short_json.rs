@@ -10,6 +10,8 @@
 //!
 //! Without a type, `["a": 1]` stays a map, and `none` no value.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::defaults::Copies;
 use super::generics::{Rewrite, Template, is_known, mentions};
 use super::json::{JSON, Way, problem, unknown_types};
@@ -92,6 +94,16 @@ fn leads_to_json(ty: &Type) -> bool {
         Type::Ref { inner, .. } | Type::Optional(inner) => leads_to_json(inner),
         _ => *ty == json(),
     }
+}
+
+/// Whether the value at a place is right as a type, see `is_right_as`.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct Question {
+    at: Span,
+    expected: Option<Type>,
+    has_to_fit: bool,
+    /// The types of all variables there, as one number.
+    types: u64,
 }
 
 /// The type of a written number that is too large for an `int`. A `Json` keeps all of its digits.
@@ -335,6 +347,16 @@ impl<'a> FnChecker<'a> {
 
     /// Whether `value` has no mistake where the type `expected` is known, and if `has_to_fit`, whether it has this type.
     pub(super) fn is_right_as(&mut self, value: &'a Expr, expected: Option<&Type>, has_to_fit: bool) -> bool {
+        // In `json.stringify(&["a": json.stringify(&["b": 1])])`, each call asks again for all that are inside of it. Only other
+        // types of the variables, such as `x` in a `|x|` around it, could give another answer.
+        let question = expected.is_none_or(leads_to_json).then(|| {
+            let mut types = DefaultHasher::new();
+            self.vars.iter().for_each(|var| var.ty.hash(&mut types));
+            Question { at: value.span, expected: expected.cloned(), has_to_fit, types: types.finish() }
+        });
+        if let Some(known) = question.as_ref().and_then(|question| self.tried.get(question)) {
+            return *known;
+        }
         // What was found for the closures inside of it can be another type the next time.
         let probed = self.probed.clone();
         let (is_right, _) = self.try_out(|me| {
@@ -346,6 +368,9 @@ impl<'a> FnChecker<'a> {
             me.diagnostics.len() == before && is_known(&info.ty)
         });
         self.probed = probed;
+        if let Some(question) = question {
+            self.tried.insert(question, is_right);
+        }
         is_right
     }
 

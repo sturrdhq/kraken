@@ -1056,6 +1056,8 @@ struct FnChecker<'a> {
     closing: HashSet<Type>,
     /// The type of each argument that was looked at to work out a type parameter.
     probed: HashMap<Span, (Type, bool)>,
+    /// What `is_right_as` has found out.
+    tried: HashMap<short_json::Question, bool>,
     /// The type parameters of the function that is called right now that a closure can make nothing, see `nothing`.
     open_results: Vec<String>,
     /// The type parameters of that function that are a `Json` if only a closure would say what they are, see `short_json`.
@@ -1163,6 +1165,7 @@ impl<'a> FnChecker<'a> {
             two_names: false,
             closing: HashSet::new(),
             probed: HashMap::new(),
+            tried: HashMap::new(),
             open_results: Vec::new(),
             json_results: Vec::new(),
             can_give_nothing: HashSet::new(),
