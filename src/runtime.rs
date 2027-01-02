@@ -2295,78 +2295,90 @@ KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
     return kr_utf8_is_valid(s.ptr, s.len);
 }
 
-KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
+/* The most bytes for one call of `read` or `write`: macOS refuses more than 2 GB. */
+#ifndef KR_SYS_MOST /* a test makes this small */
+#define KR_SYS_MOST ((size_t)1 << 30)
+#endif
+
+#define KR_READ_TOO_LARGE (-1)
+
+/* Reads until the end. `size` is what the system says the size is, and only a guess: a file can change while this reads it,
+ * and files in /proc and pipes say 0. Returns 0, the `errno` of the system, or KR_READ_TOO_LARGE for more than `max` bytes.
+ * After an error, `out` is empty.
+ *
+ * Not inline: its 4,096 bytes of stack would be in the function of the program that reads, and functions that call each other
+ * then get 2,600 levels deep instead of 137,000. */
+KR_UNUSED KR_NOINLINE static int kr_read_to_end(int fd, size_t size, size_t max, KrStr* out) {
+    KrStr got = {NULL, 0, size < max ? size : max};
+    got.ptr = (uint8_t*)kr_xmalloc(got.cap);
+    int err = 0;
+    for (;;) {
+        /* With a full block, this mostly finds the end, and then the block doesn't have to grow for it. It has room for a page
+         * because some files in /proc/sys only answer the first read, and with less room they leave out the rest. */
+        uint8_t piece[4096];
+        bool is_full = got.len == got.cap;
+        size_t room = is_full ? sizeof(piece) : got.cap - got.len;
+        if (room > KR_SYS_MOST) room = KR_SYS_MOST;
+        ssize_t n = read(fd, is_full ? piece : got.ptr + got.len, room);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            err = errno;
+            break;
+        }
+        if ((size_t)n > max - got.len) {
+            err = KR_READ_TOO_LARGE;
+            break;
+        }
+        if (is_full) {
+            size_t cap = got.len + (size_t)n;
+            if (cap < got.cap * 2u) cap = got.cap * 2u;
+            got.ptr = (uint8_t*)kr_xrealloc(got.ptr, got.cap, cap);
+            got.cap = cap;
+            memcpy(got.ptr + got.len, piece, (size_t)n);
+        }
+        got.len += (size_t)n;
+    }
+    if (err != 0 || got.len == 0) kr_str_drop(&got);
+    *out = got;
+    return err;
+}
+
+/* What does not say its size, such as a pipe or a device, may never end. */
+#define KR_READ_UNKNOWN_MOST ((size_t)64 << 20)
+
+KR_UNUSED static KrRes_str_strview kr_read_file_failed(const char* why) {
     KrRes_str_strview res;
+    res.is_ok = false;
+    res.u.err = kr_strview_lit(why, strlen(why));
+    return res;
+}
+
+/* Not inline, because of its `struct stat`, see `kr_read_to_end`. */
+KR_UNUSED KR_NOINLINE static KrRes_str_strview kr_read_file(KrStrView path) {
     /* C ends a path at the first zero byte, so "secret.txt\0.png" would open
      * "secret.txt". */
-    if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) {
-        res.is_ok = false;
-        res.u.err = kr_strview_lit("path contains a zero byte", 25);
-        return res;
-    }
+    if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) return kr_read_file_failed("path contains a zero byte");
     size_t cpath_sz = path.len + 1u;
     char* cpath = (char*)kr_xmalloc(cpath_sz);
     if (path.len > 0) memcpy(cpath, path.ptr, path.len);
     cpath[path.len] = '\0';
-
-    FILE* f = fopen(cpath, "rb");
+    int fd;
+    do fd = open(cpath, O_RDONLY | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
     kr_free(cpath, cpath_sz);
-    if (!f) {
-        res.is_ok = false;
-        res.u.err = kr_strview_lit("could not open file", 19);
-        return res;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        res.is_ok = false;
-        res.u.err = kr_strview_lit("could not seek file", 19);
-        return res;
-    }
-    long fsize = ftell(f);
-    /* Some Linux disks report the largest size for a folder. */
-    if (fsize < 0 || fsize == LONG_MAX) {
-        fclose(f);
-        res.is_ok = false;
-        res.u.err = kr_strview_lit("could not determine file size", 29);
-        return res;
-    }
-    rewind(f);
-
-    size_t sz = (size_t)fsize;
-    KrStr s;
-    s.len = sz;
-    s.cap = sz;
-    if (sz == 0) {
-        s.ptr = NULL;
-        /* An empty folder has size 0 too, but reading it is an error. */
-        (void)fgetc(f);
-        if (ferror(f)) {
-            fclose(f);
-            res.is_ok = false;
-            res.u.err = kr_strview_lit("error reading file", 18);
-            return res;
-        }
-    } else {
-        s.ptr = (uint8_t*)kr_xmalloc(sz);
-        size_t got = fread(s.ptr, 1, sz, f);
-        if (got != sz && ferror(f)) {
-            fclose(f);
-            kr_str_drop(&s);
-            res.is_ok = false;
-            res.u.err = kr_strview_lit("error reading file", 18);
-            return res;
-        }
-        s.len = got;
-    }
-    fclose(f);
-    if (!kr_utf8_valid(kr_str_as_view(&s))) {
-        kr_str_drop(&s);
-        res.is_ok = false;
-        res.u.err = kr_strview_lit("file is not valid UTF-8 text", 28);
-        return res;
+    if (fd < 0) return kr_read_file_failed("could not open file");
+    struct stat st;
+    size_t size = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 ? (size_t)st.st_size : 0;
+    KrRes_str_strview res;
+    int err = kr_read_to_end(fd, size, size + KR_READ_UNKNOWN_MOST, &res.u.ok);
+    close(fd);
+    if (err != 0) return kr_read_file_failed(err == KR_READ_TOO_LARGE ? "file is larger than allowed" : "error reading file");
+    if (!kr_utf8_valid(kr_str_as_view(&res.u.ok))) {
+        kr_str_drop(&res.u.ok);
+        return kr_read_file_failed("file is not valid UTF-8 text");
     }
     res.is_ok = true;
-    res.u.ok = s;
     return res;
 }
 
@@ -3749,6 +3761,56 @@ fn main() {
                  error: file is not valid UTF-8 text\n\
                  error: file is not valid UTF-8 text\n\
                  a folder is not a file\n",
+                "{name}"
+            );
+        }
+    }
+
+    /// A pipe and the files in `/proc` and `/sys` say that their size is 0, and `/dev/zero` never ends.
+    #[test]
+    fn read_file_reads_until_the_end_whatever_the_size_says() {
+        let source = kraken_to_c(
+            "fn show(path: &str) {\n\
+             \x20   let text = read_file(path) else err {\n\
+             \x20       print(path, \"error:\", err)\n\
+             \x20       return\n\
+             \x20   }\n\
+             \x20   print(path, text.len() > 20 ? \"long\" : text.trim())\n\
+             }\n\
+             fn main() {\n\
+             \x20   let piped = read_file(\"pipe\") else err { str(err) }\n\
+             \x20   print(piped.len(), piped.ends_with(\"the end\"))\n\
+             \x20   show(\"/dev/null\")\n\
+             \x20   show(\"/dev/zero\")\n\
+             \x20   show(\"/proc/self/status\")\n\
+             \x20   show(\"/sys/kernel/mm/transparent_hugepage/enabled\")\n\
+             }\n",
+        );
+        let dir = TempDir::new("read_to_end");
+        let pipe = dir.0.join("pipe");
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let text = "a line\n".repeat(30_000) + "the end";
+        let linux = if cfg!(target_os = "linux") {
+            let pages = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled");
+            let pages = pages.map_or("error: could not open file".to_string(), |text| {
+                if text.len() > 20 { "long".to_string() } else { text.trim().to_string() }
+            });
+            format!("/proc/self/status long\n/sys/kernel/mm/transparent_hugepage/enabled {pages}\n")
+        } else {
+            "/proc/self/status error: could not open file\n\
+             /sys/kernel/mm/transparent_hugepage/enabled error: could not open file\n"
+                .to_string()
+        };
+        for (name, flags) in [("end_fast", &["-O3"][..]), ("end_checked", SANITIZE)] {
+            let bin = dir.build(name, &source, flags);
+            let out = std::thread::scope(|scope| {
+                scope.spawn(|| fs::write(&pipe, &text).unwrap());
+                Command::new(&bin).current_dir(&dir.0).output_in_time().unwrap()
+            });
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{name}");
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("{} true\n/dev/null \n/dev/zero error: file is larger than allowed\n{linux}", text.len()),
                 "{name}"
             );
         }

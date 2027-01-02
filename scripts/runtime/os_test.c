@@ -100,7 +100,46 @@ static void check_file(const char* path, KrStrView wanted) {
     kr_str_drop(&got);
 }
 
+/* The system says another size than the file has: it grows or gets shorter while this reads it, or it says 0. */
+static void wrong_sizes(void) {
+    static const size_t lens[] = {1, 10, 4095, 4096, 4097, 9000, 100000};
+    for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+        size_t len = lens[i];
+        KrStr all = {NULL, 0, 0};
+        for (size_t j = 0; j < len; j++) kr_text_add(&all, (KrStrView){(uint8_t[]){(uint8_t)(j % 251)}, 1});
+        CHECK(kr_fs_write(lit("sized"), view(&all)) == 0, "write");
+        const size_t sizes[] = {0, 1, len / 2, len - 1, len, len + 1, len * 3};
+        for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); j++) {
+            for (size_t less = 0; less < 2; less++) {
+                int fd = open("sized", O_RDONLY | O_CLOEXEC);
+                KrStr got;
+                int err = kr_sys_read_all(fd, sizes[j], len - less, &got);
+                if (less) CHECK(err == KR_ERR_TOO_LARGE && got.ptr == NULL, "one byte more than allowed");
+                else CHECK(err == 0 && kr_str_eq(got, all), "all of it, whatever the size says");
+                /* A file that has the size it says needs no more memory than that. */
+                if (!less && sizes[j] == len) CHECK(got.cap == len, "no byte too many");
+                kr_str_drop(&got);
+                close(fd);
+            }
+        }
+        kr_str_drop(&all);
+    }
+    CHECK(kr_fs_remove(lit("sized")) == 0, "remove");
+#if defined(__linux__)
+    /* This one says 0 as well, and only answers the first read. What comes after that is lost. */
+    char whole[4096];
+    int fd = open("/proc/sys/net/ipv4/tcp_rmem", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && KR_SYS_MOST >= sizeof(whole)) {
+        ssize_t n = read(fd, whole, sizeof(whole));
+        CHECK(n > 16, "three numbers");
+        check_file("/proc/sys/net/ipv4/tcp_rmem", (KrStrView){(uint8_t*)whole, (size_t)n});
+    }
+    if (fd >= 0) close(fd);
+#endif
+}
+
 static void fs_files(void) {
+    wrong_sizes();
     KrStr got;
     KrStr large = {NULL, 0, 0};
     for (int i = 0; i < 40000; i++) kr_text_add_char(&large, (uint32_t)(i % 5000 + 1));
@@ -479,7 +518,7 @@ static void fs_whole(void) {
     CHECK(kr_fs_read(lit("w"), SIZE_MAX, &got) == KR_ERR_TOO_LARGE && got.ptr == NULL, "too large");
     CHECK(kr_fs_read_text(lit("w"), SIZE_MAX, &got) == KR_ERR_TOO_LARGE && got.ptr == NULL, "too large");
     if (KR_SYS_MOST > 1000) { /* or it takes very long */
-        size_t size = KR_FS_UNKNOWN_MOST + 1000000;
+        size_t size = KR_READ_UNKNOWN_MOST + 1000000;
         size_t n;
         int fd;
         make_large("w", size);
@@ -493,7 +532,7 @@ static void fs_whole(void) {
         CHECK(kr_fs_read_text(lit("w"), SIZE_MAX, &got) == 0 && got.len == size + 3, "a large file");
         CHECK(memcmp(got.ptr + size, "end", 3) == 0 && got.cap < size + size / 4, "no more memory");
         kr_str_drop(&got);
-        CHECK(kr_fs_read(lit("w"), KR_FS_UNKNOWN_MOST, &got) == KR_ERR_TOO_LARGE, "an own limit");
+        CHECK(kr_fs_read(lit("w"), KR_READ_UNKNOWN_MOST, &got) == KR_ERR_TOO_LARGE, "an own limit");
         CHECK(kr_fs_read(lit("/dev/zero"), SIZE_MAX, &got) == KR_ERR_TOO_LARGE, "a file without an end");
     }
     CHECK(kr_fs_remove(lit("w")) == 0, "remove");

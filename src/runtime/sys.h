@@ -237,10 +237,6 @@ KR_UNUSED static KrStr kr_sys_random_bytes(size_t len) {
  * A signal can interrupt any of these calls, which is not an error, so they try
  * again. macOS refuses more than 2 GB at once. */
 
-#ifndef KR_SYS_MOST /* a test makes this small */
-#define KR_SYS_MOST ((size_t)1 << 30)
-#endif
-
 /* Returns how many bytes it read, 0 at the end, or -1 with `errno`. */
 KR_UNUSED static ssize_t kr_sys_read(int fd, void* to, size_t len) {
     ssize_t n;
@@ -363,31 +359,10 @@ KR_UNUSED static int kr_sys_pipe(int ends[2]) {
     return err;
 }
 
-/* Reads until the end. `size` is what the system says the size is. That is only
- * a guess: a file can grow, and files in /proc say 0. */
+/* Reads until the end, whatever `size` says. See `kr_read_to_end`. */
 KR_UNUSED static int kr_sys_read_all(int fd, size_t size, size_t max, KrStr* out) {
-    KrStr got = {NULL, 0, 0};
-    int err = 0;
-    size_t guess = size < max ? size : max;
-    /* The one byte more finds the end without making the block larger. */
-    kr_text_reserve(&got, guess + 1u);
-    for (;;) {
-        kr_text_reserve(&got, 1);
-        ssize_t n = kr_sys_read(fd, got.ptr + got.len, got.cap - got.len);
-        if (n == 0) break;
-        if (n < 0) {
-            err = errno;
-            break;
-        }
-        got.len += (size_t)n;
-        if (got.len > max) {
-            err = KR_ERR_TOO_LARGE;
-            break;
-        }
-    }
-    if (err != 0 || got.len == 0) kr_str_drop(&got);
-    *out = got;
-    return err;
+    int err = kr_read_to_end(fd, size, max, out);
+    return err == KR_READ_TOO_LARGE ? KR_ERR_TOO_LARGE : err;
 }
 
 /* ---- What this program may use ---- */
@@ -418,8 +393,11 @@ typedef int64_t (*KrSysGroupLimit)(const char* group, bool old);
 /* A container or a service can have less than the computer has. Each group is a folder in
  * `root`, and all groups around ours count too. `mine` is a file that says which one is ours,
  * with lines like "4:cpu,cpuacct:/a/b" (v1) and "0::/a/b" (v2). `kind` is "cpu" or "memory".
- * This only looks in the usual place for the groups. */
-KR_UNUSED static int64_t kr_sys_group_limit(const char* root, const char* mine, const char* kind,
+ * This only looks in the usual place for the groups.
+ *
+ * Not inline: it has 12 KB on the stack, and they would be in the function of the program that reads a file. Functions that
+ * call each other then only get 900 levels deep. */
+KR_UNUSED KR_NOINLINE static int64_t kr_sys_group_limit(const char* root, const char* mine, const char* kind,
                                             KrSysGroupLimit limit_of) {
     char text[8192];
     char group[PATH_MAX];

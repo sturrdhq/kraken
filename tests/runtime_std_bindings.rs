@@ -1154,3 +1154,48 @@ fn main() {
         String::from_utf8_lossy(&lint.stdout)
     );
 }
+
+/// The reader has 4,096 bytes on the stack, and on Linux, what finds out how much memory there is has 12 KB. They don't belong
+/// into the functions of the program: clang doesn't put them into one that calls itself, but it did if two functions call each
+/// other, as in a parser with files that name others. With `fs.read_file` they got 900 levels deep on Linux in Kraken 0.9.
+#[test]
+fn functions_that_read_files_can_call_each_other_very_deep() {
+    for (import, read, levels) in [("", "read_file", "60000"), ("import \"std/fs\"\n", "fs.read_file", "20000")] {
+        let dir = temp_dir("deep");
+        fs::write(dir.join("small.txt"), "x").unwrap();
+        let code = format!(
+            "import \"std/os\"\n{import}
+fn of_file(level: int, n: &mut int) -> int {{
+    let text = {read}(\"small.txt\") else \"\"
+    *n += text.len() as int
+    if level % 2 == 0 {{ return of_part(level, n) + 1 }}
+    return of_list(level, n) + of_part(0, n)
+}}
+
+fn of_part(level: int, n: &mut int) -> int {{
+    if level <= 0 {{ return 0 }}
+    if level % 3 == 0 {{ return of_list(level - 1, n) + 1 }}
+    return of_file(level - 1, n) + 1
+}}
+
+fn of_list(level: int, n: &mut int) -> int {{
+    if level <= 0 {{ return 0 }}
+    if level % 5 == 0 {{ return of_part(level - 1, n) + 2 }}
+    return of_file(level - 1, n) + 2
+}}
+
+fn main() {{
+    let mut n = 0
+    let sum = of_file(os.args()[1].parse_int() else 0, &mut n)
+    print(sum > 0, n > 0)
+}}
+"
+        );
+        fs::write(dir.join("main.kr"), code).unwrap();
+        let built = Command::new(kraken_bin()).args(["build", "--release", "main.kr", "-o", "app"]).current_dir(&dir).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let ran = Command::new(dir.join("app")).arg(levels).current_dir(&dir).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "true true\n", "{read}: {}", String::from_utf8_lossy(&ran.stderr));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
