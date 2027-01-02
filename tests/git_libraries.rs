@@ -1675,6 +1675,19 @@ fn publish_a_library() {
     computer.write("work/src/new.kr", "pub fn blue() -> int { return 34 }\n");
     publish().says(&["`src/new.kr` is not the same here"]);
     fs::remove_file(computer.0.join("work/src/new.kr")).expect("is there");
+    // What the website shows comes from the tag too.
+    computer.write("work/README.md", "# More colors\n");
+    publish().says(&["`README.md` is not the same here as in 1.4.0 at github.com/ada/colors", "raise `version`"]);
+    computer.write("work/README.md", "# Colors\n");
+    toml("listed = false\n");
+    publish().says(&["`kraken.toml` is not the same here"]);
+    toml("");
+    computer.write("work/LICENSE", "MIT, from 2027\n");
+    publish().says(&["`LICENSE` is not the same here"]);
+    computer.write("work/LICENSE", "MIT\n");
+    computer.write("work/LICENSE-APACHE", "Apache\n");
+    publish().says(&["`LICENSE-APACHE` is not the same here"]);
+    fs::remove_file(computer.0.join("work/LICENSE-APACHE")).expect("is there");
     assert_eq!(computer.read("asked"), "");
 
     // The website.

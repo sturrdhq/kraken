@@ -4,8 +4,11 @@
 //! So everything that the C files of a library have for others gets another name in their object files, and in those of the
 //! small functions that call them. The C files of the program itself keep their names, because a C library can want to
 //! find something in them.
+//!
+//! One thing stays as in C: a library can offer a default with `__attribute__((weak))`, and a program replaces it with a
+//! function or a variable of the same name. So such a name stays as it is in a library if the C files of the program have it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -57,6 +60,15 @@ fn read(object: &Path) -> Result<Binary, Failure> {
     fs::read(object).ok().and_then(Binary::read).ok_or_else(|| unreadable(object))
 }
 
+/// What the C files of a part have and need.
+#[derive(Default)]
+struct Found {
+    given: HashSet<String>,
+    /// What is more than a default in one of its files.
+    strong: HashSet<String>,
+    needs: HashSet<String>,
+}
+
 /// Gives each library its own names. A mistake is what can't be solved like that.
 pub fn separate(parts: &[Part]) -> Result<Vec<Separated>, Failure> {
     let as_it_is = |part: &Part| Separated {
@@ -69,14 +81,13 @@ pub fn separate(parts: &[Part]) -> Result<Vec<Separated>, Failure> {
     }
     let mut classes: HashMap<String, (usize, &str)> = HashMap::new();
     let mut of_program: HashMap<String, &str> = HashMap::new();
-    let mut needed: Vec<HashSet<String>> = Vec::new();
-    let mut all = Vec::new();
+    let mut all_found = Vec::new();
     for (at, part) in parts.iter().enumerate() {
-        let mut names = HashSet::new();
-        let mut needs = part.called.clone();
+        let mut found = Found { needs: part.called.clone(), ..Found::default() };
         for (object, file) in &part.sources {
             let object = read(object)?;
-            needs.extend(object.needed().into_iter().map(str::to_string));
+            found.needs.extend(object.needed().into_iter().map(str::to_string));
+            let defaults = object.defaults();
             for name in object.given() {
                 if let Some(class) = name.strip_prefix(CLASS) {
                     // The linker says it if both are in the same part.
@@ -91,17 +102,28 @@ pub fn separate(parts: &[Part]) -> Result<Vec<Separated>, Failure> {
                 if part.library.is_none() {
                     of_program.insert(name.to_string(), file);
                 } else if !name.starts_with(OF_CLASSES) && !SAME_IN_ALL.iter().any(|start| name.starts_with(start)) {
-                    names.insert(name.to_string());
+                    found.given.insert(name.to_string());
+                    if !defaults.contains(name) {
+                        found.strong.insert(name.to_string());
+                    }
                 }
             }
         }
         for object in &part.small {
-            needs.extend(read(object)?.needed().into_iter().map(str::to_string));
+            found.needs.extend(read(object)?.needed().into_iter().map(str::to_string));
         }
-        needs.retain(|name| !names.contains(name));
+        found.needs.retain(|name| !found.given.contains(name));
+        all_found.push(found);
+    }
+    let mut all = Vec::new();
+    let mut needed = Vec::new();
+    for (part, Found { given, strong, needs }) in parts.iter().zip(all_found) {
+        // Now all names of the program are known.
+        let (replaced, names): (HashSet<String>, HashSet<String>) =
+            given.into_iter().partition(|name| !strong.contains(name) && of_program.contains_key(name));
         needed.push(needs);
         all.push(match part.library {
-            Some(library) if !names.is_empty() => rename(&library.path, part, names)?,
+            Some(library) if !names.is_empty() => rename(&library.path, part, names, &BTreeSet::from_iter(replaced))?,
             _ => as_it_is(part),
         });
     }
@@ -121,13 +143,18 @@ fn in_part(part: &Part, file: &str) -> String {
     if part.library.is_some() { file.to_string() } else { format!("{file} of this program") }
 }
 
-/// Makes the objects of a library with the new names, or finds them in the cache.
-fn rename(library: &str, part: &Part, names: HashSet<String>) -> Result<Separated, Failure> {
+/// Makes the objects of a library with the new names, or finds them in the cache. What the program replaces keeps its name.
+fn rename(library: &str, part: &Part, names: HashSet<String>, replaced: &BTreeSet<String>) -> Result<Separated, Failure> {
     let objects: Vec<&PathBuf> = part.sources.iter().map(|(object, _)| *object).chain(part.small.iter().copied()).collect();
     let mut key = Sha256::new();
     // The number is for the form of the names.
     for text in ["1", library] {
         key.update(text.as_bytes());
+        key.update(b"\0");
+    }
+    // The same library can be in another program, which replaces something else.
+    for name in replaced {
+        key.update(name.as_bytes());
         key.update(b"\0");
     }
     for object in &objects {

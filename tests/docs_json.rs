@@ -140,6 +140,23 @@ fn everything_about_a_library() {
     assert!(found.get("checksum").as_str().is_some_and(|sum| sum.starts_with("sha256:") && sum.len() == 71), "{}", found.get("checksum"));
 }
 
+/// The website runs this where no program can have a socket, not even a pair that leads nowhere.
+#[test]
+#[cfg(target_os = "linux")]
+fn without_any_socket() {
+    let folder = Folder::new();
+    folder.publish("example.com/ada/log", "0.2.0", LOG);
+    folder.write("refuse.c", "#include <errno.h>\n#include <unistd.h>\nstatic int no(void) { write(2, \"SOCKET\\n\", 7); errno = EACCES; return -1; }\nint socket(int a, int b, int c) { (void)a, (void)b, (void)c; return no(); }\nint socketpair(int a, int b, int c, int d[2]) { (void)a, (void)b, (void)c, (void)d; return no(); }\n");
+    let made = Command::new("clang").args(["-shared", "-fPIC", "-o", "refuse.so", "refuse.c"]).current_dir(&folder.0).status();
+    assert!(made.expect("starts clang").success());
+    folder.packs(&[("example.com/ada/log", "0.2.0")]);
+    let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+    kraken.args(["docs", "--json", "--packs", "packs"]).current_dir(folder.0.join("job")).env("TMPDIR", folder.0.join("job"));
+    let said = kraken.env("LD_PRELOAD", folder.0.join("refuse.so")).output().expect("starts kraken");
+    assert!(said.status.success() && said.stderr.is_empty(), "{}", text(&said.stderr));
+    assert!(Json::parse(&text(&said.stdout)).is_ok_and(|json| json.get("modules").as_arr().len() == 2), "{}", text(&said.stdout));
+}
+
 #[test]
 fn libraries_that_are_missing() {
     let folder = Folder::new();
