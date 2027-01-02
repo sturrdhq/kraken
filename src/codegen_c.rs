@@ -15637,9 +15637,9 @@ fn bit_count(op: IntUnaryOp, it: IntType, v: &str) -> String {
                 "{high} != 0 ? __builtin_clzll({high}) : {low} != 0 ? 64 + __builtin_clzll({low}) : 128"
             ),
             IntUnaryOp::TrailingZeros => format!(
-                "{low} != 0 ? __builtin_ctzll({low}) : {high} != 0 ? 64 + __builtin_ctzll({high}) : 128"
+                "{low} != 0 ? __builtin_ctzll({low}) : 64 + ({high} != 0 ? __builtin_ctzll({high}) : 64)"
             ),
-            _ => format!("__builtin_popcountll({high}) + __builtin_popcountll({low})"),
+            _ => format!("KR_COUNT_ONES_128({v})"),
         };
     }
     let (wide, room, end) = if bits == 64 { ("uint64_t", 64, "ll") } else { ("uint32_t", 32, "") };

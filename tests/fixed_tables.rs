@@ -178,3 +178,24 @@ fn c_gets_a_list_of_its_own() {
     // Only `only_read` has one, with two lists in it.
     assert_eq!(tables.len(), 3, "{tables:?}");
 }
+
+/// A value that becomes a `Json` begins where the call in it begins, and both are noted as calls. Their order came from
+/// a hash map, so two functions changed places from one build to the next.
+#[test]
+fn a_program_gives_the_same_c_code_each_time() {
+    const PROGRAM: &str = r#"import { Json } from "std/json"
+struct User { tags: [str] }
+fn each[T, U](values: &[T], show: fn(&T) -> [U]) -> [U] {
+    let mut shown: [U] = []
+    for value in values { shown.append(show(value)) }
+    return shown
+}
+fn main() {
+    let all = [User(tags: ["a"])]
+    let tags: Json = each(&all, |u| u.tags.copy())
+    print(tags.to_text())
+}
+"#;
+    let first = c_code(PROGRAM);
+    assert!((0..15).all(|_| c_code(PROGRAM) == first), "the same program gave two different ones");
+}

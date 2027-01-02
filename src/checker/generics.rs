@@ -1836,7 +1836,8 @@ impl<'p> ProgramChecker<'p> {
         self.private_in_json.extend(findings.private_in_json.into_iter().map(|p| (caller.to_string(), p)));
         self.types_in_brackets.extend(findings.types_in_brackets);
         let mut calls: Vec<(Span, String)> = findings.calls.into_iter().collect();
-        calls.sort_by_key(|(span, _)| span.start);
+        // A value that becomes a `Json` begins where the call in it begins.
+        calls.sort_by_key(|(span, _)| (span.start, span.end));
         match kind {
             BodyKind::Version => {
                 let called = calls.iter().map(|(_, key)| key);

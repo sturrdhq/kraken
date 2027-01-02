@@ -44,6 +44,15 @@ pub static KRAKEN_RUNTIME_H: &str = concat!(
 typedef __int128 kr_i128;
 typedef unsigned __int128 kr_u128;
 
+#ifndef __has_builtin
+#define __has_builtin(x) 0
+#endif
+#if __has_builtin(__builtin_popcountg)
+#define KR_COUNT_ONES_128(x) __builtin_popcountg((kr_u128)(x))
+#else
+#define KR_COUNT_ONES_128(x) (__builtin_popcountll((uint64_t)((kr_u128)(x) >> 64)) + __builtin_popcountll((uint64_t)(x)))
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
