@@ -107,7 +107,7 @@ struct Usage {
 
 const COMMANDS: [Usage; 20] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
-    Usage { name: "docs", text: "usage: kraken docs [<name>] [--page [<page>]]\n       kraken docs --json [--packs <file>]", options: &["--page", "--json", "--packs"] },
+    Usage { name: "docs", text: "usage: kraken docs [<name>] [--page [<page>]]\n       kraken docs --html\n       kraken docs --json [--packs <file>]", options: &["--page", "--html", "--json", "--packs"] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
     Usage {
@@ -248,6 +248,15 @@ fn run_command() {
 }
 
 fn run_docs(args: &[String]) {
+    if args.iter().any(|arg| arg == "--html") {
+        if args.len() > 1 {
+            usage("docs");
+        }
+        releases::allow_downloads();
+        let first = docs::pages::write(&open_project("docs", ErrorFormat::Human)).unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human));
+        let _ = writeln!(io::stdout(), "{}", first.display());
+        return;
+    }
     if args.iter().any(|arg| arg == "--json" || arg == "--packs") {
         // This is for programs, so it takes nothing else.
         let json = match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {

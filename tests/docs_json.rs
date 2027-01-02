@@ -258,3 +258,40 @@ fn the_same_in_the_folder_of_the_library() {
         assert!(err.starts_with("usage: kraken docs"), "{args:?}: {err}");
     }
 }
+
+/// The pages as the website shows them. A page of a module that is gone doesn't stay.
+#[test]
+fn pages_for_the_author() {
+    let folder = Folder::new();
+    folder.publish("example.com/ada/log", "0.2.0", LOG);
+    let inside = "example.com/ada/log";
+    let pages = || {
+        let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        kraken.args(["docs", "--html"]).current_dir(folder.0.join(inside)).env("XDG_CACHE_HOME", folder.0.join("cache"));
+        let said = kraken.output().expect("starts kraken");
+        (said.status.code(), text(&said.stdout), text(&said.stderr))
+    };
+    let names = || {
+        let all = fs::read_dir(folder.0.join(inside).join("target")).expect("a folder").flatten().map(|entry| entry.file_name());
+        assert_eq!(all.collect::<Vec<_>>(), ["docs"], "something is left");
+        let all = fs::read_dir(folder.0.join(inside).join("target/docs")).expect("a folder").flatten();
+        let mut names: Vec<String> = all.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let (code, out, err) = pages();
+    assert_eq!((code, &out[..]), (Some(0), "target/docs/index.html\n"), "{err}");
+    assert!(err.starts_with("building the program that makes the pages"), "{err}");
+    assert_eq!(names(), ["index.html", "log-deep.html", "log.html"]);
+    let page = fs::read_to_string(folder.0.join(inside).join("target/docs/log.html")).expect("is there");
+    assert!(page.contains("Whether there is a file already.") && page.contains("is_there"), "{page}");
+
+    fs::remove_dir_all(folder.0.join(inside).join("src/deep")).expect("is there");
+    assert_eq!(pages(), (Some(0), "target/docs/index.html\n".to_string(), String::new()));
+    assert_eq!(names(), ["index.html", "log.html"]);
+
+    folder.write(&format!("{inside}/src/log.kr"), "pub fn broken() -> int { return \"\" }\n");
+    let (code, out, err) = pages();
+    assert!(code == Some(1) && out.is_empty() && err.contains("src/log.kr:1:"), "{err}");
+    assert_eq!(names(), ["index.html", "log.html"]);
+}

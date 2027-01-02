@@ -60,7 +60,7 @@ fn refused(err: &str) -> Said {
 
 const USAGES: [(&str, &str); 20] = [
     ("new", "usage: kraken new <name>"),
-    ("docs", "usage: kraken docs [<name>] [--page [<page>]]\n       kraken docs --json [--packs <file>]"),
+    ("docs", "usage: kraken docs [<name>] [--page [<page>]]\n       kraken docs --html\n       kraken docs --json [--packs <file>]"),
     ("lex", "usage: kraken lex <file.kr>"),
     ("ast", "usage: kraken ast <file.kr>"),
     ("check", "usage: kraken check [file.kr] [--error-format=human|json]"),
