@@ -97,6 +97,36 @@ To try the library while you write it, put a small program into a folder `exampl
 kraken run examples/show.kr    # starts with import "colors"
 ```
 
+### Examples in comments
+
+Put an example into the `///` comment of a function, and `kraken test` checks it too. This is a file in `src` of the library:
+
+```kraken
+/// The text in red, for a page.
+///
+/// ```kraken
+/// import "colors"
+///
+/// print(colors.red("sun"))
+/// //> <red>sun</red>
+/// ```
+pub fn red(text: &str) -> str {
+    return f"<red>{text}</red>"
+}
+```
+
+```text
+  PASS  src/colors.kr:3 :: example of red (277ms)
+```
+
+- **Write it as a user of the library.** It is a file of its own, so it needs its imports, and it only sees what is `pub`.
+- **`fn main` isn't needed.** A few lines are enough, and `try` works in them. The example can also have its own functions and structs.
+- **With lines `//>`** it runs, and has to print exactly these lines. Without them, it only has to compile.
+
+If a change in the library breaks an example, the test fails and shows the line in the comment. `kraken publish` runs the tests too, so it stops there.
+
+For an example that shows a mistake or a panic, write a word after `kraken`: [Examples in comments](ref-tests.md#examples-in-comments) has all of them.
+
 ## Which Kraken it needs
 
 A library has to say it, with the oldest version that works:
