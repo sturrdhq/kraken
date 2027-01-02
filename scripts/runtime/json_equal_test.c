@@ -98,7 +98,18 @@ static void* kept(size_t bytes) {
     return at;
 }
 
+/* Other factors for the hash. They come from the seed, so the same seed always does the same. */
+static void next_factors(void) {
+    uint64_t some[4] = {0};
+    for (size_t i = 0; i < 12; i++) some[i / 3] = some[i / 3] << 22 | below((size_t)1 << 22);
+    kr_hash_keys.int_mix = some[0] | 1u;
+    kr_hash_keys.int_add = some[1];
+    kr_hash_keys.sip[0] = some[2];
+    kr_hash_keys.sip[1] = some[3];
+}
+
 static void next_round(void) {
+    next_factors();
     while (used_blocks > 0) {
         used_blocks--;
         kr_free(blocks[used_blocks].at, blocks[used_blocks].size);
@@ -281,6 +292,7 @@ int main(int count, char** args) {
     for (size_t i = 0; i < ENDS; i++) {
         if (mprotect(ends + (i * 2 + 1) * page, page, PROT_NONE) != 0) fail("no page");
     }
+    next_factors();
 
     /* Each length of a name and of a text at each place before the end of a page. */
     for (size_t n = 1; n <= 80; n++) {
@@ -322,6 +334,27 @@ int main(int count, char** args) {
         KrJsonValue twice = with_twice(&a, below(a.len));
         KrJsonValue turned = opposite(&twice);
         check(&twice, &turned);
+        next_round();
+    }
+
+    /* With some factors, the hashes of names that are alike are too close to each other. The next try has to be better. */
+    static const size_t alike[][2] = {{32, 20000}, {256, 5000}};
+    for (size_t k = 0; k < 2; k++) {
+        KrJsonValue a = some_object(alike[k][0], LONG, 0, false);
+        for (size_t i = 0; i < a.len; i++) ((KrJsonMember*)a.u.members)[i].value = (KrJsonValue){.kind = KR_JSON_INT, .u.bits = i};
+        KrJsonValue b = copy_of(&a, false);
+        for (size_t i = a.len; i-- > 1;) {
+            size_t j = below(i + 1);
+            KrJsonMember other = b.u.members[i];
+            ((KrJsonMember*)b.u.members)[i] = b.u.members[j];
+            ((KrJsonMember*)b.u.members)[j] = other;
+        }
+        size_t before = slow_calls;
+        for (size_t i = 0; i < alike[k][1]; i++) {
+            next_factors();
+            if (!kr_json_equal(&a, &b)) fail("equal with other factors");
+        }
+        if (slow_calls != before) fail("the slow way, because the hashes are too close to each other");
         next_round();
     }
 

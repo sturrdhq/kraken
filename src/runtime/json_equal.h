@@ -193,7 +193,7 @@ KR_JSON_RARE uint64_t kr_json_middle(const uint8_t* text, size_t n) {
 
 /* Two factors that nobody knows, new in each run of the program, so nobody can choose names that have the same hash. With unlucky
  * ones, names that are alike still get hashes that are close to each other: of 100 names such as `name 17`, about one run in fifteen.
- * A hash that never does takes a seventh longer for all. So the table stops early, and the next try has other factors. */
+ * A hash that never does takes a seventh longer for all. So the table stops early, and the next try has such a hash. */
 typedef struct {
     uint64_t one, two;
 } KrJsonKeys;
@@ -380,6 +380,10 @@ typedef enum {
     KR_JSON_IS_LONG, /* A name has more than 15 bytes, or none. */
 } KrJsonAnswer;
 
+/* A second step for a hash. After it, the hashes of names that are alike are further from each other, and the lower bits are as good as
+ * the higher ones. */
+KR_INLINE uint64_t kr_json_spread(uint64_t hash) { return (hash ^ hash >> 32) * KR_JSON_MIX; }
+
 #define KR_JSON_ANSWER(is_same) ((is_same) ? KR_JSON_SAME : KR_JSON_DIFFERENT)
 
 /* What the functions below need. They compare the names from `from` to `to`, and all others are the same. */
@@ -415,7 +419,10 @@ KR_INLINE KrJsonAnswer kr_json_some_in(const KrJsonTable* t, bool is_long) {
 #define KR_JSON_MEMBER_AT(e) ((const KrJsonMember*)((uintptr_t)b - sizeof(KrJsonMember) + (e) * 7u))
 #define KR_JSON_READ(one) \
     KrJsonPart part = is_long ? (KrJsonPart){kr_json_hash(one, keys, is_whole), 1} : kr_json_part((one)->name, (one)->len)
-#define KR_JSON_HASH_OF(part) (is_long ? (part).x : (part).x * keys.one + (part).y * keys.two)
+#define KR_JSON_FIRST_HASH_OF(part) (is_long ? (part).x : (part).x * keys.one + (part).y * keys.two)
+/* One more step isn't enough: names that only differ in a few digits still get hashes with the same distance from each other. */
+#define KR_JSON_HASH_OF(part) \
+    (KR_UNLIKELY(t->tries > 0) ? kr_json_spread(kr_json_spread(KR_JSON_FIRST_HASH_OF(part))) : KR_JSON_FIRST_HASH_OF(part))
 /* Whether the name at `e` is the one of `one`. A place that is free has the number 0, where no name is. */
 #define KR_JSON_IS(one, part, e)                                                                                                        \
     (is_long ? KR_LIKELY(*KR_JSON_HASH_AT(e) == (part).x) && (e) != 0 && KR_LIKELY(kr_json_same_name(one, KR_JSON_MEMBER_AT(e))) \
@@ -498,9 +505,8 @@ typedef struct {
 } KrJsonPlaces;
 
 KR_INLINE size_t kr_json_start(const KrJsonPlaces* in, uint64_t hash) { return (size_t)(hash >> in->shift) & in->end; }
-/* This table also needs the lower bits of a hash. They are only as good as the higher ones after this. Otherwise, all names that
- * have the same first bytes would look the same there. */
-KR_INLINE uint64_t kr_json_spread(uint64_t hash) { return (hash ^ hash >> 32) * KR_JSON_MIX; }
+/* This table also needs the lower bits of a hash, so it always takes `kr_json_spread`. Otherwise, all names that have the same first
+ * bytes would look the same there. */
 KR_INLINE uint32_t kr_json_high(const KrJsonPlaces* in, uint64_t hash) { return ((uint32_t)(hash >> 16) & ~in->low) | (in->low + 1u); }
 /* The four places at `at` that are `high`, without the bits of their numbers, and the ones that are free. */
 KR_INLINE uint64_t kr_json_hits(const KrJsonPlaces* in, size_t at, uint32_t high, uint64_t* free_ones) {
