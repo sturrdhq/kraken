@@ -1179,3 +1179,40 @@ fn main() {
 //> true true false
 //> Hi Hi bad bad "Hi"
 //> true false true
+
+=== a_fixed_list_with_an_else_behind_a_pointer
+// `&[int; 2]` can be a `&[int]`, also if the fixed list comes from an `else`.
+struct Parts { two: [int; 2]? }
+
+fn two(n: int) -> [int; 2]? { return n > 0 ? [5, 6] : none }
+
+fn names(n: int) -> [str; 2]? { return n > 0 ? [str("a"), str("b")] : none }
+
+fn load(n: int) -> [int; 2] fails str {
+    if n == 0 { fail "no" }
+    return [8, 9]
+}
+
+fn total(xs: &[int]) -> int { return xs.sum() }
+
+fn joined(xs: &[str]) -> str { return xs.join("+") }
+
+fn main() {
+    let other: [int; 2] = [3, 4]
+    for n in 0..2 {
+        print(
+            total(&(two(n) else other)),
+            total(&(two(n) else [1, 2])),
+            total(&(load(n) else other)),
+            total(&(two(n - 1) else load(n) else other)),
+            joined(&(names(n) else [str("x"), str("y")])),
+            (&(two(n) else other))[0..1],
+        )
+        let parts = Parts(two: two(n))
+        print(total(&(parts.two else other)), parts.two)
+    }
+}
+//> 7 3 7 7 x+y [3]
+//> 7 none
+//> 11 11 17 17 a+b [5]
+//> 11 [5, 6]
