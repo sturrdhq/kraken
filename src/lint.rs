@@ -20,6 +20,7 @@ mod endless;
 mod json_texts;
 mod lists;
 mod maps;
+mod old_json;
 mod old_names;
 mod pointers;
 mod recheck;
@@ -406,6 +407,7 @@ fn with_errors(
     lints.extend(old_names::advice(src, analysis));
     lints.extend(endless::advice(program, analysis));
     lints.extend(json_texts::advice(program, analysis));
+    lints.extend(old_json::advice(src, program, analysis));
     remove_allowed(src, &mut lints);
     let lines = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &lines);

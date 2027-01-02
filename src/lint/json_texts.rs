@@ -10,16 +10,8 @@ use crate::checker::copied_by;
 use crate::span::Span;
 
 pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
-    let mut names = Names::default();
-    for import in program.imports.iter().filter(|import| import.path.name == "std/json") {
-        match &import.kind {
-            ImportKind::Module { alias } => names.modules.push(alias.as_ref().map_or("json", |alias| &alias.name)),
-            ImportKind::Names { names: all, .. } => {
-                names.types.extend(all.iter().filter(|name| name.name.name == "Json").map(|name| name.local().name.as_str()));
-            }
-        }
-    }
-    if names.types.is_empty() && names.modules.is_empty() {
+    let names = Names::of(program, "Json");
+    if names.is_empty() {
         return Vec::new();
     }
     let mut values: Vec<&Expr> = Vec::new();
@@ -53,19 +45,34 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
     values.into_iter().filter_map(|value| found(value, &texts)).collect()
 }
 
-/// The names that the file has for `Json` and for `std/json`.
-#[derive(Default)]
-struct Names<'a> {
-    types: Vec<&'a str>,
-    modules: Vec<&'a str>,
+/// The names that the file has for a type of `std/json`, such as `Json`, and for `std/json` itself.
+pub(super) struct Names<'a> {
+    of: &'a str,
+    pub(super) types: Vec<&'a str>,
+    pub(super) modules: Vec<&'a str>,
 }
 
-impl Names<'_> {
+impl<'a> Names<'a> {
+    pub(super) fn of(program: &'a Program, of: &'a str) -> Self {
+        let mut names = Names { of, types: Vec::new(), modules: Vec::new() };
+        for import in program.imports.iter().filter(|import| import.path.name == "std/json") {
+            match &import.kind {
+                ImportKind::Module { alias } => names.modules.push(alias.as_ref().map_or("json", |alias| &alias.name)),
+                ImportKind::Names { names: all, .. } => {
+                    names.types.extend(all.iter().filter(|name| name.name.name == of).map(|name| name.local().name.as_str()));
+                }
+            }
+        }
+        names
+    }
+
+    pub(super) fn is_empty(&self) -> bool { self.types.is_empty() && self.modules.is_empty() }
+
     fn is_json(&self, ty: &TypeExpr) -> bool {
         match &ty.kind {
             TypeKind::Named(name) => self.types.contains(&name.as_str()),
             TypeKind::Qualified { module, item } => {
-                self.modules.contains(&module.name.as_str()) && matches!(&item.kind, TypeKind::Named(name) if name == "Json")
+                self.modules.contains(&module.name.as_str()) && matches!(&item.kind, TypeKind::Named(name) if name == self.of)
             }
             _ => false,
         }

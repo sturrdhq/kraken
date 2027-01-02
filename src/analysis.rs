@@ -1987,6 +1987,9 @@ pub struct Analysis {
     pub comparisons: Vec<Comparison>,
     /// Each `name.copy()` in the open file where a `str` is needed.
     pub text_copies: Vec<Span>,
+    /// Each call and each name of a type in the open file, such as `Json.Null`, where the program says that a `Json` is
+    /// needed. True if it can be a `Json?`.
+    pub json_places: Vec<(Span, bool)>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
     pub text_reads: Vec<Span>,
     /// Each closure in the open file for a `&fn` or `&mut fn`. Every other one can be kept, so it owns the texts that it uses.
@@ -2085,6 +2088,7 @@ impl Analysis {
             lists: walker.lists,
             text_args: walker.text_args,
             text_copies: walker.text_copies,
+            json_places: walker.json_places,
             comparisons: walker.comparisons,
             text_reads: walker.text_reads,
             lent_closures: walker.lent_closures,
@@ -3001,6 +3005,7 @@ struct Walker {
     lists: Vec<(Span, &'static str)>,
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
+    json_places: Vec<(Span, bool)>,
     comparisons: Vec<Comparison>,
     text_reads: Vec<Span>,
     lent_closures: Vec<Span>,
@@ -5988,6 +5993,12 @@ impl Walker {
     /// is expected, but there is no way to tell what.
     fn expect(&mut self, expr: &Expr, ty: &Ty) {
         let ty = &ty.settled();
+        if self.file == 0 && !self.decides_param && matches!(expr.kind, ExprKind::Call { .. } | ExprKind::Field { .. }) {
+            let (can_be_none, whole) = if let Ty::Opt(inner) = ty { (true, &**inner) } else { (false, ty) };
+            if self.is_json(whole) {
+                self.json_places.push((expr.span, can_be_none));
+            }
+        }
         match &expr.kind {
             ExprKind::Unary {
                 op: UnaryOp::Neg | UnaryOp::BitNot,
@@ -6102,6 +6113,16 @@ impl Walker {
             ExprKind::Cast { expr: letter, ty: to } if !self.decides_param => self.check_letter_cast(expr, letter, to, ty),
             _ => {}
         }
+    }
+
+    /// Whether this is the `Json` of `std/json`.
+    fn is_json(&self, ty: &Ty) -> bool {
+        let Ty::Named(name) = ty else { return false };
+        let of_json = |id: &SymbolId| {
+            let symbol = &self.symbols[*id];
+            symbol.name == "Json" && self.paths.get(symbol.module).is_some_and(|path| path == "std/json")
+        };
+        name.ends_with("Json") && self.types.get(name).is_some_and(of_json)
     }
 
     /// Like `expect` for `made` in `&made`, where the pointer should have the type `ty`. A place such as `&user.name`
