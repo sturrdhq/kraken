@@ -118,7 +118,7 @@ fn found(value: &Expr, texts: &HashMap<Span, &Symbol>) -> Option<Lint> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::check_project;
+    use super::super::{check_project, fix_all};
     use crate::analysis::Analysis;
     use crate::modules::tests::project_in;
 
@@ -147,5 +147,24 @@ mod tests {
                     fn main() {\n    let n = 1\n    let a: Json = n\n    let b: Json = \"text\"\n    let c: Json = f\"{n}\"\n\
                     \x20   let d = str(\"x\")\n    let e: str = d.copy()\n    print(a, b, c, e, of(\"a\", &User(name: d)), closure(\"b\"))\n}\n";
         assert_eq!(places(body), [""; 0]);
+    }
+
+    #[test]
+    fn a_finished_text_goes_to_the_new_function() {
+        let fixed = |call: &str| {
+            let src = format!("import {{ Response, Status }} from \"std/http\"\n\nfn f(text: &str, own: str) -> Response {{ return {call} }}\n");
+            let checked = |text: &str| {
+                let project = project_in(&format!("--- main.kr\n{text}"));
+                let analysis = Analysis::of_project(&project, &project.files[0].program, |f| f.module == 0);
+                Ok(check_project(&project, &analysis))
+            };
+            let fixed = fix_all(&src, checked).expect("parses").0;
+            fixed.split_once("return ").expect("the same line").1.trim_end().trim_end_matches(" }").to_string()
+        };
+        assert_eq!(fixed("Response.json(Status.Ok, text)"), "Response.json_text(Status.Ok, text)");
+        assert_eq!(fixed("Response.json(Status.Ok, &own)"), "Response.json_text(Status.Ok, &own)");
+        assert_eq!(fixed("Response.json(Status.Ok, \"[1]\")"), "Response.json_text(Status.Ok, \"[1]\")");
+        // That was no program of an older version, so nobody knows what it should do.
+        assert_eq!(fixed("Response.json(Status.Ok, own)"), "Response.json(Status.Ok, own)");
     }
 }

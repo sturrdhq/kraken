@@ -41,7 +41,7 @@ mod nothing;
 mod numbers;
 mod own_names;
 mod quoted;
-mod short_json;
+pub(crate) mod short_json;
 mod stmts;
 mod taken;
 mod temporary;
