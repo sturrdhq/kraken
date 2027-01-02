@@ -12,7 +12,7 @@ use crate::ast::{Ident, Import, Item, Program};
 use crate::c_code::Settings;
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
-use crate::names::Named;
+use crate::names::{EXAMPLE, Named};
 use crate::libraries::{self, Library, Words};
 use crate::manifest::Manifest;
 use crate::reach::{self, Part};
@@ -338,6 +338,9 @@ pub fn load_with_libraries(path: &Path, unsaved: &Unsaved) -> io::Result<Project
     Ok(loader.finish())
 }
 
+/// Where an example would be if it were a file.
+pub const EXAMPLES: &str = "target/example";
+
 /// Reads examples in the comments of a library, and what they import. Each is a file of its own, in a folder that isn't there, so
 /// no other file is beside it. With its text comes the file that the comment is in, and `library` is the project for a file that
 /// uses it.
@@ -345,10 +348,9 @@ pub fn load_examples(examples: Vec<(&str, String)>, library: &Manifest) -> Proje
     let unsaved = Unsaved::new();
     let mut loader = Loader::new(&unsaved);
     loader.manifest = Some(library);
-    let folder = library.root.join("target/example");
+    let folder = library.root.join(EXAMPLES);
     for (i, (shown, text)) in examples.into_iter().enumerate() {
-        // No import can have this name.
-        let name = format!("example {i}");
+        let name = format!("{EXAMPLE}{i}");
         let module = loader.start_module(Place::of_project(name.clone()));
         let mut file = loader.parse(folder.join(name + ".kr"), text, module);
         file.source.name = shown.to_string();

@@ -32,7 +32,7 @@ use crate::ir::{
 use crate::joined::{given_for_good, stays_inside, taken};
 use crate::kept_blocks::{Blocks, Kept, kept_blocks};
 use crate::kept_branches::kept_branches;
-use crate::names::{module_of, outermost, without_modules};
+use crate::names::{main_number, module_of, outermost, without_modules};
 use crate::parallel_build::{self, Mode};
 use crate::objects::{OWN_COPY, make_own_copy};
 use crate::runtime::{
@@ -147,6 +147,9 @@ pub fn emit_c_with_overflow(
 ) -> String {
     emit_program(module, registry, check_overflow, false).0
 }
+
+/// The variable of the system that says which one runs if several examples are one program.
+pub const WHICH_EXAMPLE: &str = "KRAKEN_EXAMPLE";
 
 /// Emits a program in one file and says which functions it has. With `test_mode`, it runs the test with the number
 /// in `argv[1]` instead of `fn main()`.
@@ -14568,32 +14571,45 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             );
             return;
         }
-        if let Some(main) = self.module.functions.iter().find(|f| f.name == "main") {
-            let (params, start) = match self.uses_std_os() {
-                true => ("int argc, char** argv", "    kr_os_start(argc, argv);\n"),
-                false => ("void", ""),
-            };
-            let call = match &main.error_type {
-                Some(err) => {
-                    let (view, free) = match err {
-                        Type::Str => ("kr_str_as_view(&end.err)", "kr_str_drop(&end.err);\n    "),
-                        _ => ("end.err", ""),
-                    };
-                    let result = self.c_type(&Self::fn_ret_type(main));
-                    format!(
-                        "    {result} end = kr_fn_main();\n    if (end.is_ok) return {};\n    \
-                         kr_writers_here();\n    fflush(stdout);\n    KrStrView text = {view};\n    \
-                         fprintf(stderr, \"error: \");\n    fwrite(text.ptr, 1, text.len, stderr);\n    fputc('\\n', stderr);\n    \
-                         {free}return {};\n",
-                        self.exit_code(),
-                        if self.uses_writers() { "kr_writers_end(1)" } else { "1" }
-                    )
-                }
-                None => format!("    kr_fn_main();\n    return {};\n", self.exit_code()),
-            };
-            let lines = "    setvbuf(stdout, NULL, _IOLBF, 0);\n";
-            write!(self.out, "int main({params}) {{\n{lines}{start}{call}}}\n").unwrap();
-        }
+        // Only examples in comments are several programs in one.
+        let mains: Vec<_> = self.module.functions.iter().filter_map(|f| Some((main_number(&f.name)?, f))).collect();
+        let calls: Vec<String> = mains.iter().map(|(_, main)| self.call_of_main(main)).collect();
+        let call = match &calls[..] {
+            [] => return,
+            [call] => call.clone(),
+            _ => {
+                let cases = mains.iter().zip(&calls).map(|((number, _), call)| format!("    case {number}: {{\n{call}    }}\n"));
+                format!(
+                    "    const char* which = getenv(\"{WHICH_EXAMPLE}\");\n    switch (which == NULL ? -1 : atoi(which)) {{\n{}    default:\n        return 2;\n    }}\n",
+                    cases.collect::<String>()
+                )
+            }
+        };
+        let (params, start) = match self.uses_std_os() {
+            true => ("int argc, char** argv", "    kr_os_start(argc, argv);\n"),
+            false => ("void", ""),
+        };
+        let lines = "    setvbuf(stdout, NULL, _IOLBF, 0);\n";
+        write!(self.out, "int main({params}) {{\n{lines}{start}{call}}}\n").unwrap();
+    }
+
+    /// Calls `fn main`, and returns from the program. Its error is printed.
+    fn call_of_main(&self, main: &IrFunction) -> String {
+        let name = c_fn_name(&main.name);
+        let Some(err) = &main.error_type else { return format!("    {name}();\n    return {};\n", self.exit_code()) };
+        let (view, free) = match err {
+            Type::Str => ("kr_str_as_view(&end.err)", "kr_str_drop(&end.err);\n    "),
+            _ => ("end.err", ""),
+        };
+        let result = self.c_type(&Self::fn_ret_type(main));
+        format!(
+            "    {result} end = {name}();\n    if (end.is_ok) return {};\n    \
+             kr_writers_here();\n    fflush(stdout);\n    KrStrView text = {view};\n    \
+             fprintf(stderr, \"error: \");\n    fwrite(text.ptr, 1, text.len, stderr);\n    fputc('\\n', stderr);\n    \
+             {free}return {};\n",
+            self.exit_code(),
+            if self.uses_writers() { "kr_writers_end(1)" } else { "1" }
+        )
     }
 }
 

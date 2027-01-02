@@ -756,6 +756,151 @@ $ kraken test
 
 0 passed, 1 failed
 
+=== a_module_that_is_nowhere
+```kraken
+import "stds"
+
+fn show() {}
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        error: cannot find module "stds"
+         --> src/colors.kr:2:12
+          |
+        2 | /// import "stds"
+          |            ^^^^^^
+
+0 passed, 1 failed
+
+=== main_has_its_rules_in_each_example
+```kraken
+fn main() {}
+```
+
+```kraken
+fn main(a: int) {}
+```
+
+```kraken
+fn main() -> int { return 1 }
+```
+
+```kraken
+enum E { A }
+
+fn main() fails E { fail E.A }
+```
+
+```kraken
+fn main[T]() {}
+```
+
+```kraken
+fn main() { let f = main }
+```
+$ kraken test
+  PASS  src/colors.kr:1 :: example of paint
+  FAIL  src/colors.kr:5 :: example of paint
+        error: `main` cannot take parameters
+         --> src/colors.kr:6:8
+          |
+        6 | /// fn main(a: int) {}
+          |        ^^^^
+  FAIL  src/colors.kr:9 :: example of paint
+        error: `main` must return `void`, found `int`
+          --> src/colors.kr:10:8
+           |
+        10 | /// fn main() -> int { return 1 }
+           |        ^^^^
+  FAIL  src/colors.kr:13 :: example of paint
+        error: `main` can only fail with `str`, found `E`
+          --> src/colors.kr:16:21
+           |
+        16 | /// fn main() fails E { fail E.A }
+           |                     ^
+           = help: write `fails str`, and turn other errors into text
+  FAIL  src/colors.kr:19 :: example of paint
+        error: `main` cannot have type parameters
+          --> src/colors.kr:20:8
+           |
+        20 | /// fn main[T]() {}
+           |        ^^^^
+  FAIL  src/colors.kr:23 :: example of paint
+        error: `main` cannot be used as a value
+          --> src/colors.kr:24:25
+           |
+        24 | /// fn main() { let f = main }
+           |                         ^^^^
+
+1 passed, 5 failed
+
+=== several_that_run
+```kraken
+struct One { id: int }
+
+fn main() {
+    print(One(id: 1))
+    //> One(id: 1)
+}
+```
+
+```kraken
+struct One { id: str }
+
+fn main() {
+    print(One(id: str("b")))
+    //> One(id: "b")
+}
+```
+
+```kraken
+fn main() fails str {
+    print("c")
+    //> c
+    fail "no"
+}
+```
+
+```kraken body
+import "std/fs"
+
+print(fs.exists("a.txt"))
+//> false
+try fs.write_file("a.txt", "a")
+```
+
+```kraken body
+import "std/fs"
+
+print(fs.exists("a.txt"))
+//> false
+```
+
+```kraken panic
+fn main() { assert(1 == 2, "never") }
+```
+
+```text
+kraken panic: assertion failed: never
+```
+
+```kraken panic
+fn main() {}
+```
+$ kraken test
+  PASS  src/colors.kr:1 :: example of paint
+  PASS  src/colors.kr:10 :: example of paint
+  FAIL  src/colors.kr:19 :: example of paint
+        c
+        error: no
+  PASS  src/colors.kr:27 :: example of paint
+  PASS  src/colors.kr:35 :: example of paint
+  PASS  src/colors.kr:42 :: example of paint
+  FAIL  src/colors.kr:50 :: example of paint
+        this example has to panic, but it doesn't
+
+5 passed, 2 failed
+
 === text_with_several_lines
 ```kraken
 fn main() {

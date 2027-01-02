@@ -42,11 +42,14 @@ impl Library {
         (out.status.code(), lines.join("\n").trim_matches('\n').to_string())
     }
 
-    /// All files in it.
+    /// All files and folders in it.
     fn files(&self) -> Vec<PathBuf> {
         fn add(folder: &Path, files: &mut Vec<PathBuf>) {
             for entry in fs::read_dir(folder).expect("is there").flatten() {
-                if entry.path().is_dir() { add(&entry.path(), files) } else { files.push(entry.path()) }
+                files.push(entry.path());
+                if entry.path().is_dir() {
+                    add(&entry.path(), files);
+                }
             }
         }
         let mut files = Vec::new();
@@ -145,14 +148,20 @@ fn some_of_the_examples() {
     }
 }
 
+/// Neither in the library, nor where the system has files that are only there for a while. That counts for one that runs alone
+/// and for several that are one program.
 #[test]
 fn an_example_leaves_no_files() {
     let example = "```kraken\nimport \"std/fs\"\n\nfn main() fails str {\n    try fs.write_file(\"left.txt\", \"a\")\n    print(fs.exists(\"left.txt\"))\n    //> true\n}\n```";
-    let library = Library::new(&[("src/colors.kr", &(comment(example) + CODE))]);
-    let before = library.files();
-    let (exit, out) = library.kraken(&["test"]);
-    assert_eq!((exit, results(&out)), (Some(0), vec!["PASS  src/colors.kr:1 :: example of paint", "1 passed, 0 failed"]), "{out}");
-    assert_eq!(library.files(), before);
+    for count in [1, 3] {
+        let library = Library::new(&[("src/colors.kr", &(comment(&vec![example; count].join("\n\n")) + CODE)), ("for-a-while/a.txt", "")]);
+        let before = library.files();
+        let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        let out = kraken.arg("test").current_dir(&library.0).env("TMPDIR", library.0.join("for-a-while")).output().expect("starts kraken");
+        let out = text(&out.stdout) + &text(&out.stderr);
+        assert!(out.contains(&format!("{count} passed, 0 failed")), "{out}");
+        assert_eq!(library.files(), before);
+    }
 }
 
 /// It is in the way of every example, so it is only shown once.

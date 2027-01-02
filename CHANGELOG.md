@@ -12,6 +12,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **`kraken test` checks the examples in the comments of a library.** An example is a block that begins with ` ```kraken ` in a `///` comment in `src`. It is a file of its own, with its imports, and its mistakes are shown with their line in the comment. If it has a `fn main` and lines with `//>`, it also runs and has to print exactly these lines. With ` ```kraken body ` the lines below its imports are the content of `fn main`. `error`, `panic`, `lint`, `old`, `check`, `run` and `mac` mean the same as in the pages of Kraken. ` ```text ` isn't checked. Programs have no such examples, because nobody can import them. `kraken publish` runs the tests, so it stops if an example is wrong. Your library can have such examples already. Most often, they are only a part of a file, and need ` ```kraken body `.
 
+### Repaired
+
+- **On a Mac, `kraken test` no longer leaves a folder behind for each file with tests.** They were in the folder for temporary files, with names such as `kraken_test_2592_1798879654211554000_0.dSYM`.
+
 ## 0.9.0
 
 JSON is written as it looks, libraries can have C code, and there is a list of libraries that everybody can search. `kraken check` needs much less work for most programs. Three changes break programs, and all of them are about JSON.

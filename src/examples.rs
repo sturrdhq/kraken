@@ -3,11 +3,14 @@
 //! An example starts with ` ```kraken ` in a `///` comment. It is a whole file that imports the library by its name, as
 //! every program does. The words after `kraken` are the ones of the pages in `docs/`, see `scripts/check-docs.py`.
 
+use std::process::Output;
+
 use crate::manifest::Manifest;
 use crate::modules::Project;
 use crate::span::{Diagnostic, SourceFile, Span};
+use crate::test_runner::what_happened;
 use crate::token::{Token, TokenKind};
-use crate::{lexer, lint, parser};
+use crate::{lexer, lint, modules, parser};
 
 /// What has to happen with an example.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,9 +36,9 @@ pub struct Example {
     /// Such as `example of connect`.
     pub name: String,
     /// The lines that it has to print.
-    pub prints: Vec<String>,
+    prints: Vec<String>,
     /// What has to be in the message of the compiler or of the panic.
-    pub says: Vec<String>,
+    says: Vec<String>,
     words: Vec<String>,
     /// The whole file, with spaces in place of everything but the code. So a place in it is the same place in the file.
     text: String,
@@ -44,6 +47,9 @@ pub struct Example {
     /// True if there is no ` ``` ` at its end.
     is_open: bool,
 }
+
+/// Lines of code, each with its place in the file.
+type Lines = [(usize, String)];
 
 /// A line of a comment, without its `//`.
 struct Line<'a> {
@@ -116,13 +122,13 @@ fn after_mark(line: &str, mark: &str) -> Option<String> {
 }
 
 /// The messages in a block with what the compiler or a program says.
-fn messages_in(code: &[(usize, String)]) -> Vec<String> {
+fn messages_in(code: &Lines) -> Vec<String> {
     let is_message = |line: &&str| ["error:", "= help:", "warning:", "kraken panic:"].iter().any(|start| line.starts_with(start));
     code.iter().map(|(_, line)| line.trim()).filter(is_message).map(str::to_string).collect()
 }
 
 /// `src` with spaces in place of everything but these lines.
-fn only(src: &str, code: &[(usize, String)]) -> String {
+fn only(src: &str, code: &Lines) -> String {
     let mut out: Vec<u8> = src.bytes().map(|byte| if matches!(byte, b'\n' | b'\r') { byte } else { b' ' }).collect();
     for (at, line) in code {
         out[*at..at + line.len()].copy_from_slice(line.as_bytes());
@@ -212,7 +218,7 @@ impl Example {
     }
 
     /// The imports at its start, and the other lines.
-    fn parts(&self) -> (&[(usize, String)], &[(usize, String)]) {
+    fn parts(&self) -> (&Lines, &Lines) {
         let is_import = |line: &str| line.is_empty() || line.starts_with("//") || line.starts_with("import ");
         self.lines.split_at(self.lines.iter().take_while(|(_, line)| is_import(line.trim())).count())
     }
@@ -260,6 +266,8 @@ impl Example {
             place.min(last)
         };
         for error in errors {
+            // "no file `target/example/name.kr`"
+            error.notes.retain(|note| !note.contains(modules::EXAMPLES));
             error.help.iter_mut().filter(|_| !main.is_empty()).for_each(|help| *help = help.replace(main, ""));
             error.each_place(|span| {
                 if span.start >= at && span.end <= at + main.len() && !main.is_empty() {
@@ -285,6 +293,33 @@ impl Example {
             }
         }
         last
+    }
+
+    /// Whether everything that it says about a message is in this one.
+    pub fn says_all(&self, text: &str) -> Result<(), String> {
+        match self.says.iter().find(|part| !text.contains(*part)) {
+            Some(part) => Err(format!("this isn't in the message: {part}\n\n{}", text.trim_end())),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether it ended as it says, and printed what it says.
+    pub fn is_right(&self, out: &Output) -> Result<(), String> {
+        if self.goal() == Ok(Goal::Panic) {
+            let said = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || !said.contains("kraken panic:") {
+                return Err("this example has to panic, but it doesn't".to_string());
+            }
+            self.says_all(&said)?;
+        } else if !out.status.success() {
+            return Err(what_happened(out, "example"));
+        }
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let printed: Vec<&str> = printed.lines().collect();
+        match self.prints.is_empty() || printed == self.prints {
+            true => Ok(()),
+            false => Err(difference(&self.prints, &printed)),
+        }
     }
 
     /// If its lines aren't in a function, this says it once, and what to write.
@@ -320,6 +355,18 @@ impl Example {
     }
 }
 
-fn join(lines: &[(usize, String)]) -> String {
+fn join(lines: &Lines) -> String {
     lines.iter().map(|(_, line)| format!("{line}\n")).collect()
+}
+
+/// The first line that is different.
+fn difference(wanted: &[String], printed: &[&str]) -> String {
+    let at = (0..wanted.len().max(printed.len())).find(|&i| wanted.get(i).map(String::as_str) != printed.get(i).copied()).unwrap_or(0);
+    let show = |line: Option<&str>| line.map_or("nothing".to_string(), |line| format!("`{line}`"));
+    format!(
+        "line {} of what it prints is different\n  after `//>`: {}\n  printed:     {}",
+        at + 1,
+        show(wanted.get(at).map(String::as_str)),
+        show(printed.get(at).copied())
+    )
 }
