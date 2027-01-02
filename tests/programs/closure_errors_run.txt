@@ -529,3 +529,136 @@ fn main() {
 //> close own
 //> made
 //> close made
+
+=== a_text_in_quotes_and_one_that_is_built
+fn load(n: int) -> int fails str {
+    if n == 3 { fail f"no {n}" }
+    return n
+}
+
+fn main() {
+    let check = |n: int| {
+        if n == 1 { fail "one" }
+        if n == 2 { fail f"two: {n}" }
+        return try load(n)
+    }
+    for n in 1..5 {
+        let got = check(n) else why {
+            print(f"no: {why}")
+            continue
+        }
+        print(got)
+    }
+}
+//> no: one
+//> no: two: 2
+//> no: no 3
+//> 4
+
+=== the_same_for_what_it_gives
+fn each[T](list: &[int], make: fn(int) -> T) -> [T] {
+    let mut all: [T] = []
+    for n in list { all.push(make(n)) }
+    return all
+}
+
+fn main() {
+    let name = |n: int| {
+        if n == 1 { return "one" }
+        if n == 2 { return "two" }
+        return f"number {n}"
+    }
+    for n in 1..4 { print(name(n)) }
+    let texts = each(&[1, 2, 3], |n| {
+        if n == 1 { return "first" }
+        return f"{n}."
+    })
+    print(texts)
+}
+//> one
+//> two
+//> number 3
+//> ["first", "2.", "3."]
+
+=== a_text_of_the_caller_and_one_that_is_built
+fn main() {
+    let clean = |text: &str| {
+        if text == "" { return "empty" }
+        if text.starts_with(" ") { return text.copy() }
+        return f"[{text}]"
+    }
+    print(clean(""), clean(" a"), clean("b"))
+    let check = |text: &str| {
+        if text == "" { fail text.copy() }
+        if text == "x" { fail f"not {text}" }
+        return text.len()
+    }
+    for text in ["", "x", "long"] {
+        let len = check(text) else why {
+            print(f"<{why}>")
+            continue
+        }
+        print(len)
+    }
+}
+//> empty  a [b]
+//> <>
+//> <not x>
+//> 4
+
+=== only_texts_that_stay
+fn main() {
+    let view = |n: int, text: &str| {
+        if n == 1 { return "one" }
+        return text[..4]
+    }
+    let outside = "from outside".copy()
+    print(view(1, &outside), view(2, &outside))
+    let text: &str = view(2, &outside)
+    print(text.len())
+}
+//> one from
+//> 4
+
+=== the_built_text_comes_first
+fn main() {
+    let check = |n: int| {
+        if n == 2 { fail f"two: {n}" }
+        if n == 1 { fail "one" }
+        return n
+    }
+    for n in 1..4 {
+        let got = check(n) else why {
+            print(f"no: {why}")
+            continue
+        }
+        print(f"{got}")
+    }
+}
+//> no: one
+//> no: two: 2
+//> 3
+
+=== a_closure_in_a_closure
+fn main() {
+    let outer = |n: int| {
+        let inner = |m: int| {
+            if m == 1 { fail "inner one" }
+            if m == 2 { fail f"inner {m}" }
+            return m
+        }
+        if n == 9 { fail "outer nine" }
+        return try inner(n)
+    }
+    for n in [1, 2, 3, 9] {
+        let got = outer(n) else why {
+            print(why)
+            continue
+        }
+        print(got)
+    }
+}
+//> inner one
+//> inner 2
+//> 3
+//> outer nine
