@@ -296,9 +296,14 @@ without=0
 for _ in $(seq 60); do DATABASE_PATH=$index/data.db launcher /bin/sh -c '[ -n "${DATABASE_PATH:-}" ]' >>"$top/journal" 2>&1 || without=$((without + 1)); done
 kill "$changing"; wait "$changing" 2>/dev/null; rm -f $index/data.db-journal
 check "60 starts while a journal comes and goes: all have the index" "$without $(head -n 1 "$top/journal")" "0 "
-DATABASE_PATH=$index/data.db KRAKEN_INDEX=off start "${says_path[@]}"
-check "the index can be switched off" "$(of_site) $(grep '^launcher' "$top/log")" " none launcher: the package index is switched off"
-stop
+for word in off OFF 0 false; do
+    DATABASE_PATH=$index/data.db KRAKEN_INDEX=$word start "${says_path[@]}"
+    check "$word switches the index off" "$(of_site) $(grep '^launcher' "$top/log")" " none launcher: the package index is switched off"
+    stop
+done
+for word in on ""; do
+    check "\"$word\" leaves the index on" "$(DATABASE_PATH=$index/data.db KRAKEN_INDEX=$word launcher /bin/sh -c 'echo "${DATABASE_PATH:-none}"' 2>&1)" "$index/data.db"
+done
 no_index() { # NAME PATH [WHAT THE LOG HAS TO NAME]: the website starts, but has no index, and nothing outside has changed
     DATABASE_PATH=$2 start "${says_path[@]}"
     check "$1: a website without an index" "$(of_site) $(grep -cF "launcher: the website has no package index, because of ${3:-the folder of $2}: " "$top/log") $(outside)" " none 1 $before"
@@ -341,4 +346,4 @@ echo "        one program: $(times direct) ms with the sandbox alone, $(times th
 stop
 
 echo "$good of $((good + red)) passed"
-[ $red = 0 ] && [ $good -ge 98 ]
+[ $red = 0 ] && [ $good -ge 103 ]

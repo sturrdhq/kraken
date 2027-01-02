@@ -832,9 +832,10 @@ static void give_packages(void) {
     const char* path = getenv("DATABASE_PATH");
     if (path == NULL) return;
     /* For a new version after a break-in: whoever has taken over the old one can write in the same folder, and can end
-     * the new one with that. See server/SECURITY.md. */
+     * the new one with that. See server/SECURITY.md. Nobody has time for the right spelling then, so OFF, 0 and every
+     * other word switch it off too. */
     const char* wish = getenv("KRAKEN_INDEX");
-    if (wish != NULL && strcmp(wish, "off") == 0) {
+    if (wish != NULL && wish[0] != '\0' && strcmp(wish, "on") != 0) {
         say("the package index is switched off");
         if (unsetenv("DATABASE_PATH") != 0) give_up("unsetenv");
         return;

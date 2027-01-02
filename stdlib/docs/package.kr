@@ -59,9 +59,8 @@ pub struct Package {
             if !is_word(&module.path, "/") { fail "the name of a module has other signs in it" }
             for item in &module.items {
                 if !is_word(&item.name, "") { fail "a name in the code has other signs in it" }
-                // Otherwise a link to the source could lead to another repository.
-                if item.file.split("/").any(|part| *part == "..") {
-                    fail "a file is outside of the package"
+                if !is_file(&item.file) {
+                    fail "a file has other signs in its name, or is outside of the package"
                 }
                 for part in &item.parts {
                     if !is_word(&part.name, "") { fail "a name in the code has other signs in it" }
@@ -622,6 +621,15 @@ fn end_of_word(bytes: &[u8], start: usize) -> usize {
     let mut at = start
     while at < bytes.len() && (is_letter(bytes[at]) || is_digit(bytes[at])) { at += 1 }
     return at
+}
+
+// Whether it can be a file of a library: Kraken takes only these signs there. Otherwise a link to the source could lead
+// to another repository, because a browser also takes `%2e%2e` and a tab between the points for `..`.
+fn is_file(path: &str) -> bool {
+    for b in path.bytes() {
+        if !is_letter(b) && !is_digit(b) && b != '-' && b != '.' && b != '/' { return false }
+    }
+    return !path.split("/").any(|part| *part == "..")
 }
 
 // Whether there are only letters, digits, `_` and the other signs in it, and at least one.

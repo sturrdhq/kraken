@@ -182,10 +182,10 @@ The one in `kraken.toml`, and never a newer one by itself. `kraken update` shows
 
 ```text
 paint 1.0.0: 1.2.0 is there. `kraken update paint` takes it
-paint 1.0.0: 2.0.0 is there, with changes that can break this program
+paint 1.0.0: 2.0.0 is there, with changes that can break this program. `kraken add example.com/ada/paint@2.0.0` takes it
 ```
 
-`kraken update paint` takes 1.2.0. For 2.0.0, change the number in `kraken.toml` and run `kraken add`.
+`kraken update paint` takes 1.2.0, and `kraken add` with the number takes 2.0.0.
 
 If several libraries need the same one, everybody gets the highest version that one of them names. With 1.4.0 in your program and 1.6.0 in a library, both use 1.6.0.
 

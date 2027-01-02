@@ -73,16 +73,22 @@ fn value_of(tag: &str, name: &str) -> &str from tag {
     return rest[..(rest.find("\"") else rest.len())]
 }
 
-// The JSON of a library with this text in every place where its author can write something. The names have to be right.
-fn library(text: &str) -> str {
+// The JSON of a library with this text in every place where its author can write something. The names have to be right, and
+// so has the file.
+fn library(text: &str, file: &str) -> str {
     let t = json.stringify(&str(text))
     let types = f"{{\"Row\": {t}, \"Call\": \"std/http\", \"X\": {json.stringify(&f"std/{text}")}}}"
     let field = f"{{\"kind\": \"field\", \"name\": \"a\", \"line\": 2, \"code\": {t}, \"text\": {t}, \"types\": {types}}}"
     let method = f"{{\"kind\": \"method\", \"name\": \"b\", \"line\": 3, \"code\": {json.stringify(&f"fn b(x: Row) {text}")}, \"text\": {t}, \"types\": {types}}}"
-    let item = f"{{\"kind\": \"struct\", \"name\": \"Row\", \"file\": {json.stringify(&f"src/{text}.kr")}, \"line\": 1, \"code\": {json.stringify(&f"struct Row {text}")}, \"text\": {t}, \"traits\": [{t}], \"types\": {types}, \"parts\": [{field}, {method}]}}"
+    let item = f"{{\"kind\": \"struct\", \"name\": \"Row\", \"file\": {json.stringify(&str(file))}, \"line\": 1, \"code\": {json.stringify(&f"struct Row {text}")}, \"text\": {t}, \"traits\": [{t}], \"types\": {types}, \"parts\": [{field}, {method}]}}"
     let used = f"{{\"name\": {t}, \"address\": {json.stringify(&f"github.com/{text}")}, \"version\": {t}}}, {{\"name\": {t}, \"address\": null, \"version\": null}}"
     let c = f"{{\"sources\": [{t}], \"link\": [{t}], \"frameworks\": [{t}], \"brew\": [{t}], \"apt\": [{t}]}}"
     return f"{{\"name\": \"colors\", \"version\": \"1.0.0\", \"description\": {t}, \"license\": {t}, \"kraken\": {t}, \"address\": {json.stringify(&f"github.com/{text}")}, \"commit\": \"abc\", \"checksum\": {t}, \"dependencies\": [{used}], \"reach\": [{t}, \"net\"], \"c\": {c}, \"readme\": {json.stringify(&f"# {text}\n\n## {text}\n\n{text}")}, \"license_text\": {t}, \"modules\": [{{\"import\": \"a/b\", \"text\": {t}, \"items\": [{item}]}}]}}"
+}
+
+fn is_file(name: &str) -> bool {
+    let _ = Package.read(&library("x", name)) else _ { return false }
+    return true
 }
 
 // What stands between the style sheet and the end, and the title.
@@ -107,7 +113,7 @@ fn attack() fails str {
     )
     let mut pages = 0
     for text in ATTACKS {
-        let given = library(text)
+        let given = library(text, "src/a-b/row_2.kr")
         for name, html in &(try package_pages(&given)) {
             pages += 1
             let found = danger(&inside(html))
@@ -130,6 +136,8 @@ fn attack() fails str {
         }
     }
     print(ATTACKS.len(), "attacks,", pages, "pages")
+    let names = ATTACKS.filter(|text| is_file(&f"src/{text}.kr"))
+    print("as the name of a file:", names.len(), "allowed")
     let mut seen = 0
     for html in [
         "<script>", "<p onclick=\"x\">", "<a href=\"javascript:x\">", "<a href=\"//evil.example\">",
@@ -151,7 +159,10 @@ fn refuse() {
     for change in [
         "a-b|a b", "1.0.0|1/0", "a_b/c|a<b", "a_b/c|..x", "\"f\"|\"f.g\"", "\"f\"|\"\"", "a_b/c|",
         "[{|[{{", "\"modules|\"commit\": \"a/../b\", \"modules",
-        "\"code|\"file\": \"a/../../b.kr\", \"code",
+        "\"code|\"file\": \"a/../../b.kr\", \"code", "\"code|\"file\": \"a/%2e%2e/b.kr\", \"code",
+        "\"code|\"file\": \"a/.%2E/b.kr\", \"code", "\"code|\"file\": \"a\\\\..\\\\b.kr\", \"code",
+        "\"code|\"file\": \"a/.\\t./b.kr\", \"code", "\"code|\"file\": \"a#b.kr\", \"code",
+        "\"code|\"file\": \"a?b.kr\", \"code", "\"code|\"file\": \"a-b/c_d.1/e.kr\", \"code",
     ] {
         let parts = change.split("|")
         let _ = package_pages(&good.replace(parts[0], parts[1])) else err {
@@ -244,6 +255,7 @@ fn main() fails str {
 }
 
 //> 20 attacks, 80 pages
+//> as the name of a file: 0 allowed
 //> the check finds 8 of 8: true
 //> the right one: 2
 //> a-b|a b: the name of the package has other signs in it
@@ -255,7 +267,14 @@ fn main() fails str {
 //> a_b/c|: the name of a module has other signs in it
 //> [{|[{{: line 1, column 50: expected a name in double quotes
 //> "modules|"commit": "a/../b", "modules: the commit has other signs in it
-//> "code|"file": "a/../../b.kr", "code: a file is outside of the package
+//> "code|"file": "a/../../b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a/%2e%2e/b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a/.%2E/b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a\\..\\b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a/.\t./b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a#b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a?b.kr", "code: a file has other signs in its name, or is outside of the package
+//> TAKEN: "code|"file": "a-b/c_d.1/e.kr", "code
 //> ["-index.html", "index.html", "pg-names.html", "pg.html"]
 //> <title>pg 1.2.0</title>
 //> <h1>pg <small>1.2.0</small></h1>
