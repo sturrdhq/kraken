@@ -32,6 +32,9 @@ enum Place {
     Search
 }
 
+/// What the search field on the docs pages loads.
+const SEARCH_INDEX = "js/docs-index.json"
+
 /// The Kraken website: landing page, pre-rendered docs, static assets, FTS5 search, playground API,
 /// expiring shares, and health endpoint.
 pub struct Website[S] {
@@ -60,6 +63,10 @@ pub struct Website[S] {
                 fail f"site/templates/docs.html: {err}"
             }
             pages[f"docs/{page.address}"] = Stored.new(&page.address, to_bytes(&made))
+        }
+        // Every visitor who searches gets this one, and it is by far the largest file.
+        if let index = hooks.read_file(state, &f"site/{SEARCH_INDEX}") {
+            pages[str(SEARCH_INDEX)] = Stored.new(SEARCH_INDEX, index)
         }
         let first = docs.list().get(0) else { fail str("docs/SUMMARY.md has no pages") }
         let router = try make_router(&first.address, docs.find("changelog.html").is_some())
@@ -122,10 +129,13 @@ pub struct Website[S] {
         let place = path.join_inside(&f"site/{folder}", name) else {
             return error_page(request, Status.NotFound)
         }
+        if let kept = self.pages.get(place.strip_prefix("site/") else "") {
+            return kept.answer(request)
+        }
         let content = self.hooks.read_file(state, &place) else {
             return error_page(request, Status.NotFound)
         }
-        return Stored.new(&place, content).answer(request)
+        return file_answer(&place, content, request)
     }
 
     fn run(&self, state: &S, request: &Request, visitor: &str) -> Response {
