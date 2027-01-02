@@ -85,7 +85,7 @@ pub fn run(args: &[String]) {
         };
         // The mistake itself, in place of one for each import.
         if let Some(problem) = &project.library_problem {
-            eprintln!("{}", problem.render(&err_style));
+            eprintln!("{}\n", problem.render(&err_style).trim_end());
             compile_errors += 1;
             continue;
         }
