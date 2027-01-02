@@ -1009,14 +1009,14 @@ pub fn put_characters_right(path: &str) -> usize {
 }
 
 /// What is wrong in the first file of a project.
-fn lints_of(project: &Project) -> Vec<Lint> {
+pub fn lints_of(project: &Project) -> Vec<Lint> {
     let analysis = Analysis::of_project(project, &project.files[0].program, |f| f.module == 0);
     check_project(project, &analysis)
 }
 
 /// The same as text, without colours.
-pub fn in_first_file(project: &Project) -> Vec<String> {
-    lints_of(project).iter().map(|lint| render(lint, project, &Style { color: false })).collect()
+pub fn as_text(lints: &[Lint], project: &Project) -> String {
+    lints.iter().map(|lint| render(lint, project, &Style { color: false })).collect()
 }
 
 /// Checks a file together with the files that it uses, and fixes it first if `fix` is true. The report
