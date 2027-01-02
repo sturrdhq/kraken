@@ -18,6 +18,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
+- **`read_file` reads until the end, also if the system doesn't know the size of a file.** For files in `/proc` on Linux, the built-in `read_file` gave an empty text and no error, and for a pipe it failed. Now it reads both, as `fs.read_file` does, and a pipe can have up to 64 MiB. `fs.read_file` and `fs.read_bytes` gave only the first 16 bytes of some settings, such as `/proc/sys/net/ipv4/tcp_rmem`. Small files take less time with the built-in `read_file`: about 10% less on a Mac with an M1 Pro, and 20% to 25% less on an AMD EPYC with Linux.
 - **On a Mac, `kraken test` no longer leaves a folder behind for each file with tests.** They were in the folder for temporary files, with names such as `kraken_test_2592_1798879654211554000_0.dSYM`.
 - **The pages of a library have no empty columns any more.** If no field has a comment, the table of a struct only has its fields. The same counts for the variants of an enum, and for the list at the top of a module. That is for `kraken docs --html` and for the list of packages.
 
