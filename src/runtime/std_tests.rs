@@ -1409,6 +1409,7 @@ fn a_task_gives_its_result_to_the_one_who_waits() {
                 &["many", "2"],
                 &["race", "10000"],
                 &["tree", "12"],
+                &["tree", "12", "100"],
                 &["old"],
                 &["requests"],
                 &["in_order"],
