@@ -19,7 +19,7 @@ use super::limits::EarlyDefault;
 use super::numbers::{count_pointers, is_lent, number_behind, with_stars, without_signs};
 use super::stmts::is_assignable;
 use super::written::{Edits, around, copied, in_front, is_new, with_sign};
-use super::quoted::{copied_by, gives_only_quoted, needs_copy, points_to_text};
+use super::quoted::{copied_by, gives_only_quoted, needs_copy, points_to_text, value_of};
 use super::*;
 
 /// The hidden places of these calls in a function have the numbers from here on. They are larger than all others.
@@ -454,6 +454,16 @@ impl<'a> FnChecker<'a> {
             && self.is_right_as(value, Some(&json()), true)
     }
 
+    /// The type of an argument with branches if it is a text for a function that took finished JSON until now, such as
+    /// `yes ? "[1]" : "[]"`. Each branch would become a `Json` for itself.
+    pub(super) fn finished_branches(&mut self, sig: &FnSig, param: &Type, value: &'a Expr) -> Option<ExprInfo> {
+        if !self.registry.text_goes_to.contains_key(&sig.places.name.start) || !wants_json(param) || !has_branches(value) {
+            return None;
+        }
+        let ty = [Type::StrView, Type::Str].into_iter().find(|ty| self.is_right_as(value, Some(ty), true))?;
+        Some(self.check_expr(value, Some(&ty)))
+    }
+
     /// Refuses a text for a function that took finished JSON until now, and takes a `Json` since then. See `names::goes_to`.
     pub(super) fn refuse_finished_text(&mut self, sig: &FnSig, param: &Type, info: &mut ExprInfo, value: &Expr) {
         let Some(other) = self.registry.text_goes_to.get(&sig.places.name.start) else { return };
@@ -643,6 +653,15 @@ fn is_around(span: Span, places: &[Span]) -> bool {
 
 
 /// Whether `expr` is a text in quotes or formatted text. Both become a `str` where one is needed.
+/// True for an `if`, a `when` and a `? :`, also at the end of a block.
+fn has_branches(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::If { .. } | ExprKind::When { .. } | ExprKind::Ternary { .. } => true,
+        ExprKind::Block(block) => value_of(block).is_some_and(has_branches),
+        _ => false,
+    }
+}
+
 fn gives_text(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Format(_)) || gives_only_quoted(expr)
 }
