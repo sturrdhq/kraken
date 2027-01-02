@@ -210,5 +210,5 @@ fn main() {
 //> `]`: line 1, column 1: expected a value
 //> `true,`: line 1, column 5: expected nothing after the value
 //> - inside of a struct
-//> 7 Object([Member(name: "a\n", value: Array([Int(1), Num(2.5), Str("x\ty")]))]) [Null, Object([]), Num(-0)]
+//> 7 {"a\n":[1,2.5,"x\ty"]} [null, {}, -0]
 //> line 1, column 31: expected a digit

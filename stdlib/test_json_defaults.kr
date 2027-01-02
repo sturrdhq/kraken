@@ -129,11 +129,11 @@ fn main() {
 //> Same(f0: 1, seen0: parser(w: 4), v1: start)
 //> Box(item: 1, more: [], other: none)
 //> [Box(item: "a", more: ["b"], other: none), Box(item: "c", more: [], other: "d")]
-//> Loose(id: 1, any: Str("mine"), maybe: Int(3), many: [Null, Array([])], left: none, empty: [])
-//> Loose(id: 2, any: Null, maybe: none, many: [], left: none, empty: [Int(1)])
-//> Loose(id: 3, any: Object([Member(name: "a", value: Array([Num(1.5), Str("b")]))]), maybe: Array([]), many: [Object([])], left: Bool(false), empty: [])
+//> Loose(id: 1, any: "mine", maybe: 3, many: [null, []], left: none, empty: [])
+//> Loose(id: 2, any: null, maybe: none, many: [], left: none, empty: [1])
+//> Loose(id: 3, any: {"a":[1.5,"b"]}, maybe: [], many: [{}], left: false, empty: [])
 //> ! line 1, column 11: expected a value
 //> ! line 1, column 1: `id` is missing
 //> {"id":4,"any":"mine","maybe":3,"many":[null,[]],"left":true,"empty":[null]} true
 //> {"id":5,"any":null,"maybe":null,"many":[]} true
-//> Str("mine")
+//> "mine"

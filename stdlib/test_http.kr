@@ -775,7 +775,7 @@ fn main() {
 //> line 1, column 2: this isn't valid UTF-8
 //> line 2, column 3: this isn't valid UTF-8
 //> line 1, column 2: this isn't valid UTF-8
-//> [1, 2] Array([Int(1), Int(2)])
+//> [1, 2] [1,2]
 //> - the most exact route
 //> / -> 1
 //>    rest = []
