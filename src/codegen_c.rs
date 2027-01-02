@@ -12612,6 +12612,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             .unwrap();
             return true;
         }
+        if template == "std/json::nothing" {
+            writeln!(self.out, "{} {{ return ({ret_ct}){{ 0 }}; }}\n", self.fn_sig_string(f)).unwrap();
+            return true;
+        }
         if template == "std/json::taken" {
             // Without the line of assembler, clang makes pieces of 16 bytes out of it.
             let from = if self.is_given_by_address(&f.params[0].2) { format!("p{}", p(0)) } else { format!("&v{}", p(0)) };
@@ -14627,7 +14631,7 @@ fn in_text_h(template: &str) -> Option<&'static str> {
 pub(crate) fn is_a_line_of_c(name: &str) -> bool {
     let template = name.split('[').next().unwrap_or(name);
     in_text_h(template).is_some()
-        || matches!(template, "std/json::put" | "std/json::taken" | "std/json::give_back" | "std/json::take_copy")
+        || matches!(template, "std/json::put" | "std/json::taken" | "std/json::nothing" | "std/json::give_back" | "std/json::take_copy")
 }
 
 /// True for the names that C can't have: a version of something generic, such as `Stack[i64]`, or an

@@ -1,0 +1,84 @@
+// Reading and changing a `Json` without `Json.Object`.
+import { Json, parse } from "std/json"
+
+fn kind_of(data: &Json) -> str {
+    return when data.kind() {
+        Null { str("null") }
+        Bool(value) { f"bool {value}" }
+        Int(value) { f"int {value + 1}" }
+        BigInt(digits) { f"big {digits}" }
+        Num(value) { f"num {value * 2.0}" }
+        Str(text) { f"text {text.len()} {text}" }
+        Array(items) { f"array {items.len()}" }
+        Object(members) { f"object {members.len()} {members[0].name}" }
+    }
+}
+
+fn reading() {
+    let data: Json = ["a": 1, "b": [1, 2.5, "x", none, true], "c": ["d": 18446744073709551616u128], "b": 7]
+    print(data)
+    print(f"{data.len()} {data.items().len()} {data.members().len()} {data}")
+    for member in data.members() { print(member.name, kind_of(&member.value)) }
+    for i in 0..2 {
+        let all = data.members()[i].value.items()
+        for value in all { print(kind_of(value)) }
+        print(all.len())
+    }
+    for value in data.items() { print("never", value) }
+    if let inner = data.get("c") { print(kind_of(inner), inner.get("d")) }
+    let simple: [Json] = [none, true, 3, 2.5, "abc", [], [:]]
+    for value in simple { print(value, value.len(), value.items().len(), value.members().len()) }
+}
+
+fn changing() {
+    let mut config: Json = ["port": 80, "debug": true, "server": ["host": "a"], "list": [1]]
+    config.set("port", 8080)
+    config.set("new", ["x": none])
+    print(config.remove("debug"), config.remove("nothing"), config.remove("server") == none)
+    config.set("server", ["host": "b"])
+    if let server = config.get_mut("server") {
+        server.set("host", "::1")
+        server.add("tls", false)
+    }
+    if let list = config.get_mut("list") {
+        list.push("two")
+        list.push(["three": 3])
+        if let last = list.at_mut(2) { last.set("four", 4) }
+        print(list.at_mut(3) == none, list.get_mut("a") == none, list.remove("a") == none)
+    }
+    print(config.at_mut(0) == none, config.get_mut("nothing") == none)
+    print(config)
+}
+
+fn twice() {
+    let text = "{\"a\":1,\"b\":2,\"a\":3,\"c\":4,\"a\":5}"
+    let data: Json = parse(text) else e { print(e); return }
+    let mut one = data.copy()
+    one.set("a", 9)
+    print(one, one.get("a"))
+    print(one.remove("a"), one, one.remove("a"), one.remove("b"), one.remove("c"), one)
+}
+
+fn from_nothing() {
+    let mut a: Json = none
+    a.set("x", 1)
+    let mut b: Json = none
+    b.add("x", 1)
+    let mut c: Json = none
+    c.push(1)
+    let mut d: Json = [:]
+    for name in ["k", "l", "k"] { d.add(name, name.len()) }
+    let mut e: Json = []
+    for i in 0..3 { e.push(i) }
+    print(a, b, c, d, e)
+}
+
+struct Page { id: int, more: Json }
+
+fn main() {
+    reading()
+    changing()
+    twice()
+    from_nothing()
+    print(Page(id: 1, more: ["a": [1]]))
+}
