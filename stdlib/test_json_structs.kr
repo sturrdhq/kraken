@@ -932,9 +932,9 @@ fn main() {
 //> ok -2147483648
 //> line 1, column 1: 1000000000000000001 doesn't fit in a u8, which goes from 0 to 255
 //> line 1, column 1: -1 doesn't fit in a u8, which goes from 0 to 255
-//> Inner(x: 1, y: "a") none Null none
+//> Inner(x: 1, y: "a") none null none
 //> [1] none Box(item: Inner(x: 1, y: "a")) Inner(x: 1, y: "a") none
-//> Inner(x: 1, y: "a") 8 Inner(x: 1, y: "a") Both(inner: Inner(x: 1, y: "a"), raw: Null)
+//> Inner(x: 1, y: "a") 8 Inner(x: 1, y: "a") Both(inner: Inner(x: 1, y: "a"), raw: null)
 //> none Box(item: none)
 //> 7380 texts, 0 wrong
 //> 4094 true
