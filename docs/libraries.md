@@ -290,11 +290,18 @@ fn main() {
 
 - **You are asked first.** C code can do everything, and Kraken can't check it. So `kraken add` and `kraken update` ask before they bring the first C code of a library into your program, also if another library needs it. Without a terminal, such as on a build server, write `--allow c`.
 - **A folder of its own:** the C files have to be in a folder such as `c`, and not next to `kraken.toml`. Everything in the folders of `sources` and `include` becomes a part of the library.
-- **Names don't collide.** The C functions of a library are only for the library itself. Two libraries can have functions with the same names, or both bring `stb_image.h`.
+- **Names don't collide.** The C functions of a library are only for the library itself. Two libraries can have functions with the same names, or both bring `stb_image.h`. Only Objective-C classes need [different names](ref-compiler-errors.md#c-names), because macOS finds them by name.
 - **A C library of the system** goes into `link`, and the program needs nothing for it. Name its packages in [`brew` and `apt`](tool-project.md#c), so that people see how to install it.
 - **`folders`** is only for the library's own tests and examples. A program that needs such a folder names it itself.
 
 [`kraken reach`](tool-reach.md) shows which libraries have C code.
+
+Two things stay unchecked, so only add C code from people you trust:
+
+- **What it does when the program runs.** It can do everything that the program can.
+- **Which files it includes while it is built.** An `#include` can name any file on the computer.
+
+No part of a library runs while you build. There are no build scripts.
 
 ## What a library can't do
 
