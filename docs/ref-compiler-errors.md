@@ -1738,8 +1738,6 @@ print(name)
 
 ```text
 error: block result borrows data that is dropped at the end of this block
-error: cannot borrow a temporary value
-  = help: bind the value to a variable with `let` first
 ```
 
 **Fix:** Declare the variable before the block.
