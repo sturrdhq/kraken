@@ -2304,8 +2304,11 @@ KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
 
 /* Reads until the end. `size` is what the system says the size is, and only a guess: a file can change while this reads it,
  * and files in /proc and pipes say 0. Returns 0, the `errno` of the system, or KR_READ_TOO_LARGE for more than `max` bytes.
- * After an error, `out` is empty. */
-KR_UNUSED static int kr_read_to_end(int fd, size_t size, size_t max, KrStr* out) {
+ * After an error, `out` is empty.
+ *
+ * Not inline: its 4,096 bytes of stack would be in the function of the program that reads, and functions that call each other
+ * then get 2,600 levels deep instead of 137,000. */
+KR_UNUSED KR_NOINLINE static int kr_read_to_end(int fd, size_t size, size_t max, KrStr* out) {
     KrStr got = {NULL, 0, size < max ? size : max};
     got.ptr = (uint8_t*)kr_xmalloc(got.cap);
     int err = 0;
@@ -2351,7 +2354,8 @@ KR_UNUSED static KrRes_str_strview kr_read_file_failed(const char* why) {
     return res;
 }
 
-KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
+/* Not inline, because of its `struct stat`, see `kr_read_to_end`. */
+KR_UNUSED KR_NOINLINE static KrRes_str_strview kr_read_file(KrStrView path) {
     /* C ends a path at the first zero byte, so "secret.txt\0.png" would open
      * "secret.txt". */
     if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) return kr_read_file_failed("path contains a zero byte");
