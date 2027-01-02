@@ -121,7 +121,21 @@ A program can have this line too.
 
 ## From git
 
-A library can also come from a git repository. This one exists, so you can try it in a project of your own:
+A library can also come from a git repository.
+
+### Find one
+
+[Packages](https://kraken.thesunset.live/packages) lists libraries of other people, with a page for each version: what it is for, what it can reach, and every function and type. `kraken search` does the same in the terminal:
+
+```sh
+kraken search colors
+```
+
+Anybody can add a package to that list, and nobody has checked them. So look at the full address and not only at the name.
+
+### Add it
+
+This one exists, so you can try it in a project of your own:
 
 ```sh
 kraken add github.com/sturrdhq/kraken-colors
@@ -197,7 +211,22 @@ git tag v1.4.0
 git push origin v1.4.0
 ```
 
-`kraken.toml` and `src` have to stand at the top of the repository. A library from git can only need others from git, because a `path` is only on your own computer.
+Now everybody can add it by its address. `kraken.toml` and `src` have to stand at the top of the repository. A library from git can only need others from git, because a `path` is only on your own computer.
+
+To put it into the list of packages too, run this in its folder:
+
+```sh
+kraken publish
+```
+
+You don't need an account. [`kraken publish`](tool-cli.md#kraken-publish) checks the library and then sends its address. You can also paste the address at [Add a package](https://kraken.thesunset.live/packages/add). The repository has to be public, on github.com, gitlab.com or codeberg.org.
+
+- **The page** is made from the code: the `///` comments of everything that is `pub`, and the README. The first line of a comment stands in the overview.
+- **A new version** is a new tag. The website looks for new ones once a day, or at once after `kraken publish`.
+- **A version stays as it was.** If you move its tag to other code, its page says so. Make a new version instead.
+- **To take it out,** write `listed = false` under `[package]` and publish a new version.
+
+`kraken add` never asks this website. If the list is gone, every library still works.
 
 ## Libraries that need others
 

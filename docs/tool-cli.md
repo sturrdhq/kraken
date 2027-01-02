@@ -11,6 +11,8 @@ Every command of `kraken` and its options.
 | [`kraken add [library]`](#kraken-add) | Adds a library |
 | [`kraken remove <library>`](#kraken-remove) | Removes a library |
 | [`kraken update [library]`](#kraken-update) | Takes a newer version, or shows what is new |
+| [`kraken search <words>`](#kraken-search) | Finds libraries of other people |
+| [`kraken publish`](#kraken-publish) | Puts a library into the list of packages |
 | [`kraken reach [file]`](#kraken-reach) | Shows what can use files, the network and more |
 | [`kraken run [file]`](#kraken-run) | Builds a program and runs it |
 | [`kraken build [file]`](#kraken-build) | Builds a program |
@@ -89,6 +91,29 @@ kraken update colors    # takes the newest one that fits
 ```
 
 From 1.4.0 it goes to the newest 1.x, and never to 2.0.0. See [Which version you get](libraries.md#which-version-you-get). It also has [`--allow`](#kraken-add).
+
+## kraken search
+
+```sh
+kraken search postgres
+```
+
+Searches the [packages](libraries.md#find-one) on this website, and prints the address, the newest version and the description of each. Give the address to [`kraken add`](#kraken-add).
+
+## kraken publish
+
+```sh
+kraken publish
+```
+
+Run it in the folder of a library, after you have pushed the tag of a version. It looks for everything that is often forgotten:
+
+- `name`, `version`, `description` and `license` in [`kraken.toml`](tool-project.md#package), and a `README.md`
+- no library that is only a `path` on your computer
+- no errors, and all tests pass
+- the tag, such as `v1.4.0`, is on the git server
+
+Then it sends the address of the repository to this website, and nothing else. See [Publish your own](libraries.md#publish-your-own).
 
 ## kraken reach
 

@@ -10,10 +10,12 @@ Everybody can use the website without an account. There are no cookies and no pa
 | `GET /install.sh`, `/download/...` | One of nine fixed files, from memory | A list of names that is read at the start (`downloads.kr`). An address never becomes a path |
 | `GET /search?q=` | A search in the text of the docs | At most 200 characters, and each word counts once. The words are quoted for FTS5 and bound as a value, never part of the SQL |
 | `POST /api/share`, `GET /api/share/:id` | Keeps a program for 1 minute to 24 hours | 64 KB and 5,000 lines each. 20 at the same time for each visitor, then `429`. 2,000 for all together, about 200 MB on the disk, then `503`. The names have 128 random bits |
+| `GET /packages`, `/api/packages?q=` | Shows and searches packages | At most 200 characters, quoted for FTS5 and bound as a value |
+| `POST /packages/add`, `/api/packages` | **Loads a stranger's repository** and makes pages from it | See [Reading a package](#reading-a-package) |
 | `POST /api/fmt` | `kraken fmt` in the sandbox | See below |
 | `POST /api/run` | **Compiles and runs the program of a stranger** in the sandbox | See below |
 
-`POST` needs `application/json`, so another website can't send one from a visitor's browser. Every answer of the website has a strict `Content-Security-Policy`, `nosniff` and `X-Frame-Options: DENY`. A shared program is only shown as text.
+`POST` needs `application/json`, so another website can't send one from a visitor's browser. Only `/packages/add` takes a form, because it has to work without JavaScript. Another website could send that one, but all it can do is add a public address, which anybody can do anyway. Every answer of the website has a strict `Content-Security-Policy`, `nosniff` and `X-Frame-Options: DENY`. A shared program is only shown as text.
 
 A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON is read straight into three fields, so everything else in it takes no memory. A connection ends after 100 requests. At most 128 MB can wait for slow visitors.
 
@@ -52,6 +54,20 @@ Only root can give each job a user of its own. So the launcher does the jobs of 
 4. **If a part of the sandbox can't be set up, nothing runs.** The visitor gets a `500`, and the reason is only in the log. It is the same if the launcher doesn't answer.
 
 `docker/sandbox/test.sh` attacks all of this, and `scripts/deploy-site.sh --probe` does it on the real server.
+
+## Reading a package
+
+Somebody sends the address of a repository. Everything in that repository is the data of a stranger.
+
+1. **Which server is asked.** Only `github.com`, `gitlab.com` and `codeberg.org`, only with https, and never another one after a redirect (`git.kr`). The address is taken apart and put together again, so it can't lead to a computer inside our network.
+2. **How much is loaded.** 4 MB for the list of tags, 20 MB and 60 seconds for one version, 24 MB with its libraries, and no file above 1 MB. At most 30 libraries.
+3. **How often.** One visitor can send 10 addresses in an hour. At most 200 wait, and one is read at a time. A repository is asked at most once a minute, so nobody can use this website to flood another one. There are at most 5,000 packages with 100 versions each, and the database stops at 1 GB.
+4. **The website never opens the files.** It gets one packed file from the git server and hands it on as it is.
+5. **Nothing of a package runs,** and there is no checkout, so git runs no hooks and follows no links.
+6. **What gets into a page.** All text goes through `escape_html` or `std/markdown`, which knows no HTML. Pictures become links, so nobody sees who reads a page. Links only go to `https`, `http` and places in the same page, with `nofollow`. Tests put text that attacks into the README, comments, names, versions, error messages and addresses, and compare the tags of the page with those of a harmless one (`package.kr`, `package_pages.kr`).
+7. **A version stays as it was.** If its tag leads to other code later, the page keeps the first content and says so.
+
+**Nobody checks what a package does.** The pages say so, and show what each one can reach. The owner of the server can hide an address, see [README.md](README.md#hiding-a-package).
 
 ## What is still open
 

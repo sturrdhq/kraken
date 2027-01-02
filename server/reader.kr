@@ -242,7 +242,7 @@ fn check(json: str, tag: &Tag) -> Content fails Why {
     }
     let facts = Facts(
         name: package.name.copy(),
-        description: cut(&package.summary(), MOST_SUMMARY_BYTES),
+        description: summary(&package.summary()),
         is_listed: package.listed,
         names: cut(&package.names(), MOST_README_BYTES),
         readme: cut(&package.readme, MOST_README_BYTES),
@@ -270,7 +270,16 @@ fn cut(text: &str, most: usize) -> str {
     return str("")
 }
 
-fn short(text: &str) -> str { return cut(text, MOST_ERROR_BYTES) }
+fn short(text: &str) -> str { return cut(text.trim(), MOST_ERROR_BYTES) }
+
+/// A description that isn't too long. It ends after a whole word.
+fn summary(text: &str) -> str {
+    if text.len() <= MOST_SUMMARY_BYTES { return str(text) }
+    let part = cut(text, MOST_SUMMARY_BYTES - 3)
+    let mut words = part.split(" ")
+    if words.len() > 1 { let _ = words.pop() }
+    return f"{words.join(" ")}…"
+}
 
 // ---- Tests, with git servers and a compiler that only exist here ----
 
@@ -479,4 +488,16 @@ test "loads the libraries that a package needs, and only from the known servers"
 
 test "a text is never cut inside of a letter" {
     assert(cut("aé", 2) == "a" && cut("aé", 3) == "aé" && cut("", 2) == "" && cut("é", 1) == "")
+}
+
+test "a long description ends after a word" {
+    assert(summary("A client") == "A client")
+    let mut long = str("")
+    for _ in 0..40 { long.push_str("COPY IN/COPY OUT, ") }
+    let made = summary(&long)
+    assert(made.len() <= MOST_SUMMARY_BYTES, &made)
+    assert(made.ends_with("COPY…") || made.ends_with("IN/COPY…") || made.ends_with("OUT,…"), &made)
+    let mut one_word = str("")
+    for _ in 0..200 { one_word.push_str("é") }
+    assert(summary(&one_word).len() <= MOST_SUMMARY_BYTES)
 }

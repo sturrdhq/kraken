@@ -31,6 +31,9 @@ colors = { path = "../colors" }
 | `version` | needed | Three numbers, such as `"0.1.0"` |
 | `edition` | | `"2026"` is the only one |
 | `entry` | | The file with `fn main`. Without it, `src/main.kr`. A library has none |
+| `description` | needed to publish | What it is for, in one sentence |
+| `license` | needed to publish | The licence, such as `"MIT"` |
+| `listed` | | With `false`, the library isn't in the [list of packages](libraries.md#publish-your-own) |
 | `kraken` | needed in a library | The oldest Kraken that works, such as `"0.4"`. An older one stops and says so. Kraken 0.3.0 only says that it doesn't know this key |
 
 The folder of the `entry` is the top folder for [imports](ref-modules.md).

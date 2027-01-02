@@ -279,7 +279,8 @@ pub struct Packages {
         return text.copy()
     }
 
-    /// The packages that fit best come first. Without words, it is those that have changed last.
+    /// The packages that fit best come first: those with all words in their address, name or description, then those that
+    /// only have them in the code or the README. Without words, it is those that have changed last.
     pub fn search(&self, words: &str, most: int) -> [Entry] fails str {
         let asked = for_search(words)
         if asked.is_empty() {
@@ -289,8 +290,12 @@ pub struct Packages {
             )
         }
         return try self.entries(
-            "SELECT p.address, p.newest, p.name, p.description FROM packages_fts f JOIN packages p ON p.key = f.key WHERE packages_fts MATCH ?1 AND p.listed = 1 AND p.newest != '' AND p.key NOT IN (SELECT key FROM hidden) ORDER BY bm25(packages_fts, 0.0, 3.0, 10.0, 5.0, 2.0, 1.0), p.key LIMIT ?2",
-            &[Value.Text(asked), Value.Int(most)],
+            "SELECT p.address, p.newest, p.name, p.description FROM packages_fts f JOIN packages p ON p.key = f.key WHERE packages_fts MATCH ?1 AND p.listed = 1 AND p.newest != '' AND p.key NOT IN (SELECT key FROM hidden) ORDER BY f.key IN (SELECT key FROM packages_fts WHERE packages_fts MATCH ?3) DESC, bm25(packages_fts, 0.0, 3.0, 10.0, 5.0, 2.0, 1.0), p.key LIMIT ?2",
+            &[
+                Value.Text(asked.copy()),
+                Value.Int(most),
+                Value.Text(f"{{address name description}} : ({asked})"),
+            ],
         )
     }
 
@@ -835,4 +840,40 @@ fn check_10() fails str {
 
 test "only the newest versions are kept, and a new one always has room" {
     check_10() else err { assert(false, &err) }
+}
+
+fn check_order() fails str {
+    let all = try test_packages()
+    let mut orm = test_facts("orm", "Tables as structs")
+    orm.names = str("postgres postgres_config postgres_url")
+    orm.readme = str("Works with postgres. For postgres, call orm.postgres.")
+    let mut long = str("A client for PostgreSQL")
+    for i in 0..60 { long.push_str(&f" and{i}") }
+    let mut pg = test_facts("pg", &long)
+    for i in 0..400 { pg.readme.push_str(&f" word{i}") }
+    let content = "{\"name\": \"x\"}"
+    try all.add(
+        &(try test_address("github.com/ada/orm")),
+        &(try test_tag("1.0.0", "a")),
+        &orm,
+        content,
+        1000,
+    )
+    try all.add(
+        &(try test_address("github.com/ada/pg")),
+        &(try test_tag("1.0.0", "b")),
+        &pg,
+        content,
+        1000,
+    )
+    let found = try all.search("post", 20)
+    assert(found.len() == 2 && found[0].name == "pg" && found[1].name == "orm", &f"{found.len()}")
+    // These words are signs of the search language, and have to be only text.
+    for words in [
+        "name : x", "post) OR (x", "\"", "{", "}", "post NOT pg", "NEAR(", "*", "-post", "^post",
+    ] { let _ = try all.search(words, 20) }
+}
+
+test "what a package is for counts more than what its code mentions" {
+    check_order() else err { assert(false, &err) }
 }
