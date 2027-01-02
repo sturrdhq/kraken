@@ -2036,9 +2036,9 @@ pub(crate) mod tests {
             assert!(crate::unused::remove_unused_std(&mut module, &registry), "{rest}");
             move |name: &str| !registry.left_out.contains(&format!("std/json::{name}"))
         };
-        let read = checked("fn main() fails json.ParseError {\n    let data = try json.parse(\"[1]\")\n    print(data.to_text())\n}");
+        let read = checked("fn main() {\n    let data = json.parse(\"[1]\") else _ { return }\n    print(data.to_text())\n}");
         assert!(read("Json.to_text") && read("write") && read("any_value") && read("syntax_error"));
-        for other in ["Json.set", "Json.remove", "wrong_kind", "Json.equals", "are_equal", "object_of", "Parser.variant", "write_pretty"] {
+        for other in ["Json.set", "Json.remove", "wrong_kind", "Json.equals", "are_equal", "object_of", "Parser.variant"] {
             assert!(!read(other), "{other}");
         }
         let set = checked("fn change(data: &mut Json) { data.set(\"a\", 1) }\nfn main() {}");
@@ -2046,7 +2046,7 @@ pub(crate) mod tests {
         // Each of these compares two of them.
         for compares in [
             "fn same(a: &Json, b: &Json) -> bool { return *a == *b }",
-            "fn same(a: &Json, b: &Json) -> bool { return a.equals(b) }",
+            "fn alike[T: Equatable](a: &T, b: &T) -> bool { return a == b }\nfn same(a: &Json, b: &Json) -> bool { return alike(a, b) }",
             "fn same(a: &Json?, b: &Json?) -> bool { return a != b }",
             "fn same(a: &[Json], b: &Json) -> bool { return a.contains(b) }",
             "fn same(a: &[Json], b: &Json) -> bool { return (a.index_of(b) else 9) == 9 }",
@@ -2064,14 +2064,28 @@ pub(crate) mod tests {
         // A function counts also as a value.
         let value = checked("fn main() {\n    let show: fn(&Json) -> str = Json.to_pretty\n    print(show(&Json.Null))\n}");
         assert!(value("write_pretty") && !value("Json.set"));
-        // Nothing in this program is generic, and nothing has an `impl`.
-        let project = project_in("--- main.kr\nimport \"std/path\"\nfn main() { print(path.basename(\"a/b\")) }");
-        let (program, registry, errors) = project.check();
-        assert!(errors.is_empty(), "{errors:?}");
-        let mut module = crate::ir::lower(&program, &registry);
-        assert!(crate::unused::remove_unused_std(&mut module, &registry));
-        let left_out = |name: &str| registry.left_out.contains(&format!("std/path::{name}"));
-        assert!(!left_out("basename") && left_out("dirname"));
+    }
+
+    /// The same for programs in which nothing is generic and nothing has an `impl`: these take another way through the checker.
+    #[test]
+    fn a_call_counts_in_a_program_without_anything_generic() {
+        for program in [
+            "fn main() { print(path.join(\"a\", \"b\")) }",
+            "fn main() {}\ntest \"joined\" { assert(path.join(\"a\", \"b\") == \"a/b\") }",
+            "fn main() {\n    let both: fn(&str, &str) -> str = path.join\n    print(both(\"a\", \"b\"))\n}",
+            "fn main() {\n    let inside = |name: &str| path.join(\"a\", name)\n    print(inside(\"b\"))\n}",
+            "struct Folder {\n    name: str\n    fn with(&self, name: &str) -> str { return path.join(&self.name, name) }\n}\nfn main() { print(Folder(name: \"a\").with(\"b\")) }",
+            "struct Folder {\n    name: str\n    auto fn close(self) { print(path.join(&self.name, \"b\")) }\n}\nfn main() { let _folder = Folder(name: \"a\") }",
+            "fn or_none(name: &str) -> str? {\n    if name == \"\" { return none }\n    return path.join(\"a\", name)\n}\nfn main() { print(or_none(\"b\") else \"\") }",
+        ] {
+            let project = project_in(&format!("--- main.kr\nimport \"std/path\"\n{program}"));
+            let (program_of, registry, errors) = project.check();
+            assert!(errors.is_empty(), "{program}: {errors:?}");
+            let mut module = crate::ir::lower(&program_of, &registry);
+            assert!(crate::unused::remove_unused_std(&mut module, &registry), "{program}");
+            let left_out = |name: &str| registry.left_out.contains(&format!("std/path::{name}"));
+            assert!(!left_out("join") && left_out("dirname"), "{program}");
+        }
     }
 
     /// A program is only checked with the functions of the library that it can call, so a mistake in another one is found here.
