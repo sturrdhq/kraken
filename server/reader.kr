@@ -432,8 +432,7 @@ fn check_problems() fails str {
     let other = try Packages.open(":memory:")
     fake.tags[str(PG)] = str("1.0.0=elsewhere")
     assert(
-        (try read_once(&other, &fake, 3000)) ==
-            "1.0.0! failed: its description is about another package",
+        (try read_once(&other, &fake, 3000)) == "failed: its description is about another package",
         &(try show(&other)),
     )
     fake.tags[str(PG)] = str("1.0.0=a")
