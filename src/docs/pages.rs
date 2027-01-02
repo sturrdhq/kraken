@@ -1,4 +1,4 @@
-//! `kraken docs --html`: the pages about a library as the website shows them, on the computer of its author.
+//! `kraken docs --html`: the pages about a library, on the computer of its author.
 //!
 //! The library `std/docs` makes them, which the website uses too. So this builds a small Kraken program once for each version
 //! of Kraken, and gives it what `kraken docs --json` says.
@@ -42,6 +42,12 @@ pub fn write(project: &Manifest) -> Result<PathBuf, Problem> {
     };
     let program = program().map_err(wrong)?;
     let target = project.root.join("target");
+    // Otherwise the folder `docs` where it leads would be replaced, with everything in it.
+    for path in [target.clone(), target.join("docs")] {
+        if fs::symlink_metadata(&path).is_ok_and(|about| about.is_symlink()) {
+            return Err(wrong(format!("`{}` is a link. The pages only replace a folder inside of the library, so remove the link first", path.display())));
+        }
+    }
     fs::create_dir_all(&target).map_err(io("make the folder `target`"))?;
     // A page of a module that is gone doesn't stay.
     let new = NewFolder(target.join(format!("docs-{}", std::process::id())));
@@ -50,7 +56,8 @@ pub fn write(project: &Manifest) -> Result<PathBuf, Problem> {
     fs::write(&input, json).map_err(io("write into `target`"))?;
     let said = Command::new(&program).arg(&input).arg(&new.0).output().map_err(io("start the program that makes the pages"))?;
     if !said.status.success() {
-        return Err(wrong(format!("could not make the pages: {}", String::from_utf8_lossy(&said.stderr).trim())));
+        let why = String::from_utf8_lossy(&said.stderr);
+        return Err(wrong(format!("could not make the pages: {}", why.trim().trim_start_matches("error: "))));
     }
     fs::remove_file(&input).map_err(io("write into `target`"))?;
     let docs = target.join("docs");

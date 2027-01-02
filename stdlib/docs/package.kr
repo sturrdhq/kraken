@@ -52,11 +52,17 @@ pub struct Package {
         )
         if !is_word(&package.name, "-") { fail "the name of the package has other signs in it" }
         if !is_word(&package.version, ".") { fail "the version has other signs in it" }
+        if package.name.len() > MOST_NAME || package.version.len() > MOST_NAME {
+            fail f"the name or the version of the package has more than {MOST_NAME} letters"
+        }
         if let commit = &package.commit {
             if !is_word(commit, "") { fail "the commit has other signs in it" }
         }
         for module in &package.modules {
             if !is_word(&module.path, "/") { fail "the name of a module has other signs in it" }
+            if module.path.len() > MOST_NAME {
+                fail f"the module `{module.path}` has more than {MOST_NAME} letters in its name, and its page can't have such a long name"
+            }
             for item in &module.items {
                 if !is_word(&item.name, "") { fail "a name in the code has other signs in it" }
                 if !is_file(&item.file) {
@@ -578,6 +584,9 @@ pub struct PagePlace {
 // So many modules are in the list beside each page.
 const MOST_LINKS: usize = 100
 
+// A file can have 255 letters in its name on most computers, and a page is a file.
+const MOST_NAME: usize = 200
+
 // Marks the link to the page that is open.
 fn mark(name: &str, here: &str) -> &str { return name == here ? " aria-current=\"page\"" : "" }
 
@@ -653,7 +662,7 @@ fn is_word(text: &str, others: &str) -> bool {
     for b in text.bytes() {
         if !is_letter(b) && !is_digit(b) && !others.bytes().contains(b) { return false }
     }
-    return !text.is_empty() && text.len() <= 200
+    return !text.is_empty()
 }
 
 fn is_keyword(word: &str) -> bool {
@@ -946,6 +955,6 @@ pub fn package_pages(json: &str) -> [str: str] fails str {
 // The name of the file for a module. Two modules never get the same one, because there is no `-` in their names.
 fn file_of(module: &str) -> str {
     let name = module.replace("/", "-")
-    // A name never starts with `-`, so this is free.
-    return name == "index" ? str("-index.html") : f"{name}.html"
+    // A name never starts with `-`, so this is free. On a Mac, `Index.html` and `index.html` are the same file.
+    return name.to_lower() == "index" ? f"-{name}.html" : f"{name}.html"
 }

@@ -318,6 +318,25 @@ fn many() fails str {
     }
 }
 
+// A name in the code can have any length. But a page is a file, and on a Mac `Index.html` and `index.html` are the same.
+fn files() {
+    let long = "a".repeat(200)
+    let given = texts("x").replace("\"name\": \"f\"", &f"\"name\": \"{long}{long}\"")
+    for module in ["Index", "INDEX", &long, &f"{long}b"] {
+        let json = given.replace("\"import\": \"a\"", &f"\"import\": \"{module}\"")
+        let files = package_pages(&json) else err {
+            print(err.replace(&long, "LONG"))
+            continue
+        }
+        let mut names: [str] = []
+        for name, html in &files {
+            names.push(f"{name.replace(&long, "LONG")} {html.contains(&f"id=\"{long}{long}\"")}")
+        }
+        sort(&mut names)
+        print(names)
+    }
+}
+
 fn main() fails str {
     try attack()
     refuse()
@@ -325,6 +344,7 @@ fn main() fails str {
     try signs()
     try numbers()
     try many()
+    files()
 }
 
 //> 20 attacks, 80 pages
@@ -408,3 +428,7 @@ fn main() fails str {
 //> 1900 modules: 1901 pages, at most 100 in the list, 102 links, 0 wrong
 //> <li><a href="index.html#-modules">All 1900 modules</a></li>
 //> <h2 id="-modules">Modules</h2>
+//> ["-Index.html true", "index.html false"]
+//> ["-INDEX.html true", "index.html false"]
+//> ["LONG.html true", "index.html false"]
+//> the module `LONGb` has more than 200 letters in its name, and its page can't have such a long name
