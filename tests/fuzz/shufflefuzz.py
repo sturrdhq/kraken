@@ -43,13 +43,50 @@ def another_order(files, rnd):
     return new
 
 
-# A text, a character or a comment: a brace in there opens nothing.
-QUIET = re.compile(r'"""(?:[^\\]|\\.)*?"""|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.[^\'\n]*)\'|//[^\n]*', re.S)
+# A comment, a character, or the start of a text.
+QUIET = re.compile(r'//[^\n]*|\'(?:[^\'\\\n]|\\.[^\'\n]*)\'|(?:\bf)?(?:"""|")')
+
+
+def quiet(text):
+    """The text with a space for each sign of a comment, a character or a text: a brace in there opens nothing."""
+    result, at = [], 0
+    while found := QUIET.search(text, at):
+        end = end_of(text, found)
+        result += [text[at : found.start()], re.sub(r"[^\n]", " ", text[found.start() : end])]
+        at = end
+    return "".join(result) + text[at:]
+
+
+def end_of(text, found):
+    """Where the comment, the character or the text that starts here ends. In `f"{a("b")}"`, the code in braces has texts of its own."""
+    at, sign = found.end(), found[0].lstrip("f")
+    if not sign.startswith('"'):
+        return at
+    while at < len(text) and not text.startswith(sign, at):
+        if text[at] == "\\" or (found[0][0] == "f" and text.startswith(("{{", "}}"), at)):
+            at += 2
+        elif found[0][0] == "f" and text[at] == "{":
+            at = end_of_code(text, at + 1)
+        else:
+            at += 1
+    return at + len(sign)
+
+
+def end_of_code(text, at):
+    """Where the code in the braces of a text ends."""
+    level = 1
+    while at < len(text) and level:
+        if found := QUIET.match(text, at):
+            at = end_of(text, found)
+            continue
+        level += (text[at] in "{([") - (text[at] in "})]")
+        at += 1
+    return at
 
 
 def shuffled(text, depth, rnd):
     """The text with the functions at this depth in another order. If there are two, at least two of them move."""
-    plain = QUIET.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text).split("\n")
+    plain = quiet(text).split("\n")
     lines, level, places, start = text.split("\n"), 0, {}, None
     block = first = 0  # Methods only change places within one `struct` or `impl`.
     for at, line in enumerate(plain):
@@ -63,6 +100,7 @@ def shuffled(text, depth, rnd):
         if start is not None and level == depth:
             places.setdefault(block if depth else 0, []).append((first, at + 1))
             start = None
+    assert level == 0, "the braces of this program were read wrongly:\n" + text
     new = {}
     for parts in places.values():
         order = parts[:]

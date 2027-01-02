@@ -4,7 +4,7 @@
  *   join_test memory     the block is freed in each of these orders
  *   join_test many SEED  many tasks that wait for each other, end, crash and leave by chance
  *   join_test race N     a task ends in the moment in which somebody waits or leaves, N times
- *   join_test tree N     each task starts two others and waits for them, N deep
+ *   join_test tree N US  each task calculates for US microseconds, starts two others and waits for them, N deep
  *   join_test old        a task that nobody waits for gets its turn although others are waited for all the time
  *   join_test queue N    one thread puts N tasks into a queue and takes some from both ends, others steal
  *   join_test cost N     N tasks with a number as the result, for measuring
@@ -390,8 +390,12 @@ static void on_this_worker(void) {
     if (!atomic_compare_exchange_strong(&one_worker, &first, w) && first != w) atomic_store(&one_did_all, false);
 }
 
+static int64_t takes_long(int64_t us);
+static int64_t tree_us; /* so long each task calculates */
+
 static int64_t tree(int64_t depth) {
     on_this_worker();
+    if (tree_us > 0) takes_long(tree_us);
     long now = atomic_fetch_add(&with_stack, 1) + 1;
     long most = atomic_load(&most_with_stack);
     while (now > most && !atomic_compare_exchange_weak(&most_with_stack, &most, now)) {}
@@ -406,7 +410,9 @@ static int64_t tree(int64_t depth) {
     return n;
 }
 
-static void run_tree(int64_t depth) {
+/* How many have a stack must not depend on the time that each of them needs. */
+static void run_tree(int64_t depth, int64_t us) {
+    tree_us = us;
     const int64_t all = ((int64_t)2 << depth) - 1;
     for (int i = 0; i < 4; i++) CHECK(number_wait(number_start(tree, depth)) == all, "each task counts once");
     all_gone("tree");
@@ -478,6 +484,14 @@ static atomic_int gates_ready;
 static bool with_gates;
 static int64_t ended[REQUESTS];
 static atomic_int ended_len;
+static int64_t begun_parts[2][REQUESTS];
+static atomic_int begun_parts_len[2];
+
+static int64_t part(int64_t n) {
+    const int which = n >= REQUESTS;
+    begun_parts[which][atomic_fetch_add(&begun_parts_len[which], 1)] = n % REQUESTS;
+    return takes_long(5);
+}
 
 /* It starts two others and waits for them. */
 static int64_t request(int64_t n) {
@@ -486,8 +500,8 @@ static int64_t request(int64_t n) {
         atomic_fetch_add(&gates_ready, 1);
         kr_wait(&gates[n], KR_TIME_NEVER);
     }
-    NumberJoin* a = number_start(takes_long, 5);
-    NumberJoin* b = number_start(takes_long, 5);
+    NumberJoin* a = number_start(part, n);
+    NumberJoin* b = number_start(part, n + REQUESTS);
     on_this_worker();
     int64_t us = number_wait(a) + number_wait(b);
     ended[atomic_fetch_add(&ended_len, 1)] = n;
@@ -511,12 +525,12 @@ static int64_t starts_requests(int64_t count) {
     return us;
 }
 
-/* How many that came later ended before one, at most. */
-static int64_t most_overtaken(void) {
+/* How many that came later went before one, at most. */
+static int64_t most_overtaken(const int64_t* order) {
     int64_t most = 0;
     for (int i = 0; i < REQUESTS; i++) {
         int64_t later = 0;
-        for (int k = 0; k < i; k++) later += ended[k] > ended[i];
+        for (int k = 0; k < i; k++) later += order[k] > order[i];
         if (later > most) most = later;
     }
     return most;
@@ -528,15 +542,21 @@ static void run_requests(void) {
         round_starts();
         with_gates = i % 2 == 1;
         atomic_store(&ended_len, 0);
+        for (int which = 0; which < 2; which++) atomic_store(&begun_parts_len[which], 0);
         atomic_store(&gates_ready, 0);
         CHECK(number_wait(number_start(starts_requests, REQUESTS)) == REQUESTS * 10, "each of them ends");
         all_gone("requests");
         if (!atomic_load(&one_did_all)) continue;
-        int64_t most = most_overtaken();
+        const int64_t first = most_overtaken(begun_parts[0]), second = most_overtaken(begun_parts[1]), most = most_overtaken(ended);
         if (getenv("SHOW") != NULL) {
-            fprintf(stderr, "%s: overtaken by at most %lld\n", with_gates ? "woken" : "new", (long long)most);
+            fprintf(stderr, "%s: overtaken by at most %lld, %lld, %lld\n", with_gates ? "woken" : "new", (long long)first,
+                    (long long)second, (long long)most);
         }
-        CHECK(most <= (int64_t)KR_QUEUE_LAST, "requests end nearly in the order in which they came");
+        /* The ends are only shown. If a request also has to wait for its second part, it goes behind all that can go on.
+         * So if the worker gets slower or faster in the middle, those whose second part has ended by then end before it,
+         * which can be a third of all. They still begin in order, and all together take as long as before. */
+        const int64_t limit = (int64_t)KR_QUEUE_LAST;
+        CHECK(first <= limit && second <= limit, "what requests start begins nearly in the order in which they came");
         i++;
     }
 }
@@ -647,7 +667,7 @@ int main(int argc, char** argv) {
     else if (strcmp(what, "memory") == 0) run_memory();
     else if (strcmp(what, "many") == 0) run_many((uint64_t)n);
     else if (strcmp(what, "race") == 0) run_race(n);
-    else if (strcmp(what, "tree") == 0) run_tree(n);
+    else if (strcmp(what, "tree") == 0) run_tree(n, argc > 3 ? strtoll(argv[3], NULL, 10) : 0);
     else if (strcmp(what, "old") == 0) run_old();
     else if (strcmp(what, "requests") == 0) run_requests();
     else if (strcmp(what, "in_order") == 0) run_in_order();

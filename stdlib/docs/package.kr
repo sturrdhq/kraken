@@ -216,15 +216,15 @@ pub struct Package {
 
     /// A table with the name of each item, and the first sentence about it.
     fn item_table(&self, module: &Module, address: &str) -> str {
+        let items = in_order(module)
+        let has_text = items.any(|item| !item.text.trim().is_empty())
         let mut rows = str("")
-        for item in in_order(module) {
+        for item in items {
             if rows.len() > MOST_PAGE { break }
-            let about = self.line(first_sentence(&item.text))
-            rows.push_str(
-                &f"<tr><td><a href=\"{address}#{item.name}\"><code>{item.name}</code></a></td><td>{about}</td></tr>\n",
-            )
+            let name = f"<a href=\"{address}#{item.name}\"><code>{item.name}</code></a>"
+            rows.push_str(&row(&name, &self.line(first_sentence(&item.text)), has_text))
         }
-        return f"<table>\n<thead><tr><th>Name</th><th>What it is</th></tr></thead>\n<tbody>\n{rows}</tbody>\n</table>\n"
+        return table("Name", "What it is", &rows, has_text)
     }
 
     /// The page of one module, with everything in it. `name` is that of the module, such as `colors/names`, or of one of
@@ -317,6 +317,8 @@ pub struct Package {
                 &f"<p>It has the {item.traits.len() == 1 ? "trait" : "traits"} {names}.</p>\n",
             )
         }
+        let is_row = |part: &Part| part.kind == "field" || part.kind == "variant"
+        let has_text = item.parts.any(|part| is_row(part) && !part.text.trim().is_empty())
         let mut rows = str("")
         let mut more = str("")
         // A very long name isn't repeated for each of its methods.
@@ -326,11 +328,9 @@ pub struct Package {
                 more.push_str(TOO_LARGE)
                 break
             }
-            if part.kind == "field" || part.kind == "variant" {
+            if is_row(part) {
                 let code = self.signature(&part.code, &part.types, links)
-                rows.push_str(
-                    &f"<tr><td><code>{code}</code></td><td>{self.line(&part.text)}</td></tr>\n",
-                )
+                rows.push_str(&row(&f"<code>{code}</code>", &self.line(&part.text), has_text))
                 continue
             }
             more.push_str(
@@ -341,9 +341,7 @@ pub struct Package {
         }
         if !rows.is_empty() {
             let head = item.kind == "enum" ? "Variant" : "Field"
-            out.push_str(
-                &f"<table>\n<thead><tr><th>{head}</th><th>Meaning</th></tr></thead>\n<tbody>\n{rows}</tbody>\n</table>\n",
-            )
+            out.push_str(&table(head, "Meaning", &rows, has_text))
         }
         out.push_str(&more)
         return out
@@ -461,6 +459,17 @@ pub struct Package {
         if plain.is_empty() || plain.contains("<p>") { return html.copy() }
         return plain.copy()
     }
+}
+
+/// A table whose second column is only there if it has something in it.
+fn table(first: &str, second: &str, rows: &str, has_second: bool) -> str {
+    let second = has_second ? f"<th>{second}</th>" : str("")
+    return f"<table>\n<thead><tr><th>{first}</th>{second}</tr></thead>\n<tbody>\n{rows}</tbody>\n</table>\n"
+}
+
+fn row(first: &str, second: &str, has_second: bool) -> str {
+    let second = has_second ? f"<td>{second}</td>" : str("")
+    return f"<tr><td>{first}</td>{second}</tr>\n"
 }
 
 // What is in the JSON. A type of the library that hides some of its fields can't be read from JSON, so this one and those

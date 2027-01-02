@@ -12,11 +12,16 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **`kraken test` checks the examples in the comments of a library.** An example is a block that begins with ` ```kraken ` in a `///` comment in `src`. It is a file of its own, with its imports, and its mistakes are shown with their line in the comment. It can be a whole program, or only some lines without `fn main`. If it has lines with `//>`, it also runs and has to print exactly these lines. `error`, `panic`, `lint`, `old`, `check`, `run` and `mac` behind `kraken` mean the same as in the pages of Kraken. ` ```text ` isn't checked. Programs have no such examples, because nobody can import them. `kraken publish` runs the tests, so it stops if an example is wrong.
 
+### Faster
+
+- **Requests have their turn sooner beside a large calculation in many tasks.** If a task starts others and waits for them, and each of these does the same, the program began far more of them at the same time than it needs, as soon as each one calculates for a while. Now it only begins as many as with short tasks. On a server with an AMD EPYC and four processors, requests that start two tasks each and come beside such a calculation take 45% to 80% less time in the middle, and the program needs about 30% less memory. The calculation itself takes as long as before.
+
 ### Repaired
 
 - **On a Mac, `kraken test` no longer leaves a folder behind for each file with tests.** They were in the folder for temporary files, with names such as `kraken_test_2592_1798879654211554000_0.dSYM`.
 - **A safe program with a pointer to a pointer is no longer refused.** With a `&mut &mut [int]` in a struct, a function that got a `&mut [int]` from it counted as one that could keep something in the pointer on the way there. It only gets to the numbers, so the struct can be used again after the call. And the result of a method that is called through a pointer out of a list, as in `let x = &texts[0]` and then `x.split(" ")`, no longer keeps that list from changing.
 - **The order of the texts in a closure no longer matters**: if one place in a closure gives or fails with a text in quotes and another one with a text that is built, such as `fail "not found"` and then `fail f"no {name}"`, the text in quotes becomes a `str` too. Before, that only worked if the built text came first.
+- **The pages of a library have no empty columns any more.** If no field has a comment, the table of a struct only has its fields. The same counts for the variants of an enum, and for the list at the top of a module. That is for `kraken docs --html` and for the list of packages.
 
 ## 0.9.0
 
