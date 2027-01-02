@@ -3054,11 +3054,12 @@ impl<'a> FnChecker<'a> {
             return ExprInfo { ty: Type::Void, ..ExprInfo::error() };
         }
         let Some(last) = last else {
+            let json = expected.filter(|ty| wants_json(ty));
             if !unwrapped.ty.is_error() {
-                let needed = expected.filter(|ty| wants_json(ty)).unwrap_or(&unwrapped.ty);
-                self.report(self.else_gives_nothing(needed, binding, block));
+                self.report(self.else_gives_nothing(json.unwrap_or(&unwrapped.ty), binding, block));
             }
-            return unwrapped;
+            // As a value it would become a part of the `Json`, and the next round wouldn't know any more that one is needed.
+            return if json.is_some() { ExprInfo::error() } else { unwrapped };
         };
         self.follow_fallback(&mut unwrapped, &other.ty, span);
         if let Some(both) = self.sides_become_json(expected, (inner, &unwrapped, fails), (last, &mut other, true), span) {
