@@ -556,6 +556,23 @@ import "std/http"
 
 fn main() { print(http.Response.json(http.Status.Ok, "{\"ok\": true}").body.len()) }
 //> print(http.Response.json_text(http.Status.Ok, "{\"ok\": true}").body.len())
+=== two texts in an answer
+import { Response, Status } from "std/http"
+
+fn answer(is_empty: bool) -> Response { return Response.json(Status.Ok, is_empty ? "[]" : "[1]") }
+
+fn main() { print(answer(true).body.len()) }
+//> this text would become one JSON text, in quotes, because `Response.json` takes a `Json`
+//> return Response.json_text(Status.Ok, is_empty ? "[]" : "[1]")
+=== two texts of their own in an answer
+import { Response, Status } from "std/http"
+
+fn answer(text: &str, is_empty: bool) -> Response {
+    return Response.json(Status.Ok, if is_empty { str("[]") } else { text.copy() })
+}
+
+fn main() { print(answer("[1]", true).body.len()) }
+//> return Response.json_text(Status.Ok, &(if is_empty { str("[]") } else { text.copy() }))
 === a text that was just made in an answer
 import { Response, Status } from "std/http"
 

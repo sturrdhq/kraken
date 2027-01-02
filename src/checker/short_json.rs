@@ -653,11 +653,12 @@ fn is_around(span: Span, places: &[Span]) -> bool {
 
 
 /// Whether `expr` is a text in quotes or formatted text. Both become a `str` where one is needed.
-/// True for an `if`, a `when` and a `? :`, also at the end of a block.
+/// True for an `if`, a `when` and a `? :`, also at the end of a block and after an `else`.
 fn has_branches(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::If { .. } | ExprKind::When { .. } | ExprKind::Ternary { .. } => true,
-        ExprKind::Block(block) => value_of(block).is_some_and(has_branches),
+        ExprKind::ElseValue { fallback, .. } => has_branches(fallback),
+        ExprKind::Block(block) | ExprKind::ElseBlock { block, .. } => value_of(block).is_some_and(has_branches),
         _ => false,
     }
 }
