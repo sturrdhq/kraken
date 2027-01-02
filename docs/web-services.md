@@ -172,6 +172,8 @@ A kept connection is closed by the server, or with the next call after it has wa
 
 Now and then, a server closes a connection at the very moment when the next call is on its way. Then `get`, `head`, `put` and `delete` are sent again over a new one, and you don't see anything of it. `post` and `patch` aren't, because the server may have done it already. They fail with `CallError.Broken`.
 
+A `put` or `delete` with a condition, such as the header `if-match`, `if-none-match` or `if-unmodified-since`, isn't sent again either. If the first one has worked, the second one would fail, because the condition is no longer true. So look at what is on the server now, and decide then.
+
 ## Several at once
 
 Start a [task](concurrency.md) for each call. Then they take as long as the slowest one:

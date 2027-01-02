@@ -245,7 +245,7 @@ A library can bring C files, or use a C library of the system. It works as in a 
 [package]
 name = "tally"
 version = "1.0.0"
-kraken = "0.8"
+kraken = "0.9"
 
 [c]
 sources = ["c/tally.c"]

@@ -338,6 +338,54 @@ fn files() {
     }
 }
 
+fn repeat(text: &str, count: int) -> str {
+    let mut out = str("")
+    for _ in 0..count { out.push_str(text) }
+    return out
+}
+
+// A small package from a stranger can't make a page that fills the memory of a website.
+fn large() fails str {
+    let long = repeat("a", 3000)
+    let method = "{\"kind\": \"method\", \"name\": \"f\", \"code\": \"fn f()\"}"
+    let methods = f"[{repeat(&f"{method},", 3000)}{method}]"
+    let item = "\"kind\": \"struct\", \"name\": \"A\", \"code\": \"pub struct A\""
+    let types = f"\"types\": {{\"T\": \"github.com/c/d/{long}\"}}"
+    let short = "\"types\": {\"T\": \"github.com/c/d/e\"}"
+    let some = repeat("T ", 200)
+    let cases = [
+        "a long name": f"{{\"kind\": \"struct\", \"name\": \"{long}\", \"code\": \"\", \"parts\": {methods}}}",
+        "a long file": f"{{{item}, \"file\": \"{long}\", \"parts\": {methods}}}",
+        "a long place": f"{{{item}, \"text\": \"\", \"parts\": [{{\"kind\": \"field\", \"name\": \"f\", \"code\": \"{repeat("T ", 90000)}\", {types}}}]}}",
+        "many links": f"{{{item}, \"parts\": [{repeat(&f"{{\"kind\": \"method\", \"name\": \"f\", \"code\": \"{some}\", {short}}},", 400)}{method}]}}",
+        "many items": f"{repeat(&f"{{{item}, \"text\": \"[a](b)\"}},", 9000)}{{{item}}}",
+        "a large comment": f"{{{item}, \"text\": \"{repeat("[a](b) ", 30000)}\"}}",
+        "a long comment": f"{{{item}, \"text\": \"{repeat("# a\\n", 100000)}\"}}",
+        "a comment in one line": f"{{{item}, \"text\": \"a{repeat("é", 130000)}\"}}",
+    ]
+    let links = PackageLinks(
+        docs: str("/docs/"),
+        packages: str("/packages/"),
+        first: str("/packages/github.com/a/b"),
+        own: str("/packages/github.com/a/b/"),
+    )
+    let mut names: [&str] = []
+    for name, _ in &cases { names.push(name) }
+    sort(&mut names)
+    for name in names {
+        let items = cases.get(name) else { continue }
+        let json = f"{{\"name\": \"b\", \"version\": \"1.0.0\", \"address\": \"github.com/a/b\", \"commit\": \"abc\", \"dependencies\": [{{\"name\": \"d\", \"address\": \"github.com/c/d\", \"version\": \"1.0.0\"}}], \"modules\": [{{\"import\": \"b\", \"items\": [{items}]}}]}}"
+        let package = try Package.read(&json)
+        let page = package.module("b", &links) else { continue }
+        let first = package.overview(&links, "", "")
+        let size = (page.intro.len() + page.content.len()).max(first.content.len())
+        let end = page.content.contains("This page ends here") ?
+            "cut" :
+            (page.content.contains("This text is longer") ? "a part of the text" : "whole")
+        print(f"{name}: {size < 4500000 ? "small enough" : f"{size} bytes"}, {end}")
+    }
+}
+
 fn main() fails str {
     try attack()
     refuse()
@@ -346,6 +394,7 @@ fn main() fails str {
     try numbers()
     try many()
     files()
+    try large()
 }
 
 //> 20 attacks, 80 pages
@@ -433,3 +482,11 @@ fn main() fails str {
 //> ["-INDEX.html true", "index.html false"]
 //> ["LONG.html true", "index.html false"]
 //> the module `LONGb` has more than 200 letters in its name, and its page can't have such a long name
+//> a comment in one line: small enough, a part of the text
+//> a large comment: small enough, whole
+//> a long comment: small enough, a part of the text
+//> a long file: small enough, whole
+//> a long name: small enough, whole
+//> a long place: small enough, whole
+//> many items: small enough, cut
+//> many links: small enough, cut

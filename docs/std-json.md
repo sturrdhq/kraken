@@ -410,20 +410,43 @@ fn main() {
 
 If a name is there twice, a `Json` has both, and `get` gives the last one. To refuse such a text, read it into a struct or a map.
 
-To write JSON piece by piece, make the values yourself:
+To write JSON without a struct, write it as it looks, and say that it is a `Json`. An object is a map, an array is a list, and `none` is null. The values can have different types, and your own structs and enums fit too:
 
 ```kraken
-import { Json, Member } from "std/json"
+import { Json } from "std/json"
+
+struct User { id: int, name: str }
 
 fn main() {
-    let answer = Json.Object([
-        Member.new("ok", Json.Bool(true)),
-        Member.new("sizes", Json.Array([Json.Int(1), Json.Num(2.5)])),
-    ])
+    let user = User(id: 1, name: "Ada")
+    let answer: Json = ["ok": true, "sizes": [1, 2.5], "user": user, "note": none]
     print(answer.to_text())
 }
-//> {"ok":true,"sizes":[1,2.5]}
+//> {"ok":true,"sizes":[1,2.5],"user":{"id":1,"name":"Ada"},"note":null}
 ```
+
+Without `: Json`, `["ok": true]` is a map. A parameter, a field or a result with the type `Json` says it too.
+
+`items()` gives the values of an array, and `members()` the names and values of an object. For every other kind they give nothing, so a loop needs no check before it. `set`, `push`, `remove` and [`get_mut`](#jsonget_mut) change a value where it is:
+
+```kraken
+import { Json } from "std/json"
+
+fn main() {
+    let mut config: Json = ["port": 80, "hosts": ["a"]]
+    config.set("port", 8080)
+    if let hosts = config.get_mut("hosts") { hosts.push("b") }
+    for member in config.members() { print(member.name, member.value) }
+    print(config)
+}
+//> port 8080
+//> hosts ["a","b"]
+//> {"port":8080,"hosts":["a","b"]}
+```
+
+`set` and `push` stop the program if the value is of another kind, as an index that is too large does. [`kind`](#jsonkind) says which one it is.
+
+`==` compares two values of this type. The order of the names in an object makes no difference, but the order in an array does.
 
 A whole number in a `Json` keeps all of its digits. It is an `Int`, or a `BigInt` if it doesn't fit in an `int`. All others are a `Num`.
 
