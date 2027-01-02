@@ -2878,6 +2878,10 @@ impl<'a> FnChecker<'a> {
             },
 
             Type::Int(it) => match method.name.as_str() {
+                "count_ones" | "leading_zeros" | "trailing_zeros" => {
+                    self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
+                    ExprInfo::primitive(base_ty)
+                }
                 "abs" if it.is_signed() => {
                     self.reads_alone(method, args, deref_place.as_ref(), object.span, span);
                     ExprInfo::primitive(base_ty)

@@ -380,7 +380,7 @@ fn is_short(inst: &IrInst) -> bool {
             | IrInst::StrLen { .. }
             | IrInst::StrAsView { .. }
             | IrInst::IntMath { .. }
-            | IrInst::IntAbs { .. }
+            | IrInst::IntUnary { .. }
             | IrInst::Is { .. }
             | IrInst::FloatMathUnary { .. }
             | IrInst::FloatMathBinary { .. }

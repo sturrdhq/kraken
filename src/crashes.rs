@@ -333,7 +333,7 @@ fn can_be_seen(inst: &IrInst) -> bool {
         | IrInst::FloatMathUnary { .. }
         | IrInst::FloatMathBinary { .. }
         | IrInst::Clamp { .. }
-        | IrInst::IntAbs { .. }
+        | IrInst::IntUnary { .. }
         | IrInst::IntMath { .. }
         | IrInst::Format { .. }
         | IrInst::Drop { .. }
@@ -621,7 +621,7 @@ impl<'a> Crashes<'a> {
             | IrInst::Is { .. }
             | IrInst::FloatMathUnary { .. }
             | IrInst::FloatMathBinary { .. }
-            | IrInst::IntAbs { .. }
+            | IrInst::IntUnary { .. }
             | IrInst::IntMath { .. }
             | IrInst::Format { .. }
             | IrInst::Drop { .. }

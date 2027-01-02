@@ -25,7 +25,7 @@ use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
 use crate::cuts;
 use crate::ir::{
-    BlockId, Case, FloatMathBinary, FloatMathUnary, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
+    BlockId, Case, FloatMathBinary, FloatMathUnary, IntMathOp, IntUnaryOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
     Pred, Printed, SHOW, is_way_from_c,
 };
@@ -10758,14 +10758,14 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
-            IrInst::IntAbs { dst, val, ty } => {
+            IrInst::IntUnary { dst, val, op, ty } => {
                 let ct = self.c_type(&Type::Int(*ty));
                 let (uct, act) = int_unsigned_types(*ty);
-                writeln!(
-                    self.out,
-                    "    v{dst} = v{val} < 0 ? ({ct})({uct})(({act})0 - ({act})({uct})v{val}) : v{val};"
-                )
-                .unwrap();
+                let value = match op {
+                    IntUnaryOp::Abs => format!("v{val} < 0 ? ({ct})({uct})(({act})0 - ({act})({uct})v{val}) : v{val}"),
+                    _ => format!("({ct})({})", bit_count(*op, *ty, &format!("v{val}"))),
+                };
+                writeln!(self.out, "    v{dst} = {value};").unwrap();
             }
             IrInst::IntMath {
                 dst,
@@ -15580,6 +15580,32 @@ fn int_unsigned_types(it: IntType) -> (&'static str, &'static str) {
     }
 }
 
+/// How many bits of `v` are set, or how many zeros it begins or ends with, in C. The built-in functions for the zeros
+/// have no result for 0, where all bits are zeros.
+fn bit_count(op: IntUnaryOp, it: IntType, v: &str) -> String {
+    let (unsigned, _) = int_unsigned_types(it);
+    let bits = it.bits();
+    if bits == 128 {
+        let (high, low) = (format!("(uint64_t)((kr_u128){v} >> 64)"), format!("(uint64_t){v}"));
+        return match op {
+            IntUnaryOp::LeadingZeros => format!(
+                "{high} != 0 ? __builtin_clzll({high}) : {low} != 0 ? 64 + __builtin_clzll({low}) : 128"
+            ),
+            IntUnaryOp::TrailingZeros => format!(
+                "{low} != 0 ? __builtin_ctzll({low}) : {high} != 0 ? 64 + __builtin_ctzll({high}) : 128"
+            ),
+            _ => format!("__builtin_popcountll({high}) + __builtin_popcountll({low})"),
+        };
+    }
+    let (wide, room, end) = if bits == 64 { ("uint64_t", 64, "ll") } else { ("uint32_t", 32, "") };
+    let value = format!("({wide})({unsigned}){v}");
+    match op {
+        IntUnaryOp::LeadingZeros => format!("{v} == 0 ? {bits} : __builtin_clz{end}({value}) - {}", room - bits),
+        IntUnaryOp::TrailingZeros => format!("{v} == 0 ? {bits} : __builtin_ctz{end}({value})"),
+        _ => format!("__builtin_popcount{end}({value})"),
+    }
+}
+
 fn int_bounds(it: IntType) -> (&'static str, &'static str) {
     match it {
         IntType::I8 => ("INT8_MIN", "INT8_MAX"),
@@ -16518,7 +16544,7 @@ fn classify_inst_for_hoist(
         | IrInst::ArrayRepeat { dst, val, .. }
         | IrInst::Is { dst, val, .. }
         | IrInst::FloatMathUnary { dst, val, .. }
-        | IrInst::IntAbs { dst, val, .. } => {
+        | IrInst::IntUnary { dst, val, .. } => {
             disq!(*dst);
             disq!(*val);
         }
@@ -16878,7 +16904,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::Is { dst, .. }
         | IrInst::FloatMathUnary { dst, .. }
         | IrInst::FloatMathBinary { dst, .. }
-        | IrInst::IntAbs { dst, .. }
+        | IrInst::IntUnary { dst, .. }
         | IrInst::Clamp { dst, .. }
         | IrInst::IntMath { dst, .. }
         | IrInst::Format { dst, .. } => on_def(*dst),
@@ -18085,7 +18111,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         | IrInst::ArrayRepeat { val, .. }
         | IrInst::Is { val, .. }
         | IrInst::FloatMathUnary { val, .. }
-        | IrInst::IntAbs { val, .. } => on_read(*val),
+        | IrInst::IntUnary { val, .. } => on_read(*val),
         IrInst::Clamp { val, low, high, .. } => [val, low, high].into_iter().for_each(|id| on_read(*id)),
         IrInst::Binary { left, right, .. }
         | IrInst::EqBehind { left, right, .. }
@@ -21941,6 +21967,35 @@ fn main() {
     assert((-5).abs() == 5 && int.min.abs() == int.min && (-3).min(2) == -3 && (-3).max(2) == 2)
     assert((-5isize).abs() == 5 && isize.min.abs() == isize.min && (-3isize).min(2) == -3 && (-3isize).max(2) == 2)
     assert((-5i128).abs() == 5 && i128.min.abs() == i128.min && (-3i128).min(2) == -3 && (-3i128).max(2) == 2)
+
+    // Bits of all widths. A negative number has its highest bits set, and 0 has only zeros.
+    assert((-1i8).count_ones() == 8 && (-1i8).leading_zeros() == 0 && i8.min.trailing_zeros() == 7 && (40i8).leading_zeros() == 2 && (40i8).trailing_zeros() == 3)
+    assert((0i8).count_ones() == 0 && (0i8).leading_zeros() == 8 && (0i8).trailing_zeros() == 8)
+    assert((-1i16).count_ones() == 16 && (-1i16).leading_zeros() == 0 && i16.min.trailing_zeros() == 15 && (40i16).leading_zeros() == 10 && (40i16).trailing_zeros() == 3)
+    assert((0i16).count_ones() == 0 && (0i16).leading_zeros() == 16 && (0i16).trailing_zeros() == 16)
+    assert((-1i32).count_ones() == 32 && (-1i32).leading_zeros() == 0 && i32.min.trailing_zeros() == 31 && (40i32).leading_zeros() == 26 && (40i32).trailing_zeros() == 3)
+    assert((0i32).count_ones() == 0 && (0i32).leading_zeros() == 32 && (0i32).trailing_zeros() == 32)
+    assert((-1).count_ones() == 64 && (-1).leading_zeros() == 0 && int.min.trailing_zeros() == 63 && (40).leading_zeros() == 58 && (40).trailing_zeros() == 3)
+    assert((0).count_ones() == 0 && (0).leading_zeros() == 64 && (0).trailing_zeros() == 64)
+    assert((-1isize).count_ones() == 64 && (-1isize).leading_zeros() == 0 && isize.min.trailing_zeros() == 63 && (40isize).leading_zeros() == 58 && (40isize).trailing_zeros() == 3)
+    assert((0isize).count_ones() == 0 && (0isize).leading_zeros() == 64 && (0isize).trailing_zeros() == 64)
+    assert((-1i128).count_ones() == 128 && (-1i128).leading_zeros() == 0 && i128.min.trailing_zeros() == 127 && (40i128).leading_zeros() == 122 && (40i128).trailing_zeros() == 3)
+    assert((0i128).count_ones() == 0 && (0i128).leading_zeros() == 128 && (0i128).trailing_zeros() == 128)
+    assert(u8.max.count_ones() == 8 && u8.max.leading_zeros() == 0 && (1u8 << 7).trailing_zeros() == 7 && (40u8).leading_zeros() == 2 && (40u8).trailing_zeros() == 3)
+    assert((0u8).count_ones() == 0 && (0u8).leading_zeros() == 8 && (0u8).trailing_zeros() == 8)
+    assert(u16.max.count_ones() == 16 && u16.max.leading_zeros() == 0 && (1u16 << 15).trailing_zeros() == 15 && (40u16).leading_zeros() == 10 && (40u16).trailing_zeros() == 3)
+    assert((0u16).count_ones() == 0 && (0u16).leading_zeros() == 16 && (0u16).trailing_zeros() == 16)
+    assert(u32.max.count_ones() == 32 && u32.max.leading_zeros() == 0 && (1u32 << 31).trailing_zeros() == 31 && (40u32).leading_zeros() == 26 && (40u32).trailing_zeros() == 3)
+    assert((0u32).count_ones() == 0 && (0u32).leading_zeros() == 32 && (0u32).trailing_zeros() == 32)
+    assert(u64.max.count_ones() == 64 && u64.max.leading_zeros() == 0 && (1u64 << 63).trailing_zeros() == 63 && (40u64).leading_zeros() == 58 && (40u64).trailing_zeros() == 3)
+    assert((0u64).count_ones() == 0 && (0u64).leading_zeros() == 64 && (0u64).trailing_zeros() == 64)
+    assert(usize.max.count_ones() == 64 && usize.max.leading_zeros() == 0 && (1usize << 63).trailing_zeros() == 63 && (40usize).leading_zeros() == 58 && (40usize).trailing_zeros() == 3)
+    assert((0usize).count_ones() == 0 && (0usize).leading_zeros() == 64 && (0usize).trailing_zeros() == 64)
+    assert(u128.max.count_ones() == 128 && u128.max.leading_zeros() == 0 && (1u128 << 127).trailing_zeros() == 127 && (40u128).leading_zeros() == 122 && (40u128).trailing_zeros() == 3)
+    assert((0u128).count_ones() == 0 && (0u128).leading_zeros() == 128 && (0u128).trailing_zeros() == 128)
+    let number = 40u64
+    let behind = &number
+    assert(behind.count_ones() == 2 && number >> behind.trailing_zeros() == 5)
 
     // Unsigned integer min/max across all unsigned widths
     assert((3u8).min(7) == 3 && (3u8).max(7) == 7)

@@ -268,6 +268,14 @@ pub enum FloatMathBinary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntUnaryOp {
+    Abs,
+    CountOnes,
+    LeadingZeros,
+    TrailingZeros,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntMathOp {
     Min,
     Max,
@@ -931,9 +939,10 @@ pub enum IrInst {
         high: LocalId,
         at: Span,
     },
-    IntAbs {
+    IntUnary {
         dst: LocalId,
         val: LocalId,
+        op: IntUnaryOp,
         ty: IntType,
     },
     IntMath {
@@ -1390,7 +1399,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     | IrInst::CloneVal { dst, src, .. }
                     | IrInst::Is { dst, val: src, .. }
                     | IrInst::FloatMathUnary { dst, val: src, .. }
-                    | IrInst::IntAbs { dst, val: src, .. } => {
+                    | IrInst::IntUnary { dst, val: src, .. } => {
                         check_local(*dst, "dst", &mut errors);
                         check_local(*src, "src", &mut errors);
                     }
@@ -2063,7 +2072,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             op,
             ..
         } => format!("%{dst} = {op:?}(%{left}, %{right})"),
-        IrInst::IntAbs { dst, val, .. } => format!("%{dst} = iabs(%{val})"),
+        IrInst::IntUnary { dst, val, op, .. } => format!("%{dst} = {op:?}(%{val})"),
         IrInst::Clamp { dst, val, low, high, .. } => format!("%{dst} = clamp(%{val}, %{low}, %{high})"),
         IrInst::IntMath {
             dst,
@@ -8799,11 +8808,19 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     recv
                 };
-                if method.name == "abs" {
-                    let dst = self.new_local("_iabs", Type::Int(it));
-                    self.emit(IrInst::IntAbs {
+                let alone = match method.name.as_str() {
+                    "abs" => Some(IntUnaryOp::Abs),
+                    "count_ones" => Some(IntUnaryOp::CountOnes),
+                    "leading_zeros" => Some(IntUnaryOp::LeadingZeros),
+                    "trailing_zeros" => Some(IntUnaryOp::TrailingZeros),
+                    _ => None,
+                };
+                if let Some(op) = alone {
+                    let dst = self.new_local("_iunary", Type::Int(it));
+                    self.emit(IrInst::IntUnary {
                         dst,
                         val: recv,
+                        op,
                         ty: it,
                     });
                     return Some(dst);
