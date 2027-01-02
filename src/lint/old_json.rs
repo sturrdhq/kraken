@@ -135,7 +135,10 @@ impl<'a> OldJson<'a> {
         let help = match more {
             _ if is_from_list => "make it with `let mut out: Json = [:]`, and call `out.add(name, value)` where each name goes into the list",
             Some(_) if is_same => "write the value itself, because a `Json` is needed here",
-            _ => "where a type says `Json`, write the value itself, such as `[\"ok\": true]`, `[1, 2]`, `\"text\"` or `none`",
+            _ if matches!(self.old(value), Some(Old::Null)) => {
+                "where a type says `Json`, write `none`. To ask whether a value is null, use `is_null()`"
+            }
+            _ => "where a type says `Json`, write the value itself, such as `[\"ok\": true]`, `[1, 2]` or `\"text\"`",
         };
         let message = "this is the long form of JSON, which goes away after this version";
         self.lint(message, value.span, help, Some(fix).filter(|_| is_same && more.is_some()));
