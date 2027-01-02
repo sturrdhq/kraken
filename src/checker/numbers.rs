@@ -154,7 +154,10 @@ impl<'a> FnChecker<'a> {
     pub(super) fn follow_fallback(&mut self, unwrapped: &mut ExprInfo, fallback: &Type, span: Span) {
         let number = number_behind(&unwrapped.ty).filter(|number| *number == fallback && !can_change(&unwrapped.ty));
         let Some(number) = number.cloned() else {
-            self.findings.expr_types.remove(&span);
+            // It can have been a number in an earlier check. Any other type here is a note from a call, for its argument.
+            if self.findings.expr_types.get(&span).is_some_and(is_number) {
+                self.findings.expr_types.remove(&span);
+            }
             return;
         };
         self.findings.expr_types.insert(span, number.clone());
