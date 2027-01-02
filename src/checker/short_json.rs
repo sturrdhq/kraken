@@ -29,6 +29,13 @@ pub(super) const FIRST_PLACE: usize = 1 << 21;
 /// A text where a function takes a `Json` now.
 pub const FINISHED_JSON: &str = "finished-json";
 
+/// The functions of `std/json` that a value in the short form can become.
+pub(super) const MAKERS: [&str; 24] = [
+    "object_of", "member_of", "array_of", "json_list", "member_list", "json_part", "member_part", "json_values", "member_values",
+    "null_of", "no_json", "some_json", "bool_of", "text_of", "letter_of", "int_of", "u64_of", "i128_of", "u128_of", "num_of",
+    "num32_of", "value_of", "copy_of", "name_of",
+];
+
 /// The variable with the value before an `else`. No other name has this sign.
 const FOUND: &str = "#found";
 /// The value after `else` in `load() else err { .. }`, if it was needed.

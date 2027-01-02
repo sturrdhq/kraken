@@ -486,6 +486,8 @@ pub(crate) fn also_calls(function: &str) -> Vec<String> {
     let forms: &[&str] = match function {
         "std/sync::catch_panic" | "std/sync::spawn" | "std/sync::spawn_os" => &["_only"],
         WAIT_EACH => &["_only", "_or_fail", "_only_or_fail"],
+        // Without this type, nothing can be a `Json`.
+        json::JSON => return short_json::MAKERS.iter().map(|name| format!("std/json::{name}")).collect(),
         _ => &[],
     };
     forms.iter().map(|form| format!("{function}{form}")).chain(json::calls_in_made(function)).collect()
