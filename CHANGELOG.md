@@ -8,9 +8,12 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-### Repaired
+### Faster
 
 - **Checking and building a program only looks at the functions of the library that it can call.** On a Mac with an M1 Pro, `kraken check` needs about 55% fewer instructions for a program with one HTTP call, 65% fewer for one that only sorts, and 25% fewer for the server of our website. `kraken build` saves the same work before it starts `clang`. A program that uses nearly all of a module, such as `std/json`, needs up to 1% more. The number of functions in `ok:` is smaller, because it only counts these.
+
+### Repaired
+
 - The help for a function with default values that is used as a value shows a closure that works: with the name as the program writes it, and with a method called on its value.
 - "Gone too early" marks the value that something still points into, also if the same value is copied next to it, and one mistake gives one message.
 
