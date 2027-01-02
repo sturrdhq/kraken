@@ -247,11 +247,84 @@ fn signs() fails str {
     print((try Package.read(&PG.replace("Talks to PostgreSQL.", ""))).summary())
 }
 
+// A library whose README and comments have `text` in them, as Markdown.
+fn texts(text: &str) -> str {
+    let t = json.stringify(&f"{text}`x`")
+    let readme = json.stringify(
+        &f"# {text}\n\n## {text} a\n\n{text}b [{text}]({text}) ![{text}](a{text}.png)\n\n- **{text}**\n",
+    )
+    return f"{{\"name\": \"a\", \"version\": \"1.0.0\", \"readme\": {readme}, \"modules\": [{{\"import\": \"a\", \"text\": {t}, \"items\": [{{\"kind\": \"fn\", \"name\": \"f\", \"file\": \"src/a.kr\", \"line\": 1, \"code\": \"fn f()\", \"text\": {t}}}]}}]}}"
+}
+
+// A sign that turns a text around can also be written with its number.
+fn numbers() fails str {
+    let mut tried = 0
+    let mut left = 0
+    for code in [
+        0x202au32, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069,
+    ] {
+        let large = f"{code:x}".to_upper()
+        for form in [
+            f"&#x{code:x};",
+            f"&#x{large};",
+            f"&#X{large};",
+            f"&#x00{large};",
+            f"&#{code};",
+            f"&#00{code};",
+        ] {
+            for name, html in try package_pages(&texts(form)) {
+                tried += 1
+                let is_shown = html.contains(&f"[U+{large}]")
+                if html.contains("&#") || !is_shown {
+                    left += 1
+                    print(name, form)
+                }
+            }
+        }
+    }
+    print(f"{tried} pages with a number, {left} wrong")
+    // Others stay, and so does code that shows one.
+    for form in [
+        "&#x202F;", "&#8233;", "&#x2065;", "&#8298;", "&#xa9;", "&#169;", "`&#x202E;`", "\\&#8238;",
+    ] {
+        let files = try package_pages(&texts(form))
+        show(files.get("a.html") else "", "<td>")
+    }
+    print(harmless("&#x202e &#8238a &#x202ea; &#; &#x; &#99999999999999999999; &#"))
+}
+
+// Each page has links to the others, so their sizes mustn't grow with the number of modules.
+fn many() fails str {
+    for count in [1, 100, 101, 1900] {
+        let mut modules: [str] = []
+        for i in 0..count { modules.push(f"{{\"import\": \"m{i}\", \"items\": []}}") }
+        let files = try package_pages(
+            &f"{{\"name\": \"a\", \"version\": \"1.0.0\", \"modules\": [{modules.join(",")}]}}",
+        )
+        let mut most = 0usize
+        let mut wrong = 0
+        for i in 0..count {
+            let html = files.get(&f"m{i}.html") else ""
+            most = most.max(html.split("<li><a href=\"m").count(|_| true))
+            if !html.contains(&f"<a href=\"m{i}.html\" aria-current=\"page\">") { wrong += 1 }
+        }
+        let middle = files.get(&f"m{count / 2}.html") else ""
+        let links = middle.split("<li><a href=\"").count(|_| true) - 1
+        print(
+            f"{count} modules: {files.len()} pages, at most {most - 1} in the list, {links} links, {wrong} wrong",
+        )
+        show(middle, "#-modules")
+        show(files.get("index.html") else "", "id=\"-modules\"")
+    }
+}
+
 fn main() fails str {
     try attack()
     refuse()
     try pages()
     try signs()
+    try numbers()
+    try many()
 }
 
 //> 20 attacks, 80 pages
@@ -313,3 +386,25 @@ fn main() fails str {
 //> Red[31m  text [U+202E]x
 //> <p>Red[31m
 //> See the docs, below or a picture.
+//> 108 pages with a number, 0 wrong
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#x202F;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#8233;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#x2065;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#8298;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#xa9;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#169;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td><code>&amp;#x202E;``x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&amp;#8238;<code>x</code></td></tr>
+//> [U+202E] [U+202E]a &#x202ea; &#; &#x; &#99999999999999999999; &#
+//> 1 modules: 2 pages, at most 1 in the list, 2 links, 0 wrong
+//> NOT THERE: #-modules
+//> <h2 id="-modules">Modules</h2>
+//> 100 modules: 101 pages, at most 100 in the list, 101 links, 0 wrong
+//> NOT THERE: #-modules
+//> <h2 id="-modules">Modules</h2>
+//> 101 modules: 102 pages, at most 100 in the list, 102 links, 0 wrong
+//> <li><a href="index.html#-modules">All 101 modules</a></li>
+//> <h2 id="-modules">Modules</h2>
+//> 1900 modules: 1901 pages, at most 100 in the list, 102 links, 0 wrong
+//> <li><a href="index.html#-modules">All 1900 modules</a></li>
+//> <h2 id="-modules">Modules</h2>
