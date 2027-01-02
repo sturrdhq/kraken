@@ -101,6 +101,14 @@ A `.copy()` of a text for a place that takes a `str`, but for nothing: the funct
 
 A function of the library that has a new name, such as `clone_handle`, which is called [`share`](std-sync.md#share) now. Both are the same function. `--fix` changes it.
 
+### old-json
+
+The long form of [JSON](std-json.md#json-without-a-struct), such as `Json.Object([Member.new("ok", Json.Bool(true))])`. Write `["ok": true]`. The long form goes away in the version after 0.9. `--fix` changes it where the result is the same.
+
+### json-of-text
+
+A text in a variable that becomes a whole `Json`: `let data: Json = text`. That is one JSON text with these letters, and nothing reads the JSON in it. To read it, write `json.parse(text)`.
+
 ### pointer-equality
 
 `==` or `!=` between two pointers, in a project whose `kraken.toml` names a Kraken before 0.7. There, it asked if both lead to the same place in memory. Now it compares the values. `--fix` writes [`same_place(a, b)`](ref-built-in-functions.md#same_place), which does what `==` did before.

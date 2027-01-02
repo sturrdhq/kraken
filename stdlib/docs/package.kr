@@ -612,6 +612,8 @@ const MOST_NAME: usize = 200
 
 // A package can come from a stranger, and a small one could make a page that fills the memory of the website. So a page
 // ends soon after so many bytes, a declaration has no colours and links after so many, and a longer address is no link.
+// Each part of a page counts for itself: the text of the module, its table, the items, and the parts of the last item.
+// So a whole page can have up to about 8 MB.
 const MOST_PAGE: usize = 2000000
 const MOST_COLOURED: usize = 100000
 const MOST_ADDRESS: usize = 1000
