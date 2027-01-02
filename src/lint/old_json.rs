@@ -211,17 +211,7 @@ impl<'a> OldJson<'a> {
                 items.iter().try_for_each(|item| self.shorten(item, edits))
             }
             _ => {
-                let fits = match kind {
-                    "Array" => self.has_own_type(inner, false),
-                    // `2` would be a whole number.
-                    "Num" if self.text(inner.span).trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) => {
-                        self.change(value.span.start, inner.span.start, "", edits)?;
-                        return self.change(inner.span.end, value.span.end, ".0", edits);
-                    }
-                    "Num" => self.has_own_type(inner, true),
-                    _ => self.has_own_type(inner, false),
-                };
-                if !fits {
+                if !self.has_own_type(inner) {
                     return None;
                 }
                 let text = self.quoted(inner).unwrap_or(inner);
@@ -255,7 +245,7 @@ impl<'a> OldJson<'a> {
             ExprKind::Literal(Literal::Str(_)) | ExprKind::Format(_) => Some(()),
             _ if !is_new => {
                 let text = self.quoted(name).unwrap_or(name);
-                self.only(name.span, text.span, edits).filter(|()| self.has_own_type(name, false))
+                self.only(name.span, text.span, edits).filter(|()| self.has_own_type(name))
             }
             ExprKind::Unary { op: UnaryOp::Ref, expr: text } if is_path(text) => {
                 self.change(name.span.start, text.span.start, "", edits)?;
@@ -267,14 +257,13 @@ impl<'a> OldJson<'a> {
     }
 
     /// Whether `value` has the same type and the same value wherever it is written. What is in a generic call or in a number
-    /// without a type can depend on what is needed. A `float` has no number without a dot in it.
-    fn has_own_type(&self, value: &Expr, is_float: bool) -> bool {
-        let same = |value: &Expr| self.has_own_type(value, is_float);
+    /// without a type can depend on what is needed.
+    fn has_own_type(&self, value: &Expr) -> bool {
+        let same = |value: &Expr| self.has_own_type(value);
         match &value.kind {
-            ExprKind::Literal(Literal::Int { .. }) => !is_float,
             ExprKind::Literal(literal) => !matches!(literal, Literal::None),
             ExprKind::Format(_) | ExprKind::Cast { .. } | ExprKind::Ident(_) => true,
-            ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => self.has_own_type(object, false),
+            ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => same(object),
             ExprKind::Unary { expr, .. } => same(expr),
             ExprKind::Binary { left, op, right } => {
                 let is_question = matches!(
@@ -292,7 +281,7 @@ impl<'a> OldJson<'a> {
                     ExprKind::Field { object, field } => (field.span, Some(object)),
                     _ => return false,
                 };
-                !self.analysis.filled.contains_key(&name.start) && object.is_none_or(|object| self.has_own_type(object, false))
+                !self.analysis.filled.contains_key(&name.start) && object.is_none_or(|object| same(object))
             }
             _ => false,
         }
@@ -313,7 +302,7 @@ impl<'a> OldJson<'a> {
             edits.push((Span::new(place.span.end, place.span.end), ".kind()".to_string()));
             for pattern in arms.iter().flat_map(WhenArm::patterns) {
                 if let Pattern::Variant { qualifier: Some(_), name, span, .. } = pattern {
-                    self.change(span.start, name.span.start, "", &mut edits)?;
+                    self.change(span.start, name.span.end, &name.name, &mut edits)?;
                 }
             }
             Some(edits)
@@ -416,8 +405,7 @@ mod tests {
             ("let a = Json.Str(str(\"x\"))\n    print(a)", "let a: Json = \"x\"\n    print(a)"),
             ("let a = Json.Str(name.copy())\n    print(a)", "let a: Json = name.copy()\n    print(a)"),
             ("let a = Json.Str(f\"{n}!\")\n    print(a)", "let a: Json = f\"{n}!\"\n    print(a)"),
-            ("let a = Json.Num(2)\n    print(a)", "let a: Json = 2.0\n    print(a)"),
-            ("let a = Json.Num(-2)\n    print(a)", "let a: Json = -2.0\n    print(a)"),
+            ("let a = Json.Num(-2.0)\n    print(a)", "let a: Json = -2.0\n    print(a)"),
             ("let a = Json.Num(x * 2.0)\n    print(a)", "let a: Json = x * 2.0\n    print(a)"),
             ("let a = Json.Int(n * 2)\n    print(a)", "let a: Json = n * 2\n    print(a)"),
             ("let a = Json.Null\n    print(a)", "let a: Json = none\n    print(a)"),

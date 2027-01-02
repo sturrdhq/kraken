@@ -112,7 +112,7 @@ struct Page { title: str, more: Json, maybe: Json? }
 fn page(title: str, n: int, x: float) -> Json {
     let head = Json.Object([
         Member.new("title", Json.Str(title.copy())),
-        Member.new(&title, Json.Array([Json.Int(n), Json.Num(x), Json.Num(3), Json.Num(-3), Json.Null])),
+        Member.new(&title, Json.Array([Json.Int(n), Json.Num(x), Json.Num(3.0), Json.Num(-0.5), Json.Null])),
         Member(name: str("quote \" here"), value: Json.Str(f"{title}: {n}")),
     ])
     return Json.Object([Member.new("head", head), Member.new("title", Json.Str(title)), Member.new("big", Json.Bool(n > 3))])
@@ -139,7 +139,8 @@ fn main() {
     let made = page(str("Ada"), 5, 0.5)
     print(made.to_text(), size(&made))
     names(&made)
-    names(&parse("{\"a\":[1,null],\"b\":\"text\"}") else { return })
+    let other: Json = parse("{\"a\":[1,null],\"b\":\"text\"}") else { return }
+    names(&other)
     let all = Page(title: str("x"), more: Json.Array([]), maybe: Json.Null)
     print(all.more.to_text(), all.maybe == none)
     let mut list: [Json] = [Json.Object([])]
@@ -152,7 +153,8 @@ fn main() {
     let fixed = source.kraken(&["lint", "--fix"]);
     let new = std::fs::read_to_string(source.0.join("main.kr")).expect("the new program");
     assert_eq!(text(&source.kraken(&["run"]).stdout), before, "{new}");
-    assert!(before.lines().count() > 12, "{before}");
+    assert!(before.lines().count() == 10, "{before}");
+    assert!(new.contains("    return when data.kind() {\n        Null | Bool(_) { 1 }\n        Str(text) { "), "{new}");
     // In `Json?`, a `none` would be no value at all. And nothing says that a `Json` is needed before `.to_text()`.
     let left: Vec<&str> = new.lines().filter(|line| line.contains("Json.") || line.contains("Member")).map(str::trim).collect();
     let stays = left.len() == 2 && left[0].contains("maybe: Json.Null") && left[1] == "print(Json.Array(list).to_text())";
