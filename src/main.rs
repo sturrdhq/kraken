@@ -23,6 +23,7 @@ mod fixed_tables;
 mod format;
 mod git;
 mod handed_on;
+mod index;
 mod ir;
 mod joined;
 mod json;
@@ -104,9 +105,9 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 18] = [
+const COMMANDS: [Usage; 20] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
-    Usage { name: "docs", text: "usage: kraken docs [<name>] [--page [<page>]]", options: &["--page"] },
+    Usage { name: "docs", text: "usage: kraken docs [<name>] [--page [<page>]]\n       kraken docs --json [--packs <file>]", options: &["--page", "--json", "--packs"] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
     Usage {
@@ -141,6 +142,8 @@ const COMMANDS: [Usage; 18] = [
         text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
         options: &["--fix", "--error-format"],
     },
+    Usage { name: "search", text: "usage: kraken search [<words>]", options: &[] },
+    Usage { name: "publish", text: "usage: kraken publish", options: &[] },
     Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>] [--allow <kinds>]", options: &["--as", "--allow"] },
     Usage { name: "remove", text: "usage: kraken remove <library>... [--allow <kinds>]", options: &["--allow"] },
     Usage { name: "update", text: "usage: kraken update [<library>...] [--allow <kinds>]", options: &["--allow"] },
@@ -169,6 +172,8 @@ usage:
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
+  kraken search [words]            find a library in the list at kraken.thesunset.live/packages
+  kraken publish                   put your library into that list, or a new version of it
   kraken add [library]             add a library, such as example.com/ada/colors, or write `kraken.lock` after a change
   kraken remove <library>          remove a library
   kraken update [library]          take the newest version of a library, or show what is new
@@ -217,6 +222,7 @@ fn run_command() {
         "new" => process::exit(scaffold::run(args)),
         "docs" => run_docs(args),
         "add" | "remove" | "update" => run_change(command, args),
+        "search" | "publish" => run_index(command, args),
         "build" => run_build(args),
         "run" => run_exec(args, for_program),
         "test" => test_runner::run(&with_project_folder(args)),
@@ -242,6 +248,17 @@ fn run_command() {
 }
 
 fn run_docs(args: &[String]) {
+    if args.iter().any(|arg| arg == "--json" || arg == "--packs") {
+        // This is for programs, so it takes nothing else.
+        let json = match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["--json"] => docs::package::in_folder(&open_project("docs", ErrorFormat::Human)),
+            ["--json", "--packs", file] => docs::package::in_packs(file),
+            _ => usage("docs"),
+        };
+        let json = json.unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human));
+        drop(io::stdout().write_all(json.as_bytes()));
+        return;
+    }
     if let Some(option) = args.iter().find(|arg| arg.starts_with("--") && *arg != "--page") {
         stop(unknown_option("docs", option));
     }
@@ -249,6 +266,19 @@ fn run_docs(args: &[String]) {
         Ok(text) => drop(io::stdout().write_all(text.as_bytes())),
         Err(failure) => stop(failure),
     }
+}
+
+/// `kraken search postgres` and `kraken publish`.
+fn run_index(command: &str, args: &[String]) {
+    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+        stop(unknown_option(command, option));
+    }
+    let said = match command {
+        "search" => index::search(args).unwrap_or_else(|why| stop(Failure::new("no-answer", why))),
+        _ if !args.is_empty() => usage(command),
+        _ => index::publish(&open_project(command, ErrorFormat::Human)).unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human)),
+    };
+    drop(io::stdout().write_all(said.as_bytes()));
 }
 
 pub fn print_usage(command: &str) {
@@ -543,7 +573,8 @@ fn run_change(command: &str, args: &[String]) {
     if is_wrong {
         usage(command);
     }
-    let allowed = releases::Allowed { kinds, command: typed };
+    let is_there = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let allowed = releases::Allowed { kinds, command: typed, ask: is_there.then_some(ask) };
     let project = open_project(command, ErrorFormat::Human);
     print_changes(match (command, &names[..]) {
         ("add", [library, ..]) => dependencies::add(&project, library, word.as_deref(), &allowed),
@@ -552,6 +583,14 @@ fn run_change(command: &str, args: &[String]) {
         (_, []) => dependencies::news(&project),
         _ => dependencies::update(&project, &names, &allowed),
     });
+}
+
+/// Asks a question at the terminal. Everything except `y` and `yes` is a no.
+fn ask(question: &str) -> bool {
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    let _ = io::stdin().read_line(&mut answer);
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// What stands after `--allow`, such as `files,net`.
@@ -782,7 +821,7 @@ fn compile_to_ir(
 fn build_c(
     project: &modules::Project,
     registry: &types::TypeRegistry,
-    module: &ir::IrModule,
+    module: &mut ir::IrModule,
     release: bool,
     format: ErrorFormat,
 ) -> c_code::CParts {
@@ -864,7 +903,7 @@ fn run_build(args: &[String]) {
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
-    let (module, registry, source) = compile_to_ir(&path, project.as_ref(), release, format);
+    let (mut module, registry, source) = compile_to_ir(&path, project.as_ref(), release, format);
     if !module.functions.iter().any(|f| f.name == "main") {
         fail(format, no_main(&path));
     }
@@ -896,7 +935,7 @@ fn run_build(args: &[String]) {
     if let Some(problem) = output_problem(&out_bin) {
         fail(format, problem.in_file(&path));
     }
-    let c_parts = build_c(&source, &registry, &module, release, format);
+    let c_parts = build_c(&source, &registry, &mut module, release, format);
     if let Err(err) = parallel_build::build_native(
         &module,
         &registry,
@@ -986,11 +1025,11 @@ fn run_exec(args: &[String], for_program: &[String]) {
         entry_of(project.insert(open_project("run", ErrorFormat::Human)), "run", ErrorFormat::Human)
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
-    let (module, registry, source) = compile_to_ir(&path, project.as_ref(), release, ErrorFormat::Human);
+    let (mut module, registry, source) = compile_to_ir(&path, project.as_ref(), release, ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
         stop(no_main(&path));
     }
-    let c_parts = build_c(&source, &registry, &module, release, ErrorFormat::Human);
+    let c_parts = build_c(&source, &registry, &mut module, release, ErrorFormat::Human);
     let pid = process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

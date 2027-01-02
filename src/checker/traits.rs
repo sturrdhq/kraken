@@ -143,9 +143,14 @@ impl<'p> ProgramChecker<'p> {
         self.traits.decls.insert(&t.name.name, t);
     }
 
+    /// False for a trait whose name was taken already. Nothing else looks at it, so that is the only mistake.
+    pub(super) fn is_known_trait(&self, t: &TraitDecl) -> bool {
+        self.traits.decls.get(t.name.name.as_str()).is_some_and(|known| std::ptr::eq(*known, t))
+    }
+
     /// Reports mistakes in a trait that don't need any `impl` to see them.
     pub(super) fn check_trait(&mut self, t: &'p TraitDecl) {
-        if !self.traits.decls.get(t.name.name.as_str()).is_some_and(|known| std::ptr::eq(*known, t)) {
+        if !self.is_known_trait(t) {
             return;
         }
         let of_trait = self.add_stand_ins(t.type_params.iter());

@@ -10,6 +10,7 @@ mod ask;
 mod callbacks;
 mod compare;
 mod layouts;
+mod private;
 mod unions;
 
 use std::borrow::Cow;
@@ -26,6 +27,7 @@ use crate::codegen_c::clang_version_string;
 use crate::diagnostics::{Failure, to_json};
 use crate::ir::{IrCallee, IrInst, IrModule};
 use crate::json::Json;
+use crate::libraries::Library;
 use crate::lint::{Severity, Style};
 use crate::manifest::{self, Manifest};
 use crate::modules::Project;
@@ -53,11 +55,21 @@ pub struct Settings {
     pub folders: Vec<PathBuf>,
     /// The names of frameworks, such as `Cocoa`.
     pub frameworks: Vec<String>,
+    /// The packages of Homebrew, and of Debian and Ubuntu, that have the libraries in `link`.
+    pub brew: Vec<String>,
+    pub apt: Vec<String>,
     /// The error for each part that only a Mac can build.
     pub only_on_a_mac: Vec<Diagnostic>,
     /// Every entry that brings C code into the program, and where it is, for `kraken reach`: `the library sqlite3` and
     /// `kraken.toml:7:9`.
     pub entries: Vec<(String, String)>,
+    /// Whether they are those of a library. All of its headers are in `include` then, and never next to a `.kr` file.
+    pub is_library: bool,
+    /// Whether the `kraken.toml` of a library has `folders` that don't count here, because they are only for its own tests and
+    /// examples.
+    pub has_own_folders: bool,
+    /// All files in the folders with the C code of a library, as they were checked. None as long as nobody has looked.
+    pub files: Option<BTreeSet<PathBuf>>,
 }
 
 /// For every Objective-C file. With modules, clang writes into the object file which frameworks it uses, and the
@@ -71,13 +83,87 @@ pub fn is_objective_c(source: &Path) -> bool {
     source.extension().is_some_and(|end| end == "m")
 }
 
+impl Settings {
+    /// How to get the C libraries in `link`, or the headers that belong to them.
+    fn how_to_install(&self) -> Option<String> {
+        if cfg!(target_os = "macos") {
+            return (!self.brew.is_empty()).then(|| format!("install it: `brew install {}`", self.brew.join(" ")));
+        }
+        (!self.apt.is_empty()).then(|| format!("install it. On Debian and Ubuntu: `sudo apt install {}`", self.apt.join(" ")))
+    }
+
+    /// The folders of its packages from Homebrew with this name, `include` or `lib`. Clang doesn't look there by itself on
+    /// a Mac with ARM, and for some packages on no Mac.
+    fn in_homebrew(&self, folder: &str) -> Vec<PathBuf> {
+        let tops = if cfg!(target_os = "macos") { &HOMEBREW[..] } else { &[] };
+        let of = |package: &String| tops.iter().map(|top| Path::new(top).join(package).join(folder)).find(|folder| folder.is_dir());
+        self.brew.iter().filter_map(of).collect()
+    }
+}
+
+/// Where Homebrew has a folder for each package, with ARM and with Intel.
+const HOMEBREW: [&str; 2] = ["/opt/homebrew/opt", "/usr/local/opt"];
+
+/// The settings for each part of a program.
+struct AllSettings {
+    /// Those of the project.
+    own: Settings,
+    /// Those of each library in `Project::libraries`.
+    libraries: Vec<Settings>,
+}
+
+impl AllSettings {
+    fn of(project: &Project) -> Result<AllSettings, Problem> {
+        let own = settings_of(project)?;
+        let is_used = |library: usize| project.files.iter().any(|file| project.modules[file.module].library == Some(library));
+        let mut libraries = Vec::new();
+        for (at, library) in project.libraries.iter().enumerate() {
+            let mut c = library.c.clone();
+            if !cfg!(target_os = "macos") && !c.only_on_a_mac.is_empty() && is_used(at) {
+                return Err(Problem::InManifest(manifest::only_on_a_mac(library.folder.clone(), c.only_on_a_mac)));
+            }
+            // Somebody can have a C library in a folder that its author doesn't know.
+            c.include.extend(own.include.iter().filter(|folder| !library.c.include.contains(folder)).cloned());
+            libraries.push(c);
+        }
+        Ok(AllSettings { own, libraries })
+    }
+
+    /// `library` is the place in `Project::libraries`, or none for the project itself.
+    fn part(&self, library: Option<usize>) -> &Settings {
+        library.map_or(&self.own, |library| &self.libraries[library])
+    }
+}
+
 /// What the linker needs for the C parts of a program.
 #[derive(Debug, Default)]
 pub struct CParts {
+    /// The small functions.
     objects: Vec<PathBuf>,
-    settings: Settings,
+    sources: Vec<Source>,
+    /// What the linker gets. First comes what the project names, and then each library.
+    link: Vec<Link>,
     /// The C functions that the program calls, each with its header.
     functions: Vec<(String, String)>,
+    /// What only the C files of a library have, each with the name of that library.
+    of_libraries: HashMap<String, String>,
+}
+
+/// A C file of the project or of a library.
+#[derive(Debug)]
+struct Source {
+    object: PathBuf,
+    /// Its path in a message.
+    shown: String,
+    is_objective_c: bool,
+}
+
+/// What one part of a program needs from the system.
+#[derive(Debug)]
+struct Link {
+    /// The name of the library, or none for the project itself.
+    library: Option<String>,
+    settings: Settings,
 }
 
 /// The files that clang has read, each with its size and times. Nothing for one that changed while clang was reading.
@@ -150,13 +236,14 @@ impl From<String> for Problem {
 
 /// Builds the C parts of a program, or finds them in the cache. Without `extern "C"`, these are only the files that
 /// `kraken.toml` names for the program of the project, because they can also do something by themselves.
-pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, release: bool) -> Result<CParts, Problem> {
+/// `module` gets the names for the linker of what it calls.
+pub fn build(project: &Project, registry: &TypeRegistry, module: &mut IrModule, release: bool) -> Result<CParts, Problem> {
     let calls_c = !registry.c_functions.is_empty() || !registry.c_structs.is_empty();
     if !calls_c && !is_own_program(project) {
         return Ok(CParts::default());
     }
-    let settings = settings_of(project)?;
-    if !calls_c && settings.sources.is_empty() {
+    let all = AllSettings::of(project)?;
+    if !calls_c && all.own.sources.is_empty() {
         return Ok(CParts::default());
     }
     let used = functions_used(module, registry);
@@ -164,7 +251,7 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
     files.retain(compare::CFile::has_object);
     let functions = files.iter().flat_map(compare::CFile::functions_used).collect();
     let answered = &registry.c_answered;
-    let made = in_parallel(&files, |file| file.build(&settings, answered, release));
+    let made = in_parallel(&files, |file| file.build(all.part(file.library), answered, release));
     let mut objects = Vec::new();
     let mut mistakes = Vec::new();
     for made in made {
@@ -177,15 +264,71 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
     if !mistakes.is_empty() {
         return Err(Problem::InProgram(mistakes));
     }
-    for object in in_parallel(&settings.sources, |source| build_source(source, &settings, release)) {
-        objects.push(object?);
+    let parts = parts_with_c(project, &files, &all);
+    let wanted: Vec<(Option<usize>, &PathBuf)> = parts.iter().flat_map(|part| all.part(*part).sources.iter().map(|source| (*part, source))).collect();
+    let mut sources = Vec::new();
+    let name = |part: &Option<usize>| part.map(|at| project.libraries[at].name.clone());
+    let small = objects.len();
+    let made = in_parallel(&wanted, |(part, source)| build_source(source, all.part(*part), part.map(|at| &project.libraries[at]), release));
+    for (made, (part, source)) in made.into_iter().zip(&wanted) {
+        let made = made?;
+        let shown = shown_source(source, part.map(|at| &project.libraries[at]));
+        sources.push(Source { object: made.path.clone(), shown, is_objective_c: is_objective_c(source) });
+        objects.push(made);
     }
     if let Some(file) = answered.changed(&objects) {
         answered.forget();
         let changed = Failure::new("c-header", format!("`{file}` changed while the program was built"));
         return Err(Problem::Other(changed.in_file(file).with_help("build it again")));
     }
-    Ok(CParts { objects: objects.into_iter().map(|object| object.path).collect(), settings, functions })
+    objects.truncate(small);
+    let mut objects: Vec<PathBuf> = objects.into_iter().map(|object| object.path).collect();
+    let all_parts = parts.iter().map(|part| {
+        let small = files.iter().zip(&objects).filter(|(file, _)| file.library == *part).map(|(_, object)| object);
+        let own = sources.iter().zip(&wanted).filter(|(_, (of, _))| of == part).map(|(source, _)| source);
+        let called = files.iter().filter(|file| file.library == *part).flat_map(compare::CFile::called_themselves);
+        private::Part {
+            library: part.map(|at| &project.libraries[at]),
+            sources: own.map(|source| (&source.object, &source.shown[..])).collect(),
+            small: small.collect(),
+            called: called.map(|(_, name)| name.to_string()).collect(),
+        }
+    });
+    let separated = private::separate(&all_parts.collect::<Vec<_>>()).map_err(Problem::Other)?;
+    let mut of_libraries = HashMap::new();
+    for (part, separated) in parts.iter().zip(separated) {
+        let own = sources.iter_mut().zip(&wanted).filter(|(_, (of, _))| of == part).map(|(source, _)| &mut source.object);
+        own.zip(separated.sources).for_each(|(object, new)| *object = new);
+        let small = files.iter().zip(&mut objects).filter(|(file, _)| file.library == *part).map(|(_, object)| object);
+        small.zip(separated.small).for_each(|(object, new)| *object = new);
+        let Some(library) = part.map(|at| &project.libraries[at]) else { continue };
+        let called = files.iter().filter(|file| file.library == *part).flat_map(compare::CFile::called_themselves);
+        let called = called.filter(|(_, name)| separated.names.contains(*name));
+        module.c_names.extend(called.map(|(full, name)| (full.to_string(), private::private_name(&library.path, name))));
+        of_libraries.extend(separated.names.into_iter().map(|name| (name, library.name.clone())));
+    }
+    let own = (!parts.contains(&None)).then_some(None);
+    let link = own.iter().chain(&parts).map(|part| Link { library: name(part), settings: all.part(*part).clone() }).collect();
+    Ok(CParts { objects, sources, link, functions, of_libraries })
+}
+
+/// The parts whose C code belongs to the program. That of the project always does in its own program, because it can also do
+/// something by itself. That of a library only does if the program uses a file of it that calls C.
+fn parts_with_c(project: &Project, files: &[compare::CFile], all: &AllSettings) -> Vec<Option<usize>> {
+    let calls_c = |part: Option<usize>| files.iter().any(|file| file.library == part);
+    let libraries: Vec<usize> = (0..project.libraries.len()).filter(|library| calls_c(Some(*library))).collect();
+    // An example in the folder of a library has the same `kraken.toml` as that library, and its C files belong there.
+    let is_there = libraries.iter().any(|library| !all.own.sources.is_empty() && all.own.sources == project.libraries[*library].c.sources);
+    let own = (calls_c(None) || is_own_program(project)) && !is_there;
+    own.then_some(None).into_iter().chain(libraries.into_iter().map(Some)).collect()
+}
+
+/// A C file in a message: `c/names.c`, or `c/names.c` of the library `colors`.
+fn shown_source(source: &Path, library: Option<&Library>) -> String {
+    match library {
+        Some(library) => format!("`{}` of the library `{}`", source.strip_prefix(&library.folder).unwrap_or(source).display(), library.name),
+        None => format!("`{}`", source.display()),
+    }
 }
 
 /// Whether this is the program of its `kraken.toml`, and not another file near it, such as a small tool or a test.
@@ -248,28 +391,38 @@ fn flags(settings: &Settings, own_folder: Option<&Path>) -> Vec<String> {
     if cfg!(target_os = "linux") {
         flags.push("-fstack-clash-protection".to_string());
     }
-    flags.extend(header_folders(settings, own_folder).map(|folder| format!("-I{}", folder.display())));
+    let in_homebrew = settings.in_homebrew("include");
+    let folders = header_folders(settings, own_folder).chain(in_homebrew.iter().map(PathBuf::as_path));
+    flags.extend(folders.map(|folder| format!("-I{}", folder.display())));
     flags
 }
 
 /// The folders where clang looks for a header first, in this order.
 fn header_folders<'a>(settings: &'a Settings, own_folder: Option<&'a Path>) -> impl Iterator<Item = &'a Path> {
-    let folders = own_folder.into_iter().chain(settings.include.iter().map(PathBuf::as_path));
+    let folders = own_folder.into_iter().filter(|_| !settings.is_library).chain(settings.include.iter().map(PathBuf::as_path));
     folders.map(|folder| if folder.as_os_str().is_empty() { Path::new(".") } else { folder })
 }
 
 /// The file that clang takes for a header in `extern "C" from`, written in a file in `folder`. `None` if it comes from
 /// the system, or isn't there.
 pub fn header_file(header: &str, folder: &Path, settings: &Settings) -> Option<PathBuf> {
-    header_folders(settings, Some(folder)).map(|folder| folder.join(header)).find(|file| file.is_file())
+    // A library from git can be one that isn't on this computer yet.
+    let is_there = |file: &PathBuf| settings.files.as_ref().map_or_else(|| file.is_file(), |files| files.contains(file));
+    header_folders(settings, Some(folder)).map(|folder| folder.join(header)).find(is_there)
 }
 
-fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<Kept, Problem> {
+fn build_source(source: &Path, settings: &Settings, library: Option<&Library>, release: bool) -> Result<Kept, Problem> {
     let mut flags = flags(settings, None);
     let level: &[&str] = if release { &["-O2"] } else { &["-O0", "-g"] };
     let apart = if release { APART } else { &[] };
     let language = if is_objective_c(source) { OBJECTIVE_C } else { &[] };
     flags.extend(level.iter().chain(apart).chain(language).map(|flag| flag.to_string()));
+    if let Some(library) = library {
+        // On Linux, a C library of the system would otherwise call a function of this one that has the same name as its own.
+        flags.push("-fvisibility=hidden".to_string());
+        // The place on this computer doesn't belong into a program.
+        flags.push(format!("-fmacro-prefix-map={}/={}/", library.folder.display(), library.name));
+    }
     let shown = source.display().to_string();
     let object = Object::new(&flags, &shown, source.parent())?;
     if let Some(kept) = object.find() {
@@ -277,9 +430,20 @@ fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<Kep
     }
     object.make(&flags, source)?.map_err(|errors| {
         let language = if is_objective_c(source) { "Objective-C" } else { "C" };
-        let message = format!("could not build the {language} file `{shown}`:\n{}", errors.trim_end());
-        Problem::Other(Failure::new("c-source", message).in_file(&shown))
+        let message = format!("could not build the {language} file {}:\n{}", shown_source(source, library), errors.trim_end());
+        let failure = Failure::new("c-source", message).in_file(&shown);
+        let help = missing_header(&errors).and_then(|_| settings.how_to_install());
+        Problem::Other(match help {
+            Some(help) => failure.with_help(help),
+            None => failure,
+        })
     })
+}
+
+/// The header that clang didn't find, from a message such as `'raylib.h' file not found`.
+fn missing_header(said: &str) -> Option<&str> {
+    let before = &said[..said.find("' file not found")?];
+    Some(&before[before.rfind('\'')? + 1..])
 }
 
 /// Compiles a small Objective-C program in this folder and runs it, to see whether this computer can do that.
@@ -610,42 +774,42 @@ fn files_read(rule: &str) -> Vec<String> {
 impl CParts {
     /// Whether the program calls no C at all.
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
+        self.objects.is_empty() && self.sources.is_empty()
     }
 
     /// What to add at the end of the command that links the program.
     pub fn link(&self, command: &mut Command) {
-        command.args(&self.objects);
-        for folder in &self.settings.folders {
+        command.args(&self.objects).args(self.sources.iter().map(|source| &source.object));
+        // The folders of the project count for all libraries too, and come first.
+        let folders = self.link.iter().flat_map(|part| part.settings.folders.iter().cloned());
+        for folder in folders.chain(self.link.iter().flat_map(|part| part.settings.in_homebrew("lib"))) {
             command.arg("-L").arg(folder);
         }
-        command.args(self.settings.link.iter().map(|name| format!("-l{name}")));
-        for name in &self.settings.frameworks {
+        let mut known = HashSet::new();
+        for name in self.link.iter().flat_map(|part| &part.settings.link).filter(|name| known.insert(*name)) {
+            command.arg(format!("-l{name}"));
+        }
+        let mut known = HashSet::new();
+        for name in self.link.iter().flat_map(|part| &part.settings.frameworks).filter(|name| known.insert(*name)) {
             command.args(["-framework", name]);
         }
-        if self.settings.sources.iter().any(|source| is_objective_c(source)) {
+        if self.sources.iter().any(|source| source.is_objective_c) {
             command.arg(LINK_OBJECTIVE_C);
         }
-    }
-
-    /// Each C file of the project, after the object that was made of it.
-    fn sources(&self) -> impl Iterator<Item = (&PathBuf, &PathBuf)> {
-        // They are the last objects.
-        let first = self.objects.len().saturating_sub(self.settings.sources.len());
-        self.objects[first..].iter().zip(&self.settings.sources)
     }
 
     /// What the linker says, with `mac/window.m` in place of the name that it has in the cache.
     pub fn with_file_names(&self, message: &str) -> String {
         let mut message = message.to_string();
-        for (object, source) in self.sources() {
+        for Source { object, shown, .. } in &self.sources {
             let (Some(folder), Some(name)) = (object.parent(), object.file_name()) else {
                 continue;
             };
+            let shown = shown.replace('`', "");
             let (folder, name) = (folder.display(), name.to_string_lossy());
             // On macOS, the linker writes the real path of a folder such as `/var/folders`.
             for written in [format!("/private{folder}/{name}"), format!("{folder}/{name}"), name.to_string()] {
-                message = message.replace(&written, &source.display().to_string());
+                message = message.replace(&written, &shown);
             }
         }
         message
@@ -663,18 +827,30 @@ impl CParts {
             has(&[format!("library '{name}' not found"), format!("cannot find -l{name}:"), format!("not found for -l{name}")])
                 || message.lines().any(|line| line.ends_with(&format!("-l{name}")) && line.contains("find"))
         };
-        if let Some(name) = self.settings.link.iter().find(|name| is_missing(name)) {
-            let help = "install it, or add the folder that it is in to `folders` in `[c]` inside `kraken.toml`";
-            return Some(Failure::new("c-link", format!("the C library `{name}` wasn't found")).with_help(help));
+        // The library of Kraken that needs it.
+        let by = |link: &Link| link.library.as_ref().map(|library| format!(", and the library `{library}` needs it")).unwrap_or_default();
+        if let Some((link, name)) = self.link.iter().flat_map(|link| link.settings.link.iter().map(move |name| (link, name))).find(|(_, name)| is_missing(name)) {
+            let here = if link.library.is_some() { "the `kraken.toml` of this program" } else { "`kraken.toml`" };
+            let help = link.settings.how_to_install().unwrap_or_else(|| "install it".to_string());
+            let mut help = format!("{help}, or add the folder that it is in to `folders` in `[c]` inside {here}");
+            if let Some(library) = link.library.as_ref().filter(|_| link.settings.has_own_folders) {
+                help += &format!(". The `folders` of `{library}` are only for its own tests and examples");
+            }
+            return Some(Failure::new("c-link", format!("the C library `{name}` wasn't found{}", by(link))).with_help(help));
         }
         let no_framework = |name: &str| has(&[format!("framework '{name}' not found"), format!("framework not found {name}\n")]);
-        if let Some(name) = self.settings.frameworks.iter().find(|name| no_framework(name)) {
+        if let Some((link, name)) = self.link.iter().flat_map(|link| link.settings.frameworks.iter().map(move |name| (link, name))).find(|(_, name)| no_framework(name)) {
             let help = "check its name: a framework of macOS is called like its folder in /System/Library/Frameworks";
-            return Some(Failure::new("c-link", format!("the framework `{name}` wasn't found")).with_help(help));
+            return Some(Failure::new("c-link", format!("the framework `{name}` wasn't found{}", by(link))).with_help(help));
         }
         let is_undefined = |name: &str| {
             has(&[format!("\"_{name}\", referenced"), format!("undefined reference to `{name}'"), format!("undefined symbol: {name}\n")])
         };
+        if let Some((name, library)) = self.of_libraries.iter().filter(|(name, _)| is_undefined(name)).min() {
+            let message = format!("C code of this program needs `{name}`, and only the library `{library}` has it");
+            let help = "the C functions of a library are only for the library itself. Call it from Kraken, or name the C library that has this function in `link` in `[c]`";
+            return Some(Failure::new("c-names", message).with_help(help));
+        }
         let missing: Vec<&(String, String)> = self.functions.iter().filter(|(name, _)| is_undefined(name)).collect();
         let Some((_, header)) = missing.first() else {
             return self.explain_undefined(message);
@@ -709,8 +885,7 @@ impl CParts {
             let name = object.file_name().unwrap_or_default().to_string_lossy();
             about_main.iter().any(|line| line.contains(&*name))
         };
-        let names = self.sources().filter(|(object, _)| is_named(object));
-        let names: Vec<String> = names.map(|(_, source)| format!("`{}`", source.display())).collect();
+        let names: Vec<String> = self.sources.iter().filter(|source| is_named(&source.object)).map(|source| source.shown.clone()).collect();
         let (last, others) = names.split_last()?;
         let (files, have) = if others.is_empty() { (last.clone(), "has") } else { (format!("{} and {last}", others.join(", ")), "have") };
         let message = format!("{files} {have} a `main` too, but the program starts in the one of Kraken");
@@ -724,7 +899,7 @@ impl CParts {
         let is_undefined = has(&["Undefined symbols for architecture", "undefined reference to ", "undefined symbol: "]);
         // The functions of Kraken itself.
         let is_own = has(&["\"_kr_", "undefined reference to `kr_", "undefined symbol: kr_"]);
-        if !is_undefined || is_own || self.settings.sources.is_empty() {
+        if !is_undefined || is_own || self.sources.is_empty() {
             return None;
         }
         let help = if cfg!(target_os = "macos") {
@@ -785,7 +960,8 @@ mod tests {
     fn only_a_second_main_is_one() {
         let sources = ["c/a.c", "c/b.c", "c/m.c"].map(PathBuf::from).to_vec();
         let objects = ["/k/c-1.o", "/k/c-2.o", "/k/c-3.o"].map(PathBuf::from).to_vec();
-        let parts = CParts { objects, settings: Settings { sources, ..Settings::default() }, ..CParts::default() };
+        let source = |(object, source): (PathBuf, PathBuf)| Source { object, shown: shown_source(&source, None), is_objective_c: false };
+        let parts = CParts { sources: objects.into_iter().zip(sources).map(source).collect(), ..CParts::default() };
         let twice = |name: &str, files: [&str; 2]| {
             let [a, b] = files.map(|file| format!(">>> defined at x.c\n>>>            {file}:({name})\n"));
             format!("ld.lld: error: duplicate symbol: {name}\n{a}{b}\n")

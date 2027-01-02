@@ -1,0 +1,38 @@
+{
+ "form": 1,
+ "name": "shapes",
+ "version": "1.2.3",
+ "description": "Shapes and their sizes",
+ "license": "MIT OR Apache-2.0",
+ "kraken": "$THIS",
+ "listed": false,
+ "address": "example.com/ada/shapes",
+ "dependencies": [{"name": "log", "address": "example.com/ada/log", "version": "0.2.0"}],
+ "reach": ["files", "c"],
+ "c": {"sources": [], "include": ["c"], "link": [], "frameworks": [], "brew": [], "apt": [], "extern": true},
+ "readme": "# shapes\n\nShapes – with \"quotes\".\n",
+ "license_text": "Apache\n\nMIT\n",
+ "left_out": [],
+ "modules": [
+  {"import": "shapes", "text": "", "items": [
+    {"kind": "struct", "name": "Point", "file": "src/c.kr", "line": 3, "code": "struct Point", "text": "A place.", "header": "shapes.h", "traits": [], "types": {}, "parts": []},
+    {"kind": "const", "name": "MOST", "file": "src/c.kr", "line": 7, "code": "const MOST: i32", "text": "", "header": "shapes.h", "traits": [], "types": {}, "parts": []},
+    {"kind": "fn", "name": "distance", "file": "src/c.kr", "line": 12, "code": "fn distance(p: Point) -> float", "text": "How far it is.", "traits": [], "types": {"Point": "example.com/ada/shapes/src/c.kr"}, "parts": []},
+    {"kind": "const", "name": "COLOR", "file": "src/shapes.kr", "line": 7, "code": "const COLOR: &str = \"red\"", "text": "The color of most shapes.", "traits": [], "types": {}, "parts": []},
+    {"kind": "trait", "name": "Shape", "file": "src/shapes.kr", "line": 11, "code": "trait Shape", "text": "Something with an area.", "traits": [], "types": {}, "parts": [
+      {"kind": "method", "name": "area", "line": 13, "code": "fn area(&self) -> float", "text": "In square meters.", "types": {}},
+      {"kind": "fn", "name": "name", "line": 14, "code": "fn name() -> str", "text": "", "types": {}}]},
+    {"kind": "struct", "name": "Corners", "file": "src/shapes.kr", "line": 23, "code": "struct Corners[T: Debug]", "text": "A shape with corners.\n\n# Example\n```kraken\nshapes.Corners.new()\n```", "traits": [], "types": {"Debug": "std/traits"}, "parts": [
+      {"kind": "field", "name": "count", "line": 25, "code": "count: int = 4", "text": "How many there are.", "types": {}},
+      {"kind": "field", "name": "color", "line": 26, "code": "color: &str = COLOR", "text": "", "types": {"COLOR": "example.com/ada/shapes/src/shapes.kr"}},
+      {"kind": "field", "name": "values", "line": 28, "code": "values: [T]", "text": "", "types": {}},
+      {"kind": "fn", "name": "new", "line": 31, "code": "fn new(values: [T], level: Level = Level.Info) -> Corners[T]", "text": "Makes one.", "types": {"Corners": "example.com/ada/shapes/src/shapes.kr", "Level": "example.com/ada/log/src/log.kr"}},
+      {"kind": "method", "name": "first", "line": 35, "code": "fn first(&self, other: &str) -> &T? fails lines.Level", "text": "", "types": {"lines.Level": "example.com/ada/log/src/log.kr"}}]},
+    {"kind": "struct", "name": "Circle", "file": "src/shapes.kr", "line": 42, "code": "struct Circle", "text": "", "traits": ["Shape"], "types": {}, "parts": [
+      {"kind": "field", "name": "radius", "line": 43, "code": "radius: float", "text": "", "types": {}}]},
+    {"kind": "fn", "name": "rows", "file": "src/shapes.kr", "line": 50, "code": "fn rows(first: &Rows, second: &table.Table) -> &Rows from first, second", "text": "", "traits": [], "types": {"Rows": "example.com/ada/shapes/src/table/table.kr", "table.Table": "example.com/ada/shapes/src/table/table.kr"}, "parts": []}]},
+  {"import": "shapes/table", "text": "", "items": [
+    {"kind": "struct", "name": "Table", "file": "src/table/table.kr", "line": 1, "code": "struct Table", "text": "", "traits": [], "types": {}, "parts": [
+      {"kind": "field", "name": "width", "line": 2, "code": "width: int", "text": "", "types": {}}]}]}],
+ "needs": []
+}

@@ -1,0 +1,16 @@
+/* What compress.h calls in Kraken's own copy of libdeflate. In a program, all names of that copy start with `kr_own_`, so the
+   program can use another libdeflate too. A test checks that none is missing. */
+#define libdeflate_alloc_compressor kr_own_libdeflate_alloc_compressor
+#define libdeflate_alloc_decompressor kr_own_libdeflate_alloc_decompressor
+#define libdeflate_deflate_compress kr_own_libdeflate_deflate_compress
+#define libdeflate_deflate_compress_bound kr_own_libdeflate_deflate_compress_bound
+#define libdeflate_deflate_decompress_ex kr_own_libdeflate_deflate_decompress_ex
+#define libdeflate_free_compressor kr_own_libdeflate_free_compressor
+#define libdeflate_free_decompressor kr_own_libdeflate_free_decompressor
+#define libdeflate_get_compression_level kr_own_libdeflate_get_compression_level
+#define libdeflate_gzip_compress kr_own_libdeflate_gzip_compress
+#define libdeflate_gzip_compress_bound kr_own_libdeflate_gzip_compress_bound
+#define libdeflate_gzip_decompress_ex kr_own_libdeflate_gzip_decompress_ex
+#define libdeflate_zlib_compress kr_own_libdeflate_zlib_compress
+#define libdeflate_zlib_compress_bound kr_own_libdeflate_zlib_compress_bound
+#define libdeflate_zlib_decompress_ex kr_own_libdeflate_zlib_decompress_ex
