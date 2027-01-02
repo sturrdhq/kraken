@@ -285,6 +285,7 @@ fn place_of(members: &[Member], name: &str) -> usize? {
 }
 
 /// An empty list that nobody has to keep. The compiler writes this function, see `try_emit_std_runtime_fn`.
+// lint: allow(calls-itself)
 fn nothing[T]() -> &[T] { return nothing() }
 
 fn wrong_kind(data: &Json, method: &str, wanted: &str) {
