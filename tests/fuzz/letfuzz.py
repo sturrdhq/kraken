@@ -141,13 +141,13 @@ class Program(jumpfuzz.Program):
 
     def body(self, k, s, d, back=(), own=None):
         """The lines of one branch. Most of them begin or end with a change."""
-        r = self.r; self.line(k, s); self.depth += 1; before = list(self.notes), list(self.lists), list(self.ints), set(self.fixed), list(self.opts), list(self.ways)
+        r = self.r; self.line(k, s); self.depth += 1; before = list(self.notes), list(self.lists), list(self.ints), set(self.fixed), list(self.opts), list(self.ways), list(self.muts)
         def change(*v): self.line(*self.change(d, *v))
         if own and self.opts and r.random() < .3: self.line(*(lambda v, w: (f'{v} = {w}', f'{v} = Some({w});'))(r.choice(self.opts), own)); self.gone.add(own); self.gone.discard(self.k[-1].split()[0])
         if back and r.random() < .7 and back[0] in self.opts + self.ways: change(*back)
         for _ in range(r.choice([0, 0, 1] if self.small else [0, 1, 1, 2])): self.statement()
         if r.random() < .5: change()
-        self.depth -= 1; self.notes, self.lists, self.ints, self.fixed, self.opts, self.ways = before
+        self.depth -= 1; self.notes, self.lists, self.ints, self.fixed, self.opts, self.ways, self.muts = before
 
     def after(self, back):
         """What was moved out of a variable from outside of a loop has to come back for the next round. And one more look at it."""

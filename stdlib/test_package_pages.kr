@@ -1,0 +1,435 @@
+// Makes the pages of a library from the JSON of `kraken docs --json`, also with texts that try to do something in the page.
+import sort from "collections"
+import { Package, PackageLinks, harmless, package_pages } from "docs"
+import "std/json"
+
+// Text that has to stay text, wherever it stands in a package. Each one would do something in a page if it got there
+// as it is.
+const ATTACKS: [&str; 20] = [
+    "<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "\"><svg onload=alert(1)>",
+    "' onmouseover='alert(1)", "\" onfocus=\"alert(1)\" autofocus=\"",
+    "</code></pre><script>alert(1)</script>", "</title><script>alert(1)</script>",
+    "[x](javascript:alert(1))", "[x](JaVaScRiPt:alert(1))",
+    "[x](data:text/html,<script>alert(1)</script>)", "[x](https://a.b/\"onmouseover=\"alert(1))",
+    "![x](https://evil.example/pixel.png)", "![\" onerror=\"alert(1)](x.png)",
+    "<a href=\"javascript:alert(1)\">x</a>", "[x](//evil.example)", "[x](vbscript:x)", "<!--",
+    "{{github}}", "&lt;script&gt;", "<iframe src=//evil.example></iframe>",
+]
+
+// Finds what a browser would do that isn't from us: a tag that we never write, or an address of another form.
+fn danger(html: &str) -> str {
+    let mut is_first = true
+    for part in html.split("<") {
+        if is_first {
+            is_first = false
+            continue
+        }
+        let end = part.find(">") else { return f"a tag without an end: {part}" }
+        let tag = part[..end]
+        let bare = tag.strip_prefix("/") else tag
+        let name = bare[..(bare.find(" ") else bare.len())]
+        let known = [
+            "h1", "h2", "h3", "h4", "h5", "h6", "p", "a", "pre", "code", "table", "thead", "tbody",
+            "tr", "th", "td", "ul", "ol", "li", "em", "strong", "blockquote", "br", "hr", "small",
+            "span", "del",
+        ]
+        if !known.contains(&name) { return f"the tag {tag}" }
+        // Every quote in a tag has to be around a value.
+        let pieces = tag.split("\"")
+        if pieces.len() % 2 == 0 { return f"a quote too much: {tag}" }
+        let mut i = 0usize
+        while i < pieces.len() {
+            for word in pieces[i].split(" ") {
+                let attribute = word.strip_suffix("=") else word
+                if i == 0 && word == name || i == 0 && word == f"/{name}" || word.is_empty() {
+                    continue
+                }
+                if ![
+                    "href", "id", "class", "rel", "start", "align", "style", "aria-current",
+                ].contains(&attribute) {
+                    return f"the attribute {word} in {tag}"
+                }
+            }
+            i += 2
+        }
+        let goal = value_of(tag, "href")
+        let is_ours = goal.is_empty() ||
+            goal.starts_with("https://") ||
+            goal.starts_with("http://") ||
+            goal.starts_with("#") ||
+            goal.starts_with("../") ||
+            goal == "index.html" ||
+            goal == "a-b.html" ||
+            goal.starts_with("a-b.html#")
+        if !is_ours || goal.starts_with("//") { return f"the address {goal}" }
+    }
+    return str("")
+}
+
+fn value_of(tag: &str, name: &str) -> &str from tag {
+    let mark = f" {name}=\""
+    let start = tag.find(&mark) else { return "" }
+    let rest = tag[start + mark.len()..]
+    return rest[..(rest.find("\"") else rest.len())]
+}
+
+// The JSON of a library with this text in every place where its author can write something. The names have to be right, and
+// so has the file.
+fn library(text: &str, file: &str) -> str {
+    let t = json.stringify(&str(text))
+    let types = f"{{\"Row\": {t}, \"Call\": \"std/http\", \"X\": {json.stringify(&f"std/{text}")}}}"
+    let field = f"{{\"kind\": \"field\", \"name\": \"a\", \"line\": 2, \"code\": {t}, \"text\": {t}, \"types\": {types}}}"
+    let method = f"{{\"kind\": \"method\", \"name\": \"b\", \"line\": 3, \"code\": {json.stringify(&f"fn b(x: Row) {text}")}, \"text\": {t}, \"types\": {types}}}"
+    let item = f"{{\"kind\": \"struct\", \"name\": \"Row\", \"file\": {json.stringify(&str(file))}, \"line\": 1, \"code\": {json.stringify(&f"struct Row {text}")}, \"text\": {t}, \"traits\": [{t}], \"types\": {types}, \"parts\": [{field}, {method}]}}"
+    let used = f"{{\"name\": {t}, \"address\": {json.stringify(&f"github.com/{text}")}, \"version\": {t}}}, {{\"name\": {t}, \"address\": null, \"version\": null}}"
+    let c = f"{{\"sources\": [{t}], \"link\": [{t}], \"frameworks\": [{t}], \"brew\": [{t}], \"apt\": [{t}]}}"
+    return f"{{\"name\": \"colors\", \"version\": \"1.0.0\", \"description\": {t}, \"license\": {t}, \"kraken\": {t}, \"address\": {json.stringify(&f"github.com/{text}")}, \"commit\": \"abc\", \"checksum\": {t}, \"dependencies\": [{used}], \"reach\": [{t}, \"net\"], \"c\": {c}, \"readme\": {json.stringify(&f"# {text}\n\n## {text}\n\n{text}")}, \"license_text\": {t}, \"modules\": [{{\"import\": \"a/b\", \"text\": {t}, \"items\": [{item}]}}]}}"
+}
+
+fn is_file(name: &str) -> bool {
+    let _ = Package.read(&library("x", name)) else _ { return false }
+    return true
+}
+
+// What stands between the style sheet and the end, and the title.
+fn inside(html: &str) -> str {
+    let title = html[(html.find("<title>") else 0) + 7..(html.find("</title>") else 0)]
+    let body = html[(html.find("<body>") else 0) + 6..(html.find("</body>") else 0)]
+    let mut out = f"<p>{title}</p>{body}"
+    // The frame is ours.
+    for tag in [
+        "<nav class=\"side\" aria-label=\"Pages\">",
+        "<nav class=\"toc\" aria-label=\"On this page\">", "</nav>", "<main>", "</main>",
+    ] { out = out.replace(tag, "") }
+    return out
+}
+
+fn attack() fails str {
+    let links = PackageLinks(
+        docs: str("../docs/"),
+        packages: str("../packages/"),
+        first: str("../x"),
+        own: str("../x/"),
+    )
+    let mut pages = 0
+    for text in ATTACKS {
+        let given = library(text, "src/a-b/row_2.kr")
+        for name, html in &(try package_pages(&given)) {
+            pages += 1
+            let found = danger(&inside(html))
+            if !found.is_empty() { print("DANGER:", text, "gives", found, "in", name) }
+            // A picture would tell its owner who reads the page.
+            if html.contains("<img") { print("DANGER: a picture from", text) }
+        }
+        // The same for a website, which has links to other libraries.
+        let package = try Package.read(&given)
+        let first = package.overview(&links, "", "")
+        let second = package.module("a/b", &links) else { continue }
+        for page in [&first, &second] {
+            pages += 1
+            let mut all = f"{page.intro}{page.content}{package.sidebar(&links, text)}"
+            for place in &page.places {
+                all.push_str(&f"<a href=\"#{place.id}\">{place.title}</a>")
+            }
+            let found = danger(&all)
+            if !found.is_empty() { print("DANGER:", text, "gives", found) }
+        }
+    }
+    print(ATTACKS.len(), "attacks,", pages, "pages")
+    let names = ATTACKS.filter(|text| is_file(&f"src/{text}.kr"))
+    print("as the name of a file:", names.len(), "allowed")
+    let mut seen = 0
+    for html in [
+        "<script>", "<p onclick=\"x\">", "<a href=\"javascript:x\">", "<a href=\"//evil.example\">",
+        "<a href=\"x\"y\">", "<p", "<img src=\"x\">", "<a href='javascript:x'>",
+    ] { if !danger(html).is_empty() { seen += 1 } }
+    print(
+        "the check finds",
+        seen,
+        "of 8:",
+        danger("<p>a</p><a href=\"https://a.b/\" rel=\"nofollow\">x</a>") == "",
+    )
+}
+
+// Names that Kraken can't have are refused.
+fn refuse() {
+    let good = "{\"name\": \"a-b\", \"version\": \"1.0.0\", \"modules\": [{\"import\": \"a_b/c\", \"items\": [{\"kind\": \"fn\", \"name\": \"f\", \"code\": \"fn f()\"}]}]}"
+    let pages = package_pages(good) else _ { [:] }
+    print("the right one:", pages.len())
+    for change in [
+        "a-b|a b", "1.0.0|1/0", "a_b/c|a<b", "a_b/c|..x", "\"f\"|\"f.g\"", "\"f\"|\"\"", "a_b/c|",
+        "[{|[{{", "\"modules|\"commit\": \"a/../b\", \"modules",
+        "\"code|\"file\": \"a/../../b.kr\", \"code", "\"code|\"file\": \"a/%2e%2e/b.kr\", \"code",
+        "\"code|\"file\": \"a/.%2E/b.kr\", \"code", "\"code|\"file\": \"a\\\\..\\\\b.kr\", \"code",
+        "\"code|\"file\": \"a/.\\t./b.kr\", \"code", "\"code|\"file\": \"a#b.kr\", \"code",
+        "\"code|\"file\": \"a?b.kr\", \"code", "\"code|\"file\": \"a-b/c_d.1/e.kr\", \"code",
+    ] {
+        let parts = change.split("|")
+        let _ = package_pages(&good.replace(parts[0], parts[1])) else err {
+            print(f"{change}:", err)
+            continue
+        }
+        print("TAKEN:", change)
+    }
+}
+
+// A line of the page with this text in it.
+fn show(html: &str, text: &str) {
+    for line in html.split("\n") {
+        if line.contains(text) {
+            print(line)
+            return
+        }
+    }
+    print("NOT THERE:", text)
+}
+
+const PG: &str = """
+{"name": "pg", "version": "1.2.0", "description": "Talks to PostgreSQL.", "license_text": "MIT", "kraken": "0.8",
+ "address": "github.com/ada/pg", "commit": "abc", "reach": ["net"],
+ "dependencies": [{"name": "log", "address": "github.com/ada/log", "version": "0.2.0"},
+                  {"name": "near", "address": null, "version": null}],
+ "readme": "# pg\\n\\nSee [the docs](docs/a.md), [below](#use) or ![a picture](b.png).\\n\\n## Use\\n\\nText\\n\\n# More",
+ "modules": [
+  {"import": "pg", "text": "The client.", "items": [
+   {"kind": "struct", "name": "Row", "file": "src/row.kr", "line": 3, "code": "pub struct Row", "text": "One row. And more.",
+    "traits": ["Debug", "From[str]"], "parts": [
+     {"kind": "field", "name": "log", "code": "log: Log", "text": "Where it writes.", "types": {"Log": "github.com/ada/log/src/log.kr"}},
+     {"kind": "method", "name": "get", "line": 9, "code": "fn get[T: json.Codable](&self, name: &str = \\"<\\") -> T", "text": "Reads it, e.g. a number.", "types": {"json.Codable": "std/json"}}]},
+   {"kind": "fn", "name": "connect", "file": "src/pg.kr", "line": 1, "code": "fn connect(call: http.Call, other: Gone) -> Row fails str", "types": {"http.Call": "std/http", "Row": "github.com/ada/pg/src/row.kr", "Gone": "github.com/x/y/z.kr"}},
+   {"kind": "const", "name": "PORT", "file": "src/pg.kr", "line": 2, "code": "const PORT: int = 5432", "text": "For `SELECT ... FROM x` here. And `more`."}]},
+  {"import": "index", "items": []}, {"import": "pg/names", "items": []}]}
+"""
+
+fn pages() fails str {
+    let files = try package_pages(PG)
+    let mut names: [str] = []
+    for name, html in &files { if html.ends_with("</html>\n") { names.push(name.copy()) } }
+    sort(&mut names)
+    print(names)
+    let first = files.get("index.html") else { return }
+    for text in [
+        "<title>", "<h1>", "kraken add", "Can reach", "License", "Needs", "Uses", "near", "Source",
+        "the docs", "readme-use", "readme-more", "<h3>", "connect",
+    ] { show(first, text) }
+    let module = files.get("pg.html") else { return }
+    for text in [
+        "<title>", "aria-current=", "import", "id=\"-functions\"", "fn</span> connect",
+        "id=\"Row\"", "traits", "log:", "id=\"Row.get\"", "get[", "e.g.", "#PORT", "id=\"PORT\"",
+    ] { show(module, text) }
+
+    // On a website, other libraries have pages too.
+    let package = try Package.read(PG)
+    let links = PackageLinks(
+        docs: str("/docs/"),
+        packages: str("/p/"),
+        first: str("/p/x"),
+        own: str("/p/x/"),
+    )
+    print(package.name, package.version, package.listed, package.summary(), package.names().trim())
+    let page = package.module("src/row.kr", &links) else { return }
+    print(page.title, page.module, page.places.map(|one| one.id.copy()).join(" "))
+    show(&page.content, "log:")
+    show(&package.overview(&links, "", "").intro, "0.2.0")
+    print(
+        package.module("other", &links).is_none(),
+        package.sidebar(&links, "pg").contains("<a href=\"/p/x/pg/names\">pg/names</a>"),
+    )
+}
+
+fn signs() fails str {
+    print(harmless("if x\u{202e} {\n\t\u{2066}// é\u{1b}[31m\u{9b}2J\u{7f}\r"))
+    let given = PG.replace("Talks to PostgreSQL.", "Red\\u001b[31m\\n\\ttext \u{202e}x")
+    let package = try Package.read(&given)
+    print(package.summary())
+    show((try package_pages(&given)).get("index.html") else "", "Red")
+    // Without a description, the README says it.
+    print((try Package.read(&PG.replace("Talks to PostgreSQL.", ""))).summary())
+}
+
+// A library whose README and comments have `text` in them, as Markdown.
+fn texts(text: &str) -> str {
+    let t = json.stringify(&f"{text}`x`")
+    let readme = json.stringify(
+        &f"# {text}\n\n## {text} a\n\n{text}b [{text}]({text}) ![{text}](a{text}.png)\n\n- **{text}**\n",
+    )
+    return f"{{\"name\": \"a\", \"version\": \"1.0.0\", \"readme\": {readme}, \"modules\": [{{\"import\": \"a\", \"text\": {t}, \"items\": [{{\"kind\": \"fn\", \"name\": \"f\", \"file\": \"src/a.kr\", \"line\": 1, \"code\": \"fn f()\", \"text\": {t}}}]}}]}}"
+}
+
+// A sign that turns a text around can also be written with its number.
+fn numbers() fails str {
+    let mut tried = 0
+    let mut left = 0
+    for code in [
+        0x202au32, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069,
+    ] {
+        let large = f"{code:x}".to_upper()
+        for form in [
+            f"&#x{code:x};",
+            f"&#x{large};",
+            f"&#X{large};",
+            f"&#x00{large};",
+            f"&#{code};",
+            f"&#00{code};",
+        ] {
+            for name, html in try package_pages(&texts(form)) {
+                tried += 1
+                let is_shown = html.contains(&f"[U+{large}]")
+                if html.contains("&#") || !is_shown {
+                    left += 1
+                    print(name, form)
+                }
+            }
+        }
+    }
+    print(f"{tried} pages with a number, {left} wrong")
+    // Others stay, and so does code that shows one.
+    for form in [
+        "&#x202F;", "&#8233;", "&#x2065;", "&#8298;", "&#xa9;", "&#169;", "`&#x202E;`", "\\&#8238;",
+    ] {
+        let files = try package_pages(&texts(form))
+        show(files.get("a.html") else "", "<td>")
+    }
+    print(harmless("&#x202e &#8238a &#x202ea; &#; &#x; &#99999999999999999999; &#"))
+}
+
+// Each page has links to the others, so their sizes mustn't grow with the number of modules.
+fn many() fails str {
+    for count in [1, 100, 101, 1900] {
+        let mut modules: [str] = []
+        for i in 0..count { modules.push(f"{{\"import\": \"m{i}\", \"items\": []}}") }
+        let files = try package_pages(
+            &f"{{\"name\": \"a\", \"version\": \"1.0.0\", \"modules\": [{modules.join(",")}]}}",
+        )
+        let mut most = 0usize
+        let mut wrong = 0
+        for i in 0..count {
+            let html = files.get(&f"m{i}.html") else ""
+            most = most.max(html.split("<li><a href=\"m").count(|_| true))
+            if !html.contains(&f"<a href=\"m{i}.html\" aria-current=\"page\">") { wrong += 1 }
+        }
+        let middle = files.get(&f"m{count / 2}.html") else ""
+        let links = middle.split("<li><a href=\"").count(|_| true) - 1
+        print(
+            f"{count} modules: {files.len()} pages, at most {most - 1} in the list, {links} links, {wrong} wrong",
+        )
+        show(middle, "#-modules")
+        show(files.get("index.html") else "", "id=\"-modules\"")
+    }
+}
+
+// A name in the code can have any length. But a page is a file, and on a Mac `Index.html` and `index.html` are the same.
+fn files() {
+    let mut long = str("")
+    while long.len() < 200 { long.push('a') }
+    let given = texts("x").replace("\"name\": \"f\"", &f"\"name\": \"{long}{long}\"")
+    for module in ["Index", "INDEX", &long, &f"{long}b"] {
+        let json = given.replace("\"import\": \"a\"", &f"\"import\": \"{module}\"")
+        let files = package_pages(&json) else err {
+            print(err.replace(&long, "LONG"))
+            continue
+        }
+        let mut names: [str] = []
+        for name, html in &files {
+            names.push(f"{name.replace(&long, "LONG")} {html.contains(&f"id=\"{long}{long}\"")}")
+        }
+        sort(&mut names)
+        print(names)
+    }
+}
+
+fn main() fails str {
+    try attack()
+    refuse()
+    try pages()
+    try signs()
+    try numbers()
+    try many()
+    files()
+}
+
+//> 20 attacks, 80 pages
+//> as the name of a file: 0 allowed
+//> the check finds 8 of 8: true
+//> the right one: 2
+//> a-b|a b: the name of the package has other signs in it
+//> 1.0.0|1/0: the version has other signs in it
+//> a_b/c|a<b: the name of a module has other signs in it
+//> a_b/c|..x: the name of a module has other signs in it
+//> "f"|"f.g": a name in the code has other signs in it
+//> "f"|"": a name in the code has other signs in it
+//> a_b/c|: the name of a module has other signs in it
+//> [{|[{{: line 1, column 50: expected a name in double quotes
+//> "modules|"commit": "a/../b", "modules: the commit has other signs in it
+//> "code|"file": "a/../../b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a/%2e%2e/b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a/.%2E/b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a\\..\\b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a/.\t./b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a#b.kr", "code: a file has other signs in its name, or is outside of the package
+//> "code|"file": "a?b.kr", "code: a file has other signs in its name, or is outside of the package
+//> TAKEN: "code|"file": "a-b/c_d.1/e.kr", "code
+//> ["-index.html", "index.html", "pg-names.html", "pg.html"]
+//> <title>pg 1.2.0</title>
+//> <h1>pg <small>1.2.0</small></h1>
+//> <pre><code class="language-sh">kraken add github.com/ada/pg@1.2.0
+//> <tr><td>Can reach</td><td>the network</td></tr>
+//> <tr><td>License</td><td>only as a file in the source</td></tr>
+//> <tr><td>Needs</td><td>Kraken 0.8 or newer</td></tr>
+//> <tr><td>Uses</td><td>github.com/ada/log 0.2.0<br>near, a folder beside it</td></tr>
+//> <tr><td>Uses</td><td>github.com/ada/log 0.2.0<br>near, a folder beside it</td></tr>
+//> <tr><td>Source</td><td><a href="https://github.com/ada/pg/blob/abc/" rel="nofollow">github.com/ada/pg</a></td></tr>
+//> <p>See <a href="https://github.com/ada/pg/blob/abc/docs/a.md" rel="nofollow">the docs</a>, <a href="#readme-use">below</a> or <a href="https://github.com/ada/pg/blob/abc/b.png" rel="nofollow">a picture</a>.</p>
+//> <p>See <a href="https://github.com/ada/pg/blob/abc/docs/a.md" rel="nofollow">the docs</a>, <a href="#readme-use">below</a> or <a href="https://github.com/ada/pg/blob/abc/b.png" rel="nofollow">a picture</a>.</p>
+//> <h2 id="readme-more">More</h2>
+//> <h3><a href="pg.html"><code>pg</code></a></h3>
+//> <tr><td><a href="pg.html#connect"><code>connect</code></a></td><td></td></tr>
+//> <title>pg · pg 1.2.0</title>
+//> <li><a href="pg.html" aria-current="page">pg</a></li>
+//> <pre><code class="language-kraken">import "pg"
+//> <h2 id="-functions">Functions</h2>
+//> <pre class="sig"><code class="language-api"><span class="k">fn</span> connect(call: <a class="ref y" href="https://kraken.thesunset.live/docs/std-http.html#call">http.Call</a>, other: <span class="y">Gone</span>) -&gt; <a class="ref y" href="pg.html#Row">Row</a> <span class="k">fails</span> <span class="y">str</span>
+//> <h2 id="Row">Row <a class="src" href="https://github.com/ada/pg/blob/abc/src/row.kr#L3" rel="nofollow">source</a></h2>
+//> <p>It has the traits <code>Debug</code>, <code>From[str]</code>.</p>
+//> <tr><td><code>log: <span class="y">Log</span></code></td><td>Where it writes.</td></tr>
+//> <h3 id="Row.get">Row.get <a class="src" href="https://github.com/ada/pg/blob/abc/src/row.kr#L9" rel="nofollow">source</a></h3>
+//> <pre class="sig"><code class="language-api"><span class="k">fn</span> get[<span class="y">T</span>: <a class="ref y" href="https://kraken.thesunset.live/docs/std-json.html#codable">json.Codable</a>](&amp;self, name: &amp;<span class="y">str</span> = <span class="s">&quot;&lt;&quot;</span>) -&gt; <span class="y">T</span>
+//> <p>Reads it, e.g. a number.</p>
+//> <tr><td><a href="#PORT"><code>PORT</code></a></td><td>For <code>SELECT ... FROM x</code> here.</td></tr>
+//> <h3 id="PORT">PORT <a class="src" href="https://github.com/ada/pg/blob/abc/src/pg.kr#L2" rel="nofollow">source</a></h3>
+//> pg 1.2.0 true Talks to PostgreSQL. pg Row get connect PORT index pg/names
+//> pg · pg 1.2.0 pg -functions Row -constants
+//> <tr><td><code>log: <a class="ref y" href="/p/github.com/ada/log/0.2.0/src/log.kr#Log">Log</a></code></td><td>Where it writes.</td></tr>
+//> <tr><td>Uses</td><td><a href="/p/github.com/ada/log/0.2.0">github.com/ada/log 0.2.0</a><br>near, a folder beside it</td></tr>
+//> true true
+//> if x[U+202E] {
+//> 	[U+2066]// é[31m2J
+//> Red[31m  text [U+202E]x
+//> <p>Red[31m
+//> See the docs, below or a picture.
+//> 108 pages with a number, 0 wrong
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#x202F;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#8233;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#x2065;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#8298;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#xa9;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&#169;<code>x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td><code>&amp;#x202E;``x</code></td></tr>
+//> <tr><td><a href="#f"><code>f</code></a></td><td>&amp;#8238;<code>x</code></td></tr>
+//> [U+202E] [U+202E]a &#x202ea; &#; &#x; &#99999999999999999999; &#
+//> 1 modules: 2 pages, at most 1 in the list, 2 links, 0 wrong
+//> NOT THERE: #-modules
+//> <h2 id="-modules">Modules</h2>
+//> 100 modules: 101 pages, at most 100 in the list, 101 links, 0 wrong
+//> NOT THERE: #-modules
+//> <h2 id="-modules">Modules</h2>
+//> 101 modules: 102 pages, at most 100 in the list, 102 links, 0 wrong
+//> <li><a href="index.html#-modules">All 101 modules</a></li>
+//> <h2 id="-modules">Modules</h2>
+//> 1900 modules: 1901 pages, at most 100 in the list, 102 links, 0 wrong
+//> <li><a href="index.html#-modules">All 1900 modules</a></li>
+//> <h2 id="-modules">Modules</h2>
+//> ["-Index.html true", "index.html false"]
+//> ["-INDEX.html true", "index.html false"]
+//> ["LONG.html true", "index.html false"]
+//> the module `LONGb` has more than 200 letters in its name, and its page can't have such a long name

@@ -275,3 +275,73 @@ fn the_same_in_the_folder_of_the_library() {
         assert!(err.starts_with("usage: kraken docs"), "{args:?}: {err}");
     }
 }
+
+/// The pages about a library on the computer of its author. A page of a module that is gone doesn't stay.
+#[test]
+fn pages_for_the_author() {
+    let folder = Folder::new();
+    folder.publish("example.com/ada/log", "0.2.0", LOG);
+    let inside = "example.com/ada/log";
+    let pages = || {
+        let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        kraken.args(["docs", "--html"]).current_dir(folder.0.join(inside)).env("XDG_CACHE_HOME", folder.0.join("cache"));
+        let said = kraken.output().expect("starts kraken");
+        (said.status.code(), text(&said.stdout), text(&said.stderr))
+    };
+    let names = || {
+        let all = fs::read_dir(folder.0.join(inside).join("target")).expect("a folder").flatten().map(|entry| entry.file_name());
+        assert_eq!(all.collect::<Vec<_>>(), ["docs"], "something is left");
+        let all = fs::read_dir(folder.0.join(inside).join("target/docs")).expect("a folder").flatten();
+        let mut names: Vec<String> = all.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let (code, out, err) = pages();
+    assert_eq!((code, &out[..]), (Some(0), "target/docs/index.html\n"), "{err}");
+    assert!(err.starts_with("building the program that makes the pages"), "{err}");
+    assert_eq!(names(), ["index.html", "log-deep.html", "log.html"]);
+    let page = fs::read_to_string(folder.0.join(inside).join("target/docs/log.html")).expect("is there");
+    assert!(page.contains("Whether there is a file already.") && page.contains("is_there"), "{page}");
+
+    fs::remove_dir_all(folder.0.join(inside).join("src/deep")).expect("is there");
+    assert_eq!(pages(), (Some(0), "target/docs/index.html\n".to_string(), String::new()));
+    assert_eq!(names(), ["index.html", "log.html"]);
+
+    folder.write(&format!("{inside}/src/log.kr"), "pub fn broken() -> int { return \"\" }\n");
+    let (code, out, err) = pages();
+    assert!(code == Some(1) && out.is_empty() && err.contains("src/log.kr:1:"), "{err}");
+    assert_eq!(names(), ["index.html", "log.html"]);
+
+    // A library from somebody else can have a link there. What it leads to stays.
+    folder.write(&format!("{inside}/src/log.kr"), "/// Writes.\npub fn write() {}\n");
+    folder.write("example.com/ada/docs/notes.txt", "my own");
+    let target = folder.0.join(inside).join("target");
+    for (link, goal) in [(target.clone(), ".."), (target.join("docs"), "../../docs")] {
+        fs::remove_dir_all(&target).expect("is there");
+        if link != target {
+            fs::create_dir(&target).expect("is free");
+        }
+        std::os::unix::fs::symlink(goal, &link).expect("is free");
+        let (code, out, err) = pages();
+        assert!(code == Some(1) && out.is_empty() && err.contains("is a link. The pages only replace a folder"), "{err}");
+        assert_eq!(fs::read_dir(folder.0.join("example.com/ada/docs")).expect("is there").count(), 1);
+        fs::remove_file(&link).expect("is there");
+        fs::create_dir_all(&target).expect("is free");
+    }
+    assert_eq!(pages().0, Some(0));
+    assert_eq!(names(), ["index.html", "log.html"]);
+}
+
+/// On a Mac, `Index.html` and `index.html` are the same file.
+#[test]
+fn pages_of_a_library_named_index() {
+    let folder = Folder::new();
+    folder.write("kraken.toml", format!("[package]\nname = \"Index\"\nversion = \"0.1.0\"\nkraken = \"{}\"\n", env!("CARGO_PKG_VERSION")));
+    folder.write("README.md", "# Index\n\nThe README.\n");
+    folder.write("src/Index.kr", "/// F.\npub fn f() -> int { return 1 }\n");
+    let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+    let said = kraken.args(["docs", "--html"]).current_dir(&folder.0).env("XDG_CACHE_HOME", folder.0.join("cache")).output().expect("starts kraken");
+    assert!(said.status.success(), "{}", text(&said.stderr));
+    let page = |name: &str| fs::read_to_string(folder.0.join("target/docs").join(name)).expect("is there");
+    assert!(page("index.html").contains("The README.") && page("-Index.html").contains("id=\"f\""));
+}

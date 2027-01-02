@@ -167,6 +167,13 @@ pub struct Call {
         return call.header("content-type", content_type)
     }
 
+    /// Returns the list with the bytes that `body` took, or an empty one without a body. A program that sends many large
+    /// pieces can fill the same list again, and doesn't need new memory for each of them.
+    pub fn take_body(self) -> [u8] {
+        let mut call = self
+        return replace(&mut call.body, [])
+    }
+
     /// How long all of it can take, with redirects. It is 60 seconds if you say nothing, and a negative number means no
     /// limit.
     pub fn timeout_ms(self, ms: int) -> Call {
@@ -339,8 +346,7 @@ pub struct Call {
             if reader.has_started() { fail err }
             when err {
                 Broken(host, reason) {
-                    // Doing one of the others twice makes no difference. This is a rule of HTTP.
-                    if self.method != Method.Post && self.method != Method.Patch {
+                    if self.can_go_twice() {
                         *reader = self.new_reader(reader.most)
                         return none
                     }
@@ -353,6 +359,21 @@ pub struct Call {
             }
         }
         return wire
+    }
+
+    /// Whether doing it twice makes no difference. HTTP says so for everything except `POST` and `PATCH`. But with a condition
+    /// such as `if-none-match: *`, the second one would fail because the first one has worked. Some servers have names of
+    /// their own for that, such as `x-goog-if-generation-match`.
+    fn can_go_twice(&self) -> bool {
+        when &self.method {
+            Get | Head { return true }
+            Post | Patch { return false }
+            _ {}
+        }
+        for item in self.headers.list() {
+            if item.name.starts_with("if-") || item.name.contains("-if-") { return false }
+        }
+        return true
     }
 
     /// Sends it over this connection, and reads until the headers of the answer are there.

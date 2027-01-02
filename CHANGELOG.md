@@ -75,7 +75,9 @@ fn main() {
   - The C functions of each library are only for the library itself. So two libraries can have functions with the same names, or both bring the same C files, such as `stb_image.h`. A default that a library offers with `__attribute__((weak))` can be replaced by the C files of your program, as in C.
 - **C code of a program can use the same C libraries as Kraken.** Kraken has copies of AWS-LC for `https`, of SQLite and of libdeflate. If a C file of your program had a function with the same name, such as `SHA256_Init`, or if you used the OpenSSL of the system, the program could call the wrong one and stop without a message. The functions in Kraken's copies now have names of their own.
 - **`kraken docs --json`** writes everything about a library that a page about it needs: its public names with their exact code and comments, its README and license, and what it can reach. Nothing of the library runs for that.
+- **`kraken docs --html`** makes the pages about your library from its code and its README, in `target/docs`. So you can read them before you publish it. What needs the address of the library is only on the website: links to the source, the line for `kraken add`, and relative links and pictures of the README.
 - **`kraken search postgres`** finds libraries in the list at kraken.thesunset.live/packages, and **`kraken publish`** puts your own one there. You need no account. `kraken publish` checks that everything is there, runs the tests, and compares your files with the version that `kraken add` downloads. Then it sends the address of your repository, and nothing else. Kraken works without the list, too.
+- **`take_body` of a `Call`** in `std/http` gives back the list that `body` took. So a program that sends many large pieces can fill the same list again, and needs much less memory.
 - **`description`, `license` and `listed` in `[package]`** are for people who look for a library.
 - **Whole numbers have `count_ones`, `leading_zeros` and `trailing_zeros`**, which count bits. The result has the type of the number, so `n >> n.trailing_zeros()` needs no conversion. If a trait of your own gives whole numbers a method with one of these names, a call now takes the built-in one, as with `abs`.
 - **`kraken add example.com/ada/colors@2.0.0` changes the version** if your program has this library already. Before, it said that another library has that name.
@@ -93,6 +95,7 @@ fn main() {
 - The help for a function with default values that is used as a value shows a closure that works: with the name as the program writes it, and with a method called on its value.
 - "Gone too early" marks the value that something still points into, also if the same value is copied next to it, and one mistake gives one message.
 - **A value with `else` works as the argument of each call.** `str.from_utf8(load() else [])`, `data.contains(part else other)` with several bytes, a pointer for C with an `else`, and `total(&(two() else other))` with fixed lists for a `&[int]` stopped the build with an internal error.
+- **A `Call` with a condition isn't sent a second time by itself.** If a server closes a connection that was used before, `PUT` and `DELETE` go out again over a new one. With a header such as `if-none-match` or `if-match`, the second one could fail because the first one had worked, and a program took its own file for one of somebody else. Now the call fails with `CallError.Broken`, as a `POST` does.
 
 ## 0.8.0
 
