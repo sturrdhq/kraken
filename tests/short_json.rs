@@ -46,3 +46,58 @@ fn a_map_that_is_no_json_gets_no_help_for_it() {
     let found = text(&Source::new("no_json", code).kraken(&["check"]).stderr);
     assert!(found.contains("expected `int`, found `Job`") && !found.contains("`Json`"), "{found}");
 }
+
+/// The code of a large value is cut into parts. What it calls still runs in the same order, and can still change what is
+/// outside.
+#[test]
+fn a_large_value_calls_the_same_as_many_small_ones() {
+    let row = |i: usize| {
+        format!(
+            "[\"a\": double({i}), \"b\": front(user.first(), {i}).copy(), \"c\": user.add({i}), \"d\": grow(list), \"e\": same[str](\"t\")],\n\
+             [kept([\"deep\": {i}, \"none\": none]), n > {i} ? \"more\" : \"less\", list.map(|x| x * n + {i}).len(), f\"{{user.label(&word)}} {{n}}\"],\n\
+             [\"moved\": str(\"{i}\"), \"tags\": user.tags.map(|t| [\"t\": t.copy(), \"w\": word.len()]), \"rest\": user.label(&word).len() + {i}]"
+        )
+    };
+    let rows: Vec<String> = (0..40).map(row).collect();
+    let pushed: Vec<String> = (0..40).flat_map(|i| row(i).split(",\n").map(|one| format!("    all.push({one})\n")).collect::<Vec<_>>()).collect();
+    let arguments = "user: &mut User, list: &mut [int], word: str, n: int";
+    let code = format!(
+        "import {{ Json }} from \"std/json\"\n\n\
+         struct User {{ name: str, tags: [str], n: int\n\n\
+         \x20   fn label(&self, sign: &str) -> str {{ return f\"{{sign}}{{self.name}}\" }}\n\
+         \x20   fn first(&self) -> &str {{ return &self.tags[0] }}\n\
+         \x20   fn add(&mut self, by: int) -> int {{ self.n += by\n        return self.n }}\n}}\n\n\
+         fn double(n: int) -> int {{ return n * 2 }}\n\n\
+         fn front(a: &str, n: int) -> &str {{ return n > 3 ? a : \"few\" }}\n\n\
+         fn same[T](value: T) -> T {{ return value }}\n\n\
+         fn kept(data: Json) -> Json {{ return [\"in\": data] }}\n\n\
+         fn grow(list: &mut [int]) -> int {{ list.push(1)\n    return list.len() as int }}\n\n\
+         fn large({arguments}) -> Json {{\n    return [{},\n    [\"gone\": word]]\n}}\n\n\
+         fn small({arguments}) -> Json {{\n    let mut all: [Json] = []\n{}    all.push([\"gone\": word])\n    return all\n}}\n\n\
+         fn new() -> User {{ return User(name: \"Ada\", tags: [\"x\", \"yy\"], n: 0) }}\n\n\
+         fn main() {{\n    let mut a = new()\n    let mut b = new()\n    let mut x = [1]\n    let mut y = [1]\n\
+         \x20   let one = large(&mut a, &mut x, \"word\", 7)\n    let two = small(&mut b, &mut y, \"word\", 7)\n\
+         \x20   print(one.to_text() == two.to_text(), one.to_text().len() > 5000, a.n, b.n, x.len(), y.len())\n}}\n",
+        rows.join(",\n"),
+        pushed.concat()
+    );
+    let (printed, left) = blocks_left(&code);
+    assert_eq!((printed.as_str(), left), ("true true 780 780 41 41\n", 0), "{code}");
+    let parts = text(&Source::new("large", &code).kraken(&["emit-c"]).stdout).matches("json__part").count();
+    assert!(parts > 1, "the value isn't cut");
+}
+
+/// What closes itself still closes after the whole value, the last one first.
+#[test]
+fn a_large_value_closes_what_it_made_at_its_end() {
+    let rows: Vec<String> = (0..120).map(|i| format!("[\"id\": {i}, \"size\": size(&Loud(n: {i}))]")).collect();
+    let code = format!(
+        "import {{ Json }} from \"std/json\"\n\nstruct Loud {{ n: int\n\n    auto fn close(self) {{ print(self.n) }}\n}}\n\n\
+         fn size(loud: &Loud) -> int {{ return loud.n }}\n\n\
+         fn main() {{\n    let all: Json = [{}]\n    print(all.to_text().len() > 1000)\n}}\n",
+        rows.join(", ")
+    );
+    let (printed, left) = blocks_left(&code);
+    let wanted: String = (0..120).rev().map(|i| format!("{i}\n")).collect();
+    assert_eq!((printed, left), (wanted + "true\n", 0));
+}

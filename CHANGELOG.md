@@ -46,6 +46,8 @@ fn main() {
 
 If a map has values of different types and nothing says `Json`, the message shows where to write it. `kraken lint` has a new hint, `json-of-text`, for a text in a variable that becomes a whole `Json`: it is one JSON text, and isn't read as JSON.
 
+A function of your own can have `Json` as the type for a value that nothing else says anything about: with `fn show[T = Json](value: &T)`, `show(&["a": 1])` now gets a `Json` and no map. So a `print` in it shows the JSON, and the names keep their order.
+
 ### Repaired
 
 - `xs.map(..)` in a call of a generic function gives what the parameter needs: `take(1, &[1, 2].map(|x| 3))` works if `take[T](v: T, xs: &[u8])` needs a `&[u8]`. Until now, this was an error about `&[int]`.
