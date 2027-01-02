@@ -288,6 +288,10 @@ fn when_it_dies() fails str {
         Call.delete(&dies),
         Call.post(&dies).body("text/plain", [1u8]),
         Call.patch(&dies).body("text/plain", [1u8]),
+        // If the first one has worked, the second one would say that it's there already.
+        Call.put(&dies).header("If-None-Match", "*").body("text/plain", [1u8]),
+        Call.delete(&dies).header("if-match", "\"a\""),
+        Call.get(&dies).header("if-none-match", "\"a\""),
     ]
     for call in &calls {
         show("first", &ok)
@@ -595,7 +599,13 @@ fn main() {
 //> it dies: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came, and the server may have received the call already
 //> first: 200 `connection 7, call 1`
 //> it dies: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came, and the server may have received the call already
-//> and then: 200 `connection 8, call 1`
+//> first: 200 `connection 8, call 1`
+//> it dies: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came, and the server may have received the call already
+//> first: 200 `connection 9, call 1`
+//> it dies: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came, and the server may have received the call already
+//> first: 200 `connection 10, call 1`
+//> it dies: 200 `connection 11, call 1`
+//> and then: 200 `connection 11, call 2`
 //> a rest: 200 `connection 1, call 1`
 //> is gone: 200 `connection 2, call 1`
 //> too slow: error: 127.0.0.1:PORT took longer than 100 ms. `timeout_ms` changes the limit
