@@ -710,3 +710,157 @@ fn main() {
 }
 //> 46890
 //> true 17488
+
+=== a value that is compared with a json
+import { Json } from "std/json"
+
+fn is_ok(answer: &Json) -> bool { return answer == ["ok": true] }
+
+fn main() {
+    let name = str("Ada")
+    let data: Json = ["ok": true]
+    print(data == ["ok": true], data != ["ok": true], data == ["ok": false], ["ok": true] == data)
+    print(is_ok(&data), is_ok(&["ok": 1]))
+    let user: Json = ["id": 7, "name": name.copy(), "tags": ["a", "b"], "note": none, "share": 0.5, "sign": '+']
+    print(user == ["id": 7, "name": name.copy(), "tags": ["a", "b"], "note": none, "share": 0.5, "sign": "+"])
+    print(user == ["name": name.copy(), "id": 7, "tags": ["a", "b"], "note": none, "share": 0.5, "sign": "+"])
+    if let id = user.get("id") { print(id == 7, id == 8, 7 == id, id == -7, id == 7.5, id == "7", id == none, id != none) }
+    if let text = user.get("name") { print(text == "Ada", text == f"A{"da"}", "Ada" == text, text == 1) }
+    if let note = user.get("note") { print(note == none, none == note, note != none) }
+    if let tags = user.get("tags") { print(tags == ["a", "b"], tags == [], tags == ["b", "a"]) }
+    if let sign = user.get("sign") { print(sign == '+', sign == '-', sign == true) }
+    let huge: Json = 18446744073709551615u64
+    print(huge == 18446744073709551615, huge == 1)
+    let maybe: Json? = none
+    print(maybe == none, user.get("none") == none)
+    assert(data == ["ok": true])
+}
+//> true false false true
+//> true false
+//> true
+//> false
+//> true false true false false false false true
+//> true true true false
+//> true true false
+//> true false false
+//> true false false
+//> true false
+//> true true
+
+=== closures inside of a json
+import { Json } from "std/json"
+
+struct User { id: int, age: int, name: str, email: str?, tags: [str] }
+
+fn users() -> [User] {
+    return [
+        User(id: 1, age: 20, name: "Ada", email: "ada@example.com", tags: ["a"]),
+        User(id: 2, age: 30, name: "Bob", email: none, tags: []),
+    ]
+}
+
+fn page[T, U](values: &[T], show: fn(&T) -> U) -> [U] {
+    let mut shown: [U] = []
+    for value in values { shown.push(show(value)) }
+    return shown
+}
+
+fn each[T, U](values: &[T], show: fn(&T) -> [U]) -> [U] {
+    let mut shown: [U] = []
+    for value in values { for one in show(value) { shown.push(one) } }
+    return shown
+}
+
+fn known[T, U](values: &[T], show: fn(&T) -> U?) -> [U] {
+    let mut shown: [U] = []
+    for value in values { if let one = show(value) { shown.push(one) } }
+    return shown
+}
+
+fn fold[T, A](values: &[T], start: A, add: fn(A, &T) -> A) -> A {
+    let mut sum = start
+    for value in values { sum = add(sum, value) }
+    return sum
+}
+
+fn first[T](values: &[T], other: T) -> T { return values.is_empty() ? other : other }
+
+fn answer(all: &[User]) -> Json { return all.map(|u| ["id": u.id, "name": u.name.copy()]) }
+
+fn main() {
+    let all = users()
+    let data: Json = ["users": all.map(|u| ["id": u.id, "age": u.age, "name": u.name.copy()]), "count": all.len()]
+    print(data.to_text())
+    let same: Json = all.map(|u| ["z": u.id, "a": u.age, "m": 1, "b": 2, "y": 3, "c": 4])
+    print(same.to_text())
+    print(answer(&all).to_text())
+    let ids: Json = ["ids": all.map(|u| u.id), "mails": all.map(|u| u.email.copy()), "tags": all.map(|u| u.tags.copy())]
+    print(ids.to_text())
+    let mixed: Json = all.map(|u| [u.id, u.name.copy(), none])
+    print(mixed.to_text())
+    let some: Json = all.map(|u| {
+        if u.age > 25 { return none }
+        return ["name": u.name.copy(), "old": false]
+    })
+    print(some.to_text())
+    let paged: Json = ["page": page(&all, |u| ["id": u.id, "name": u.name.copy()])]
+    print(paged.to_text())
+    let spread: Json = each(&all, |u| [["id": u.id, "name": u.name.copy()], ["id": 0, "name": "-"]])
+    print(spread.to_text())
+    let tags: Json = each(&all, |u| u.tags.copy())
+    print(tags.to_text())
+    let mails: Json = known(&all, |u| u.email.copy())
+    print(mails.to_text())
+    let total: Json = ["total": fold(&[1, 2, 3], 0, |sum, n| sum + n), "half": fold(&[1, 2], 0.5, |sum, n| sum + (n as float))]
+    print(total.to_text())
+    let inside: Json = all.map(|u| ["all": all.map(|other| ["same": u.id == other.id, "id": other.id])])
+    print(inside.to_text())
+    let plain: [int] = all.map(|u| u.id)
+    print(plain, all.map(|u| ["id": u.id]))
+}
+//> {"users":[{"id":1,"age":20,"name":"Ada"},{"id":2,"age":30,"name":"Bob"}],"count":2}
+//> [{"z":1,"a":20,"m":1,"b":2,"y":3,"c":4},{"z":2,"a":30,"m":1,"b":2,"y":3,"c":4}]
+//> [{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]
+//> {"ids":[1,2],"mails":["ada@example.com",null],"tags":[["a"],[]]}
+//> [[1,"Ada",null],[2,"Bob",null]]
+//> [{"name":"Ada","old":false},null]
+//> {"page":[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]}
+//> [{"id":1,"name":"Ada"},{"id":0,"name":"-"},{"id":2,"name":"Bob"},{"id":0,"name":"-"}]
+//> ["a"]
+//> ["ada@example.com"]
+//> {"total":6,"half":3.5}
+//> [{"all":[{"same":true,"id":1},{"same":false,"id":2}]},{"all":[{"same":false,"id":1},{"same":true,"id":2}]}]
+//> [1, 2] [["id": 1], ["id": 2]]
+
+=== a value that is written in a call of stringify
+import { Json } from "std/json"
+import "std/json"
+
+struct User { id: int, name: str }
+
+fn main() {
+    let user = User(id: 1, name: "Ada")
+    print(json.stringify(&["z": 1, "b": "x", "a": none, "c": [1, "y"]]))
+    print(json.stringify(&["z": 1, "y": 2, "x": 3, "w": 4, "v": 5, "u": 6, "t": 7, "s": 8]))
+    print(json.stringify(&[["z": 1, "y": 2, "x": 3], ["w": 4, "v": 5, "u": 6]]))
+    print(json.stringify(&[1, 2]), json.stringify(&[]), json.stringify(&[:]), json.stringify(&[none]), json.stringify(&[1, "a"]))
+    print(json.stringify(&["user": &user]), json.stringify(&[&user]), json.stringify(&user), json.stringify(&1))
+    print(json.stringify(&["users": [1, 2].map(|n| ["id": n, "name": f"n{n}"])]))
+    print(json.pretty(&["ok": true, "n": [1, none]]))
+    let data: Json = [1]
+    print(json.stringify(&data), json.stringify(&["data": &data]))
+}
+//> {"z":1,"b":"x","a":null,"c":[1,"y"]}
+//> {"z":1,"y":2,"x":3,"w":4,"v":5,"u":6,"t":7,"s":8}
+//> [{"z":1,"y":2,"x":3},{"w":4,"v":5,"u":6}]
+//> [1,2] [] {} [null] [1,"a"]
+//> {"user":{"id":1,"name":"Ada"}} [{"id":1,"name":"Ada"}] {"id":1,"name":"Ada"} 1
+//> {"users":[{"id":1,"name":"n1"},{"id":2,"name":"n2"}]}
+//> {
+//>   "ok": true,
+//>   "n": [
+//>     1,
+//>     null
+//>   ]
+//> }
+//> [1] {"data":[1]}

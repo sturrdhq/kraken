@@ -202,7 +202,11 @@ impl<'a> FnChecker<'a> {
                 let around = std::mem::replace(&mut self.let_else, of_let);
                 let of_closure = matches!(value.kind, ExprKind::Closure(_)).then(|| name.name.clone());
                 let around_closure = std::mem::replace(&mut self.named_closure, of_closure);
+                let reported = self.diagnostics.len();
                 let mut val_info = self.check_expr(value, annotated.as_ref());
+                if annotated.is_none() && self.diagnostics.len() > reported {
+                    self.could_be_json(name, value, reported);
+                }
                 self.named_closure = around_closure;
                 self.let_else = around;
                 if self.has_nothing && val_info.ty == Type::Void && annotated.is_none() {

@@ -11,11 +11,12 @@
 //! Without a type, `["a": 1]` stays a map, and `none` no value.
 
 use super::defaults::Copies;
-use super::generics::Rewrite;
+use super::generics::{Rewrite, Template, is_known, mentions};
 use super::json::JSON;
-use super::numbers::{count_pointers, number_behind, with_stars};
+use super::limits::EarlyDefault;
+use super::numbers::{count_pointers, is_lent, number_behind, with_stars, without_signs};
 use super::stmts::is_assignable;
-use super::written::{Edits, around, copied, with_sign};
+use super::written::{Edits, around, copied, in_front, is_new, with_sign};
 use super::quoted::{copied_by, gives_only_quoted, needs_copy, points_to_text};
 use super::*;
 
@@ -46,6 +47,8 @@ pub(super) enum Part {
     Value(Given),
     /// `value.copy()`, with so many pointers to the value. It is read where it is, without a copy in between.
     Copied { stars: usize },
+    /// A `Json` behind so many pointers, in `x == ["ok": true]`.
+    Read { stars: usize },
     /// The name of a value in an object, which is no text. It has so many pointers to it.
     Name { stars: usize },
     /// Both sides of `a else b` for themselves, because they have different types. This is what `a` gives. `b` is noted at
@@ -106,6 +109,11 @@ impl Given {
     fn any(ty: &Type) -> Option<Self> {
         let is_value = !matches!(ty, Type::Void | Type::Never | Type::Fallible { .. } | Type::Unknown | Type::Error);
         Self::of(ty).or_else(|| is_value.then(|| Self::to("value_of")))
+    }
+
+    /// True for a number, a `bool` and a `char`, which are copied by themselves.
+    fn is_single(&self) -> bool {
+        !matches!(self.function, "text_of" | "value_of")
     }
 
     /// The expression that makes a `Json` of the number, `char` or `bool` at `place`, as text.
@@ -192,6 +200,127 @@ impl<'a> FnChecker<'a> {
         }
         // Otherwise it stays as it is, so the next round finds the same mistake.
         if is_right { self.is_part(span, Part::Object) } else { ExprInfo::error() }
+    }
+
+    /// Checks the `value` in `x == value`, if it is written there and `x` is a `Json`: then `["ok": true]`, `1` and `none` become
+    /// one too. `found` is `x`, and a pointer to a `Json` is read. None for all other values.
+    pub(super) fn check_json_beside(&mut self, value: &'a Expr, other: &'a Expr, found: &mut ExprInfo) -> Option<ExprInfo> {
+        if !wants_json(found.ty.behind_pointers()) || !is_written_here(value) || is_written_here(other) || is_lent(other) {
+            return None;
+        }
+        // A `Json?` is compared with `none`, and not with a value, as any other optional. The message says so.
+        let is_json = *found.ty.behind_pointers() == json();
+        if !is_json && matches!(value.kind, ExprKind::Literal(Literal::None)) {
+            return None;
+        }
+        let mut info = self.check_expr(value, Some(&json()));
+        self.needs_value(&mut info, value);
+        self.check_value_type(&json(), &mut info, value);
+        if is_json && matches!(found.ty, Type::Ref { .. }) {
+            self.findings.json.push((other.span, Part::Read { stars: count_pointers(&found.ty) }));
+            *found = ExprInfo { diverges: found.diverges, ..ExprInfo::primitive(json()) };
+        }
+        Some(info)
+    }
+
+    /// Whether `right` is a `Json` in `left == right`, and `left` is written there. Then `right` says what `left` is.
+    pub(super) fn is_json_on_the_right(&mut self, left: &'a Expr, right: &'a Expr) -> bool {
+        is_written_here(left)
+            && !is_written_here(right)
+            && self.registry.enums.contains_key(JSON)
+            && wants_json(self.type_of(right).0.behind_pointers())
+    }
+
+    /// The type parameters in the result of a function that are a `Json` if only a closure would say what they are. This is
+    /// the `U` in `fn map[U](&self, f: &fn(&T) -> U) -> [U]` where a `Json` is `expected`. So each `[..]` is an object in
+    /// `users.map(|u| ["id": u.id, "name": u.name.copy()])`, and not a map whose values all have one type.
+    pub(super) fn results_that_become_json(&self, of: Template, expected: Option<&Type>) -> Vec<String> {
+        let (Some(result), Some(_)) = (&of.decl.return_type, expected.filter(|ty| wants_json(ty))) else {
+            return Vec::new();
+        };
+        let params = of.decl.type_params.iter().enumerate().filter(|(_, param)| mentions(result, &|name| name == param.name));
+        params.filter(|(i, _)| self.can_be_json(of, *i)).map(|(_, param)| param.name.clone()).collect()
+    }
+
+    /// Whether a `Json` has all traits that the function needs for its type parameter `i`.
+    fn can_be_json(&self, of: Template, i: usize) -> bool {
+        let param = of.owner_params.len() + i;
+        EarlyDefault { template: of.decl.key(), param, ty: json(), at: Span::default() }.unmet_limit(self.registry).is_none()
+    }
+
+    /// What a closure gives that has to give a `written`, if that makes a `Json` of an open type parameter.
+    pub(super) fn gives_json(&self, written: &TypeExpr, found: &HashMap<String, Type>) -> Option<Type> {
+        let open = self.json_results.iter().find(|name| !found.contains_key(*name) && mentions(written, &|other| other == *name))?;
+        let found = HashMap::from([(open.clone(), json())]);
+        self.filled_in_call(written, std::slice::from_ref(open), &found)
+    }
+
+    /// In `json.stringify(&["b": 1, "a": "x"])`, `T` is the `Json` from `[T = Json]`, because the argument is written there. So the
+    /// names keep their order, and the values can have different types. Everything that only works as a map or a list stays
+    /// one: `["user": &user]`.
+    pub(super) fn written_here_is_json(
+        &mut self,
+        of: Template,
+        found: &mut HashMap<String, Type>,
+        args: &[(&TypeExpr, &'a Expr)],
+    ) {
+        for (i, default) in &of.decl.type_defaults {
+            let param = &of.decl.type_params[*i].name;
+            let is_param = |written: &TypeExpr| matches!(&behind_signs(written).kind, TypeKind::Named(name) if name == param);
+            let arg = args.iter().find(|(written, arg)| is_param(written) && is_list_or_map(without_signs(arg)));
+            let Some((written, arg)) = arg.filter(|_| !found.contains_key(param)) else { continue };
+            if self.written_types(std::slice::from_ref(default)).is_none_or(|types| types != [json()]) {
+                continue;
+            }
+            let Some(wanted) = self.filled_in_call(written, std::slice::from_ref(param), &HashMap::from([(param.clone(), json())])) else {
+                continue;
+            };
+            // A list is the same text either way, and is faster without a `Json` in between.
+            let is_json = match has_names(arg) {
+                true => self.is_right_as(arg, Some(&wanted), true) || !self.is_right_as(arg, None, false),
+                false => !self.is_right_as(arg, None, false),
+            };
+            if is_json {
+                found.insert(param.clone(), json());
+            }
+        }
+    }
+
+    /// Adds to the mistakes after `reported` that the values in `let name = ["a": 1, "b": "c"]` can have different types if the
+    /// variable is a `Json`.
+    pub(super) fn could_be_json(&mut self, name: &Ident, value: &'a Expr, reported: usize) {
+        let is_mixed = |found: &Diagnostic| found.code == Some("type-mismatch") && found.help.is_none() && found.notes.is_empty();
+        if !has_names(value) || !self.diagnostics[reported..].iter().any(is_mixed) {
+            return;
+        }
+        let is_loaded = self.registry.enums.contains_key(JSON);
+        if is_loaded && !self.is_right_as(value, Some(&json()), true) {
+            return;
+        }
+        let help = match is_loaded {
+            true => "the values of a map all have one type. In JSON they don't have to, so say that this is a `Json`",
+            false => "the values of a map all have one type. In JSON they don't have to, so say that this is a `Json`, which comes from `import { Json } from \"std/json\"`",
+        };
+        if let Some(found) = self.diagnostics[reported..].iter_mut().find(|found| is_mixed(found)) {
+            found.help = Some(help.to_string());
+            found.change = vec![(Span::new(name.span.end, name.span.end), ": Json".to_string())];
+        }
+    }
+
+    /// Whether `value` has no mistake where the type `expected` is known, and if `has_to_fit`, whether it has this type.
+    pub(super) fn is_right_as(&mut self, value: &'a Expr, expected: Option<&Type>, has_to_fit: bool) -> bool {
+        // What was found for the closures inside of it can be another type the next time.
+        let probed = self.probed.clone();
+        let (is_right, _) = self.try_out(|me| {
+            let before = me.diagnostics.len();
+            let mut info = me.check_expr(value, expected);
+            if let Some(wanted) = expected.filter(|_| has_to_fit) {
+                me.check_value_type(wanted, &mut info, value);
+            }
+            me.diagnostics.len() == before && is_known(&info.ty)
+        });
+        self.probed = probed;
+        is_right
     }
 
     fn is_part(&mut self, span: Span, part: Part) -> ExprInfo {
@@ -320,6 +449,48 @@ impl<'a> FnChecker<'a> {
     }
 }
 
+/// Whether the number in a call says what its `result` is, and not the `Json` that is `expected` there. In
+/// `fold(&prices, 0, |sum, price| sum + price)`, the function calculates with it, so only the end becomes a `Json`.
+pub(super) fn calculates_with_number(result: &TypeExpr, expected: &Type, args: &[(&TypeExpr, &Expr)]) -> bool {
+    let TypeKind::Named(param) = &result.kind else { return false };
+    let is_param = |written: &TypeExpr| matches!(&written.kind, TypeKind::Named(name) if name == param);
+    let takes_param = |written: &TypeExpr| {
+        matches!(&behind_signs(written).kind, TypeKind::Fn(f) if f.params.iter().any(|p| is_param(behind_signs(&p.ty))))
+    };
+    wants_json(expected)
+        && args.iter().any(|(written, arg)| is_param(written) && takes_other_type(arg))
+        && args.iter().any(|(written, _)| takes_param(written))
+}
+
+/// Whether `value` is written out at its place, as in `x == ["ok": true]`.
+fn is_written_here(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Unary { op: UnaryOp::Neg, expr } => is_written_here(expr),
+        _ => is_written_json(value),
+    }
+}
+
+fn is_list_or_map(value: &Expr) -> bool {
+    matches!(value.kind, ExprKind::List(_) | ExprKind::Map(_))
+}
+
+/// `T` for `&T`.
+fn behind_signs(written: &TypeExpr) -> &TypeExpr {
+    match &written.kind {
+        TypeKind::Ref { inner, .. } => behind_signs(inner),
+        _ => written,
+    }
+}
+
+/// Whether there is a map in the `[..]` of `value`. As a `Json`, its names keep their order.
+fn has_names(value: &Expr) -> bool {
+    match &without_signs(value).kind {
+        ExprKind::Map(_) => true,
+        ExprKind::List(items) => items.iter().any(has_names),
+        _ => false,
+    }
+}
+
 /// The `value` in `value.copy()`.
 fn copied_from(kind: ExprKind) -> Result<Expr, ExprKind> {
     match kind {
@@ -336,11 +507,27 @@ fn gives_text(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Format(_)) || gives_only_quoted(expr)
 }
 
+/// What to do about `data == n`, where only one side is a `Json`. None if the other one can't become one.
+pub(super) fn compared_with_json(l: (&Type, &Expr), r: (&Type, &Expr)) -> Option<String> {
+    let (ty, value) = match (*l.0.behind_pointers() == json(), *r.0.behind_pointers() == json()) {
+        (true, false) => r,
+        (false, true) => l,
+        _ => return None,
+    };
+    if matches!(ty, Type::Optional(_)) {
+        return None;
+    }
+    let text = value.text_before_dot().filter(|text| text.len() < 30)?;
+    let copy = if Given::any(ty.behind_pointers())?.is_single() { "" } else { ".copy()" };
+    Some(format!("a `Json` is only compared with another one, so make one of `{text}` first: `let wanted: Json = {text}{copy}`"))
+}
+
 /// How a copy of `value`, which is an `actual`, becomes a `Json` that an `expected` can point to. None if it is something else.
 pub(super) fn pointer_to_copy(expected: &Type, actual: &Type, value: &Expr) -> Option<Edits> {
     let Type::Ref { mutable: false, inner } = expected else { return None };
     let can_be_one = wants_json(inner) && !wants_json(actual.behind_pointers()) && Given::any(actual.behind_pointers()).is_some();
     can_be_one.then(|| match &value.kind {
+        _ if is_new(value) => in_front(value, "&"),
         ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr: inner } => with_sign_and_copy(value.span, inner),
         _ => around(value, "&", ".copy()"),
     })
@@ -418,6 +605,11 @@ impl Rewrite for ShortJson<'_> {
                 Err(kind) => Expr { kind, span },
             },
             (Part::Name { stars }, kind) => self.read("name_of", Expr { kind, span }, stars, span),
+            (Part::Read { stars }, kind) => {
+                let mut value = Expr { kind, span };
+                with_stars(&mut value, stars, span);
+                value
+            }
             (Part::Array, kind) => self.call("array_of", vec![Expr { kind, span }], span),
             (Part::Object, ExprKind::Map(members)) => {
                 let members = members.into_iter().map(|(name, value)| {

@@ -5,14 +5,14 @@
 /// The fields come in the order of the struct. An empty optional is `null`, and so is a `nan`, because JSON has
 /// no other word for them. A map has no fixed order, so its members come in another order in each run. A struct
 /// that contains itself can have 5,000 levels, and more is a panic.
-pub fn stringify[T](value: &T) -> str {
+pub fn stringify[T = Json](value: &T) -> str {
     let mut out = str("")
     write_value(&mut out, value, 0)
     return out
 }
 
 /// Writes the same as `stringify`, but over several lines, with two spaces for each level.
-pub fn pretty[T](value: &T) -> str {
+pub fn pretty[T = Json](value: &T) -> str {
     let mut out = str("")
     pretty_value(&mut out, value, 0)
     return out

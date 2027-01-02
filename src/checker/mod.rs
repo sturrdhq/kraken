@@ -1058,6 +1058,8 @@ struct FnChecker<'a> {
     probed: HashMap<Span, (Type, bool)>,
     /// The type parameters of the function that is called right now that a closure can make nothing, see `nothing`.
     open_results: Vec<String>,
+    /// The type parameters of that function that are a `Json` if only a closure would say what they are, see `short_json`.
+    json_results: Vec<String>,
     /// The bodies of the closures that can give nothing, although nobody has said yet what they give.
     can_give_nothing: HashSet<Span>,
     /// The bodies of the closures that own what they use and whose place doesn't say whether they give a value.
@@ -1162,6 +1164,7 @@ impl<'a> FnChecker<'a> {
             closing: HashSet::new(),
             probed: HashMap::new(),
             open_results: Vec::new(),
+            json_results: Vec::new(),
             can_give_nothing: HashSet::new(),
             open_closures: HashSet::new(),
             in_unused_calls: HashSet::new(),

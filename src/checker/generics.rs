@@ -2481,7 +2481,10 @@ impl<'a> FnChecker<'a> {
                     self.guessed |= literals && found.len() > before;
                 }
             }
-            if !literals && let (Some(result), Some(expected)) = (result, expected) {
+            if !literals
+                && let (Some(result), Some(expected)) = (result, expected)
+                && !calculates_with_number(result, expected, args)
+            {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
@@ -2570,6 +2573,7 @@ impl<'a> FnChecker<'a> {
         let known: Option<Vec<Type>> =
             wanted.params.iter().map(|p| self.filled_in_call(&p.ty, params, found)).collect();
         let Some(known) = known else { return };
+        let to_json = wanted.return_type.as_ref().and_then(|ty| self.gives_json(ty, found));
         let result = wanted.return_type.as_ref().map_or(Type::Void, |_| Type::Unknown);
         if matches!(&wanted.return_type, Some(TypeExpr { kind: TypeKind::Named(name), .. }) if self.open_results.contains(name))
         {
@@ -2577,12 +2581,22 @@ impl<'a> FnChecker<'a> {
         }
         let error =
             wanted.error_type.as_ref().map(|ty| self.filled_in_call(ty, params, found).unwrap_or(Type::Unknown));
-        let f = FnType::from_written(wanted, known, result, error);
-        let f = Type::Fn(Box::new(f));
-        let expected = match borrowed {
-            Some(mutable) => Type::make_ref(mutable, f),
-            None => f,
+        let of_result = |result: Type| {
+            let f = Type::Fn(Box::new(FnType::from_written(wanted, known.clone(), result, error.clone())));
+            match borrowed {
+                Some(mutable) => Type::make_ref(mutable, f),
+                None => f,
+            }
         };
+        let mut expected = of_result(result);
+        if let Some(result) = to_json {
+            let to_json = of_result(result);
+            // `|u| ["id": u.id]` always makes a `Json`. In a closure that gives a `U?` or a `[U]`, it can be another type.
+            let is_alone = matches!(&wanted.return_type, Some(TypeExpr { kind: TypeKind::Named(_), .. }));
+            if is_alone || self.is_right_as(arg, Some(&to_json), true) || !self.is_right_as(arg, Some(&expected), false) {
+                expected = to_json;
+            }
+        }
         let (ty, _) = self.type_if(arg, Some(&expected));
         self.closure_types.insert(arg.span, Some(expected));
         self.fit(written, &ty, params, found);
@@ -2763,7 +2777,7 @@ impl<'a> FnChecker<'a> {
 
     /// The same in a call, for a type that can mention the type parameters `params` of the function that is called. Without
     /// a type for one of them, there is none. While a generic function is checked by itself, their names have a meaning.
-    fn filled_in_call(&self, written: &TypeExpr, params: &[String], found: &HashMap<String, Type>) -> Option<Type> {
+    pub(super) fn filled_in_call(&self, written: &TypeExpr, params: &[String], found: &HashMap<String, Type>) -> Option<Type> {
         let is_open = |name: &str| !found.contains_key(name) && params.iter().any(|param| param == name);
         if mentions(written, &is_open) {
             return None;
@@ -2856,7 +2870,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Reads the types written in the brackets after a name.
-    fn written_types(&mut self, args: &[TypeExpr]) -> Option<Vec<Type>> {
+    pub(super) fn written_types(&mut self, args: &[TypeExpr]) -> Option<Vec<Type>> {
         self.written_types_of(args, false)
     }
 
@@ -3167,8 +3181,12 @@ impl<'a> FnChecker<'a> {
             let before = self.what_follows(name.span, t.decl.error_type.is_some());
             let open_results = self.results_that_can_be_nothing(t.decl);
             let around = std::mem::replace(&mut self.open_results, open_results);
+            let json_results = self.results_that_become_json(t, expected);
+            let around_json = std::mem::replace(&mut self.json_results, json_results);
+            self.written_here_is_json(t, &mut found, &pairs);
             self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before);
             self.open_results = around;
+            self.json_results = around_json;
             self.fill_with_nothing(t, &mut found, &pairs, name.span);
             self.own_the_error(template, &mut found, &pairs, name.span);
             if !self.add_defaults(t, &mut found) {

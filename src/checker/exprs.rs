@@ -1,3 +1,4 @@
+use super::fitting::is_equality;
 use super::generics::is_known;
 use super::numbers::{as_number, is_changing_number, is_lent};
 use super::short_json::{Beside, larger_int, wants_json};
@@ -1107,11 +1108,14 @@ impl<'a> FnChecker<'a> {
 
         // `n == &3` compares two pointers, and there `n` stays one.
         let compares_pointers = matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && (is_lent(left) || is_lent(right));
+        let is_equality = is_equality(op);
         let (mut l, mut r) = if left_expected.is_none()
-            && takes_other_type(left)
-            && !takes_other_type(right)
+            && (takes_other_type(left) && !takes_other_type(right) || is_equality && self.is_json_on_the_right(left, right))
         {
-            let r = self.check_number(right, None);
+            let mut r = self.check_number(right, None);
+            if is_equality && let Some(mut l) = self.check_json_beside(left, right, &mut r) {
+                return self.check_operands(op, (left, &mut l), (right, &mut r), span);
+            }
             let l_exp = if !r.ty.is_error() && r.ty.is_numeric() {
                 Some(&r.ty)
             } else {
@@ -1120,7 +1124,10 @@ impl<'a> FnChecker<'a> {
             let l = self.check_expr(left, l_exp);
             (l, r)
         } else {
-            let l = self.check_operand(left, left_expected, !compares_pointers);
+            let mut l = self.check_operand(left, left_expected, !compares_pointers);
+            if is_equality && let Some(mut r) = self.check_json_beside(right, left, &mut l) {
+                return self.check_operands(op, (left, &mut l), (right, &mut r), span);
+            }
             let right_expected = match op {
                 BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
                 _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
