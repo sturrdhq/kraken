@@ -92,6 +92,7 @@ fn main() {
 - The help for a function with default values that is used as a value shows a closure that works: with the name as the program writes it, and with a method called on its value.
 - "Gone too early" marks the value that something still points into, also if the same value is copied next to it, and one mistake gives one message.
 - **A value with `else` works as the argument of each call.** `str.from_utf8(load() else [])`, `data.contains(part else other)` with several bytes, and a pointer for C with an `else` stopped the build with an internal error.
+- **`a.equals(b)` works in generic code for every type that `T: Equatable` takes.** For a `Json`, a `Deque`, a `BTreeMap`, or a struct of another module with an `equals` without `pub`, it was an error that `equals` is private. `a == b` worked before, too.
 
 ## 0.8.0
 

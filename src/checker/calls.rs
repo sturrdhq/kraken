@@ -2658,7 +2658,7 @@ impl<'a> FnChecker<'a> {
         };
         if by_trait.is_none()
             && let Some(owner) = TypeRegistry::named(&recv.ty)
-            && let Some(problem) = self.registry.private_member(&self.fn_name, owner, method, true)
+            && let Some(problem) = self.private_function(owner, method)
         {
             self.report(problem);
         }

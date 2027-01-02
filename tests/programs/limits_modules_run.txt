@@ -297,3 +297,70 @@ fn main() {
 }
 //> 13 false square 2 2
 //> 5
+=== a_rule_for_equal_that_is_private
+--- main.kr
+import { BTreeMap, Deque } from "std/collections"
+import { Json } from "std/json"
+import { Spot, spot } from "shapes"
+
+struct Two[T: Equatable] {
+    one: T
+    two: T
+    fn are_same(&self) -> bool { return self.one.equals(&self.two) }
+}
+
+fn same[T: Equatable](a: &T, b: &T) -> bool { return a.equals(b) }
+
+fn same_by_value[T: Equatable](a: &T, b: &T) -> bool {
+    let rule: fn(&T, &T) -> bool = T.equals
+    return rule(a, b)
+}
+
+fn is_in[T: Equatable](all: &[T], one: &T) -> bool { return all.any(|other| other.equals(one)) }
+
+fn show[T: Equatable](a: T, b: T, c: T) {
+    print(same(&a, &b), same(&a, &c), same_by_value(&a, &b), same_by_value(&a, &c))
+    let all = [b]
+    print(is_in(&all, &a), is_in(&all, &c), Two(one: a, two: c).are_same())
+}
+
+fn queue(first: int) -> Deque[int] {
+    let mut queue: Deque[int] = Deque.new()
+    queue.push_back(first)
+    queue.push_back(1)
+    queue.pop_front()
+    return queue
+}
+
+fn table(value: int) -> BTreeMap[int, int] {
+    let mut table: BTreeMap[int, int] = BTreeMap.new()
+    table.insert(1, value)
+    return table
+}
+
+fn main() {
+    // The note of a `Spot` doesn't count.
+    show(spot(1, 2), spot(1, 3), spot(2, 2))
+    let a: Json = ["a": 1, "b": 2]
+    show(a, ["b": 2, "a": 1], [1])
+    let mut longer = queue(7)
+    longer.push_back(2)
+    show(queue(7), queue(8), longer)
+    show(table(1), table(1), table(2))
+}
+--- shapes/shapes.kr
+pub struct Spot {
+    x: int
+    note: int
+    fn equals(&self, other: &Spot) -> bool { return self.x == other.x }
+}
+
+pub fn spot(x: int, note: int) -> Spot { return Spot(x: x, note: note) }
+//> true false true false
+//> true false false
+//> true false true false
+//> true false false
+//> true false true false
+//> true false false
+//> true false true false
+//> true false false

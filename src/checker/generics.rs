@@ -3751,7 +3751,7 @@ impl<'a> FnChecker<'a> {
         }
         let sig = sig.cloned();
         if by_trait.is_none()
-            && let Some(problem) = self.registry.private_member(&self.fn_name, owner, member, true)
+            && let Some(problem) = self.private_function(owner, member)
         {
             self.report(problem);
         }
