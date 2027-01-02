@@ -272,7 +272,23 @@ for user in 10005 19500 20001; do check "user $user can't look in without the gr
 DATABASE_PATH=$index/data.db start "${says_path[@]}"
 check "the next start takes the files of an earlier one" "$(owners)" ". 2770 0:10000 data.db 660 0:10000 data.db-wal 660 0:10000 "
 check "the website has the group and the path" "$(of_site)" "10000 $index/data.db"
-check "a job can't see the database" "$(printf 'import "std/fs"\nfn main() { print(fs.read_file("%s") else "no", fs.list_dir("%s").is_ok()) }' $index/data.db-wal $index | ask run | cut -d' ' -f1-2)" "$(printf 'import "std/fs"\nfn main() { print(fs.read_file("%s") else "no", fs.list_dir("%s").is_ok()) }' /srv/nowhere /srv/nowhere | ask run | cut -d' ' -f1-2)"
+# The same program as root, to see that it finds the file if nothing stops it.
+look="import \"std/fs\"
+fn main() {
+    let text = fs.read_file(\"$index/data.db-wal\") else _ { str(\"closed\") }
+    let names = fs.list_dir(\"$index\") else _ {
+        print(text.trim(), \"closed\")
+        return
+    }
+    print(text.len(), names.len())
+}"
+echo "$look" >"$top/look.kr"
+check "a program that looks for the database finds it as root" "$(cd "$top" && kraken run look.kr 2>&1 | tail -1)" "8 2"
+check "a job can't see the database" "$(ask run <<<"$look")" "0 closed closed| run"
+mv /usr/local/bin/kraken /usr/local/bin/kraken-real
+printf '#!/bin/sh\n(cat %s; ls %s) 2>&1 | grep -c "Permission denied"\n' "$index/data.db-wal" $index >/usr/local/bin/kraken; chmod 755 /usr/local/bin/kraken
+check "a job that reads a package can't see it either" "$(reads "$top/packs")" "0 2| read|"
+mv /usr/local/bin/kraken-real /usr/local/bin/kraken
 stop
 no_index() { # NAME PATH: the website starts, but has no index, and nothing outside has changed
     DATABASE_PATH=$2 start "${says_path[@]}"
@@ -315,4 +331,4 @@ echo "        one program: $(times direct) ms with the sandbox alone, $(times th
 stop
 
 echo "$good of $((good + red)) passed"
-[ $red = 0 ] && [ $good -ge 92 ]
+[ $red = 0 ] && [ $good -ge 94 ]
