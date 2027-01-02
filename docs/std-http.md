@@ -60,7 +60,7 @@ import { Response, Status } from "std/http"
 
 fn main() fails str {
     let page = Response.html(Status.Ok, "<h1>Hi</h1>")
-    let data = Response.json(Status.Created, "{\"id\": 1}")
+    let data = Response.json_text(Status.Created, "{\"id\": 1}")
     let moved = try Response.redirect(Status.SeeOther, "/login")
     for response in [page, data, moved] {
         print(response.status.code(), response.headers.get("content-type") else "", response.headers.get("location") else "")
@@ -371,7 +371,7 @@ fn main() {
     let q = req.query() else { return }
     print(req.method.to_text(), req.path, q.get("tag") else "", req.text() else "")
 
-    let mut res = Response.json(Status.Ok, "{\"ok\":true}")
+    let mut res = Response.json_text(Status.Ok, "{\"ok\":true}")
     res.headers.set("x-demo", "1") else _ { return }
     let wire = to_text(&res.to_bytes(&req)) else ""
     let lines = wire.lines()
