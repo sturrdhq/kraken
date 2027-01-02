@@ -1,7 +1,7 @@
 //! `kraken test`: discovers, compiles, and runs `test "name" { ... }` blocks in isolated subprocesses, and checks the examples in
 //! the comments of a library.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
@@ -228,8 +228,10 @@ impl Runner<'_> {
             if !done.iter().any(|other| Rc::ptr_eq(other, library)) {
                 done.push(library);
                 let own: Vec<usize> = (0..all.len()).filter(|&i| Rc::ptr_eq(&all[i].3, library) && all[i].2.is_written_right()).collect();
-                are_right.extend(self.try_together(&all, &own, library, false));
-                are_right.extend(self.try_together(&all, &own, library, true));
+                let (run, rest): (Vec<_>, Vec<_>) = own.into_iter().partition(|&i| matches!(all[i].2.goal(), Ok(Goal::Run | Goal::Panic)));
+                let check = rest.into_iter().filter(|&i| all[i].2.goal() == Ok(Goal::Check)).collect();
+                are_right.extend(self.try_together(&all, check, library, false));
+                are_right.extend(self.try_together(&all, run, library, true));
             }
         }
         for (i, (path, src, example, library)) in all.iter().enumerate() {
@@ -247,12 +249,18 @@ impl Runner<'_> {
     /// Most examples are right, and looking at all of them together is much faster than at one after the other. So the ones
     /// that only have to compile are checked as one program, and the ones that run are built as one. Gives the right ones,
     /// with the time of their run. What is wrong with another one is only known if it is tried alone.
-    fn try_together(&self, all: &[FoundExample], own: &[usize], library: &Manifest, run: bool) -> Vec<(usize, Option<Duration>)> {
-        let is_one = |goal: Goal| if run { matches!(goal, Goal::Run | Goal::Panic) } else { goal == Goal::Check };
-        let mut some: Vec<usize> = own.iter().copied().filter(|&i| all[i].2.goal().is_ok_and(is_one)).collect();
+    fn try_together(&self, all: &[FoundExample], mut some: Vec<usize>, library: &Manifest, run: bool) -> Vec<(usize, Option<Duration>)> {
         // One alone isn't faster this way.
         while some.len() > 1 {
             let project = modules::load_examples(some.iter().map(|&i| (all[i].0, all[i].2.text())).collect(), library);
+            // `impl Show for Color` in one example, or in what it imports, would count in all others too.
+            let mut groups: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
+            for (number, &i) in some.iter().enumerate() {
+                groups.entry(project.with_impls_for_others(number)).or_default().push(i);
+            }
+            if groups.len() > 1 {
+                return groups.into_values().flat_map(|group| self.try_together(all, group, library, run)).collect();
+            }
             let mut errors: Vec<_> = project.errors().cloned().collect();
             let mut program = None;
             if project.library_problem.is_some() {

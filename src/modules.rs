@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
-use crate::ast::{Ident, Import, Item, Program};
+use crate::ast::{Ident, Import, Item, Program, TypeExpr, TypeKind};
 use crate::c_code::Settings;
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
@@ -89,6 +89,39 @@ impl Project {
 
     pub fn errors(&self) -> impl Iterator<Item = &Diagnostic> {
         self.files.iter().flat_map(|f| &f.errors)
+    }
+
+    /// The modules with an `impl` for a type from somewhere else that come with this one, which can be the module itself. Such
+    /// an `impl` counts in the whole program, also in a file that has nothing to do with it.
+    pub fn with_impls_for_others(&self, module: usize) -> Vec<usize> {
+        let mut found = vec![module];
+        let mut next = 0;
+        while let Some(&module) = found.get(next) {
+            next += 1;
+            let files = self.modules[module].files.iter().map(|&file| &self.files[file]);
+            for to in files.flat_map(|file| file.imports.iter().flatten()) {
+                if !found.contains(to) {
+                    found.push(*to);
+                }
+            }
+        }
+        found.retain(|&module| self.has_impl_for_others(module));
+        found.sort_unstable();
+        found
+    }
+
+    fn has_impl_for_others(&self, module: usize) -> bool {
+        let items = || self.modules[module].files.iter().flat_map(|&file| &self.files[file].program.items);
+        let is_own = |ty: &TypeExpr| {
+            let declares = |item: &Item| match item {
+                Item::Struct(s) => Some(s.name.name.as_str()) == ty.item_name(),
+                Item::Enum(e) => Some(e.name.name.as_str()) == ty.item_name(),
+                _ => false,
+            };
+            // `colors.Color` is the one of `colors`, also if this module has a `Color` too.
+            !matches!(ty.kind, TypeKind::Qualified { .. }) && items().any(declares)
+        };
+        items().any(|item| matches!(item, Item::Impl(i) if !is_own(&i.ty)))
     }
 
     /// Checks all files as one program, and returns that program too. The mistakes are the ones that

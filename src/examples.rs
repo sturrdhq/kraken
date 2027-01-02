@@ -203,7 +203,7 @@ impl Example {
             () if has("error") => Goal::Error(has("build")),
             () if has("check") || has("mac") && !cfg!(target_os = "macos") => Goal::Check,
             () if has("panic") => Goal::Panic,
-            () if has("run") || self.has_main && !self.prints.is_empty() => Goal::Run,
+            () if has("run") || !self.prints.is_empty() => Goal::Run,
             () => Goal::Check,
         };
         if matches!(goal, Goal::Error(_) | Goal::Lint) && self.says.is_empty() {
@@ -342,16 +342,16 @@ fn with_main(tokens: &[Token]) -> Option<Vec<Token>> {
     if is_main_there(tokens) {
         return None;
     }
+    let is_empty = |token: &Token| matches!(token.kind, TokenKind::Newline | TokenKind::Semicolon);
     let (mut declared, mut lines) = (Vec::new(), Vec::new());
     let mut rest = tokens;
     while !rest.is_empty() {
         let (part, after) = rest.split_at(length_of_part(rest));
         // An import belongs to the top, and `parse` says so.
-        let is_late = part[0].kind == TokenKind::Import && !lines.is_empty();
+        let is_late = part[0].kind == TokenKind::Import && !lines.iter().all(is_empty);
         if is_declaration(part) && !is_late { declared.extend_from_slice(part) } else { lines.extend_from_slice(part) }
         rest = after;
     }
-    let is_empty = |token: &Token| matches!(token.kind, TokenKind::Newline | TokenKind::Semicolon);
     let first = lines.iter().find(|token| !is_empty(token))?.span.start;
     let last = lines.iter().rfind(|token| !is_empty(token))?.span.end;
 
@@ -413,7 +413,7 @@ fn length_of_part(tokens: &[Token]) -> usize {
                     return i + 1;
                 }
             }
-            TokenKind::Newline if depth == 0 && ends_with_line => return i + 1,
+            TokenKind::Newline | TokenKind::Semicolon if depth == 0 && ends_with_line => return i + 1,
             _ => {}
         }
     }

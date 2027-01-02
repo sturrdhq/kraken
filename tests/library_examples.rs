@@ -150,6 +150,47 @@ fn some_of_the_examples() {
 
 /// Neither in the library, nor where the system has files that are only there for a while. That counts for one that runs alone
 /// and for several that are one program.
+/// Most examples are looked at together, and an `impl` counts in a whole program. In each pair, the second one is only right
+/// with an `impl` that the first one has, or something that the first one imports.
+#[test]
+fn an_impl_counts_only_in_its_own_example() {
+    let library = "pub trait Show { fn show(&self) -> str }\n\npub struct Color { pub r: int }\n\npub enum Bad { Empty, Full(int) }\n\n\
+        pub fn parse(a: int) -> int fails Bad {\n    if a > 1 { fail Bad.Full(a) }\n    return a\n}\n\n\
+        pub fn all[T: Show](it: &T) -> str { return it.show() }\n\n";
+    let fancy = "import { Color, Show } from \"colors\"\n\nimpl Show for Color {\n    fn show(&self) -> str { return \"red\".copy() }\n}\n\npub fn nothing() {}\n";
+    let show = "impl Show for colors.Color {\n    fn show(&self) -> str { return \"red\".copy() }\n}\n";
+    let has_show = &format!("import {{ Show }} from \"colors\"\nimport \"colors\"\n\n{show}");
+    let its_own_color = &format!("import {{ Show }} from \"colors\"\nimport \"colors\"\n\nstruct Color {{ b: int }}\n\n{show}");
+    let runs = "\nprint(colors.Color(r: 1).show())\n//> red\n";
+    let calls = &format!("import \"colors\"\n{runs}");
+    let limit = "import \"colors\"\n\nprint(colors.all(&colors.Color(r: 1)))\n//> red\n";
+    let debug = "import { Bad, parse } from \"colors\"\n\nimpl Debug for Bad {\n    fn string(&self) -> str { return \"bad\".copy() }\n}\n\nprint(Bad.Empty)\n//> bad\n";
+    let prints = "import { Bad } from \"colors\"\n\nprint(Bad.Empty)\n//> bad\n";
+    let tries = "import \"colors\"\n\nfn main() fails str {\n    print(try colors.parse(1))\n    //> 1\n}\n";
+    let imports = "import \"colors\"\nimport \"colors/fancy\"\n\nfancy.nothing()\nprint(colors.Color(r: 1).show())\n//> red\n";
+    let pairs = [
+        (&format!("{has_show}{runs}")[..], &calls[..]),
+        (has_show, calls),
+        (its_own_color, calls),
+        (has_show, limit),
+        (debug, prints),
+        (debug, tries),
+        (imports, calls),
+        // Both only have to compile.
+        (has_show, "import \"colors\"\n\nfn show() -> str { return colors.Color(r: 1).show() }\n"),
+    ];
+    let of = |code: &str| comment(&format!("```kraken\n{code}```"));
+    for (i, (right, wrong)) in pairs.into_iter().enumerate() {
+        for (first, second, want) in [(right, wrong, ["PASS", "FAIL"]), (wrong, right, ["FAIL", "PASS"])] {
+            let code = format!("{library}{}pub fn one() {{}}\n\n{}pub fn two() {{}}\n", of(first), of(second));
+            let library = Library::new(&[("src/colors.kr", &code), ("src/fancy/fancy.kr", fancy)]);
+            let (_, out) = library.kraken(&["test"]);
+            let found: Vec<&str> = results(&out).iter().filter_map(|line| line.split_whitespace().next()).take(2).collect();
+            assert_eq!(found, want, "pair {i}: {out}");
+        }
+    }
+}
+
 #[test]
 fn an_example_leaves_no_files() {
     let example = "```kraken\nimport \"std/fs\"\n\nfn main() fails str {\n    try fs.write_file(\"left.txt\", \"a\")\n    print(fs.exists(\"left.txt\"))\n    //> true\n}\n```";
