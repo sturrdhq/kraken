@@ -28,6 +28,7 @@ use crate::cpu::Cpu;
 use crate::diagnostics::{AT_LIMIT, Failure, NO_MEMORY, why};
 use crate::ir::IrModule;
 use crate::placement::{self, Program, with_declared};
+use crate::objects::{OWN_COPY, make_own_copy};
 use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
 use crate::sha256::{Sha256, bytes_to_hex};
 use crate::span::SourceFile;
@@ -178,7 +179,7 @@ pub(crate) fn uses_tls(c: &str) -> bool {
 pub(crate) fn cached_tls_library(cache_root: &Path, needed: &Needed) -> Result<PathBuf, String> {
     let platform = awslc::this_platform();
     let mut key = Sha256::new();
-    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, &awslc::key(&platform)] {
+    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, &awslc::key(&platform), OWN_COPY] {
         key.update(part.as_bytes());
         key.update(b"\0");
     }
@@ -189,7 +190,7 @@ pub(crate) fn cached_tls_library(cache_root: &Path, needed: &Needed) -> Result<P
         return Ok(finished);
     }
     let library = cache_root.join(name);
-    make_tls_library_once(cache_root, &library, needed, |dir, out| awslc::build(&platform, dir, &[], out))?;
+    make_tls_library_once(cache_root, &library, needed, |dir, out| awslc::build(&platform, dir, &[], true, out))?;
     Ok(library)
 }
 
@@ -204,7 +205,7 @@ pub(crate) fn cached_compress_object(cache_root: &Path, needed: &Needed) -> Resu
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let flags = [libdeflate::FLAGS, APART].concat();
     let mut key = Sha256::new();
-    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?].iter().chain(&flags) {
+    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, OWN_COPY].iter().chain(&flags) {
         key.update(part.as_bytes());
         key.update(b"\0");
     }
@@ -219,11 +220,15 @@ pub(crate) fn cached_compress_object(cache_root: &Path, needed: &Needed) -> Resu
     }
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let source = cache_root.join(format!("tmp_libdeflate_{}_{count}.c", std::process::id()));
+    let new = source.with_extension("o");
     let made = cache::make_folder(cache_root)
         .map_err(|e| not_created(cache_root, &e))
         .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
-        .and_then(|()| compile_c_to_cached_obj(&source, None, None, &flags, &object, "libdeflate", needed));
+        .and_then(|()| clang::run(clang().args(&flags).arg("-c").arg(&source).arg("-o").arg(&new)))
+        .and_then(|()| make_own_copy(std::slice::from_ref(&new)))
+        .and_then(|()| keep_object(&new, &object, needed));
     needed.add_if_gone(&source);
+    let _ = fs::remove_file(&new);
     let _ = fs::remove_file(&source);
     match made {
         Ok(()) => Ok(object),
@@ -486,9 +491,13 @@ fn compile_c_to_cached_obj(
     cmd.arg("-c").arg(src_path).arg("-o").arg(&tmp_obj);
 
     clang::run(&mut cmd).inspect_err(|_| _ = fs::remove_file(&tmp_obj))?;
+    keep_object(&tmp_obj, final_obj, needed)
+}
 
-    if let Err(err) = fs::rename(&tmp_obj, final_obj) {
-        let _ = fs::remove_file(&tmp_obj);
+/// Puts a new object into the cache under its final name.
+fn keep_object(new: &Path, final_obj: &Path, needed: &Needed) -> Result<(), String> {
+    if let Err(err) = fs::rename(new, final_obj) {
+        let _ = fs::remove_file(new);
         needed.add(final_obj);
         if !final_obj.is_file() {
             return Err(not_written(final_obj, &err));
@@ -875,7 +884,6 @@ fn compile_sharded_once(
 
     // This compiles its own files on all cores, so nothing else runs beside it.
     let tls_path = if sharded.uses_tls { Some(cached_tls_library(&cache_root, needed)?) } else { None };
-    tls_path.iter().try_for_each(|archive| c_parts.compare_with_tls(archive))?;
 
     // The files of the program, those that take longest first.
     let mut jobs: Vec<CompileJob> = Vec::new();
@@ -947,9 +955,6 @@ fn compile_sharded_once(
     drop(work);
     let (sqlite_path, compress_path) = (sqlite_path.into_inner(), compress_path.into_inner());
     [&sqlite_path, &tls_path, &compress_path].into_iter().flatten().for_each(|path| needed.add(path));
-
-    let all = shard_obj_paths.iter().chain([&rt_obj_path]).chain(&sqlite_path).chain(&compress_path);
-    c_parts.compare_with(&all.map(PathBuf::as_path).collect::<Vec<_>>())?;
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = clang();

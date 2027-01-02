@@ -791,7 +791,7 @@ fn compile_to_ir(
 fn build_c(
     project: &modules::Project,
     registry: &types::TypeRegistry,
-    module: &ir::IrModule,
+    module: &mut ir::IrModule,
     release: bool,
     format: ErrorFormat,
 ) -> c_code::CParts {
@@ -873,7 +873,7 @@ fn run_build(args: &[String]) {
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
-    let (module, registry, source) = compile_to_ir(&path, project.as_ref(), release, format);
+    let (mut module, registry, source) = compile_to_ir(&path, project.as_ref(), release, format);
     if !module.functions.iter().any(|f| f.name == "main") {
         fail(format, no_main(&path));
     }
@@ -905,7 +905,7 @@ fn run_build(args: &[String]) {
     if let Some(problem) = output_problem(&out_bin) {
         fail(format, problem.in_file(&path));
     }
-    let c_parts = build_c(&source, &registry, &module, release, format);
+    let c_parts = build_c(&source, &registry, &mut module, release, format);
     if let Err(err) = parallel_build::build_native(
         &module,
         &registry,
@@ -995,11 +995,11 @@ fn run_exec(args: &[String], for_program: &[String]) {
         entry_of(project.insert(open_project("run", ErrorFormat::Human)), "run", ErrorFormat::Human)
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
-    let (module, registry, source) = compile_to_ir(&path, project.as_ref(), release, ErrorFormat::Human);
+    let (mut module, registry, source) = compile_to_ir(&path, project.as_ref(), release, ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
         stop(no_main(&path));
     }
-    let c_parts = build_c(&source, &registry, &module, release, ErrorFormat::Human);
+    let c_parts = build_c(&source, &registry, &mut module, release, ErrorFormat::Human);
     let pid = process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

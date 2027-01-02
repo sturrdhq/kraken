@@ -11,7 +11,9 @@
 //! that Kraken builds for. Each read checks its limits. Something unexpected gives `None`, and then a crash shows less.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// A function, with what is known about the calls in it.
 #[derive(Debug, PartialEq)]
@@ -88,39 +90,89 @@ pub struct Binary {
     is_elf: bool,
 }
 
-/// The names in an archive such as `libx.a`: what its object files have for others, and what they need.
-#[derive(Default)]
-pub struct Archive {
-    pub given: HashSet<String>,
-    pub needed: HashSet<String>,
-}
-
-impl Archive {
-    pub fn read(data: &[u8]) -> Option<Self> {
-        let mut all = Self::default();
-        let mut reader = Reader::new(data, 0);
-        if reader.take(8)? != b"!<arch>\n" {
+/// The same object file with other names for what it has for others or needs from them. `new_name` gives none for a name that
+/// stays. The new names come behind the old ones, and everything else stays where it is.
+pub fn renamed(mut data: Vec<u8>, new_name: impl Fn(&str) -> Option<String>) -> Option<Vec<u8>> {
+    const SYMBOLS: u64 = 2;
+    let number = |data: &[u8], at: usize, len: usize| Reader::new(data, at).number(len);
+    let place = |data: &[u8], at: usize, len: usize| usize::try_from(number(data, at, len)?).ok();
+    let is_elf = data.starts_with(b"\x7fELF");
+    // Where each symbol is that others can see, and where the file says where the names are and how long they are.
+    let mut symbols: Vec<usize> = Vec::new();
+    let (at_start, at_len, width);
+    if is_elf {
+        let headers = place(&data, 40, 8)?;
+        let (size, count) = (place(&data, 58, 2)?, place(&data, 60, 2)?);
+        // With very many sections, their number is in the first header.
+        let count = if count == 0 { place(&data, headers.checked_add(32)?, 8)? } else { count };
+        let mut all = (0..count).map(|i| headers + i * size);
+        let Some(list) = all.find(|at| number(&data, at + 4, 4) == Some(SYMBOLS)) else { return Some(data) };
+        let (from, len) = (place(&data, list + 24, 8)?, place(&data, list + 32, 8)?);
+        let names = headers + place(&data, list + 40, 4)?.checked_mul(size)?;
+        (at_start, at_len, width) = (names + 24, names + 32, 8);
+        // The upper half is 0 for what is only for this file.
+        symbols.extend((from..from.checked_add(len)?).step_by(24).filter(|at| data.get(at + 4).is_some_and(|kind| kind >> 4 != 0)));
+    } else {
+        if !data.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
             return None;
         }
-        while reader.at < data.len() {
-            let head = reader.take(60)?;
-            let text = |from: usize, to: usize| std::str::from_utf8(&head[from..to]).ok().map(str::trim_end);
-            let len = text(48, 58)?.parse().ok()?;
-            let inside = reader.take(len)?;
-            // Each file starts at an even place.
-            reader.at += len % 2;
-            // On a Mac, a long name is in front of its file.
-            let name = text(0, 16)?.strip_prefix("#1/").map_or(Some(0), |len| len.parse().ok())?;
-            let file = inside.get(name..)?;
-            // The first ones are lists for the linker, and no object files.
-            if [&[0xcf, 0xfa, 0xed, 0xfe], b"\x7fELF"].iter().any(|start| file.starts_with(*start)) {
-                let object = Binary::read(file.to_vec())?;
-                all.given.extend(object.given().into_iter().map(str::to_string));
-                all.needed.extend(object.needed().into_iter().map(str::to_string));
-            }
+        let mut commands = 32;
+        let mut left = number(&data, 16, 4)?;
+        while left > 0 && number(&data, commands, 4)? != SYMBOLS {
+            commands += place(&data, commands + 4, 4)?;
+            left -= 1;
         }
-        Some(all)
+        if left == 0 {
+            return Some(data);
+        }
+        let (from, count) = (place(&data, commands + 8, 4)?, place(&data, commands + 12, 4)?);
+        (at_start, at_len, width) = (commands + 16, commands + 20, 4);
+        // The last bit says that others can see it, and the first three are for debuggers.
+        symbols.extend((0..count).map(|i| from + i * 16).filter(|at| data.get(at + 4).is_some_and(|kind| kind & 0xe1 == 1)));
     }
+    let (start, len) = (place(&data, at_start, width)?, place(&data, at_len, width)?);
+    let mut names = data.get(start..start.checked_add(len)?)?.to_vec();
+    for at in symbols {
+        let name = text_at(names.get(..len)?, place(&data, at, 4)?)?;
+        // On a Mac, every name of C has a `_` in front.
+        let mark = if is_elf { "" } else { "_" };
+        let Some(new) = name.strip_prefix(mark).and_then(&new_name) else { continue };
+        let new_place = u32::try_from(names.len()).ok()?;
+        names.extend([mark.as_bytes(), new.as_bytes(), b"\0"].concat());
+        data.get_mut(at..at + 4)?.copy_from_slice(&new_place.to_le_bytes());
+    }
+    if names.len() > len {
+        // Mostly, the names are the last part of the file.
+        if start + len == data.len() {
+            data.truncate(start);
+        }
+        data.resize(data.len().next_multiple_of(8), 0);
+        for (at, number) in [(at_start, data.len()), (at_len, names.len())] {
+            data.get_mut(at..at + width)?.copy_from_slice(&(number as u64).to_le_bytes()[..width]);
+        }
+        data.extend(names);
+    }
+    Some(data)
+}
+
+/// How the names in Kraken's own copies of C libraries start. A program can use the same library by itself, for example the
+/// OpenSSL of the system, and both would be mixed up with the same names. `src/runtime/*_names.h` has what Kraken calls.
+pub const OWN_COPY: &str = "kr_own_";
+
+/// Gives everything in the object files of such a copy its new name.
+pub fn make_own_copy(files: &[PathBuf]) -> Result<(), String> {
+    let unreadable = |file: &Path| format!("the object file `{}` can't be read", file.display());
+    let read = |file: &PathBuf| fs::read(file).map_err(|_| unreadable(file));
+    let mut names = HashSet::new();
+    for file in files {
+        let object = Binary::read(read(file)?).ok_or_else(|| unreadable(file))?;
+        names.extend(object.given().into_iter().map(str::to_string));
+    }
+    for file in files {
+        let new = renamed(read(file)?, |name| names.contains(name).then(|| format!("{OWN_COPY}{name}")));
+        fs::write(file, new.ok_or_else(|| unreadable(file))?).map_err(|err| format!("could not write `{}`: {err}", file.display()))?;
+    }
+    Ok(())
 }
 
 /// Reads one value after the other.
@@ -1094,6 +1146,73 @@ int both(int x) { return left(x) + right(x + 1); }
                     let _ = (binary.functions(), binary.addresses());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn other_names_for_others_and_the_same_for_itself() {
+        let code = "extern int asked(int); extern int other(int); extern __attribute__((weak)) int maybe(int);
+int shared = 4; __thread int own_to_each = 5; __attribute__((weak)) int soft(void) { return 9; }
+static __attribute__((noinline)) int asked_here(int x) { return x + shared; }
+int first(int x) { return asked(x) + other(x) + asked_here(x) + soft() + own_to_each + (maybe ? maybe(x) : 0); }
+int second(int x) { return first(x) + 1; }
+";
+        for system in SYSTEMS {
+            for flags in [&["-O0", "-g"][..], &["-O2", "-ffunction-sections", "-fdata-sections"]] {
+                let before = compile(system, flags, code);
+                let names = |data: &[u8]| {
+                    let object = Binary::read(data.to_vec()).expect("is an object file");
+                    let sorted = |names: HashSet<&str>| {
+                        let mut names: Vec<String> = names.into_iter().filter(|name| !name.starts_with("__tls")).map(str::to_string).collect();
+                        names.sort();
+                        names.join(" ")
+                    };
+                    (sorted(object.given()), sorted(object.needed()))
+                };
+                let (given, needed) = names(&before);
+                assert_eq!(given, "first own_to_each second shared soft", "{system} {flags:?}");
+                assert!(needed.starts_with("asked other"), "{system} {flags:?}: {needed}");
+                // `asked` is from another file of the same library, and `other` from somewhere else.
+                let new = renamed(before.clone(), |name| (name != "other" && name != "maybe").then(|| format!("kr_c.a.{name}"))).expect("is an object file");
+                let (given, needed) = names(&new);
+                assert_eq!(given, "kr_c.a.first kr_c.a.own_to_each kr_c.a.second kr_c.a.shared kr_c.a.soft", "{system} {flags:?}");
+                assert!(needed.contains("kr_c.a.asked") && needed.contains("other"), "{system} {flags:?}: {needed}");
+                // Everything else is where it was.
+                let same = Binary::read(new).expect("is an object file");
+                let old = Binary::read(before.clone()).expect("is an object file");
+                let code = |binary: &Binary| binary.sections.iter().map(|section| (section.name.clone(), section.bytes.clone())).collect::<Vec<_>>();
+                let mut both = [code(&old), code(&same)];
+                both.iter_mut().for_each(|sections| sections.retain(|(name, _)| !name.contains("strtab")));
+                assert_eq!(both[0], both[1], "{system} {flags:?}");
+                assert!(renamed(before.clone(), |_| None).is_some_and(|same| same == before), "{system} {flags:?}");
+            }
+        }
+        assert!(renamed(b"no object file".to_vec(), |_| None).is_none());
+        // A file that ends too early is an error, and no crash.
+        let whole = compile(SYSTEMS[3], &[], code);
+        for len in (0..whole.len()).step_by(7) {
+            let _ = renamed(whole[..len].to_vec(), |name| Some(format!("x{name}")));
+        }
+    }
+
+    /// Without its new name, a program would take the function from the library of the system, or from nowhere.
+    #[test]
+    fn every_call_to_an_own_copy_has_its_name() {
+        use crate::runtime::{COMPRESS_NAMES_H, KRAKEN_COMPRESS_H, KRAKEN_SQLITE_H, KRAKEN_TLS_H, SQLITE_NAMES_H, TLS_NAMES_H};
+        let tls = ["SSL_", "TLS_", "X509_", "BIO_", "ERR_", "EVP_", "PEM_", "OPENSSL_", "CRYPTO_", "GENERAL_", "ASN1_"];
+        let all: [(&str, &str, &[&str]); 3] =
+            [(KRAKEN_TLS_H, TLS_NAMES_H, &tls), (KRAKEN_SQLITE_H, SQLITE_NAMES_H, &["sqlite3_"]), (KRAKEN_COMPRESS_H, COMPRESS_NAMES_H, &["libdeflate_"])];
+        for (header, names, starts) in all {
+            let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            let mut count = 0;
+            for (at, _) in header.match_indices('(') {
+                let word = &header[header[..at].rfind(|c| !is_word(c)).map_or(0, |before| before + 1)..at];
+                if starts.iter().any(|start| word.starts_with(start)) && word.contains(|c: char| c.is_ascii_lowercase()) {
+                    assert!(names.contains(&format!("#define {word} {OWN_COPY}{word}\n")), "{word}");
+                    count += 1;
+                }
+            }
+            assert!(count > 5, "{count} calls");
         }
     }
 }

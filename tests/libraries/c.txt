@@ -193,10 +193,9 @@ int deep_red(void);
 extern "C" from "shared.h" { fn deep_red() -> i32 }
 pub fn red() -> int { return deep_red() as int }
 $ shop run
-! the C name `mix` is there twice: in `c/colors.c` of the library `colors` and in `c/deep.c` of the library `deep`
-! a program can't have both yet
+1 2
 $ shop run --release
-! the C name `mix` is there twice
+1 2
 
 === a_weak_function_with_the_same_name
 --- shop/kraken.toml
@@ -235,7 +234,9 @@ int deep_red(void);
 extern "C" from "shared.h" { fn deep_red() -> i32 }
 pub fn red() -> int { return deep_red() as int }
 $ shop run
-! the C name `mix` is there twice
+1 2
+$ shop run --release
+1 2
 
 === a_variable_with_the_same_name
 --- shop/kraken.toml
@@ -274,7 +275,9 @@ int deep_red(void);
 extern "C" from "shared.h" { fn deep_red() -> i32 }
 pub fn red() -> int { return deep_red() as int }
 $ shop run
-! the C name `mix` is there twice
+0 1
+$ shop run --release
+0 1
 
 === a_function_that_only_another_library_has
 --- shop/kraken.toml
@@ -313,7 +316,10 @@ int deep_red(void);
 extern "C" from "shared.h" { fn deep_red() -> i32 }
 pub fn red() -> int { return deep_red() as int }
 $ shop run
-! the C code of the library `deep` needs `mix`, and would get the one in `c/colors.c` of the library `colors`
+! C code of this program needs `mix`, and only the library `colors` has it
+! are only for the library itself
+$ shop run --release
+! C code of this program needs `mix`
 
 === a_declaration_for_the_function_of_another_library
 --- shop/kraken.toml
@@ -348,7 +354,7 @@ int mix(void);
 extern "C" from "mix.h" { fn mix() -> i32 }
 pub fn red() -> int { return mix() as int }
 $ shop run
-! the C code of the library `deep` needs `mix`
+! C code of this program needs `mix`, and only the library `colors` has it
 
 === static_functions_with_one_name
 --- shop/kraken.toml
@@ -415,8 +421,9 @@ int colors_red(void);
 extern "C" from "shared.h" { fn colors_red() -> i32 }
 pub fn red() -> int { return colors_red() as int }
 $ shop run
-! the C name `mix` is there twice: in `own.c` of this program and in `c/colors.c` of the library `colors`
-! give it another name in the C file of this program
+1
+$ shop run --release
+1
 
 === a_name_of_the_system
 --- shop/kraken.toml
@@ -441,9 +448,9 @@ int colors_red(void);
 extern "C" from "shared.h" { fn colors_red() -> i32 }
 pub fn red() -> int { return colors_red() as int }
 $ shop run
-! Kraken itself needs `write`, and would get the one in `c/colors.c` of the library `colors`
+1
 $ shop run --release
-! Kraken itself needs `write`
+1
 
 === a_main_in_a_library
 --- shop/kraken.toml
@@ -467,7 +474,9 @@ int colors_red(void);
 extern "C" from "shared.h" { fn colors_red() -> i32 }
 pub fn red() -> int { return colors_red() as int }
 $ shop run
-! `c/colors.c` of the library `colors` has a `main` too
+1
+$ shop run --release
+1
 
 === a_c_library_that_is_not_there
 --- shop/kraken.toml
@@ -719,7 +728,7 @@ extern "C" from "shared.h" { fn deep_red(x: i32) -> i32 }
 pub fn red() -> int { return deep_red(3) as int }
 $ shop run
 ! the Objective-C class `Pen` is there twice: in `c/colors.m` of the library `colors` and in `c/deep.m` of the library `deep`
-! a program can't have both yet
+! finds a class by its name
 
 === encryption_and_other_names
 --- shop/kraken.toml
@@ -779,10 +788,9 @@ int colors_red(void);
 extern "C" from "shared.h" { fn colors_red() -> i32 }
 pub fn red() -> int { return colors_red() as int }
 $ shop run
-! Kraken itself needs `SHA256_Init`, and would get the one in `c/colors.c` of the library `colors`
-! write `static` in front of it
+31
 $ shop run --release
-! Kraken itself needs `SHA256_Init`
+31
 
 === a_function_that_only_the_encryption_has
 --- shop/kraken.toml
@@ -811,8 +819,7 @@ int colors_red(void);
 extern "C" from "shared.h" { fn colors_red() -> i32 }
 pub fn red() -> int { return colors_red() as int }
 $ shop run
-! Kraken itself has `RAND_bytes` for encryption, and the C code of the library `colors` would get that one
-! can't have this library yet
+! RAND_bytes
 
 === a_function_of_the_program_that_the_encryption_has_too
 --- shop/kraken.toml
@@ -844,4 +851,106 @@ int colors_red(void);
 extern "C" from "shared.h" { fn colors_red() -> i32 }
 pub fn red() -> int { return colors_red() as int }
 $ shop run
-! Kraken itself needs `MD5_Init`, and would get the one in `own.c` of this program
+31
+$ shop run --release
+31
+
+=== the_same_c_files_with_structs_in_two_libraries
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c", "c/more.c"]
+include = ["c"]
+--- colors/c/colors.c
+#include "shared.h"
+int twice(int x) { return 2 * x + count; }
+--- colors/c/more.c
+#include "shared.h"
+int count = 1;
+Pair turned(Pair pair) { count++; return (Pair){pair.b, pair.a + count}; }
+--- colors/c/shared.h
+typedef struct { long a, b; } Pair;
+extern int count;
+Pair turned(Pair pair);
+int twice(int x);
+--- colors/src/c.kr
+extern "C" from "shared.h" {
+    struct Pair { a: int, b: int }
+    fn turned(pair: Pair) -> Pair
+    fn twice(x: i32) -> i32
+}
+pub fn red() -> str {
+    let first = turned(Pair(a: 1, b: 2))
+    let second = turned(first)
+    return f"{second.a} {second.b} {twice(4)}"
+}
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.c", "c/more.c"]
+include = ["c"]
+--- deep/c/deep.c
+#include "shared.h"
+int twice(int x) { return 2 * x + count; }
+--- deep/c/more.c
+#include "shared.h"
+int count = 100;
+Pair turned(Pair pair) { count++; return (Pair){pair.b, pair.a + count}; }
+--- deep/c/shared.h
+typedef struct { long a, b; } Pair;
+extern int count;
+Pair turned(Pair pair);
+int twice(int x);
+--- deep/src/c.kr
+extern "C" from "shared.h" {
+    struct Pair { a: int, b: int }
+    fn turned(pair: Pair) -> Pair
+    fn twice(x: i32) -> i32
+}
+pub fn red() -> str {
+    let first = turned(Pair(a: 1, b: 2))
+    let second = turned(first)
+    return f"{second.a} {second.b} {twice(4)}"
+}
+$ shop run
+3 4 11 102 103 110
+$ shop run --release
+3 4 11 102 103 110
+
+=== a_library_that_wants_a_function_which_the_program_has
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+[c]
+sources = ["own.c"]
+--- shop/own.c
+int mix(void) { return 5; }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int mix(void);
+int colors_red(void) { return mix(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! the C code of the library `colors` needs `mix`, and would get the one in `own.c` of this program
+! in the C file of this program

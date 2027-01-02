@@ -10,7 +10,7 @@ mod ask;
 mod callbacks;
 mod compare;
 mod layouts;
-mod mixed;
+mod private;
 mod unions;
 
 use std::borrow::Cow;
@@ -142,16 +142,14 @@ pub struct CParts {
     link: Vec<Link>,
     /// The C functions that the program calls, each with its header.
     functions: Vec<(String, String)>,
-    /// What the C files of libraries have for others, see `mixed`.
-    given: mixed::Given,
+    /// What only the C files of a library have, each with the name of that library.
+    of_libraries: HashMap<String, String>,
 }
 
 /// A C file of the project or of a library.
 #[derive(Debug)]
 struct Source {
     object: PathBuf,
-    /// The name of its library, or none for the project itself.
-    library: Option<String>,
     /// Its path in a message.
     shown: String,
     is_objective_c: bool,
@@ -235,7 +233,8 @@ impl From<String> for Problem {
 
 /// Builds the C parts of a program, or finds them in the cache. Without `extern "C"`, these are only the files that
 /// `kraken.toml` names for the program of the project, because they can also do something by themselves.
-pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, release: bool) -> Result<CParts, Problem> {
+/// `module` gets the names for the linker of what it calls.
+pub fn build(project: &Project, registry: &TypeRegistry, module: &mut IrModule, release: bool) -> Result<CParts, Problem> {
     let calls_c = !registry.c_functions.is_empty() || !registry.c_structs.is_empty();
     if !calls_c && !is_own_program(project) {
         return Ok(CParts::default());
@@ -271,7 +270,7 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
     for (made, (part, source)) in made.into_iter().zip(&wanted) {
         let made = made?;
         let shown = shown_source(source, part.map(|at| &project.libraries[at]));
-        sources.push(Source { object: made.path.clone(), library: name(part), shown, is_objective_c: is_objective_c(source) });
+        sources.push(Source { object: made.path.clone(), shown, is_objective_c: is_objective_c(source) });
         objects.push(made);
     }
     if let Some(file) = answered.changed(&objects) {
@@ -280,17 +279,34 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
         return Err(Problem::Other(changed.in_file(file).with_help("build it again")));
     }
     objects.truncate(small);
-    let mut names = Vec::new();
-    for part in &parts {
-        let small = files.iter().zip(&objects).filter(|(file, _)| file.library == *part).map(|(_, object)| &object.path);
+    let mut objects: Vec<PathBuf> = objects.into_iter().map(|object| object.path).collect();
+    let all_parts = parts.iter().map(|part| {
+        let small = files.iter().zip(&objects).filter(|(file, _)| file.library == *part).map(|(_, object)| object);
         let own = sources.iter().zip(&wanted).filter(|(_, (of, _))| of == part).map(|(source, _)| source);
         let called = files.iter().filter(|file| file.library == *part).flat_map(compare::CFile::called_themselves);
-        names.push(mixed::Part::new(name(part), own.map(|source| (&source.object, &source.shown[..])), small, called));
+        private::Part {
+            library: part.map(|at| &project.libraries[at]),
+            sources: own.map(|source| (&source.object, &source.shown[..])).collect(),
+            small: small.collect(),
+            called: called.map(|(_, name)| name.to_string()).collect(),
+        }
+    });
+    let separated = private::separate(&all_parts.collect::<Vec<_>>()).map_err(Problem::Other)?;
+    let mut of_libraries = HashMap::new();
+    for (part, separated) in parts.iter().zip(separated) {
+        let own = sources.iter_mut().zip(&wanted).filter(|(_, (of, _))| of == part).map(|(source, _)| &mut source.object);
+        own.zip(separated.sources).for_each(|(object, new)| *object = new);
+        let small = files.iter().zip(&mut objects).filter(|(file, _)| file.library == *part).map(|(_, object)| object);
+        small.zip(separated.small).for_each(|(object, new)| *object = new);
+        let Some(library) = part.map(|at| &project.libraries[at]) else { continue };
+        let called = files.iter().filter(|file| file.library == *part).flat_map(compare::CFile::called_themselves);
+        let called = called.filter(|(_, name)| separated.names.contains(*name));
+        module.c_names.extend(called.map(|(full, name)| (full.to_string(), private::private_name(&library.path, name))));
+        of_libraries.extend(separated.names.into_iter().map(|name| (name, library.name.clone())));
     }
-    let given = mixed::compare(&names).map_err(Problem::Other)?;
     let own = (!parts.contains(&None)).then_some(None);
     let link = own.iter().chain(&parts).map(|part| Link { library: name(part), settings: all.part(*part).clone() }).collect();
-    Ok(CParts { objects: objects.into_iter().map(|object| object.path).collect(), sources, link, functions, given })
+    Ok(CParts { objects, sources, link, functions, of_libraries })
 }
 
 /// The parts whose C code belongs to the program. That of the project always does in its own program, because it can also do
@@ -779,18 +795,6 @@ impl CParts {
         }
     }
 
-    /// Whether one of these objects of the program itself would get something from the C file of a library that it wants from
-    /// somewhere else. The linker doesn't say that.
-    pub fn compare_with(&self, objects: &[&Path]) -> Result<(), String> {
-        self.given.compare_with(objects)
-    }
-
-    /// Whether a C file and the archive that Kraken uses for encryption have the same names.
-    pub fn compare_with_tls(&self, archive: &Path) -> Result<(), String> {
-        let files = self.sources.iter().map(|source| mixed::File { object: &source.object, shown: &source.shown, library: source.library.as_deref() });
-        mixed::compare_with_tls(&files.collect::<Vec<_>>(), archive)
-    }
-
     /// What the linker says, with `mac/window.m` in place of the name that it has in the cache.
     pub fn with_file_names(&self, message: &str) -> String {
         let mut message = message.to_string();
@@ -811,7 +815,7 @@ impl CParts {
     /// The error for a linker that didn't find something of C, or found a second `main` in it. Nothing if it is about
     /// something else.
     pub fn explain(&self, message: &str) -> Option<Failure> {
-        if let Some(failure) = self.explain_main(message).or_else(|| mixed::explain(message)) {
+        if let Some(failure) = self.explain_main(message) {
             return Some(failure);
         }
         let message = &self.with_file_names(message);
@@ -836,6 +840,11 @@ impl CParts {
         let is_undefined = |name: &str| {
             has(&[format!("\"_{name}\", referenced"), format!("undefined reference to `{name}'"), format!("undefined symbol: {name}\n")])
         };
+        if let Some((name, library)) = self.of_libraries.iter().filter(|(name, _)| is_undefined(name)).min() {
+            let message = format!("C code of this program needs `{name}`, and only the library `{library}` has it");
+            let help = "the C functions of a library are only for the library itself. Call it from Kraken, or name the C library that has this function in `link` in `[c]`";
+            return Some(Failure::new("c-names", message).with_help(help));
+        }
         let missing: Vec<&(String, String)> = self.functions.iter().filter(|(name, _)| is_undefined(name)).collect();
         let Some((_, header)) = missing.first() else {
             return self.explain_undefined(message);
@@ -945,7 +954,7 @@ mod tests {
     fn only_a_second_main_is_one() {
         let sources = ["c/a.c", "c/b.c", "c/m.c"].map(PathBuf::from).to_vec();
         let objects = ["/k/c-1.o", "/k/c-2.o", "/k/c-3.o"].map(PathBuf::from).to_vec();
-        let source = |(object, source): (PathBuf, PathBuf)| Source { object, library: None, shown: shown_source(&source, None), is_objective_c: false };
+        let source = |(object, source): (PathBuf, PathBuf)| Source { object, shown: shown_source(&source, None), is_objective_c: false };
         let parts = CParts { sources: objects.into_iter().zip(sources).map(source).collect(), ..CParts::default() };
         let twice = |name: &str, files: [&str; 2]| {
             let [a, b] = files.map(|file| format!(">>> defined at x.c\n>>>            {file}:({name})\n"));

@@ -49,8 +49,8 @@ If the last line is a call such as `save(x)`, and something uses the call that t
 
 - **A library can have C code.** `[c]` in its `kraken.toml` and `extern "C"` work as in a program, so a library can bring C files, or use a C library of the system. Each one is built with its own headers. Everything in the folders of `sources` and `include` belongs to it, and these have to be inside of its own folder.
   - C code can do everything, and Kraken can't check it. So `kraken add` and `kraken update` ask before they bring it into your program for the first time, also if another library needs it. Without a terminal, they need `--allow c`. `kraken.lock` and `kraken reach` show which library has C code. No part of a library runs while you build.
-  - If the C files of two libraries have a function with the same name, the build stops and names both. Otherwise one library could call the function of the other.
-- **C files and encryption no longer mix up their functions.** Kraken uses AWS-LC for `https`, which has functions such as `SHA256_Init`. If a C file of your program had one with the same name, the program could use the wrong one and stop without a message. The build now says which name it is.
+  - The C functions of each library are only for the library itself. So two libraries can have functions with the same names, or both bring the same C files, such as `stb_image.h`.
+- **C code of a program can use the same C libraries as Kraken.** Kraken has copies of AWS-LC for `https`, of SQLite and of libdeflate. If a C file of your program had a function with the same name, such as `SHA256_Init`, or if you used the OpenSSL of the system, the program could call the wrong one and stop without a message. The functions in Kraken's copies now have names of their own.
 - **`brew` and `apt` in `[c]`** name the packages with a C library, as in `brew = ["raylib"]` and `apt = ["libraylib-dev"]`. If it is missing, the message shows the command that installs it. On a Mac, Kraken also finds the headers and libraries of these Homebrew packages by itself, so nobody has to set `CPATH` and `LIBRARY_PATH`.
 
 ### Faster

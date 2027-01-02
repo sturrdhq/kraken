@@ -368,9 +368,9 @@ impl CFile<'_> {
         used.map(|f| (f.decl.name.name.clone(), f.header.name.clone()))
     }
 
-    /// The ones of them that the program calls by their own names.
-    pub fn called_themselves(&self) -> impl Iterator<Item = String> {
-        self.functions.iter().filter(|f| f.is_used && f.is_called_itself).map(|f| f.decl.name.name.clone())
+    /// The ones of them that the program calls by their own names: the full name in Kraken, and the one in C.
+    pub fn called_themselves(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.functions.iter().filter(|f| f.is_used && f.is_called_itself).map(|f| (&f.sig.name[..], &f.decl.name.name[..]))
     }
 
     /// Whether the program needs a C file for it. Constants are only values in the code of Kraken.

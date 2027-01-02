@@ -119,7 +119,7 @@ pub fn run(args: &[String]) {
         crate::closure_versions::write_out(&mut module);
 
         let check_overflow = !opts.release;
-        let c_parts = match c_code::build(&project, &registry, &module, opts.release) {
+        let c_parts = match c_code::build(&project, &registry, &mut module, opts.release) {
             Ok(c_parts) => c_parts,
             Err(problem) => {
                 eprint!("{}", problem.render(&project, &err_style));
