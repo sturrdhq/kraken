@@ -1254,6 +1254,10 @@ KR_CALM extern void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size)
 
 KR_CALM extern bool kr_rt_utf8_is_valid(const uint8_t* p, size_t len);
 KR_CALM extern bool kr_rt_utf8_name_is_valid(const uint8_t* p, size_t len);
+#define KR_SYS_MOST ((size_t)1 << 30)
+#define KR_READ_TOO_LARGE (-1)
+#define KR_READ_UNKNOWN_MOST ((size_t)64 << 20)
+KR_CALM extern int kr_rt_read_to_end(int fd, size_t size, size_t max, KrStr* out);
 KR_CALM extern KrRes_str_strview kr_rt_read_file(KrStrView path);
 
 KR_CALM extern void kr_rt_random_bytes(uint8_t* out, size_t len);
@@ -1383,6 +1387,7 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #endif
 #define kr_utf8_is_valid kr_rt_utf8_is_valid
 #define kr_utf8_name_is_valid kr_rt_utf8_name_is_valid
+#define kr_read_to_end kr_rt_read_to_end
 #define kr_read_file kr_rt_read_file
 #define kr_random_bytes kr_rt_random_bytes
 #define kr_hash_bytes kr_rt_hash_bytes
@@ -2119,6 +2124,7 @@ void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size) { return kr_xr
 
 bool kr_rt_utf8_is_valid(const uint8_t* p, size_t len) { return kr_utf8_is_valid(p, len); }
 bool kr_rt_utf8_name_is_valid(const uint8_t* p, size_t len) { return kr_utf8_name_is_valid(p, len); }
+int kr_rt_read_to_end(int fd, size_t size, size_t max, KrStr* out) { return kr_read_to_end(fd, size, max, out); }
 KrRes_str_strview kr_rt_read_file(KrStrView path) { return kr_read_file(path); }
 
 void kr_rt_random_bytes(uint8_t* out, size_t len) { kr_random_bytes(out, len); }
