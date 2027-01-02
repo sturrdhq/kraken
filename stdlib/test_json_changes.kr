@@ -15,7 +15,7 @@ fn kind_of(data: &Json) -> str {
 }
 
 fn reading() {
-    let data: Json = ["a": 1, "b": [1, 2.5, "x", none, true], "c": ["d": 18446744073709551616u128], "b": 7]
+    let data: Json = ["a": 1, "b": [1, 2.5, "x", none, true], "c": ["d": 18446744073709551616u128], "e": 7]
     print(data)
     print(f"{data.len()} {data.items().len()} {data.members().len()} {data}")
     for member in data.members() { print(member.name, kind_of(&member.value)) }
@@ -56,7 +56,10 @@ fn twice() {
     let mut one = data.copy()
     one.set("a", 9)
     print(one, one.get("a"))
-    print(one.remove("a"), one, one.remove("a"), one.remove("b"), one.remove("c"), one)
+    print(one.remove("a"))
+    print(one)
+    print(one.remove("a"), one.remove("b"), one.remove("c"))
+    print(one)
 }
 
 fn from_nothing() {
