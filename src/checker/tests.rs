@@ -3871,7 +3871,7 @@ fn suggestions_can_be_compiled() {
 }
 
 fn compiles(name: &str, src: &str) {
-    let (program, registry, errors) = project_in(&format!("--- main.kr\n{src}")).check();
+    let (program, registry, errors) = project_in(&format!("--- main.kr\n{src}")).check_all();
     assert!(errors.is_empty(), "{name}: {:?}\n{src}", errors.iter().map(|e| &e.message).collect::<Vec<_>>());
     crate::codegen_c::tests::must_compile(&program, &registry);
 }
@@ -3901,7 +3901,7 @@ fn slips_lead_to_a_program() {
             let project = project_in(&format!("--- main.kr\n{src}"));
             let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();
             if errors.is_empty() {
-                let (program, registry, found) = project.check();
+                let (program, registry, found) = project.check_all();
                 if found.is_empty() {
                     crate::codegen_c::tests::must_compile(&program, &registry);
                     break;

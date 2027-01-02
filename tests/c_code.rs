@@ -601,6 +601,44 @@ fn main() {
     }
 }
 
+/// An `else` must not hide which pointer C gets: a value, a list or a part of one.
+#[test]
+fn a_pointer_for_c_can_have_an_else() {
+    let header = "static inline int sum(const int *p, int n) { int all = 0; for (int i = 0; i < n; i++) all += p[i]; return all; }
+static inline int add(int *to, int n) { return *to += n; }
+";
+    let program = r#"extern "C" from "sum.h" {
+    fn sum(p: *i32, n: i32) -> i32
+    fn add(to: *mut i32, n: i32) -> i32
+}
+
+struct Parts { some: &[i32]?, one: &i32? }
+
+fn maybe(xs: &mut [i32], n: int) -> &mut i32? { return n > 0 ? &mut xs[0] : none }
+
+fn load(n: int) -> [i32] fails str {
+    if n == 0 { fail "nothing" }
+    return [100i32, 200]
+}
+
+fn main() {
+    let all = [1i32, 2, 3, 4]
+    let mut changed = [10i32, 20]
+    for n in 0..2 {
+        let parts = Parts(some: n > 0 ? all[2..] : none, one: n > 0 ? &all[3] : none)
+        print(sum(parts.some else all[..2], 2), sum(parts.one else &all[0], 1), sum(&(load(n) else [5, 6]), 2))
+        print(add(maybe(&mut changed, n) else &mut changed[1], 1), changed)
+        print(sum(parts.some else { continue }, 2))
+    }
+}
+"#;
+    let project = Project::new(&[("sum.h", header), ("main.kr", program)]);
+    let want = "3 1 11\n21 [10, 21]\n7 4 300\n11 [11, 21]\n7\n";
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode, "main.kr"]), want, "{mode}");
+    }
+}
+
 /// C only gets an address, so the arguments after it can read the data. They can't move or change it, and when C runs,
 /// nothing else may point there.
 #[test]

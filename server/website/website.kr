@@ -9,7 +9,6 @@ import {
     to_bytes,
     to_text,
 } from "std/http"
-import { Json, Member } from "std/json"
 import "std/path"
 import { Values, fill } from "std/template"
 
@@ -85,7 +84,7 @@ pub struct Website[S] {
                     Redirect(address) { redirect(address) }
                     Doc { self.doc(request, params.get("page") else "") }
                     Folder(name) { self.file(state, request, name, params.get("path") else "") }
-                    Health { api_answer(Status.Ok, [Member.new("ok", Json.Bool(true))]) }
+                    Health { api_answer(Status.Ok, ["ok": true]) }
                     Run { self.run(state, request, visitor) }
                     Format { self.format(state, request, visitor) }
                     Save { self.save(state, request, visitor) }
@@ -162,8 +161,8 @@ pub struct Website[S] {
         return api_answer(
             Status.Created,
             [
-                Member.new("id", Json.Str(id)),
-                Member.new("expires", Json.Num(snippet.expires as float)),
+                "id": id,
+                "expires": snippet.expires,
             ],
         )
     }
@@ -178,9 +177,9 @@ pub struct Website[S] {
         return api_answer(
             Status.Ok,
             [
-                Member.new("file", Json.Str(snippet.program.file.copy())),
-                Member.new("code", Json.Str(snippet.program.code.copy())),
-                Member.new("expires", Json.Num(snippet.expires as float)),
+                "file": snippet.program.file.copy(),
+                "code": snippet.program.code.copy(),
+                "expires": snippet.expires,
             ],
         )
     }

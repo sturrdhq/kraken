@@ -227,24 +227,25 @@ KR_UNUSED static size_t kr_fmt_f64(double v, uint8_t* out) {
     return kr_fmt_decimal(d, negative, 16, out);
 }
 
-KR_UNUSED static size_t kr_fmt_f32(float v, uint8_t* out) {
-    if (KR_UNLIKELY(!isfinite(v) || v == 0)) return kr_fmt_special((double)v, out);
+/* The digits of a float that is finite and not 0, without its sign. They are at most 9. */
+KR_UNUSED static inline KrDecimal kr_shortest_f32(float v) {
     uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
-    bool negative = bits >> 31 != 0;
+    uint32_t m = bits & ((1u << 23) - 1u);
+    int e = (int)(bits >> 23 & 0xffu);
+    if (KR_LIKELY(m != 0 && e != 0)) return kr_shortest(m | 1u << 23, e - 150);
+    return kr_shortest_exact(e == 0 ? m : 1u << 23, e == 0 ? -149 : e - 150, e > 1);
+}
+
+KR_UNUSED static size_t kr_fmt_f32(float v, uint8_t* out) {
+    if (KR_UNLIKELY(!isfinite(v) || v == 0)) return kr_fmt_special((double)v, out);
+    bool negative = signbit(v) != 0;
     float size = fabsf(v);
     if (size < 1e8f && size == (float)(uint32_t)size) {
         out[0] = '-';
         return negative + kr_fmt_u64((uint32_t)size, out + negative);
     }
-    uint32_t m = bits & ((1u << 23) - 1u);
-    int e = (int)(bits >> 23 & 0xffu);
-    KrDecimal d;
-    if (KR_LIKELY(m != 0 && e != 0)) {
-        d = kr_shortest(m | 1u << 23, e - 150);
-    } else {
-        d = kr_shortest_exact(e == 0 ? m : 1u << 23, e == 0 ? -149 : e - 150, e > 1);
-    }
+    KrDecimal d = kr_shortest_f32(v);
     /* It has at most 9 digits, and `kr_fmt_decimal` wants 16 or 17. */
     return kr_fmt_decimal((KrDecimal){d.digits * 100000000u, d.power - 8}, negative, 8, out);
 }

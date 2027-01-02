@@ -442,6 +442,7 @@ Everything in `std/json`:
 | [`Members`](#members) | The members of an object in JSON, for a `decode` that puts them into its type one after the other. |
 | [`KeyValue`](#keyvalue) | One of the `Members` of an object. |
 | [`Json`](#json) | A JSON value. |
+| [`Kind`](#kind) | What a `Json` is, and what is in it. |
 | [`BigInt`](#bigint) | A whole number that doesn't fit in an `int`. |
 | [`Member`](#member) | A name and its value in an object. |
 | [`Codable`](#codable) | How a type becomes JSON, where the names or some of the fields are different from the struct. |
@@ -482,7 +483,7 @@ These are refused as well, because no type can hold them or to protect the progr
 ### stringify
 
 ```api
-fn stringify[T](value: &T) -> str
+fn stringify[T = Json](value: &T) -> str
 ```
 
 Writes a value as JSON: a struct, a list, a map, text, a number, or a `Json`.
@@ -495,10 +496,16 @@ The fields come in the order of the struct. An empty optional is `null`, and so 
 no other word for them. A map has no fixed order, so its members come in another order in each run. A struct
 that contains itself can have 5,000 levels, and more is a panic.
 
+Names that are written in the call keep their order, and their values can have different types:
+
+```api
+print(json.stringify(&["ok": true, "count": 2]))        // {"ok":true,"count":2}
+```
+
 ### pretty
 
 ```api
-fn pretty[T](value: &T) -> str
+fn pretty[T = Json](value: &T) -> str
 ```
 
 Writes the same as `stringify`, but over several lines, with two spaces for each level.
@@ -606,13 +613,26 @@ enum Json
 A JSON value. `parse` reads one from text, and `to_text` and `to_pretty` write it.
 
 An object keeps its members in the order they were read or added, so a value always gives the same
-text. `==` compares that order as well.
+text. `==` doesn't compare that order: two objects are equal if they have the same names with the same
+values. Of a name that is there twice, only the last one counts, as in `get`. The order in an array
+counts.
 
 A number without a `.` and an `e` is whole, and it always keeps all its digits. It is an `Int`, or a
 `BigInt` if it doesn't fit in an `int`. Every other number is a `Num`, and so is `-0`.
 
 `==` compares an `Int` and a `Num` by their exact value, so `5` and `5.0` are equal. A `BigInt` is only
 equal to a `BigInt` with the same digits, and never to a `Num`.
+
+`kind()` says what a value is, and gives what is in it:
+
+```api
+when data.kind() {
+    Object(members) { for member in members { print(member.name, member.value) } }
+    Array(items) { print(items.len()) }
+    Str(text) { print(text) }
+    _ { print("something else") }
+}
+```
 
 | Variant | Meaning |
 | :--- | :--- |
@@ -624,6 +644,38 @@ equal to a `BigInt` with the same digits, and never to a `Num`.
 | `Str(text: str)` | Text. |
 | `Array(items: [Json])` | A list of values. |
 | `Object(members: [Member])` | Values with names, in order. |
+
+### Json.kind
+
+```api
+fn kind(&self) -> Kind
+```
+
+Says what this is, and gives what is in it, without a copy. See `Kind`.
+
+### Json.items
+
+```api
+fn items(&self) -> &[Json]
+```
+
+The values of an array. For anything else, there are none, so a loop over them has no rounds.
+
+### Json.members
+
+```api
+fn members(&self) -> &[Member]
+```
+
+The names and values of an object. For anything else, there are none, so a loop over them has no rounds.
+
+### Json.len
+
+```api
+fn len(&self) -> usize
+```
+
+How many values are in an array or an object. Everything else has 0, also a text.
 
 ### Json.is_null
 
@@ -702,6 +754,74 @@ Returns the value with this name, or `none` if this isn't an object or it has no
 If the name is there more than once, the last one counts, as in most languages. This looks
 through the members one by one.
 
+### Json.get_mut
+
+```api
+fn get_mut(&mut self, name: &str) -> &mut Json? from self
+```
+
+Returns the value with this name to change it, or `none` if this isn't an object or it has no such name. If the
+name is there more than once, it is the last one, as in `get`.
+
+### Json.at_mut
+
+```api
+fn at_mut(&mut self, i: usize) -> &mut Json?
+```
+
+Returns a value of an array to change it, or `none` if this isn't an array or it is shorter.
+
+### Json.set
+
+```api
+fn set(&mut self, name: &str, value: Json)
+```
+
+Gives a name of an object this value: `data.set("port", 8080)`. A name that is there keeps its place, and a new one
+comes to the end. If the name is there more than once, this changes the last one, which is the one that `get` gives.
+
+`null` becomes an object first. **On every other kind of value, the program stops**, as with an index that is too
+large. So ask `kind()` first if the value comes from somewhere else.
+
+This looks through the names one by one. `add` doesn't, and is faster for many names that are all new.
+
+### Json.add
+
+```api
+fn add(&mut self, name: &str, value: Json)
+```
+
+Puts a name and its value at the end of an object, without a look at the names that are there. So each name can only
+be added once: the JSON of an object with the same name twice means something else for every program that reads it.
+
+```api
+let mut out: Json = [:]
+for name in names { out.add(name, 1) }
+```
+
+`null` becomes an object first. **On every other kind of value, the program stops**, as with an index that is too
+large.
+
+### Json.push
+
+```api
+fn push(&mut self, value: Json)
+```
+
+Puts a value at the end of an array: `data.push(5)`.
+
+`null` becomes an array first. **On every other kind of value, the program stops**, as with an index that is too
+large. So ask `kind()` first if the value comes from somewhere else.
+
+### Json.remove
+
+```api
+fn remove(&mut self, name: &str) -> Json?
+```
+
+Takes a name out of an object and returns its value, or `none` if this isn't an object or it has no such name. If the
+name is there more than once, all of them go, and this returns the last value, which is the one that `get` gives.
+
 ### Json.from_digits
 
 ```api
@@ -730,6 +850,26 @@ fn to_pretty(&self) -> str
 ```
 
 Writes the value over several lines, with two spaces for each level.
+
+## Kind
+
+```api
+enum Kind
+```
+
+What a `Json` is, and what is in it. `Json.kind` gives it. The numbers are copies, and everything else only points into the
+`Json`.
+
+| Variant | Meaning |
+| :--- | :--- |
+| `Null` | `null`. |
+| `Bool(value: bool)` | `true` or `false`. |
+| `Int(value: int)` | A whole number, such as `3`. |
+| `BigInt(digits: &str)` | A whole number that doesn't fit in an `int`, with a `-` if it is below 0. |
+| `Num(value: float)` | Any other number, such as `2.5` or `1e3`. |
+| `Str(text: &str)` | A text, without its quotes. |
+| `Array(items: &[Json])` | The values, in their order. |
+| `Object(members: &[Member])` | The names with their values, in the order of the text. A name can be there twice, and then the last one counts. |
 
 ## BigInt
 

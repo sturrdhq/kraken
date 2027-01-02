@@ -1237,4 +1237,12 @@ KR_UNUSED KR_NOINLINE static double kr_float_of_digits(uint64_t digits, size_t b
     return kr_nearest_float(digits, -(int64_t)behind);
 }
 
+/* The number with the same digits as `v`: 0.1 for 0.1f, and not 0.10000000149011612. For std/json too. */
+KR_UNUSED KR_NOINLINE static double kr_float_of_f32(float v) {
+    float size = fabsf(v);
+    if (!isfinite(v) || (size < 1e8f && size == (float)(uint32_t)size)) return (double)v;
+    KrDecimal d = kr_shortest_f32(v);
+    return copysign(kr_nearest_float(d.digits, d.power), (double)v);
+}
+
 #endif

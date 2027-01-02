@@ -5,7 +5,11 @@
 /// The fields come in the order of the struct. An empty optional is `null`, and so is a `nan`, because JSON has
 /// no other word for them. A map has no fixed order, so its members come in another order in each run. A struct
 /// that contains itself can have 5,000 levels, and more is a panic.
-pub fn stringify[T](value: &T) -> str {
+///
+/// Names that are written in the call keep their order, and their values can have different types:
+///
+///     print(json.stringify(&["ok": true, "count": 2]))        // {"ok":true,"count":2}
+pub fn stringify[T = Json](value: &T) -> str {
     let mut out = with_room(room_for(value))
     write_value(&mut out, value, 0)
     fit_for(value, &mut out)
@@ -13,7 +17,7 @@ pub fn stringify[T](value: &T) -> str {
 }
 
 /// Writes the same as `stringify`, but over several lines, with two spaces for each level.
-pub fn pretty[T](value: &T) -> str {
+pub fn pretty[T = Json](value: &T) -> str {
     let mut out = with_room(room_for(value))
     pretty_value(&mut out, value, 0)
     fit_for(value, &mut out)
@@ -303,6 +307,9 @@ fn plain_end(_text: &str, start: usize) -> usize { return start }
 
 /// The nearest float to the number that `digits` make, with the last `behind` of them behind the point.
 fn nearest_float(_digits: u64, _behind: usize) -> float { return 0.0 }
+
+/// The float that is written with the same digits: 0.1 stays 0.1. By itself, it would be 0.10000000149011612.
+fn same_digits(value: f32) -> float { return value as float }
 
 /// A copy that only has as much memory as it needs. Then `out` is empty, but keeps its own memory.
 fn take_copy(out: &mut str) -> str { return (*out).copy() }

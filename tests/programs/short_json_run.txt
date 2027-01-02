@@ -1,0 +1,1413 @@
+What stands where a `Json` is needed becomes one.
+
+=== each kind of value
+import { Json } from "std/json"
+
+fn main() {
+    let all: Json = ["text": "a \"b\"", "new": f"{1 + 1}!", "int": 1, "low": -5, "float": 2.5, "yes": true, "no": !true, "letter": 'x', "none": none]
+    print(all.to_text())
+    let list: Json = ["a", f"{2}", 3, -4, 5.0, false, 'y', none]
+    print(list.to_text())
+    let sum: Json = 1 + 2 * 3
+    let text: Json = "alone"
+    let null: Json = none
+    print(sum.to_text(), text.to_text(), null.to_text(), null.is_null())
+}
+//> {"text":"a \"b\"","new":"2!","int":1,"low":-5,"float":2.5,"yes":true,"no":false,"letter":"x","none":null}
+//> ["a","2",3,-4,5,false,"y",null]
+//> 7 "alone" null true
+
+=== empty ones, and one inside of another
+import { Json } from "std/json"
+
+fn main() {
+    let a: Json = []
+    let b: Json = [:]
+    let c: Json = [[], [:], [[]], ["a": [:], "b": []], [["c": [none]]]]
+    print(a.to_text(), b.to_text(), c.to_text())
+}
+//> [] {} [[],{},[[]],{"a":{},"b":[]},[{"c":[null]}]]
+
+=== the names keep their order
+import { Json } from "std/json"
+
+fn main() {
+    let a: Json = ["z": 1, "b": 2, "a": 3, "y": ["k": 1, "c": 2, "j": 3]]
+    print(a.to_text())
+}
+//> {"z":1,"b":2,"a":3,"y":{"k":1,"c":2,"j":3}}
+
+=== every size of number, with all of its digits
+import { Json, parse } from "std/json"
+
+fn main() {
+    let list: Json = [1i8, -2i16, 3i32, 4i64, 5u8, 6u16, 7u32, 8u64, 9i128, 10u128, 11usize, 12isize]
+    print(list.to_text())
+    let ends: Json = [int.max, int.min, u64.max, i128.max, i128.min, u128.max, u32.max, i8.min]
+    print(ends.to_text())
+    print(parse(&ends.to_text()) else { return } == ends)
+    let written: Json = [9223372036854775807, 9223372036854775808, 18446744073709551615, 18446744073709551616, -9223372036854775808, -9223372036854775809, 340282366920938463463374607431768211455]
+    print(written.to_text())
+    print(parse(&written.to_text()) else { return } == written)
+    let small: Json = [u64.max - u64.max, 5u128]
+    print(small == (parse("[0, 5]") else { return }))
+}
+//> [1,-2,3,4,5,6,7,8,9,10,11,12]
+//> [9223372036854775807,-9223372036854775808,18446744073709551615,170141183460469231731687303715884105727,-170141183460469231731687303715884105728,340282366920938463463374607431768211455,4294967295,-128]
+//> true
+//> [9223372036854775807,9223372036854775808,18446744073709551615,18446744073709551616,-9223372036854775808,-9223372036854775809,340282366920938463463374607431768211455]
+//> true
+//> true
+
+=== floats
+import { Json } from "std/json"
+
+fn main() {
+    let single = 0.1f32
+    let list: Json = [0.1, single, 16777216.0f32, 3.4e38f32, 1e300, -0.0, float.nan, float.inf, f32.nan, -f32.inf]
+    print(list.to_text())
+    let zero = list.at(1) else { return }
+    print(zero.as_num() else 0.0)
+}
+//> [0.1,0.1,16777216,3.4e+38,1e+300,-0,null,null,null,null]
+//> 0.1
+
+=== values from variables, and behind pointers
+import { Json } from "std/json"
+
+struct User { name: str, age: int, tall: bool, mark: char, size: f32 }
+
+fn show(user: &User, n: &int, m: &mut int) -> Json {
+    return ["name": user.name.copy(), "age": user.age, "tall": user.tall, "mark": user.mark, "size": user.size, "n": n, "m": m, "both": n + 1]
+}
+
+fn main() {
+    let user = User(name: "Kai", age: 30, tall: true, mark: 'k', size: 1.5)
+    let n = 1
+    let mut m = 2
+    print(show(&user, &n, &mut m).to_text())
+    for word in &["a", "b"] {
+        let one: Json = [word.copy()]
+        print(one.to_text())
+    }
+    for count in &[1, 2] {
+        let one: Json = ["count": count]
+        print(one.to_text())
+    }
+    let gone: Json = user.name
+    print(gone.to_text())
+}
+//> {"name":"Kai","age":30,"tall":true,"mark":"k","size":1.5,"n":1,"m":2,"both":2}
+//> ["a"]
+//> ["b"]
+//> {"count":1}
+//> {"count":2}
+//> "Kai"
+
+=== a Json inside
+import { Json } from "std/json"
+
+fn inner(n: int) -> Json { return ["n": n] }
+
+fn main() {
+    let one = inner(1)
+    let kept = inner(2)
+    let all: Json = [one, kept.copy(), inner(3), ["in": inner(4)], Json.Int(5), Json.Null]
+    print(all.to_text(), kept.to_text())
+}
+//> [{"n":1},{"n":2},{"n":3},{"in":{"n":4}},5,null] {"n":2}
+
+=== a name in a variable, and the same name from two of them
+import { Json } from "std/json"
+
+const KIND: &str = "kind"
+
+fn named(key: &str, own: str) -> Json { return [key.copy(): 1, own: 2, f"{key}!": 3, KIND.copy(): 4] }
+
+fn main() {
+    print(named("a", "b").to_text())
+    let twice = named("a", "a")
+    print(twice.to_text())
+    print(twice.get("a") else { return } == (named("x", "a").get("a") else { return }))
+}
+//> {"a":1,"b":2,"a!":3,"kind":4}
+//> {"a":1,"a":2,"a!":3,"kind":4}
+//> true
+
+=== arguments, fields, lists and maps
+import { Json } from "std/json"
+
+struct Reply { code: int, body: Json, extra: Json? = none }
+
+struct Log {
+    lines: [Json]
+
+    fn add(&mut self, line: Json) { self.lines.push(line) }
+
+    fn show(&self, more: &Json) { print(self.lines.len(), more.to_text()) }
+}
+
+fn text(data: Json) -> str { return data.to_text() }
+
+fn read(data: &Json) -> str { return data.to_text() }
+
+fn both(first: &Json, second: Json? = none) -> bool { return second == none }
+
+fn main() {
+    print(text(["ok": true]), text(5), text("a"), text(none), text([]))
+    print(read(&["ok": true]), read(&[1, none]), read(&[:]))
+    print(both(&[1]), both(&[1], [2]), both(&[1], second: 2), both(&[1], none))
+    let mut reply = Reply(code: 200, body: ["a": 1])
+    print(reply.body.to_text(), reply.extra == none)
+    reply.body = none
+    reply.extra = ["b": 2]
+    print(reply.body.to_text(), reply.extra == none)
+    let mut log = Log(lines: [1, "a", none])
+    log.add(["x": 1])
+    log.add(2.5)
+    log.lines.push("last")
+    log.lines.insert(0, ["first"])
+    log.lines[1] = false
+    log.show(&["more": log.lines.len()])
+    for line in &log.lines { print(line.to_text()) }
+    let mut named: [str: Json] = ["a": 1, "b": none]
+    named["c"] = ["d": 1]
+    named["e"] = "text"
+    print(named.len(), named["c"].to_text(), named["e"].to_text())
+    let fixed: [Json; 3] = [1, "b", none]
+    print(fixed[1].to_text())
+}
+//> {"ok":true} 5 "a" null []
+//> {"ok":true} [1,null] {}
+//> true false false true
+//> {"a":1} true
+//> null false
+//> 7 {"more":7}
+//> ["first"]
+//> false
+//> "a"
+//> null
+//> {"x":1}
+//> 2.5
+//> "last"
+//> 4 {"d":1} "text"
+//> "b"
+
+=== each arm for itself
+import { Json } from "std/json"
+
+fn by_when(k: int) -> Json {
+    return when k { 0 { 1 } 1 { "two" } 2 { none } 3 { [1, "a"] } 4 { ["k": k] } _ { k > 9 ? (k > 99 ? 'c' : 2.5) : [:] } }
+}
+
+fn by_if(k: int, name: &str) -> Json {
+    let found: Json = if k == 0 { name.copy() } else if k == 1 { k } else if k == 2 { none } else {
+        let twice = k * 2
+        ["twice": twice]
+    }
+    return found
+}
+
+fn main() {
+    for k in [0, 1, 2, 3, 4, 5, 10, 100] { print(by_when(k).to_text()) }
+    for k in 0..4 { print(by_if(k, "Ada").to_text()) }
+    let yes = true
+    let all: Json = [yes ? 1 : "a", !yes ? 1 : "a", yes ? none : 1, if yes { "b" } else { 2 }]
+    print(all.to_text())
+}
+//> 1
+//> "two"
+//> null
+//> [1,"a"]
+//> {"k":4}
+//> {}
+//> 2.5
+//> "c"
+//> "Ada"
+//> 1
+//> null
+//> {"twice":6}
+//> [1,"a",null,"b"]
+
+=== both sides of an else
+import { Json } from "std/json"
+
+fn find(n: int) -> int? { return n > 0 ? n : none }
+
+fn name_of(n: int) -> str? { return n > 0 ? f"n{n}" : none }
+
+fn load(n: int) -> int fails str {
+    if n < 0 { fail f"{n} is below 0" }
+    return n
+}
+
+fn body(n: int) -> Json? { return n > 0 ? ["n": n] : none }
+
+fn first(n: int) -> Json {
+    let data: Json = find(n) else { return "left" }
+    return [data]
+}
+
+fn main() {
+    for n in 0..2 {
+        let all: Json = [
+            "null": find(n) else none,
+            "same": find(n) else 0,
+            "text": find(n) else "nothing",
+            "list": find(n) else [n],
+            "name": name_of(n) else none,
+            "other": name_of(n) else 5,
+            "body": body(n) else none,
+            "line": body(n) else ["no": n],
+        ]
+        print(all.to_text())
+        print(first(n).to_text())
+    }
+    for n in [-1, 1] {
+        let a: Json = load(n) else none
+        let b: Json = load(n) else err { ["error": err] }
+        let c: Json = load(n) else _ { "wrong" }
+        let d: Json = load(n) else err {
+            print(err)
+            0
+        }
+        print(a.to_text(), b.to_text(), c.to_text(), d.to_text())
+    }
+    let counts = ["a": 1]
+    let found: Json = [counts.get("a") else none, counts.get("b") else none, counts.get("b") else 0]
+    print(found.to_text())
+}
+//> {"null":null,"same":0,"text":"nothing","list":[0],"name":null,"other":5,"body":null,"line":{"no":0}}
+//> "left"
+//> {"null":1,"same":1,"text":1,"list":1,"name":"n1","other":"n1","body":{"n":1},"line":{"n":1}}
+//> [1]
+//> -1 is below 0
+//> null {"error":"-1 is below 0"} "wrong" 0
+//> 1 1 1 1
+//> [1,null,0]
+
+=== a Json that can be missing
+import { Json } from "std/json"
+
+fn maybe(k: int) -> Json? {
+    if k == 0 { return none }
+    if k == 1 { return ["k": k] }
+    return k == 2 ? "two" : none
+}
+
+fn main() {
+    for k in 0..4 {
+        if let data = maybe(k) { print(data.to_text()) } else { print("no value") }
+    }
+    let mut kept: Json? = 5
+    print(kept == none)
+    kept = none
+    print(kept == none)
+    kept = [1]
+    print(kept == none)
+    let list: [Json?] = [1, none, ["a": none]]
+    for one in &list { if let data = one { print(data.to_text()) } else { print("no value") } }
+}
+//> no value
+//> {"k":1}
+//> "two"
+//> no value
+//> false
+//> true
+//> false
+//> 1
+//> no value
+//> {"a":null}
+
+=== errors, closures, loops and generic functions
+import { Json } from "std/json"
+
+struct Box[T] { value: T }
+
+fn check(n: int) -> int fails Json {
+    if n < 0 { fail ["error": "below 0", "n": n] }
+    return n
+}
+
+fn keep[T](value: T, more: Json) -> Box[T] {
+    print(more.to_text())
+    return Box(value: value)
+}
+
+fn same[T](value: T) -> T { return value }
+
+fn main() {
+    let n = check(-1) else err {
+        print(err.to_text())
+        0
+    }
+    let make: fn(int) -> Json = |n| ["n": n]
+    print(make(n).to_text())
+    let rows: [Json] = [1, 2, 3].map(|n| ["n": n])
+    print(rows.len())
+    let box = keep(1, ["more": [1, 2]])
+    print(box.value)
+    let inside: Box[Json] = Box(value: ["a": 1])
+    print(inside.value.to_text())
+    let given: Json = same(["b": 2])
+    print(given.to_text())
+    let mut all: [Json] = []
+    for i in 0..3 {
+        if i == 1 { continue }
+        all.push(["i": i, "even": i % 2 == 0])
+    }
+    print(all.len(), all[1].to_text())
+}
+//> {"error":"below 0","n":-1}
+//> {"n":0}
+//> 3
+//> {"more":[1,2]}
+//> 1
+//> {"a":1}
+//> {"b":2}
+//> 2 {"i":2,"even":true}
+
+=== closures that keep what they use, tasks and loops over an own type
+import "std/sync"
+import { Json } from "std/json"
+
+struct Steps {
+    at: int
+
+    fn next(&mut self) -> int? {
+        if self.at == 3 { return none }
+        self.at += 1
+        return self.at
+    }
+}
+
+fn of(data: Json) -> Json { return data }
+
+fn keep(f: fn() -> Json) -> Json { return f() }
+
+fn many[T](items: &[T], more: int, id: fn(&T) -> int) -> Json {
+    let mut all: [Json] = []
+    for item in items { all.push(["id": id(item), "more": [more, [:]]]) }
+    return of(["all": all.len(), "first": all[0].copy()])
+}
+
+fn main() {
+    let base = 5
+    let text = str("own")
+    print(keep(|| of(["base": base, "in": [base, base + 1], "text": text.copy()])).to_text())
+    let task = sync.spawn(|| of(["from": "task", "n": base]))
+    print(task.wait().to_text())
+    for n in Steps(at: 0) {
+        let one: Json = ["n": n, "odd": n % 2 == 0 ? none : n]
+        print(one.to_text())
+    }
+    print(many(&["a", "b"], 3, |text| text.len() as int).to_text())
+    for one in &["x", "y"].map(|name| of([name.copy()])) { print(one.to_text()) }
+}
+//> {"base":5,"in":[5,6],"text":"own"}
+//> {"from":"task","n":5}
+//> {"n":1,"odd":1}
+//> {"n":2,"odd":null}
+//> {"n":3,"odd":3}
+//> {"all":2,"first":{"id":1,"more":[3,{}]}}
+//> ["x"]
+//> ["y"]
+
+=== default values
+import { Json } from "std/json"
+
+struct Options { data: Json = ["a": 1], list: [Json] = [1, "b"], empty: Json = none, maybe: Json? = none }
+
+fn send(body: Json = [:], code: int = 200) { print(code, body.to_text()) }
+
+fn main() {
+    send()
+    send(["x": 1])
+    send(code: 5)
+    let o = Options()
+    print(o.data.to_text(), o.list.len(), o.empty.to_text(), o.maybe == none)
+    let p = Options(data: none, maybe: 1)
+    print(p.data.to_text(), p.maybe == none)
+}
+//> 200 {}
+//> 200 {"x":1}
+//> 5 {}
+//> {"a":1} 2 null true
+//> null false
+
+=== without a type it stays what it was
+import { Json } from "std/json"
+
+fn same[T](value: T) -> T { return value }
+
+fn main() {
+    let map = ["a": 1]
+    let list = [1, 2]
+    print(map, list, same(["b": 2]), same([3]))
+    let data: Json = ["a": 1]
+    let yes = true
+    let maybe = yes ? none : data.copy()
+    print(maybe == none)
+    let other = if !yes { data.copy() } else if yes { none } else { none }
+    print(other == none)
+}
+//> {"a": 1} [1, 2] {"b": 2} [3]
+//> true
+//> true
+
+=== everything closes once, and in the usual order
+import { Json } from "std/json"
+
+struct Noisy {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+
+    fn text(&self) -> str { return f"<{self.name}>" }
+}
+
+fn make(name: &str) -> Noisy { return Noisy(name: name.copy()) }
+
+fn load(n: int) -> str fails str {
+    if n == 1 { fail "stop" }
+    return f"ok {n}"
+}
+
+fn all(n: int) -> Json fails str {
+    return ["first": make("a").text(), "second": try load(n), "third": [make("b").text()]]
+}
+
+fn main() {
+    print((all(0) else { return }).to_text())
+    let data = all(1) else err { ["error": err] }
+    print(data.to_text())
+}
+//> close b
+//> close a
+//> {"first":"<a>","second":"ok 0","third":["<b>"]}
+//> close a
+//> {"error":"stop"}
+
+=== each side of an else is a json for itself
+import { Json } from "std/json"
+
+enum Wrong { Low, High }
+
+fn number(n: int) -> int? { return n > 0 ? n : none }
+
+fn word(n: int) -> str? { return n > 0 ? "w" : none }
+
+fn load(n: int) -> int fails Wrong {
+    if n < 1 { fail Wrong.Low }
+    if n > 9 { fail Wrong.High }
+    return n
+}
+
+fn answer(n: int) -> Json { return load(n) else e { when e { Wrong.Low { 0 } Wrong.High { "too high" } } } }
+
+fn of(n: int, yes: bool) -> Json { return number(n) else (yes ? 5 : "a") }
+
+fn maybe(n: int, yes: bool) -> Json? { return number(n) else (yes ? "a" : none) }
+
+fn say(x: Json?) { if let x = x { print(x.to_text()) } else { print("no value") } }
+
+fn main() {
+    print(answer(0).to_text(), answer(5).to_text(), answer(10).to_text())
+    print(of(0, true).to_text(), of(0, false).to_text(), of(1, true).to_text())
+    let a: Json = [number(0) else word(0) else none, number(0) else word(1) else none, number(2) else word(1) else "c"]
+    let b: Json = [word(0) else 18446744073709551615, number(0) else { if word(0) != none { [1] } else { ["x": none] } }]
+    print(a.to_text(), b.to_text())
+    say(maybe(0, true))
+    say(maybe(0, false))
+    say(maybe(1, false))
+    say(number(0) else none)
+}
+//> 0 5 "too high"
+//> 5 "a" 1
+//> [null,"w",2] [18446744073709551615,{"x":null}]
+//> "a"
+//> no value
+//> 1
+//> no value
+
+=== own structs, enums, lists and maps
+import { Json } from "std/json"
+import "std/json"
+
+enum Level { Low, High }
+
+enum Shape { Circle(r: float, name: str), Dot, Box(int, str) }
+
+struct Day { year: int, month: int }
+
+impl json.Encodable for Day {
+    fn encode(&self) -> str { return f"{self.year}-{self.month:02}" }
+}
+
+struct Pair[A, B] { a: A, b: B }
+
+struct User {
+    name: str
+    age: int?
+    tags: [str]
+    more: str?
+    level: Level
+    day: Day
+    shapes: [Shape]
+    points: [str: float]
+    days: [Day: f32]
+    pair: Pair[u64, [bool]]
+}
+
+fn user() -> User {
+    return User(
+        name: "Kai", age: none, tags: ["x", "y"], more: "m", level: Level.High, day: Day(year: 2027, month: 1),
+        shapes: [Shape.Circle(1.5, "c"), Shape.Dot, Shape.Box(3, "b")], points: ["a": 0.5], days: [Day(year: 1, month: 2): 0.1],
+        pair: Pair(a: 18446744073709551615, b: [true, false]),
+    )
+}
+
+fn answer(user: &User, tags: &[str]) -> Json { return ["user": user.copy(), "tags": tags.copy(), "size": tags.len()] }
+
+fn main() {
+    let one = user()
+    let text = json.stringify(&one)
+    let read: Json = one.copy()
+    print(read.to_text())
+    let taken: Json = one
+    print(read.to_text() == text, taken.to_text() == text, read == taken)
+    let more = answer(&user(), &["p"])
+    print((more.get("user") else &none) == &read, (more.get("tags") else &none) == &["p"])
+    let names: [str: str] = ["a": "b"]
+    let id = 7
+    let day = Day(year: 2, month: 3)
+    let all: Json = ["a": names.get("a").copy(), "b": names.get("b").copy(), id: [[1, 2], [3]], day: &id, Level.Low: Level.High]
+    print(all.to_text())
+    let n: int? = none
+    let other: Json = ["n": n, "x": [0; 3], "shape": Shape.Box(1, "q"), "data": all.get("a").copy(), "q": Pair(a: [1], b: true)]
+    print(other.to_text())
+    let found: [int]? = none
+    let last: [Json] = [found else ["none": true], [str("x")], n == none]
+    print(json.stringify(&last))
+}
+//> {"name":"Kai","age":null,"tags":["x","y"],"more":"m","level":"High","day":"2027-01","shapes":[{"type":"Circle","r":1.5,"name":"c"},{"type":"Dot"},{"type":"Box","value":[3,"b"]}],"points":{"a":0.5},"days":{"1-02":0.1},"pair":{"a":18446744073709551615,"b":[true,false]}}
+//> true true true
+//> true true
+//> {"a":"b","b":null,"7":[[1,2],[3]],"2-03":7,"Low":"High"}
+//> {"n":null,"x":[0,0,0],"shape":{"type":"Box","value":[1,"q"]},"data":"b","q":{"a":[1],"b":true}}
+//> [{"none":true},["x"],true]
+
+=== own values that close, and pointers in them
+import { Json } from "std/json"
+import "std/json"
+
+struct Door {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum Way { In(door: Door), Out }
+
+struct House { doors: [Door], main: Door?, way: Way, name: str }
+
+struct Point { x: int, y: str }
+
+struct View { name: &str, all: [&str], point: &Point }
+
+struct Queue { all: [Point] }
+
+impl json.Encodable for Queue {
+    fn encode(&self) -> json.ObjectOf[QueueIter] { return json.ObjectOf(QueueIter(all: &self.all, at: 0)) }
+}
+
+struct Entry { key: str, value: Point }
+
+struct QueueIter {
+    all: &[Point]
+    at: usize
+
+    fn next(&mut self) -> Entry? {
+        if self.at == self.all.len() { return none }
+        self.at += 1
+        let point = self.all[self.at - 1].copy()
+        return Entry(key: f"p{self.at}", value: point)
+    }
+}
+
+fn both[T: json.Encodable](x: T, y: &T) -> Json { return ["x": x, "y": y.copy()] }
+
+fn door(name: str) -> Door { return Door(name: name) }
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() {
+    let a: Json = door("a")
+    print(a.to_text())
+    let house = House(doors: [door("b"), door("c")], main: door("d"), way: Way.In(door: door("e")), name: "h")
+    let b: Json = house
+    print(b.to_text())
+    let p = Point(x: 1, y: "y")
+    let view = View(name: "v", all: ["a", "b"], point: &p)
+    show(&view.copy())
+    let c: Json = [view, [str("x"), str("y")]]
+    show(&c)
+    show(&both(str("a"), &str("b")))
+    show(&3)
+    show(&Queue(all: [p.copy(), p]))
+}
+//> close a
+//> {"name":"a"}
+//> close b
+//> close c
+//> close d
+//> close e
+//> {"doors":[{"name":"b"},{"name":"c"}],"main":{"name":"d"},"way":{"type":"In","door":{"name":"e"}},"name":"h"}
+//> {"name":"v","all":["a","b"],"point":{"x":1,"y":"y"}}
+//> [{"name":"v","all":["a","b"],"point":{"x":1,"y":"y"}},["x","y"]]
+//> {"x":"a","y":"b"}
+//> 3
+//> {"p1":{"x":1,"y":"y"},"p2":{"x":1,"y":"y"}}
+
+=== copies of what only points to something
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn main() {
+    let words = ["a": "x"]
+    let user = User(name: "u")
+    let users: [str: &User] = ["u": &user]
+    let a: Json = [words.get("a").copy() else none, words.get("b").copy() else none, words.get("b").copy() else "no", words.get("a").copy()]
+    print(a.to_text())
+    let b: Json = [users.get("u").copy() else none, users.get("x").copy() else [1], users.get("u").copy(), users["u"].copy()]
+    print(b.to_text())
+}
+//> ["x",null,"no","x"]
+//> [{"name":"u"},[1],{"name":"u"},{"name":"u"}]
+
+=== values far inside each other
+import { Json } from "std/json"
+
+struct Tree { n: int, kids: [Tree] }
+
+enum Big {
+    A(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int, k: int, l: str)
+    B(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int, k: int, l: str)
+    C(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int, k: int, l: [Big])
+}
+
+fn main() {
+    let mut one = Tree(n: 0, kids: [])
+    for i in 1..2400 { one = Tree(n: i, kids: [one]) }
+    let tree: Json = one
+    print(tree.to_text().len())
+    let mut big = Big.A(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, "l")
+    for i in 0..200 { big = Big.C(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, [big]) }
+    let copied: Json = big.copy()
+    let moved: Json = big
+    print(copied == moved, moved.to_text().len())
+}
+//> 46890
+//> true 17488
+
+=== a value that is compared with a json
+import { Json } from "std/json"
+
+fn is_ok(answer: &Json) -> bool { return answer == ["ok": true] }
+
+fn main() {
+    let name = str("Ada")
+    let data: Json = ["ok": true]
+    print(data == ["ok": true], data != ["ok": true], data == ["ok": false], ["ok": true] == data)
+    print(is_ok(&data), is_ok(&["ok": 1]))
+    let user: Json = ["id": 7, "name": name.copy(), "tags": ["a", "b"], "note": none, "share": 0.5, "sign": '+']
+    print(user == ["id": 7, "name": name.copy(), "tags": ["a", "b"], "note": none, "share": 0.5, "sign": "+"])
+    print(user == ["name": name.copy(), "id": 7, "tags": ["a", "b"], "note": none, "share": 0.5, "sign": "+"])
+    if let id = user.get("id") { print(id == 7, id == 8, 7 == id, id == -7, id == 7.5, id == "7", id == none, id != none) }
+    if let text = user.get("name") { print(text == "Ada", text == f"A{"da"}", "Ada" == text, text == 1) }
+    if let note = user.get("note") { print(note == none, none == note, note != none) }
+    if let tags = user.get("tags") { print(tags == ["a", "b"], tags == [], tags == ["b", "a"]) }
+    if let sign = user.get("sign") { print(sign == '+', sign == '-', sign == true) }
+    let huge: Json = 18446744073709551615u64
+    print(huge == 18446744073709551615, huge == 1)
+    let maybe: Json? = none
+    print(maybe == none, user.get("none") == none)
+    assert(data == ["ok": true])
+}
+//> true false false true
+//> true false
+//> true
+//> true
+//> true false true false false false false true
+//> true true true false
+//> true true false
+//> true false false
+//> true false false
+//> true false
+//> true true
+
+=== closures inside of a json
+import { Json } from "std/json"
+
+struct User { id: int, age: int, name: str, email: str?, tags: [str] }
+
+fn users() -> [User] {
+    return [
+        User(id: 1, age: 20, name: "Ada", email: "ada@example.com", tags: ["a"]),
+        User(id: 2, age: 30, name: "Bob", email: none, tags: []),
+    ]
+}
+
+fn page[T, U](values: &[T], show: fn(&T) -> U) -> [U] {
+    let mut shown: [U] = []
+    for value in values { shown.push(show(value)) }
+    return shown
+}
+
+fn each[T, U](values: &[T], show: fn(&T) -> [U]) -> [U] {
+    let mut shown: [U] = []
+    for value in values { shown.append(show(value)) }
+    return shown
+}
+
+fn known[T, U](values: &[T], show: fn(&T) -> U?) -> [U] {
+    let mut shown: [U] = []
+    for value in values {
+        let one = show(value)
+        if let one = one { shown.push(one) }
+    }
+    return shown
+}
+
+fn fold[T, A](values: &[T], start: A, add: fn(A, &T) -> A) -> A {
+    let mut sum = start
+    for value in values { sum = add(sum, value) }
+    return sum
+}
+
+fn first[T](values: &[T], other: T) -> T { return values.is_empty() ? other : other }
+
+fn answer(all: &[User]) -> Json { return all.map(|u| ["id": u.id, "name": u.name.copy()]) }
+
+fn main() {
+    let all = users()
+    let data: Json = ["users": all.map(|u| ["id": u.id, "age": u.age, "name": u.name.copy()]), "count": all.len()]
+    print(data.to_text())
+    let same: Json = all.map(|u| ["z": u.id, "a": u.age, "m": 1, "b": 2, "y": 3, "c": 4])
+    print(same.to_text())
+    print(answer(&all).to_text())
+    let ids: Json = ["ids": all.map(|u| u.id), "mails": all.map(|u| u.email.copy()), "tags": all.map(|u| u.tags.copy())]
+    print(ids.to_text())
+    let mixed: Json = all.map(|u| [u.id, u.name.copy(), none])
+    print(mixed.to_text())
+    let some: Json = all.map(|u| {
+        if u.age > 25 { return none }
+        return ["name": u.name.copy(), "old": false]
+    })
+    print(some.to_text())
+    let paged: Json = ["page": page(&all, |u| ["id": u.id, "name": u.name.copy()])]
+    print(paged.to_text())
+    let spread: Json = each(&all, |u| [["id": u.id, "name": u.name.copy()], ["id": 0, "name": "-"]])
+    print(spread.to_text())
+    let tags: Json = each(&all, |u| u.tags.copy())
+    print(tags.to_text())
+    let mails: Json = known(&all, |u| u.email.copy())
+    print(mails.to_text())
+    let total: Json = ["total": fold(&[1, 2, 3], 0, |sum, n| sum + n), "half": fold(&[1, 2], 0.5, |sum, n| sum + (n as float))]
+    print(total.to_text())
+    let inside: Json = all.map(|u| ["all": all.map(|other| ["same": u.id == other.id, "id": other.id])])
+    print(inside.to_text())
+    let plain: [int] = all.map(|u| u.id)
+    print(plain, all.map(|u| ["id": u.id]))
+}
+//> {"users":[{"id":1,"age":20,"name":"Ada"},{"id":2,"age":30,"name":"Bob"}],"count":2}
+//> [{"z":1,"a":20,"m":1,"b":2,"y":3,"c":4},{"z":2,"a":30,"m":1,"b":2,"y":3,"c":4}]
+//> [{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]
+//> {"ids":[1,2],"mails":["ada@example.com",null],"tags":[["a"],[]]}
+//> [[1,"Ada",null],[2,"Bob",null]]
+//> [{"name":"Ada","old":false},null]
+//> {"page":[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]}
+//> [{"id":1,"name":"Ada"},{"id":0,"name":"-"},{"id":2,"name":"Bob"},{"id":0,"name":"-"}]
+//> ["a"]
+//> ["ada@example.com"]
+//> {"total":6,"half":3.5}
+//> [{"all":[{"same":true,"id":1},{"same":false,"id":2}]},{"all":[{"same":false,"id":1},{"same":true,"id":2}]}]
+//> [1, 2] [{"id": 1}, {"id": 2}]
+
+=== a value that is written in a call of stringify
+import { Json } from "std/json"
+import "std/json"
+
+struct User { id: int, name: str }
+
+fn main() {
+    let user = User(id: 1, name: "Ada")
+    print(json.stringify(&["z": 1, "b": "x", "a": none, "c": [1, "y"]]))
+    print(json.stringify(&["z": 1, "y": 2, "x": 3, "w": 4, "v": 5, "u": 6, "t": 7, "s": 8]))
+    print(json.stringify(&[["z": 1, "y": 2, "x": 3], ["w": 4, "v": 5, "u": 6]]))
+    print(json.stringify(&[1, 2]), json.stringify(&[]), json.stringify(&[:]), json.stringify(&[none]), json.stringify(&[1, "a"]))
+    print(json.stringify(&["user": &user]), json.stringify(&[&user]), json.stringify(&user), json.stringify(&1))
+    print(json.stringify(&["users": [1, 2].map(|n| ["id": n, "name": f"n{n}"])]))
+    print(json.pretty(&["ok": true, "n": [1, none]]).replace("\n", "|"))
+    let data: Json = [1]
+    print(json.stringify(&data), json.stringify(&["data": &data]))
+}
+//> {"z":1,"b":"x","a":null,"c":[1,"y"]}
+//> {"z":1,"y":2,"x":3,"w":4,"v":5,"u":6,"t":7,"s":8}
+//> [{"z":1,"y":2,"x":3},{"w":4,"v":5,"u":6}]
+//> [1,2] [] {} [null] [1,"a"]
+//> {"user":{"id":1,"name":"Ada"}} [{"id":1,"name":"Ada"}] {"id":1,"name":"Ada"} 1
+//> {"users":[{"id":1,"name":"n1"},{"id":2,"name":"n2"}]}
+//> {|  "ok": true,|  "n": [|    1,|    null|  ]|}
+//> [1] {"data":[1]}
+
+=== a large value in parts
+import { Json } from "std/json"
+
+struct User { id: int, name: str }
+
+fn rows(n: int, name: &str, user: &User) -> Json {
+    return [
+        ["id": 0, "name": "n0", "sum": n + 0, "copy": name.copy(), "user": user.copy(), "tags": [0, none, user.id]],
+        ["id": 1, "name": "n1", "sum": n + 1, "copy": name.copy(), "user": user.copy(), "tags": [1, none, user.id]],
+        ["id": 2, "name": "n2", "sum": n + 2, "copy": name.copy(), "user": user.copy(), "tags": [2, none, user.id]],
+        ["id": 3, "name": "n3", "sum": n + 3, "copy": name.copy(), "user": user.copy(), "tags": [3, none, user.id]],
+        ["id": 4, "name": "n4", "sum": n + 4, "copy": name.copy(), "user": user.copy(), "tags": [4, none, user.id]],
+        ["id": 5, "name": "n5", "sum": n + 5, "copy": name.copy(), "user": user.copy(), "tags": [5, none, user.id]],
+        ["id": 6, "name": "n6", "sum": n + 6, "copy": name.copy(), "user": user.copy(), "tags": [6, none, user.id]],
+        ["id": 7, "name": "n7", "sum": n + 7, "copy": name.copy(), "user": user.copy(), "tags": [7, none, user.id]],
+        ["id": 8, "name": "n8", "sum": n + 8, "copy": name.copy(), "user": user.copy(), "tags": [8, none, user.id]],
+        ["id": 9, "name": "n9", "sum": n + 9, "copy": name.copy(), "user": user.copy(), "tags": [9, none, user.id]],
+        ["id": 10, "name": "n10", "sum": n + 10, "copy": name.copy(), "user": user.copy(), "tags": [10, none, user.id]],
+        ["id": 11, "name": "n11", "sum": n + 11, "copy": name.copy(), "user": user.copy(), "tags": [11, none, user.id]],
+        ["id": 12, "name": "n12", "sum": n + 12, "copy": name.copy(), "user": user.copy(), "tags": [12, none, user.id]],
+        ["id": 13, "name": "n13", "sum": n + 13, "copy": name.copy(), "user": user.copy(), "tags": [13, none, user.id]],
+        ["id": 14, "name": "n14", "sum": n + 14, "copy": name.copy(), "user": user.copy(), "tags": [14, none, user.id]],
+        ["id": 15, "name": "n15", "sum": n + 15, "copy": name.copy(), "user": user.copy(), "tags": [15, none, user.id]],
+        ["id": 16, "name": "n16", "sum": n + 16, "copy": name.copy(), "user": user.copy(), "tags": [16, none, user.id]],
+        ["id": 17, "name": "n17", "sum": n + 17, "copy": name.copy(), "user": user.copy(), "tags": [17, none, user.id]],
+        ["id": 18, "name": "n18", "sum": n + 18, "copy": name.copy(), "user": user.copy(), "tags": [18, none, user.id]],
+        ["id": 19, "name": "n19", "sum": n + 19, "copy": name.copy(), "user": user.copy(), "tags": [19, none, user.id]],
+        ["id": 20, "name": "n20", "sum": n + 20, "copy": name.copy(), "user": user.copy(), "tags": [20, none, user.id]],
+        ["id": 21, "name": "n21", "sum": n + 21, "copy": name.copy(), "user": user.copy(), "tags": [21, none, user.id]],
+        ["id": 22, "name": "n22", "sum": n + 22, "copy": name.copy(), "user": user.copy(), "tags": [22, none, user.id]],
+        ["id": 23, "name": "n23", "sum": n + 23, "copy": name.copy(), "user": user.copy(), "tags": [23, none, user.id]],
+        ["id": 24, "name": "n24", "sum": n + 24, "copy": name.copy(), "user": user.copy(), "tags": [24, none, user.id]],
+        ["id": 25, "name": "n25", "sum": n + 25, "copy": name.copy(), "user": user.copy(), "tags": [25, none, user.id]],
+        ["id": 26, "name": "n26", "sum": n + 26, "copy": name.copy(), "user": user.copy(), "tags": [26, none, user.id]],
+        ["id": 27, "name": "n27", "sum": n + 27, "copy": name.copy(), "user": user.copy(), "tags": [27, none, user.id]],
+        ["id": 28, "name": "n28", "sum": n + 28, "copy": name.copy(), "user": user.copy(), "tags": [28, none, user.id]],
+        ["id": 29, "name": "n29", "sum": n + 29, "copy": name.copy(), "user": user.copy(), "tags": [29, none, user.id]],
+        ["id": 30, "name": "n30", "sum": n + 30, "copy": name.copy(), "user": user.copy(), "tags": [30, none, user.id]],
+        ["id": 31, "name": "n31", "sum": n + 31, "copy": name.copy(), "user": user.copy(), "tags": [31, none, user.id]],
+        ["id": 32, "name": "n32", "sum": n + 32, "copy": name.copy(), "user": user.copy(), "tags": [32, none, user.id]],
+        ["id": 33, "name": "n33", "sum": n + 33, "copy": name.copy(), "user": user.copy(), "tags": [33, none, user.id]],
+        ["id": 34, "name": "n34", "sum": n + 34, "copy": name.copy(), "user": user.copy(), "tags": [34, none, user.id]],
+        ["id": 35, "name": "n35", "sum": n + 35, "copy": name.copy(), "user": user.copy(), "tags": [35, none, user.id]],
+        ["id": 36, "name": "n36", "sum": n + 36, "copy": name.copy(), "user": user.copy(), "tags": [36, none, user.id]],
+        ["id": 37, "name": "n37", "sum": n + 37, "copy": name.copy(), "user": user.copy(), "tags": [37, none, user.id]],
+        ["id": 38, "name": "n38", "sum": n + 38, "copy": name.copy(), "user": user.copy(), "tags": [38, none, user.id]],
+        ["id": 39, "name": "n39", "sum": n + 39, "copy": name.copy(), "user": user.copy(), "tags": [39, none, user.id]],
+        ["id": 40, "name": "n40", "sum": n + 40, "copy": name.copy(), "user": user.copy(), "tags": [40, none, user.id]],
+        ["id": 41, "name": "n41", "sum": n + 41, "copy": name.copy(), "user": user.copy(), "tags": [41, none, user.id]],
+        ["id": 42, "name": "n42", "sum": n + 42, "copy": name.copy(), "user": user.copy(), "tags": [42, none, user.id]],
+        ["id": 43, "name": "n43", "sum": n + 43, "copy": name.copy(), "user": user.copy(), "tags": [43, none, user.id]],
+        ["id": 44, "name": "n44", "sum": n + 44, "copy": name.copy(), "user": user.copy(), "tags": [44, none, user.id]],
+        ["id": 45, "name": "n45", "sum": n + 45, "copy": name.copy(), "user": user.copy(), "tags": [45, none, user.id]],
+        ["id": 46, "name": "n46", "sum": n + 46, "copy": name.copy(), "user": user.copy(), "tags": [46, none, user.id]],
+        ["id": 47, "name": "n47", "sum": n + 47, "copy": name.copy(), "user": user.copy(), "tags": [47, none, user.id]],
+        ["id": 48, "name": "n48", "sum": n + 48, "copy": name.copy(), "user": user.copy(), "tags": [48, none, user.id]],
+        ["id": 49, "name": "n49", "sum": n + 49, "copy": name.copy(), "user": user.copy(), "tags": [49, none, user.id]],
+        ["id": 50, "name": "n50", "sum": n + 50, "copy": name.copy(), "user": user.copy(), "tags": [50, none, user.id]],
+        ["id": 51, "name": "n51", "sum": n + 51, "copy": name.copy(), "user": user.copy(), "tags": [51, none, user.id]],
+        ["id": 52, "name": "n52", "sum": n + 52, "copy": name.copy(), "user": user.copy(), "tags": [52, none, user.id]],
+        ["id": 53, "name": "n53", "sum": n + 53, "copy": name.copy(), "user": user.copy(), "tags": [53, none, user.id]],
+        ["id": 54, "name": "n54", "sum": n + 54, "copy": name.copy(), "user": user.copy(), "tags": [54, none, user.id]],
+        ["id": 55, "name": "n55", "sum": n + 55, "copy": name.copy(), "user": user.copy(), "tags": [55, none, user.id]],
+        ["id": 56, "name": "n56", "sum": n + 56, "copy": name.copy(), "user": user.copy(), "tags": [56, none, user.id]],
+        ["id": 57, "name": "n57", "sum": n + 57, "copy": name.copy(), "user": user.copy(), "tags": [57, none, user.id]],
+        ["id": 58, "name": "n58", "sum": n + 58, "copy": name.copy(), "user": user.copy(), "tags": [58, none, user.id]],
+        ["id": 59, "name": "n59", "sum": n + 59, "copy": name.copy(), "user": user.copy(), "tags": [59, none, user.id]],
+    ]
+}
+
+fn names(texts: &[str]) -> Json {
+    return [
+        "k0": 0,
+        "k1": 1,
+        "k2": 2,
+        "k3": 3,
+        "k4": 4,
+        "k5": 5,
+        "k6": 6,
+        "k7": 7,
+        "k8": 8,
+        "k9": 9,
+        "k10": 10,
+        "k11": 11,
+        "k12": 12,
+        "k13": 13,
+        "k14": 14,
+        "k15": 15,
+        "k16": 16,
+        "k17": 17,
+        "k18": 18,
+        "k19": 19,
+        "k20": 20,
+        "k21": 21,
+        "k22": 22,
+        "k23": 23,
+        "k24": 24,
+        "k25": 25,
+        "k26": 26,
+        "k27": 27,
+        "k28": 28,
+        "k29": 29,
+        "k30": 30,
+        "k31": 31,
+        "k32": 32,
+        "k33": 33,
+        "k34": 34,
+        "k35": 35,
+        "k36": 36,
+        "k37": 37,
+        "k38": 38,
+        "k39": 39,
+        "k40": 40,
+        "k41": 41,
+        "k42": 42,
+        "k43": 43,
+        "k44": 44,
+        "k45": 45,
+        "k46": 46,
+        "k47": 47,
+        "k48": 48,
+        "k49": 49,
+        "k50": 50,
+        "k51": 51,
+        "k52": 52,
+        "k53": 53,
+        "k54": 54,
+        "k55": 55,
+        "k56": 56,
+        "k57": 57,
+        "k58": 58,
+        "k59": 59,
+        "k60": 60,
+        "k61": 61,
+        "k62": 62,
+        "k63": 63,
+        "k64": 64,
+        "k65": 65,
+        "k66": 66,
+        "k67": 67,
+        "k68": 68,
+        "k69": 69,
+        "k70": 70,
+        "k71": 71,
+        "k72": 72,
+        "k73": 73,
+        "k74": 74,
+        "k75": 75,
+        "k76": 76,
+        "k77": 77,
+        "k78": 78,
+        "k79": 79,
+        "k80": 80,
+        "k81": 81,
+        "k82": 82,
+        "k83": 83,
+        "k84": 84,
+        "k85": 85,
+        "k86": 86,
+        "k87": 87,
+        "k88": 88,
+        "k89": 89,
+        "k90": 90,
+        "k91": 91,
+        "k92": 92,
+        "k93": 93,
+        "k94": 94,
+        "k95": 95,
+        "k96": 96,
+        "k97": 97,
+        "k98": 98,
+        "k99": 99,
+        "k100": 100,
+        "k101": 101,
+        "k102": 102,
+        "k103": 103,
+        "k104": 104,
+        "k105": 105,
+        "k106": 106,
+        "k107": 107,
+        "k108": 108,
+        "k109": 109,
+        "k110": 110,
+        "k111": 111,
+        "k112": 112,
+        "k113": 113,
+        "k114": 114,
+        "k115": 115,
+        "k116": 116,
+        "k117": 117,
+        "k118": 118,
+        "k119": 119,
+        "k120": 120,
+        "k121": 121,
+        "k122": 122,
+        "k123": 123,
+        "k124": 124,
+        "k125": 125,
+        "k126": 126,
+        "k127": 127,
+        "k128": 128,
+        "k129": 129,
+        "k130": 130,
+        "k131": 131,
+        "k132": 132,
+        "k133": 133,
+        "k134": 134,
+        "k135": 135,
+        "k136": 136,
+        "k137": 137,
+        "k138": 138,
+        "k139": 139,
+        "k140": 140,
+        "k141": 141,
+        "k142": 142,
+        "k143": 143,
+        "k144": 144,
+        "k145": 145,
+        "k146": 146,
+        "k147": 147,
+        "k148": 148,
+        "k149": 149,
+        "k150": texts.copy(),
+        "k151": 151,
+        "k152": 152,
+        "k153": 153,
+        "k154": 154,
+        "k155": 155,
+        "k156": 156,
+        "k157": 157,
+        "k158": 158,
+        "k159": 159,
+        "k160": 160,
+        "k161": 161,
+        "k162": 162,
+        "k163": 163,
+        "k164": 164,
+        "k165": 165,
+        "k166": 166,
+        "k167": 167,
+        "k168": 168,
+        "k169": 169,
+        "k170": 170,
+        "k171": 171,
+        "k172": 172,
+        "k173": 173,
+        "k174": 174,
+        "k175": 175,
+        "k176": 176,
+        "k177": 177,
+        "k178": 178,
+        "k179": 179,
+        "k180": 180,
+        "k181": 181,
+        "k182": 182,
+        "k183": 183,
+        "k184": 184,
+        "k185": 185,
+        "k186": 186,
+        "k187": 187,
+        "k188": 188,
+        "k189": 189,
+        "k190": 190,
+        "k191": 191,
+        "k192": 192,
+        "k193": 193,
+        "k194": 194,
+        "k195": 195,
+        "k196": 196,
+        "k197": 197,
+        "k198": 198,
+        "k199": 199,
+        "k200": 200,
+        "k201": 201,
+        "k202": 202,
+        "k203": 203,
+        "k204": 204,
+        "k205": 205,
+        "k206": 206,
+        "k207": 207,
+        "k208": 208,
+        "k209": 209,
+        "k210": 210,
+        "k211": 211,
+        "k212": 212,
+        "k213": 213,
+        "k214": 214,
+        "k215": 215,
+        "k216": 216,
+        "k217": 217,
+        "k218": 218,
+        "k219": 219,
+        "k220": 220,
+        "k221": 221,
+        "k222": 222,
+        "k223": 223,
+        "k224": 224,
+        "k225": 225,
+        "k226": 226,
+        "k227": 227,
+        "k228": 228,
+        "k229": 229,
+        "k230": 230,
+        "k231": 231,
+        "k232": 232,
+        "k233": 233,
+        "k234": 234,
+        "k235": 235,
+        "k236": 236,
+        "k237": 237,
+        "k238": 238,
+        "k239": 239,
+        "k240": 240,
+        "k241": 241,
+        "k242": 242,
+        "k243": 243,
+        "k244": 244,
+        "k245": 245,
+        "k246": 246,
+        "k247": 247,
+        "k248": 248,
+        "k249": 249,
+        "k250": 250,
+        "k251": 251,
+        "k252": 252,
+        "k253": 253,
+        "k254": 254,
+        "k255": 255,
+        "k256": 256,
+        "k257": 257,
+        "k258": 258,
+        "k259": 259,
+        "k260": 260,
+        "k261": 261,
+        "k262": 262,
+        "k263": 263,
+        "k264": 264,
+        "k265": 265,
+        "k266": 266,
+        "k267": 267,
+        "k268": 268,
+        "k269": 269,
+        "k270": 270,
+        "k271": 271,
+        "k272": 272,
+        "k273": 273,
+        "k274": 274,
+        "k275": 275,
+        "k276": 276,
+        "k277": 277,
+        "k278": 278,
+        "k279": 279,
+        "k280": 280,
+        "k281": 281,
+        "k282": 282,
+        "k283": 283,
+        "k284": 284,
+        "k285": 285,
+        "k286": 286,
+        "k287": 287,
+        "k288": 288,
+        "k289": 289,
+        "k290": 290,
+        "k291": 291,
+        "k292": 292,
+        "k293": 293,
+        "k294": 294,
+        "k295": 295,
+        "k296": 296,
+        "k297": 297,
+        "k298": 298,
+        "k299": 299,
+        "k300": 300,
+        "k301": 301,
+        "k302": 302,
+        "k303": 303,
+        "k304": 304,
+        "k305": 305,
+        "k306": 306,
+        "k307": 307,
+        "k308": 308,
+        "k309": 309,
+        "k310": 310,
+        "k311": 311,
+        "k312": 312,
+        "k313": 313,
+        "k314": 314,
+        "k315": 315,
+        "k316": 316,
+        "k317": 317,
+        "k318": 318,
+        "k319": 319,
+    ]
+}
+
+fn moved(name: str, user: User, stop: bool) -> Json? {
+    return [
+        ["id": 0, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 1, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 2, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 3, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 4, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 5, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 6, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 7, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 8, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 9, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 10, "name": "x", "user": none, "ok": (stop ? true : false), "n": [1, 2, 3]],
+        ["id": 11, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 12, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 13, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 14, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 15, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 16, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 17, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 18, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 19, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 20, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 21, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 22, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 23, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 24, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 25, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 26, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 27, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 28, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 29, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 30, "name": name, "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 31, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 32, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 33, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 34, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 35, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 36, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 37, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 38, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 39, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 40, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 41, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 42, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 43, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 44, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 45, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 46, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 47, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 48, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 49, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 50, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 51, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 52, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 53, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 54, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 55, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 56, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 57, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 58, "name": "x", "user": none, "ok": stop, "n": [1, 2, 3]],
+        ["id": 59, "name": "x", "user": user, "ok": stop, "n": [1, 2, 3]],
+    ]
+}
+
+fn main() {
+    let user = User(id: 7, name: "Ada")
+    let all = rows(100, "Bob", &user)
+    print(all.to_text().len(), all.at(0) == all.at(1))
+    if let row = all.at(41) { print(row.to_text()) }
+    if let row = all.at(59) { print(row.to_text()) }
+    let members = names(&["a", "b"])
+    print(members.to_text().len())
+    if let value = members.get("k150") { print(value.to_text()) }
+    if let value = members.get("k319") { print(value.to_text()) }
+    if let all = moved("Cleo", user, true) {
+        if let row = all.at(30) { print(row.to_text()) }
+        if let row = all.at(59) { print(row.to_text()) }
+    }
+}
+//> 5611 false
+//> {"id":41,"name":"n41","sum":141,"copy":"Bob","user":{"id":7,"name":"Ada"},"tags":[41,null,7]}
+//> {"id":59,"name":"n59","sum":159,"copy":"Bob","user":{"id":7,"name":"Ada"},"tags":[59,null,7]}
+//> 3307
+//> ["a","b"]
+//> 319
+//> {"id":30,"name":"Cleo","user":null,"ok":true,"n":[1,2,3]}
+//> {"id":59,"name":"x","user":{"id":7,"name":"Ada"},"ok":true,"n":[1,2,3]}
+
+=== a value that can be missing and can also fail
+import { Json } from "std/json"
+
+struct User { id: int, name: str }
+
+fn load(x: int?, bad: bool) -> int? fails str { if bad { fail "no" }
+    return x }
+
+fn any[T](x: T?, bad: bool) -> T? fails str { if bad { fail "bad" }
+    return x }
+
+fn close_by(x: &[str], bad: bool) -> str? fails int { if bad { fail 7 }
+    return x.is_empty() ? none : x[0].copy() }
+
+fn row(x: int?, bad: bool) -> Json {
+    return ["text": load(x, bad) else _ { "broken" }, "error": load(x, bad) else err { ["error": err.copy()] }, "last": x]
+}
+
+fn leaves(x: int?, bad: bool) -> Json {
+    let data: Json = [load(x, bad) else _ { if x == none { return "left" }; [1, "a"] }]
+    return data
+}
+
+fn main() {
+    for bad in [false, true] { print(row(3, bad), row(none, bad), leaves(3, bad), leaves(none, bad)) }
+    let user: Json = any(User(id: 1, name: "Ada"), false) else _ { "nobody" }
+    let list: Json = ["a": any([1, 2], true) else _ { [:] }, "b": any([1, 2], false) else e { e }, "c": any(1.5f32, true) else e { f"{e}!" }]
+    let inside: Json = [[load(1, true) else _ { load(none, false) else _ { "x" } }, load(1, true) else _ { load(2, true) else _ { "y" } }]]
+    print(user, list, inside)
+    let words = [str("w")]
+    let maybe: Json? = close_by(&words, false) else code { code }
+    let other: Json? = close_by(&words, true) else code { code }
+    print([maybe, other, load(1, true) else _ { "z" }])
+    let plain: Json = load(3, true) else _ { 7 }
+    let nothing: Json = load(3, true) else _ { none }
+    print(plain, nothing)
+    let through: Json = words.map(|w| ["w": any(w.copy(), w.len() == 1) else _ { 5 }, "n": any(w.copy(), false) else _ { 5 }])
+    print(through)
+}
+//> {"text":3,"error":3,"last":3} {"text":null,"error":null,"last":null} [3] [null]
+//> {"text":"broken","error":{"error":"no"},"last":3} {"text":"broken","error":{"error":"no"},"last":null} [[1,"a"]] "left"
+//> {"id":1,"name":"Ada"} {"a":{},"b":[1,2],"c":"bad!"} [[null,"y"]]
+//> ["w", 7, "z"]
+//> 7 null
+//> [{"w":5,"n":"w"}]
+=== an answer with json
+import { Json } from "std/json"
+import { Response, Status } from "std/http"
+
+struct User { id: int, name: str }
+
+fn shown(response: &Response) -> str { return f"{response.body.bytes().len()} {response.headers.get("content-type") else "none"}" }
+
+fn main() {
+    let users = [User(id: 1, name: "Ada")]
+    print(shown(&Response.json(Status.Ok, ["ok": true, "users": users.copy()])))
+    print(shown(&Response.json(Status.Ok, [1, 2])), shown(&Response.json(Status.Ok, none)))
+    let text: Json = "a \"word\""
+    print(shown(&Response.json(Status.Ok, text)))
+    print(shown(&Response.json_text(Status.Ok, "[1,2]")), shown(&Response.json(Status.Ok, users[0].copy())))
+}
+//> 43 application/json
+//> 5 application/json 4 application/json
+//> 12 application/json
+//> 5 application/json 21 application/json

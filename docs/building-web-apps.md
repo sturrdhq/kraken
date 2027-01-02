@@ -63,7 +63,7 @@ fn all_notes(app: &App) -> [str] fails str {
 
 fn list(app: &App, _request: &Request) -> Response {
     let notes = all_notes(app) else _ { return Response.error(Status.InternalServerError) }
-    return Response.json(Status.Ok, &json.stringify(&Notes(notes: notes)))
+    return Response.json_text(Status.Ok, &json.stringify(&Notes(notes: notes)))
 }
 
 fn create(app: &App, request: &Request) -> Response {

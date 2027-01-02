@@ -1,5 +1,7 @@
+use super::fitting::is_equality;
 use super::generics::is_known;
 use super::numbers::{as_number, is_changing_number, is_lent};
+use super::short_json::{Beside, larger_int, wants_json};
 use super::wording::same_place_instead;
 use super::written::{is_one_with_dot, name_of, with_sign};
 use super::*;
@@ -131,7 +133,7 @@ impl<'a> FnChecker<'a> {
                 ..ExprInfo::error()
             }
         } else if let Some(function) =
-            self.check_function_value(&Ident::new(name.to_string(), span), None, expected)
+            self.check_function_value(&Ident::new(name.to_string(), span), None, expected, span)
         {
             function
         } else {
@@ -169,6 +171,7 @@ impl<'a> FnChecker<'a> {
         let mut t = self.check_expr(then_expr, expected);
         self.skip_spans.pop();
         self.reject_unhandled_fallible(&t.ty, then_expr);
+        self.arm_becomes_json(expected, &mut t, Some(then_expr));
         self.consume_value(&t, then_expr.span);
         t.place = None;
         let after_then = self.snapshot_vars();
@@ -182,6 +185,7 @@ impl<'a> FnChecker<'a> {
         self.skip_spans.pop();
         self.skip_spans.pop();
         self.reject_unhandled_fallible(&e.ty, else_expr);
+        self.arm_becomes_json(expected, &mut e, Some(else_expr));
         self.follow_as_value(&mut t, &e.ty, expected, || Values::of([then_expr]));
         self.consume_value(&e, else_expr.span);
         e.place = None;
@@ -293,13 +297,13 @@ impl<'a> FnChecker<'a> {
             }
 
             ExprKind::Index { object, index } => match self.split_value(expr) {
-                Some((function, types)) => self.check_function_with_types(function, &types, expected),
+                Some((function, types)) => self.check_function_with_types(function, &types, expected, expr.span),
                 None => self.check_index(object, index, expr.span),
             },
 
             ExprKind::TypeArgs { object, .. } => {
                 if let Some((function, types)) = self.split_value(expr) {
-                    return self.check_function_with_types(function, &types, expected);
+                    return self.check_function_with_types(function, &types, expected, expr.span);
                 }
                 if !self.unknown_name(object) {
                     let message = "these brackets hold types, so they can only follow something generic";
@@ -346,6 +350,13 @@ impl<'a> FnChecker<'a> {
             self.read_place(&mut info, expr.span);
         }
         self.open_temp(&mut info, as_place);
+        if self.in_json
+            && matches!(expr.kind, ExprKind::Call { .. })
+            && info.place.is_none()
+            && !self.registry.closers(&info.ty).is_empty()
+        {
+            self.findings.closing.push(expr.span);
+        }
         if written != expr.span {
             self.check_late_copy(written, &info);
         }
@@ -400,16 +411,22 @@ impl<'a> FnChecker<'a> {
 
     /// Checks `first[int]` or `Stack[int].map[str]` where a value goes.
     #[inline(never)]
-    fn check_function_with_types(&mut self, function: &Expr, types: &[TypeExpr], expected: Option<&Type>) -> ExprInfo {
+    fn check_function_with_types(
+        &mut self,
+        function: &Expr,
+        types: &[TypeExpr],
+        expected: Option<&Type>,
+        whole: Span,
+    ) -> ExprInfo {
         let found = match &function.kind {
             ExprKind::Ident(name) => {
-                self.check_function_value(&Ident::new(name.clone(), function.span), Some(types), expected)
+                self.check_function_value(&Ident::new(name.clone(), function.span), Some(types), expected, whole)
             }
             ExprKind::Field { object, field } => match self.named_type(object) {
-                Some(Named::Type(owner)) => self.check_member_value(&owner, field, Some(types), expected),
+                Some(Named::Type(owner)) => self.check_member_value(&owner, field, Some(types), expected, whole),
                 Some(Named::Generic(owner)) => {
                     let found = self.owner_from_type(&owner, field, expected, object.span).flatten();
-                    found.and_then(|owner| self.check_member_value(&owner, field, Some(types), expected))
+                    found.and_then(|owner| self.check_member_value(&owner, field, Some(types), expected, whole))
                 }
                 _ => None,
             },
@@ -437,6 +454,8 @@ impl<'a> FnChecker<'a> {
                     IntType::from_suffix(*s)
                 } else if let Some(Type::Int(it)) = unwrapped_expected {
                     *it
+                } else if expected.is_some_and(wants_json) {
+                    larger_int(*value, negated)
                 } else {
                     IntType::I64
                 };
@@ -513,6 +532,9 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        if expected.is_some_and(wants_json) {
+            return self.check_json_array(elems, span);
+        }
         let exp_array = match expected {
             Some(Type::Array(inner, len)) => Some((inner.as_ref(), *len)),
             Some(Type::Optional(opt)) => match opt.as_ref() {
@@ -563,7 +585,9 @@ impl<'a> FnChecker<'a> {
                 borrows.clear();
             }
             if let Some(et) = &inferred_elem {
-                self.check_value_type(et, &mut info, el);
+                if exp_elem.is_some() || !self.none_beside_json(et, &mut info, el, Beside::InList) {
+                    self.check_value_type(et, &mut info, el);
+                }
             } else if info.ty.is_error() {
                 wrong = true;
             } else if !open && (is_known(&info.ty) || !wrong) {
@@ -695,6 +719,9 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        if expected.is_some_and(wants_json) {
+            return self.check_json_object(entries, span);
+        }
         let wanted = match expected {
             Some(Type::Optional(inner)) => Some(inner.as_ref()),
             other => other,
@@ -747,7 +774,9 @@ impl<'a> FnChecker<'a> {
                 self.follow_next(vt, &vi.ty, || Values::of(entries[..i].iter().map(|(_, v)| v)));
             }
             if let Some(vt) = &v_ty {
-                self.check_value_type(vt, &mut vi, v);
+                if exp_v.is_some() || !self.none_beside_json(vt, &mut vi, v, Beside::InList) {
+                    self.check_value_type(vt, &mut vi, v);
+                }
             } else if vi.ty.is_error() {
                 wrong = true;
             } else if !open && (is_known(&vi.ty) || !wrong) {
@@ -923,6 +952,17 @@ impl<'a> FnChecker<'a> {
                     return ExprInfo::error();
                 }
 
+                // In `show(&3)` for a `&Json`, nobody else has the 3. A variable needs a copy, which the program writes.
+                if !mutable
+                    && info.place.is_none()
+                    && let Some(wanted) = pointee_expected(inner, expected).filter(|ty| wants_json(ty))
+                {
+                    self.check_value_type(&wanted, &mut info, inner);
+                    if info.ty.is_error() {
+                        return ExprInfo::error();
+                    }
+                }
+
                 // `&mut "abc"` for a `&mut str`. The help makes a `str` of it, so its type is no second mistake.
                 let is_new_view = info.ty == Type::StrView && info.place.is_none();
                 let as_str = mutable && is_new_view && pointee_expected(inner, expected).as_deref() == Some(&Type::Str);
@@ -1081,11 +1121,14 @@ impl<'a> FnChecker<'a> {
 
         // `n == &3` compares two pointers, and there `n` stays one.
         let compares_pointers = matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && (is_lent(left) || is_lent(right));
+        let is_equality = is_equality(op);
         let (mut l, mut r) = if left_expected.is_none()
-            && takes_other_type(left)
-            && !takes_other_type(right)
+            && (takes_other_type(left) && !takes_other_type(right) || is_equality && self.is_json_on_the_right(left, right))
         {
-            let r = self.check_number(right, None);
+            let mut r = self.check_number(right, None);
+            if is_equality && let Some(mut l) = self.check_json_beside(left, right, &mut r) {
+                return self.check_operands(op, (left, &mut l), (right, &mut r), span);
+            }
             let l_exp = if !r.ty.is_error() && r.ty.is_numeric() {
                 Some(&r.ty)
             } else {
@@ -1094,7 +1137,10 @@ impl<'a> FnChecker<'a> {
             let l = self.check_expr(left, l_exp);
             (l, r)
         } else {
-            let l = self.check_operand(left, left_expected, !compares_pointers);
+            let mut l = self.check_operand(left, left_expected, !compares_pointers);
+            if is_equality && let Some(mut r) = self.check_json_beside(right, left, &mut l) {
+                return self.check_operands(op, (left, &mut l), (right, &mut r), span);
+            }
             let right_expected = match op {
                 BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
                 _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
@@ -1322,7 +1368,7 @@ impl<'a> FnChecker<'a> {
         } else {
             expected
         };
-        let (else_info, else_div) = match else_branch {
+        let (mut else_info, else_div) = match else_branch {
             Some(ElseBranch::Block(b)) => {
                 self.skip_spans.push(span);
                 let res = self.check_block(b, branch_exp, expect_value);
@@ -1373,6 +1419,10 @@ impl<'a> FnChecker<'a> {
         }
         if !expect_value {
             return ExprInfo::void();
+        }
+        self.arm_becomes_json(expected, &mut then_info, value_of(then_branch));
+        if let Some(ElseBranch::Block(block) | ElseBranch::Named(_, block)) = else_branch {
+            self.arm_becomes_json(expected, &mut else_info, value_of(block));
         }
         self.follow_as_value(&mut then_info, &else_info.ty, expected, || Values::of(value_of(then_branch)));
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
@@ -1837,7 +1887,8 @@ impl<'a> FnChecker<'a> {
             arm_states.push((self.snapshot_vars(), arm_div));
 
             if expect_value && !arm_div {
-                let arm_info = arm_info.leave_block(first_var);
+                let mut arm_info = arm_info.leave_block(first_var);
+                self.arm_becomes_json(expected, &mut arm_info, value);
                 merged_info = Some(match merged_info {
                     None => arm_info,
                     Some(mut prev) => {
@@ -2231,7 +2282,7 @@ impl<'a> FnChecker<'a> {
         }
         // `int.area`, from an `impl` for a built-in type
         if let Some(owner) = self.built_in_named(object).filter(|owner| !self.is_of_language(owner, field))
-            && let Some(function) = self.check_member_value(&owner, field, None, expected)
+            && let Some(function) = self.check_member_value(&owner, field, None, expected, span)
         {
             self.findings.names.insert(object.span, owner);
             return function;
@@ -2293,7 +2344,7 @@ impl<'a> FnChecker<'a> {
                     }
                     return ExprInfo::primitive(Type::Enum(type_name.clone()));
                 }
-                if let Some(function) = self.check_member_value(type_name, field, None, expected) {
+                if let Some(function) = self.check_member_value(type_name, field, None, expected, span) {
                     return function;
                 }
                 let found = self.no_variant(type_name, &field.name, field.span);
@@ -2301,7 +2352,7 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
             if self.registry.structs.contains_key(type_name) {
-                if let Some(function) = self.check_member_value(type_name, field, None, expected) {
+                if let Some(function) = self.check_member_value(type_name, field, None, expected, span) {
                     return function;
                 }
                 let found = self.no_function(type_name, field);
@@ -2872,7 +2923,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let empty = self.empty_variable(inner).filter(|(id, _)| reads(fallback, &self.vars[*id].name));
-        let (mut unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: false }, expected, span);
+        let (mut unwrapped, error, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: false }, expected, span);
         if !unwrap_ok && !unwrapped.ty.is_error() {
             // It can't fail in this version, so there is no `else`.
             return unwrapped;
@@ -2883,10 +2934,11 @@ impl<'a> FnChecker<'a> {
         }
 
         let fb_expected = if !unwrapped.ty.is_error() {
-            Some(unwrapped.ty.clone())
+            self.json_after_else(expected, &unwrapped.ty, Some(fallback)).or_else(|| Some(unwrapped.ty.clone()))
         } else {
             expected.cloned()
         };
+        let mut both = None;
         let fb = self.check_sometimes(|me| {
             if let Some((id, var)) = empty {
                 me.vars[id] = var;
@@ -2894,11 +2946,21 @@ impl<'a> FnChecker<'a> {
             let mut fb = me.check_expr(fallback, fb_expected.as_ref());
             me.reject_unhandled_fallible(&fb.ty, fallback);
             me.follow_fallback(&mut unwrapped, &fb.ty, span);
+            both = me.sides_become_json(expected, (inner, &unwrapped, error.is_some()), (fallback, &mut fb, false), span);
+            if both.is_some() {
+                return fb;
+            }
+            if expected != Some(&unwrapped.ty) && me.none_beside_json(&unwrapped.ty, &mut fb, fallback, Beside::AfterElse { before: inner, fails: error.is_some() }) {
+                return fb;
+            }
             let wanted = if is_one_with_dot(inner) { Wanted::Else(inner.span.end) } else { Wanted::Here };
             me.check_type_for(&unwrapped.ty, &mut fb, fallback, wanted);
             me.consume_value(&fb, fallback.span);
             fb
         });
+        if let Some(both) = both {
+            return both;
+        }
 
         self.merge_branch_expr_infos(unwrapped, fb, expected, span)
     }
@@ -2958,7 +3020,9 @@ impl<'a> FnChecker<'a> {
             open
         });
         self.skip_spans.push(span);
-        let wanted = Some(&unwrapped.ty).filter(|_| expect_value);
+        let of_json = self.json_after_else(expected, &unwrapped.ty, value_of(block));
+        let wanted = of_json.as_ref().or(Some(&unwrapped.ty)).filter(|_| expect_value);
+        let fails = err_meta.is_some();
         // A last line with `;` in a block that has to give a value gets the error of the block, and not one that nobody
         // uses the line.
         let last = match block.stmts.last() {
@@ -2996,13 +3060,21 @@ impl<'a> FnChecker<'a> {
             return ExprInfo { ty: Type::Void, ..ExprInfo::error() };
         }
         let Some(last) = last else {
+            let json = expected.filter(|ty| wants_json(ty));
             if !unwrapped.ty.is_error() {
-                self.report(self.else_gives_nothing(&unwrapped.ty, binding, block));
+                self.report(self.else_gives_nothing(json.unwrap_or(&unwrapped.ty), binding, block));
             }
-            return unwrapped;
+            // As a value it would become a part of the `Json`, and the next round wouldn't know any more that one is needed.
+            return if json.is_some() { ExprInfo::error() } else { unwrapped };
         };
         self.follow_fallback(&mut unwrapped, &other.ty, span);
-        self.check_assignable_type(&unwrapped.ty, &mut other, last.span);
+        if let Some(both) = self.sides_become_json(expected, (inner, &unwrapped, fails), (last, &mut other, true), span) {
+            return both;
+        }
+        if expected == Some(&unwrapped.ty) || !self.none_beside_json(&unwrapped.ty, &mut other, last, Beside::AfterElse { before: inner, fails }) {
+            self.arm_becomes_json(Some(&unwrapped.ty), &mut other, Some(last));
+            self.check_assignable_type(&unwrapped.ty, &mut other, last.span);
+        }
         let info = self.merge_branch_expr_infos(unwrapped, other, expected, span);
         self.findings.expr_types.insert(span, info.ty.clone());
         info
@@ -3056,6 +3128,7 @@ impl<'a> FnChecker<'a> {
             Type::Bool => Some("false"),
             Type::Str | Type::StrView => Some("\"\""),
             Type::Optional(_) => Some("none"),
+            _ if wants_json(ty) => Some("none"),
             _ => None,
         };
         let help = match simple {

@@ -93,14 +93,33 @@ impl Project {
 
     /// Checks all files as one program, and returns that program too. The mistakes are the ones that
     /// loading didn't report. With mistakes in `errors()`, they can be a consequence of those.
+    ///
+    /// A function of the standard library that the program can't call is only known by its first line. So the lowered program is
+    /// only complete after `remove_unused_std`.
     pub fn check(&self) -> (Program, TypeRegistry, Vec<Diagnostic>) {
-        if self.libraries.iter().all(|library| library.uses.is_none()) {
+        self.check_with(true)
+    }
+
+    /// The same, with everything that is in the functions of the standard library.
+    pub fn check_all(&self) -> (Program, TypeRegistry, Vec<Diagnostic>) {
+        self.check_with(false)
+    }
+
+    fn check_with(&self, only_used: bool) -> (Program, TypeRegistry, Vec<Diagnostic>) {
+        let has_list = self.libraries.iter().any(|library| library.uses.is_some());
+        if !has_list && !self.files.iter().any(|file| file.path.starts_with("<std>")) {
             let (program, errors) = names::join(self);
             return self.check_joined(program, errors);
         }
-        let (program, registry, items, mut errors) = self.check_with_names(false);
+        let (mut program, items, errors) = names::join_with_names(self, false);
+        if only_used {
+            program.left_out = Some(names::left_out(self, &items));
+        }
+        // Most programs don't need the names after this, so their memory is free for the check.
+        let items = has_list.then_some(items);
+        let (program, registry, mut errors) = self.check_joined(program, errors);
         // With mistakes, the lists could have gaps.
-        if errors.is_empty() && self.errors().next().is_none() {
+        if let Some(items) = items.filter(|_| errors.is_empty() && self.errors().next().is_none()) {
             errors = self.reaches_more(&items).into_iter().map(|(_, error)| error).collect();
         }
         (program, registry, errors)
@@ -143,8 +162,13 @@ impl Project {
         (program, registry, items, errors)
     }
 
-    fn check_joined(&self, program: Program, mut errors: Vec<Diagnostic>) -> (Program, TypeRegistry, Vec<Diagnostic>) {
-        let (registry, found) = checker::check_with_recovery(&program);
+    fn check_joined(&self, mut program: Program, mut errors: Vec<Diagnostic>) -> (Program, TypeRegistry, Vec<Diagnostic>) {
+        let (mut registry, mut found) = checker::check_with_recovery(&program);
+        if let Some(missed) = &registry.missed {
+            names::note_missed(missed);
+            program.left_out = None;
+            (registry, found) = checker::check_with_recovery(&program);
+        }
         errors.extend(found);
         checker::drop_consequences(&mut errors);
         let files: Vec<_> = self.files.iter().map(|file| (&file.source, file.start)).collect();
@@ -1998,6 +2022,162 @@ pub(crate) mod tests {
         let analysis = crate::analysis::Analysis::of_project(&clean, &clean.files[0].program, |f| f.module == 0);
         let lints = crate::lint::check_project(&clean, &analysis);
         assert!(lints.is_empty(), "{lints:?}");
+    }
+
+    /// The names in a program lead to all functions of a type, but only the ones that something calls are checked.
+    #[test]
+    fn a_function_of_the_library_is_checked_once_something_calls_it() {
+        let checked = |rest: &str| {
+            let project = project_in(&format!("--- main.kr\nimport {{ Json }} from \"std/json\"\nimport \"std/json\"\n{rest}"));
+            let (program, registry, errors) = project.check();
+            assert!(errors.is_empty(), "{errors:?}");
+            // The last stage looks at everything that the program runs.
+            let mut module = crate::ir::lower(&program, &registry);
+            assert!(crate::unused::remove_unused_std(&mut module, &registry), "{rest}");
+            move |name: &str| !registry.left_out.contains(&format!("std/json::{name}"))
+        };
+        let read = checked("fn main() {\n    let data = json.parse(\"[1]\") else _ { return }\n    print(data.to_text())\n}");
+        assert!(read("Json.to_text") && read("write") && read("any_value") && read("syntax_error"));
+        for other in ["Json.set", "Json.remove", "wrong_kind", "Json.equals", "are_equal", "object_of", "Parser.variant"] {
+            assert!(!read(other), "{other}");
+        }
+        let set = checked("fn change(data: &mut Json) { data.set(\"a\", 1) }\nfn main() {}");
+        assert!(set("Json.set") && set("wrong_kind") && set("int_of") && !set("Json.add") && !set("are_equal") && !set("any_value"));
+        // Each of these compares two of them.
+        for compares in [
+            "fn same(a: &Json, b: &Json) -> bool { return *a == *b }",
+            "fn alike[T: Equatable](a: &T, b: &T) -> bool { return a == b }\nfn same(a: &Json, b: &Json) -> bool { return alike(a, b) }",
+            "fn same(a: &Json?, b: &Json?) -> bool { return a != b }",
+            "fn same(a: &[Json], b: &Json) -> bool { return a.contains(b) }",
+            "fn same(a: &[Json], b: &Json) -> bool { return (a.index_of(b) else 9) == 9 }",
+            "fn same(a: &[Json; 2], b: &Json) -> bool { return a.contains(b) }",
+            "fn same(a: &[str: Json], b: &[str: Json]) -> bool { return a == b }",
+            "struct Two { one: Json, two: [Json] }\nfn same(a: &Two, b: &Two) -> bool { return a == b }",
+            "fn is_in[T: Equatable](all: &[T], one: &T) -> bool { return all.contains(one) }\nfn same(a: &[Json], b: &Json) -> bool { return is_in(a, b) }",
+        ] {
+            let has = checked(&format!("{compares}\nfn main() {{}}"));
+            assert!(has("Json.equals") && has("are_equal") && !has("Json.set"), "{compares}");
+        }
+        // With `none`, nothing is compared.
+        let gone = checked("fn is_gone(data: &Json) -> bool { return data.get(\"a\") == none || none != data.at(1) }\nfn main() {}");
+        assert!(gone("Json.get") && gone("Json.at") && !gone("Json.equals"));
+        // A function counts also as a value.
+        let value = checked("fn main() {\n    let show: fn(&Json) -> str = Json.to_pretty\n    print(show(&Json.Null))\n}");
+        assert!(value("write_pretty") && !value("Json.set"));
+    }
+
+    /// The same for programs in which nothing is generic and nothing has an `impl`: these take another way through the checker.
+    #[test]
+    fn a_call_counts_in_a_program_without_anything_generic() {
+        for program in [
+            "fn main() { print(path.join(\"a\", \"b\")) }",
+            "fn main() {}\ntest \"joined\" { assert(path.join(\"a\", \"b\") == \"a/b\") }",
+            "fn main() {\n    let both: fn(&str, &str) -> str = path.join\n    print(both(\"a\", \"b\"))\n}",
+            "fn main() {\n    let inside = |name: &str| path.join(\"a\", name)\n    print(inside(\"b\"))\n}",
+            "struct Folder {\n    name: str\n    fn with(&self, name: &str) -> str { return path.join(&self.name, name) }\n}\nfn main() { print(Folder(name: \"a\").with(\"b\")) }",
+            "struct Folder {\n    name: str\n    auto fn close(self) { print(path.join(&self.name, \"b\")) }\n}\nfn main() { let _folder = Folder(name: \"a\") }",
+            "fn or_none(name: &str) -> str? {\n    if name == \"\" { return none }\n    return path.join(\"a\", name)\n}\nfn main() { print(or_none(\"b\") else \"\") }",
+        ] {
+            let project = project_in(&format!("--- main.kr\nimport \"std/path\"\n{program}"));
+            let (program_of, registry, errors) = project.check();
+            assert!(errors.is_empty(), "{program}: {errors:?}");
+            let mut module = crate::ir::lower(&program_of, &registry);
+            assert!(crate::unused::remove_unused_std(&mut module, &registry), "{program}");
+            let left_out = |name: &str| registry.left_out.contains(&format!("std/path::{name}"));
+            assert!(!left_out("join") && left_out("dirname"), "{program}");
+        }
+    }
+
+    /// A program is only checked with the functions of the library that it can call, so a mistake in another one is found here.
+    #[test]
+    fn every_function_of_the_library_is_right() {
+        let modules = stdlib::module_names();
+        assert!(modules.len() > 20, "{modules:?}");
+        let imports: String = modules.iter().map(|name| format!("import \"std/{name}\"\n")).collect();
+        let project = project_in(&format!("--- main.kr\n{imports}fn main() {{}}"));
+        let (program, registry, errors) = project.check_all();
+        assert!(errors.is_empty() && project.errors().next().is_none(), "{errors:?}");
+        assert!(program.left_out.is_none() && registry.left_out.is_empty());
+        // The same program without them leaves out nearly everything.
+        let (program, ..) = project.check();
+        let all: usize = program.items.iter().map(|item| item.functions().len()).sum();
+        let left_out = program.left_out.map_or(0, |functions| functions.len());
+        assert!(left_out > all / 2, "{left_out} of {all}");
+    }
+
+    /// If nothing leads from the public names of the library to one of its functions, only the compiler can call that one. Then
+    /// `also_calls` has to know it.
+    #[test]
+    fn every_function_of_the_library_has_a_way_to_it() {
+        let imports: String = stdlib::module_names().iter().map(|name| format!("import \"std/{name}\"\n")).collect();
+        let project = project_in(&format!("--- main.kr\n{imports}fn main() {{}}"));
+        let (program, mut items, _) = names::join_with_names(&project, false);
+        let public = program.items.iter().filter_map(|item| match item {
+            Item::Fn(f) => f.is_pub.then_some(&f.name),
+            Item::Struct(s) => s.is_pub.then_some(&s.name),
+            Item::Enum(e) => e.is_pub.then_some(&e.name),
+            Item::Trait(t) => t.is_pub.then_some(&t.name),
+            Item::Const(c) => c.is_pub.then_some(&c.name),
+            _ => None,
+        });
+        let public: HashSet<&str> = public.map(|name| &name.name[..]).collect();
+        // As if the program had each of them.
+        for item in items.iter_mut().filter(|item| item.item.as_deref().is_some_and(|name| public.contains(name))) {
+            item.file = 0;
+        }
+        let left_out = names::left_out(&project, &items);
+        let functions = program.items.iter().flat_map(Item::functions).filter(|f| left_out.contains(&f.span));
+        let functions: Vec<_> = functions.map(|f| names::with_shown_paths(&f.key())).collect();
+        assert_eq!(functions, [""; 0]);
+    }
+
+    /// The program with every function of the library left out, also the ones that it calls.
+    fn with_too_much_left_out(rest: &str) -> (Program, TypeRegistry) {
+        let project = project_in(&format!("--- main.kr\n{rest}"));
+        let (mut program, items, errors) = names::join_with_names(&project, false);
+        let in_library = items.iter().filter(|item| project.files[item.file].path.starts_with("<std>"));
+        program.left_out = Some(in_library.flat_map(|item| &item.functions).copied().collect());
+        let (program, registry, errors) = project.check_joined(program, errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        (program, registry)
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the program needs `std/collections::sort[i64]`")]
+    fn a_version_that_was_left_out_is_noticed() {
+        with_too_much_left_out("import { sort } from \"std/collections\"\nfn main() {\n    let mut a = [2, 1]\n    sort(&mut a)\n}");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the program needs `std/path::basename`")]
+    fn an_ordinary_function_that_was_left_out_is_noticed() {
+        let (program, registry) = with_too_much_left_out("import \"std/path\"\nfn main() { print(path.basename(\"a/b\")) }");
+        let mut module = crate::ir::lower(&program, &registry);
+        let _ = crate::unused::remove_unused_std(&mut module, &registry);
+    }
+
+    #[test]
+    fn only_what_the_program_can_call_is_checked() {
+        let left_out = |rest: &str| {
+            let (program, registry, errors) = project_in(&format!("--- main.kr\n{rest}")).check();
+            assert!(errors.is_empty() && registry.missed.is_none(), "{errors:?}");
+            let left_out = program.left_out.as_ref().expect("the program imports something");
+            let functions = program.items.iter().flat_map(Item::functions).filter(|f| left_out.contains(&f.span));
+            functions.map(|f| names::with_shown_paths(&f.key())).collect::<Vec<_>>()
+        };
+        let sort = left_out("import { sort } from \"std/collections\"\nfn main() {\n    let mut a = [2, 1]\n    sort(&mut a)\n}");
+        let has = |name: &str| sort.iter().any(|f| f.ends_with(name));
+        assert!(has("BTreeMap.insert") && has("Deque.new") && has("sort_by") && !has(".sort") && !has("sift_down"), "{sort:?}");
+        // A type counts with all its functions, and with the types in its fields.
+        let set = left_out("import { Set } from \"std/collections\"\nfn all(s: &Set[int]) -> usize { return s.len() }\nfn main() {}");
+        assert!(!set.iter().any(|f| f.contains("Set.")) && set.iter().any(|f| f.contains("BTreeMap.")), "{set:?}");
+        // The `Mutex` stands only in types of the module that this program doesn't use.
+        let method = left_out("import { Method } from \"std/http\"\nfn main() { print(Method.Get) }");
+        assert!(method.iter().any(|f| f.ends_with("Mutex.close")), "{method:?}");
+        // The checker picks these by the types, and nothing else has their names.
+        left_out("import \"std/sync\"\nfn work() {}\nfn risky() fails str {}\nfn one(n: int) {}\nfn main() {\n    sync.spawn(work)\n    sync.wait_each([sync.spawn(work)])\n    sync.wait_each([sync.spawn(risky)]) else e { print(e) }\n    print(sync.catch_panic(one, 1))\n}");
     }
 
     /// The file with the traits of the language has some things that no other file can have, such as `trait From[X]`.

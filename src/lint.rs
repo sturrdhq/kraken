@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Ident, Import, Item, Program};
-use crate::checker::{self, closure_return::CLOSURE_RETURN};
+use crate::checker::{self, closure_return::CLOSURE_RETURN, short_json::FINISHED_JSON};
 use crate::diagnostics::{Failure, to_json, why};
 use crate::format::{Comment, comments, format_source};
 use crate::json::Json;
@@ -17,8 +17,10 @@ use crate::token::{Token, TokenKind};
 
 mod copies;
 mod endless;
+mod json_texts;
 mod lists;
 mod maps;
+mod old_json;
 mod old_names;
 mod pointers;
 mod recheck;
@@ -209,7 +211,9 @@ fn change_of(error: &Diagnostic) -> Option<Fix> {
     let title = line.filter(|_| more.is_none()).map_or("Change this as the help says".to_string(), |line| format!("Write `{line}`"));
     // Until Kraken 0.6.1, the compiler made this copy by itself, so the program does the same as before.
     // Until 0.7.0, the last line of a closure was its value without a `return`.
-    let safe = matches!(error.code, Some("missing-copy" | CLOSURE_RETURN));
+    // Until 0.8.0, `Response.json` took the text of a finished JSON. A program that also needs an `&` was wrong before, too.
+    let was_right = error.code == Some(FINISHED_JSON) && edits.len() == 1;
+    let safe = was_right || matches!(error.code, Some("missing-copy" | CLOSURE_RETURN));
     (!edits.is_empty()).then_some(Fix { title, safe, edits })
 }
 
@@ -404,6 +408,8 @@ fn with_errors(
     lints.extend(senders::advice(program, analysis));
     lints.extend(old_names::advice(src, analysis));
     lints.extend(endless::advice(program, analysis));
+    lints.extend(json_texts::advice(program, analysis));
+    lints.extend(old_json::advice(src, program, analysis));
     remove_allowed(src, &mut lints);
     let lines = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &lines);
@@ -1090,19 +1096,44 @@ fn fix_all(
     let is_formatted = format_source(src).is_ok_and(|new| new == src);
     let mut text = src.to_string();
     let mut total = 0;
+    let has_errors = |lints: &[Lint]| lints.iter().any(|lint| lint.severity == Severity::Error);
     for _ in 0..10 {
         let mut edits: Vec<(Span, String)> = Vec::new();
         let mut applied = 0;
         let lints = check(&text)?;
-        for fix in lints.into_iter().filter_map(|l| l.fix) {
+        let was_right = !has_errors(&lints);
+        let (of_json, others): (Vec<_>, Vec<_>) = lints.into_iter().partition(|lint| lint.rule == old_json::RULE);
+        let mut add = |edits: &mut Vec<(Span, String)>, fix: &Fix| {
             let overlaps = fix.edits.iter().any(|(new, _)| {
                 edits
                     .iter()
                     .any(|(old, _)| new.start <= old.end && old.start <= new.end)
             });
-            if fix.safe && !overlaps {
-                edits.extend(fix.edits);
+            let fits = fix.safe && !overlaps;
+            if fits {
+                edits.extend(fix.edits.iter().cloned());
                 applied += 1;
+            }
+            fits
+        };
+        for fix in others.iter().filter_map(|lint| lint.fix.as_ref()) {
+            add(&mut edits, fix);
+        }
+        // The short form of JSON is another program for the checker. If that one isn't right, only those stay that are. While
+        // there are errors, nobody can tell, so the JSON stays as it is until the others are repaired.
+        let of_json: Vec<&Fix> = of_json.iter().filter_map(|lint| lint.fix.as_ref()).filter(|_| was_right).collect();
+        let before = edits.clone();
+        let taken: Vec<&Fix> = of_json.into_iter().filter(|fix| add(&mut edits, fix)).collect();
+        let is_right = |edits: &[(Span, String)]| check(&apply(&text, edits.to_vec())).is_ok_and(|lints| !has_errors(&lints));
+        if !taken.is_empty() && !is_right(&edits) {
+            applied -= taken.len();
+            edits = before;
+            for fix in taken {
+                let more = [edits.as_slice(), fix.edits.as_slice()].concat();
+                if is_right(&more) {
+                    edits = more;
+                    applied += 1;
+                }
             }
         }
         if applied == 0 {

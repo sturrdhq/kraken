@@ -1,0 +1,114 @@
+// A value that stands where a `Json` is needed becomes one: `let answer: Json = ["ok": true]`. The compiler writes the calls
+// of these functions, see `src/checker/short_json.rs`. So only this module knows what is inside a `Json`.
+
+// lint: allow(unused-function)
+fn object_of(members: [Member]) -> Json { return Json.Object(members) }
+
+// lint: allow(unused-function)
+fn member_of(name: str, value: Json) -> Member { return Member(name: name, value: value) }
+
+// lint: allow(unused-function)
+fn array_of(items: [Json]) -> Json { return Json.Array(items) }
+
+// A large value is made in parts, so that no function of the C code gets too long for clang.
+
+// lint: allow(unused-function)
+fn json_list(count: usize) -> [Json] {
+    let mut all: [Json] = []
+    all.reserve(count)
+    return all
+}
+
+// lint: allow(unused-function)
+fn member_list(count: usize) -> [Member] {
+    let mut all: [Member] = []
+    all.reserve(count)
+    return all
+}
+
+// lint: allow(unused-function)
+fn json_part(all: &mut [Json], make: &mut fn() -> [Json]) { all.append(make()) }
+
+// lint: allow(unused-function)
+fn member_part(all: &mut [Member], make: &mut fn() -> [Member]) { all.append(make()) }
+
+// lint: allow(unused-function)
+fn json_values(all: &mut [Json], values: [Json]) { all.append(values) }
+
+// lint: allow(unused-function)
+fn member_values(all: &mut [Member], values: [Member]) { all.append(values) }
+
+// lint: allow(unused-function)
+fn null_of() -> Json { return Json.Null }
+
+// lint: allow(unused-function)
+fn no_json() -> Json? { return none }
+
+// lint: allow(unused-function)
+fn some_json(value: Json) -> Json? { return value }
+
+// lint: allow(unused-function)
+fn bool_of(value: bool) -> Json { return Json.Bool(value) }
+
+// lint: allow(unused-function)
+fn text_of(text: str) -> Json { return Json.Str(text) }
+
+// lint: allow(unused-function)
+fn letter_of(letter: char) -> Json { return Json.Str(f"{letter}") }
+
+// lint: allow(unused-function)
+fn int_of(value: int) -> Json { return Json.Int(value) }
+
+// The larger numbers keep all of their digits. `parse` reads them in the same way.
+
+// lint: allow(unused-function)
+fn u64_of(value: u64) -> Json {
+    if value <= int.max as u64 { return Json.Int(value as int) }
+    return Json.BigInt(BigInt(digits: f"{value}"))
+}
+
+// lint: allow(unused-function)
+fn i128_of(value: i128) -> Json {
+    if value >= int.min as i128 && value <= int.max as i128 { return Json.Int(value as int) }
+    return Json.BigInt(BigInt(digits: f"{value}"))
+}
+
+// lint: allow(unused-function)
+fn u128_of(value: u128) -> Json {
+    if value <= int.max as u128 { return Json.Int(value as int) }
+    return Json.BigInt(BigInt(digits: f"{value}"))
+}
+
+// lint: allow(unused-function)
+fn num_of(value: float) -> Json { return Json.Num(value) }
+
+// lint: allow(unused-function)
+fn num32_of(value: f32) -> Json { return Json.Num(same_digits(value)) }
+
+/// Makes a `Json` of any value, and takes it apart for that. So its texts move. The JSON is the same as from `stringify`.
+// lint: allow(unused-function)
+fn value_of[T](value: T) -> Json { return take_value(value, 0) }
+
+/// The same for a value that somebody else still needs: `["user": user.copy()]` copies its texts only once.
+// lint: allow(unused-function)
+fn copy_of[T](value: &T) -> Json { return copy_value(value, 0) }
+
+/// Makes a `Json` of a value inside of another one. `level` is how many are around it.
+// lint: allow(unused-function, unused-parameter)
+fn take_value[T](value: T, level: int) -> Json {
+    // The compiler writes this for each type. See `src/checker/json/value.rs`.
+    return Json.Null
+}
+
+// lint: allow(unused-function, unused-parameter)
+fn copy_value[T](value: &T, level: int) -> Json {
+    // The compiler writes this for each type too.
+    return Json.Null
+}
+
+/// The name that `key` is in an object: a number, or a type that is a text in JSON.
+// lint: allow(unused-function, unused-parameter)
+fn name_of[K](key: &K) -> str {
+    // The compiler writes this for each type.
+    return str("")
+}

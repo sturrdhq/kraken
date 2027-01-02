@@ -1,0 +1,582 @@
+Mistakes in a value that stands where a `Json` is needed.
+
+=== a_text_from_a_variable
+import { Json } from "std/json"
+
+fn answer(name: &str) -> Json { return ["name": name] }
+
+fn main() { print(answer("a").to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&str`
+//> a `Json` has a text of its own, and a `&str` only points to one
+//> fn answer(name: &str) -> Json { return ["name": name.copy()] }
+
+=== a_text_behind_a_pointer
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn answer(user: &User) -> Json { return [user.name] }
+
+fn main() { print(answer(&User(name: "a")).to_text()) }
+//> cannot move `str` through a pointer
+//> copy it with `.copy()`
+
+=== a_text_that_is_used_twice
+import { Json } from "std/json"
+
+fn answer(name: str) -> Json { return ["a": name, "b": name] }
+
+fn main() { print(answer("a").to_text()) }
+//> `name` was already moved
+//> fn answer(name: str) -> Json { return ["a": name.copy(), "b": name] }
+
+=== one_arm_needs_a_copy
+import { Json } from "std/json"
+
+fn answer(yes: bool, name: &str) -> Json { return yes ? "a" : name }
+
+fn main() { print(answer(true, "a").to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&str`
+//> fn answer(yes: bool, name: &str) -> Json { return yes ? "a" : name.copy() }
+
+=== what_a_map_has_needs_a_copy
+import { Json } from "std/json"
+
+fn answer(names: &[str: str]) -> Json { return ["a": names.get("a") else none] }
+
+fn main() { print(answer(&["a": "b"]).to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&str`
+//> fn answer(names: &[str: str]) -> Json { return ["a": names.get("a").copy() else none] }
+
+=== a_json_behind_a_pointer
+import { Json } from "std/json"
+
+fn answer(data: &Json) -> Json { return ["inner": data] }
+
+fn main() { print(answer(&[1]).to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&std/json.Json`
+//> fn answer(data: &Json) -> Json { return ["inner": data.copy()] }
+
+=== the_same_name_twice
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = ["a": 1, "b": ["a": 2], "a": 3]
+    print(data.to_text())
+}
+//> this object already has the name "a"
+//> the first one
+//> leave out one of them, or give it another name
+
+=== a_name_without_quotes
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = [ok: true, "b": 1]
+    print(data.to_text())
+}
+//> cannot find variable `ok`
+//> the name of a value in an object stands in quotes
+//> let data: Json = ["ok": true, "b": 1]
+
+=== a_name_from_a_variable
+import { Json } from "std/json"
+
+fn answer(key: &str) -> Json { return [key: 1] }
+
+fn main() { print(answer("a").to_text()) }
+//> type mismatch: expected `str`, found `&str`
+//> fn answer(key: &str) -> Json { return [key.copy(): 1] }
+
+=== a_function_is_no_json
+import { Json } from "std/json"
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn main() {
+    let data: Json = ["a": [1, twice]]
+    print(data.to_text())
+}
+//> JSON has nothing for a `fn(int) -> int`, so it can't be written as JSON
+
+=== a_variable_behind_a_pointer_to_a_json
+import { Json } from "std/json"
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() {
+    let n = 5
+    show(&n)
+}
+//> type mismatch: expected `&std/json.Json`, found `&int`
+
+=== no_type_says_that_it_is_json
+fn main() {
+    let data = ["a": 1, "b": "c"]
+    print(data.len())
+}
+//> type mismatch: expected `int`, found `&str`
+
+=== a_mistake_deep_inside_is_marked_there
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = ["a": [1, ["b": missing]]]
+    print(data.to_text())
+}
+//> cannot find variable `missing`
+//> main.kr:4:38
+
+=== both_sides_of_an_else_with_a_type_that_does_not_fit
+import { Json } from "std/json"
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn main() {
+    let f = [twice]
+    let data: Json = f.get(0) else none
+    print(data.to_text())
+}
+//> type mismatch: expected `std/json.Json`
+
+=== a_json_before_else_needs_a_copy
+import { Json } from "std/json"
+
+fn answer(body: &Json) -> Json { return ["name": body.get("name") else none] }
+
+fn main() { print(answer(&["name": "a"]).to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&std/json.Json`
+//> a `Json` has values of its own, and a `&std/json.Json` only points to one
+//> fn answer(body: &Json) -> Json { return ["name": body.get("name").copy() else none] }
+
+=== none_after_a_json_that_can_be_missing
+import { Json } from "std/json"
+
+fn find(n: int) -> Json? { return n > 0 ? n : none }
+
+fn answer(n: int, yes: bool) -> Json? { return find(n) else (yes ? "a" : none) }
+
+fn main() { print(answer(0, true)) }
+//> a `none` from here could mean two things
+//> no value at all, or a null in the JSON
+//> for null, put the value into a variable that is a `Json` first. For no value, use an `if let`
+
+=== none_after_a_json_and_no_type
+import { Json } from "std/json"
+
+fn find(n: int) -> Json? { return n > 0 ? n : none }
+
+fn main() { let a = find(1) else none
+    print(a) }
+//> this `none` could mean two things
+//> for null, put the value into a variable that is a `Json` first. For no value, leave out the `else`
+
+=== none_at_the_end_of_an_else_block
+import { Json } from "std/json"
+
+fn read(n: int) -> Json fails str { if n < 1 { fail "low" }
+    return n }
+
+fn main() { let a = read(1) else e { print(e)
+        none }
+    print(a) }
+//> this `none` could mean two things
+//> For no value, write `if let value = read(1) { value } else _ { none }`
+
+=== none_beside_a_json
+import { Json } from "std/json"
+
+fn main() { let data: Json = 1
+    print([data, none]) }
+//> this `none` could mean two things
+//> say with a type what these are: with `Json` it is null, and with `Json?` no value
+
+=== none_beside_a_json_in_a_map
+import { Json } from "std/json"
+
+fn main() { let data: Json = 1
+    print(["a": data, "b": none]) }
+//> this `none` could mean two things
+//> say with a type what these are: with `Json` it is null, and with `Json?` no value
+
+=== an_optional_where_an_optional_json_is_needed
+import { Json } from "std/json"
+
+fn answer(name: str?) -> Json? { return name }
+
+fn main() { print(answer("a")) }
+//> type mismatch: expected `std/json.Json?`, found `str?`
+//> an empty one could mean two things here: no value at all, or a null in the JSON
+
+=== an_own_struct_behind_a_pointer
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn answer(user: &User) -> Json { return ["user": user] }
+
+fn main() { print(answer(&User(name: "a"))) }
+//> type mismatch: expected `std/json.Json`, found `&User`
+//> a `Json` has values of its own, and a `&User` only points to one
+//> fn answer(user: &User) -> Json { return ["user": user.copy()] }
+
+=== a_list_behind_a_pointer
+import { Json } from "std/json"
+
+struct User { tags: [str] }
+
+fn answer(user: &User) -> Json { return ["tags": &user.tags] }
+
+fn main() { print(answer(&User(tags: []))) }
+//> type mismatch: expected `std/json.Json`, found `&[str]`
+//> fn answer(user: &User) -> Json { return ["tags": user.tags.copy()] }
+
+=== what_a_map_has_can_be_copied_if_it_is_there
+import { Json } from "std/json"
+
+fn answer(names: &[str: str]) -> Json { return ["a": names.get("a")] }
+
+fn main() { print(answer(&["a": "b"])) }
+//> type mismatch: expected `std/json.Json`, found `&str?`
+//> copy the text, if there is one:
+//> fn answer(names: &[str: str]) -> Json { return ["a": names.get("a").copy()] }
+
+=== an_own_value_that_is_used_later
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn main() { let user = User(name: "a")
+    let data: Json = ["user": user]
+    print(user.name, data) }
+//> `user` was already moved
+
+=== a_function_has_no_json
+import { Json } from "std/json"
+
+fn number() -> int { return 3 }
+
+fn main() { let data: Json = ["run": number]
+    print(data) }
+//> JSON has nothing for a `fn() -> int`, so it can't be written as JSON
+
+=== a_field_without_json
+import { Json } from "std/json"
+
+struct Work { name: str, run: fn() -> int }
+
+fn answer(work: Work) -> Json { return ["work": work] }
+
+fn main() { print(answer(Work(name: "a", run: || 1))) }
+//> `Work` can't be written as JSON because of its field `run`
+//> JSON has nothing for a `fn() -> int`
+
+=== a_variable_where_a_pointer_to_a_json_is_needed
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() { let user = User(name: "a")
+    show(&user) }
+//> type mismatch: expected `&std/json.Json`, found `&User`
+//> make the JSON of a copy:
+//>     show(&user.copy()) }
+
+=== a_name_that_is_no_text
+import { Json } from "std/json"
+
+fn main() { let data: Json = [1.5: 1]
+    print(data) }
+//> type mismatch: expected `str`, found `float`
+//> fn main() { let data: Json = [f"{1.5}": 1]
+
+=== two_kinds_of_none
+import { Json } from "std/json"
+
+fn answer(n: int??) -> Json { return n }
+
+fn main() { print(answer(none)) }
+//> a `int??` has two kinds of `none`, and JSON only has `null`, so it can't be written as JSON
+
+=== a_type_without_a_limit
+import { Json } from "std/json"
+import "std/json"
+
+fn answer[T: Equatable, U](a: T, b: U) -> Json { return ["same": a == a, "b": a] }
+
+fn main() { print(answer(1, 2)) }
+//> no limit says that a `T` has JSON
+
+=== a variable of another type is not compared
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = 1
+    let n = 1
+    print(data == n)
+}
+//> cannot compare `std/json.Json` and `int` with `==`
+//> a `Json` is only compared with another one, so make one of `n` first: `let wanted: Json = n`
+
+=== a text in a variable is not compared
+import { Json } from "std/json"
+
+fn same(data: &Json, name: &str) -> bool { return data == name }
+
+fn main() { print(same(&1, "a")) }
+//> cannot compare `&std/json.Json` and `&str` with `==`
+//> `let wanted: Json = name.copy()`
+
+=== a json that can be missing is not compared with a value
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = ["a": 1]
+    print(data.get("a") == 1)
+}
+//> cannot compare `&std/json.Json?` and `std/json.Json` with `==`
+//> `data.get("a")` can be `none`. To compare its value, write `if let value = data.get("a") { ... }`
+
+=== a mistake in what is compared
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = ["a": 1]
+    let name = str("Ada")
+    print(data == ["a": &name])
+}
+//> a `Json` has a text of its own, and a `&str` only points to one
+//> print(data == ["a": name.copy()])
+
+=== a json has no order
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = 1
+    print(data < 1)
+}
+//> cannot compare `std/json.Json` and `int` with `<`
+
+=== a new list needs a sign for a pointer
+import { Json } from "std/json"
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() { show([1]) }
+//> type mismatch: expected `&std/json.Json`, found `[int]`
+//> the function only reads this value, so write a `&` in front
+//> fn main() { show(&[1]) }
+
+=== a new struct needs a sign for a pointer
+import { Json } from "std/json"
+
+struct User { id: int }
+
+fn make() -> User { return User(id: 1) }
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() { show(make()) }
+//> type mismatch: expected `&std/json.Json`, found `User`
+//> fn main() { show(&make()) }
+
+=== a map with different values could be a json
+import { Json } from "std/json"
+
+fn main() {
+    let data = ["a": 1, "b": "c"]
+    print(data)
+}
+//> type mismatch: expected `int`, found `&str`
+//> the values of a map all have one type. In JSON they don't have to, so say that this is a `Json`:
+//> let data: Json = ["a": 1, "b": "c"]
+
+=== the same without the import
+fn main() {
+    let mut data = [["a": 1, "b": none]]
+    print(data)
+}
+//> type mismatch: expected `int`, found `_?`
+//> which comes from `import { Json } from "std/json"`
+//> let mut data: Json = [["a": 1, "b": none]]
+
+=== a map that is no json either
+import { Json } from "std/json"
+
+struct Job { run: fn() -> int }
+
+fn one() -> int { return 1 }
+
+fn main() {
+    let data = ["a": 1, "b": Job(run: one)]
+    print(data.len())
+}
+//> type mismatch: expected `int`, found `Job`
+
+=== a text in a closure needs a copy
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn main() {
+    let users = [User(name: "Ada")]
+    let data: Json = ["names": users.map(|u| &u.name)]
+    print(data)
+}
+//> a `Json` has a text of its own, and a `&str` only points to one
+//> let data: Json = ["names": users.map(|u| u.name.copy())]
+
+=== a closure that is no json stays a map
+import { Json } from "std/json"
+
+fn main() {
+    let data: [str] = [1, 2].map(|n| ["id": n])
+    print(data)
+}
+//> type mismatch: expected `str`, found `[&str: int]`
+
+=== a pointer beside other values in stringify
+import "std/json"
+
+struct User { id: int }
+
+fn main() {
+    let user = User(id: 1)
+    print(json.stringify(&["user": &user, "ok": true]))
+}
+//> a `Json` has values of its own, and a `&User` only points to one
+//> print(json.stringify(&["user": user.copy(), "ok": true]))
+
+=== stringify only reads
+import "std/json"
+
+fn main() { print(json.stringify(["a": 1, "b": "c"])) }
+//> the function only reads this value, so write a `&` in front
+//> fn main() { print(json.stringify(&["a": 1, "b": "c"])) }
+
+=== a number is no name
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = [1.5: "a"]
+    print(data)
+}
+//> type mismatch: expected `str`, found `float`
+//> let data: Json = [f"{1.5}": "a"]
+
+=== none_after_a_json_that_can_fail
+import { Json } from "std/json"
+
+fn load(n: int) -> Json fails str { if n == 0 { fail "no" }
+    return [n] }
+
+fn main() {
+    let m: Json? = load(0) else _ { none }
+    print(m.is_some())
+}
+//> this `none` could mean two things
+//> for null, put the value into a variable that is a `Json` first. For no value, write `if let value = load(0) { value } else _ { none }`
+=== a pointer that can fail, with another value after the else
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn find(all: &[User], n: int) -> &User fails str { if n < 0 { fail "low" }
+    return &all[n] }
+
+fn show(all: &[User], n: int) -> Json {
+    return ["user": find(all, n) else why { ["why": why] }]
+}
+
+fn main() { print(show(&[User(name: "a")], 0).to_text()) }
+//> expected `std/json.Json`, found `&User`
+//> return ["user": if let value = find(all, n) { value.copy() } else why { ["why": why] }]
+=== the same without a block
+import { Json } from "std/json"
+
+fn name(word: &str) -> &str fails str { if word == "" { fail "empty" }
+    return word }
+
+fn show(word: &str) -> Json {
+    return ["name": name(word) else none]
+}
+
+fn main() { print(show("a").to_text()) }
+//> expected `std/json.Json`, found `&str`
+//> return ["name": if let value = name(word) { value.copy() } else _ { none }]
+=== a pointer that can fail and be missing
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn find(all: &[User], n: int) -> &User? fails str { if n < 0 { fail "low" }
+    return all.get(n as usize) }
+
+fn show(all: &[User], n: int) -> Json {
+    return ["user": find(all, n) else why { ["why": why] }]
+}
+
+fn main() { print(show(&[User(name: "a")], 0).to_text()) }
+//> handle the error first, with `let found = ... else err { ... }`. Then copy what was found: `found.copy()`
+=== a block without the json that is needed
+import { Json } from "std/json"
+
+fn load(n: int) -> int? fails str { if n < 0 { fail "low" }
+    return n }
+
+fn main() {
+    let data: Json = load(1) else why { print(why) }
+    print(data.to_text())
+}
+//> this block has to give a value of type `std/json.Json`, or leave
+//> such as `else why { ...; none }`
+=== a finished text in an answer
+import { Response, Status } from "std/http"
+
+fn answer(body: &str) -> Response { return Response.json(Status.Ok, body) }
+
+fn main() { print(answer("1").body.len()) }
+//> this text would become one JSON text, in quotes, because `Response.json` takes a `Json`
+//> for a text that is JSON already, use `Response.json_text`
+//> return Response.json_text(Status.Ok, body)
+=== a finished text of its own in an answer
+import { Json } from "std/json"
+import { Response, Status } from "std/http"
+
+fn main() {
+    let data: Json = ["a": 1]
+    let text = data.to_text()
+    print(Response.json(Status.Ok, text).body.len())
+}
+//> print(Response.json_text(Status.Ok, &text).body.len())
+=== a text in quotes in an answer
+import "std/http"
+
+fn main() { print(http.Response.json(http.Status.Ok, "{\"ok\": true}").body.len()) }
+//> print(http.Response.json_text(http.Status.Ok, "{\"ok\": true}").body.len())
+=== two texts in an answer
+import { Response, Status } from "std/http"
+
+fn answer(is_empty: bool) -> Response { return Response.json(Status.Ok, is_empty ? "[]" : "[1]") }
+
+fn main() { print(answer(true).body.len()) }
+//> this text would become one JSON text, in quotes, because `Response.json` takes a `Json`
+//> return Response.json_text(Status.Ok, is_empty ? "[]" : "[1]")
+=== two texts of their own in an answer
+import { Response, Status } from "std/http"
+
+fn answer(text: &str, is_empty: bool) -> Response {
+    return Response.json(Status.Ok, if is_empty { str("[]") } else { text.copy() })
+}
+
+fn main() { print(answer("[1]", true).body.len()) }
+//> return Response.json_text(Status.Ok, &(if is_empty { str("[]") } else { text.copy() }))
+=== a text that was just made in an answer
+import { Response, Status } from "std/http"
+
+fn answer(n: int) -> Response { return Response.json(Status.Ok, f"[{n}]") }
+
+fn main() { print(answer(1).body.len()) }
+//> return Response.json_text(Status.Ok, f"[{n}]")

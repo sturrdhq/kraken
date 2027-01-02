@@ -426,6 +426,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`join`](std-path.md#join) | `std/path` · Puts `path` after `folder`, with one `/` between them. |
 | [`join_inside`](std-path.md#join_inside) | `std/path` · Puts `path` after `folder`, or returns `none` if that could be a place outside `folder`. |
 | [`Json`](std-json.md#json) | `std/json` · A JSON value. |
+| [`Json.add`](std-json.md#jsonadd) | `std/json` · Puts a name and its value at the end of an object, without a look at the names that are there. |
 | [`Json.as_array`](std-json.md#jsonas_array) | `std/json` · The items of an `Array`, or `none`. |
 | [`Json.as_bool`](std-json.md#jsonas_bool) | `std/json` · The value of a `Bool`, or `none`. |
 | [`Json.as_int`](std-json.md#jsonas_int) | `std/json` · Returns an `Int`, or a `Num` that is whole and small enough to be exact, up to 9007199254740991. |
@@ -433,9 +434,18 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Json.as_object`](std-json.md#jsonas_object) | `std/json` · The members of an `Object`, or `none`. |
 | [`Json.as_str`](std-json.md#jsonas_str) | `std/json` · The text of a `Str`, or `none`. |
 | [`Json.at`](std-json.md#jsonat) | `std/json` · Returns a value of an array, or `none` if this isn't an array or it is shorter. |
+| [`Json.at_mut`](std-json.md#jsonat_mut) | `std/json` · Returns a value of an array to change it, or `none` if this isn't an array or it is shorter. |
 | [`Json.from_digits`](std-json.md#jsonfrom_digits) | `std/json` · Reads a whole number of any size, as it can be in JSON. |
 | [`Json.get`](std-json.md#jsonget) | `std/json` · Returns the value with this name, or `none` if this isn't an object or it has no such name. |
+| [`Json.get_mut`](std-json.md#jsonget_mut) | `std/json` · Returns the value with this name to change it, or `none` if this isn't an object or it has no such name. |
 | [`Json.is_null`](std-json.md#jsonis_null) | `std/json` · Whether this is `null`. |
+| [`Json.items`](std-json.md#jsonitems) | `std/json` · The values of an array. |
+| [`Json.kind`](std-json.md#jsonkind) | `std/json` · Says what this is, and gives what is in it, without a copy. |
+| [`Json.len`](std-json.md#jsonlen) | `std/json` · How many values are in an array or an object. |
+| [`Json.members`](std-json.md#jsonmembers) | `std/json` · The names and values of an object. |
+| [`Json.push`](std-json.md#jsonpush) | `std/json` · Puts a value at the end of an array: `data.push(5)`. |
+| [`Json.remove`](std-json.md#jsonremove) | `std/json` · Takes a name out of an object and returns its value, or `none` if this isn't an object or it has no such name. |
+| [`Json.set`](std-json.md#jsonset) | `std/json` · Gives a name of an object this value: `data.set("port", 8080)`. |
 | [`Json.to_pretty`](std-json.md#jsonto_pretty) | `std/json` · Writes the value over several lines, with two spaces for each level. |
 | [`Json.to_text`](std-json.md#jsonto_text) | `std/json` · Writes the value on one line, without spaces. |
 
@@ -444,6 +454,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | Name | What it is |
 | :--- | :--- |
 | [`KeyValue`](std-json.md#keyvalue) | `std/json` · One of the `Members` of an object. |
+| [`Kind`](std-json.md#kind) | `std/json` · What a `Json` is, and what is in it. |
 
 ## L
 
@@ -690,7 +701,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Response.error`](std-http.md#responseerror) | `std/http` · A short text with the number and name of the status, such as `404 Not Found`. |
 | [`Response.file`](std-http.md#responsefile) | `std/http` · Sends what is in a file. |
 | [`Response.html`](std-http.md#responsehtml) | `std/http` · The caller has to use `escape_html` for all text in it that isn't its own. |
-| [`Response.json`](std-http.md#responsejson) | `std/http` · A response with JSON. |
+| [`Response.json`](std-http.md#responsejson) | `std/http` · Sends a value as JSON. |
+| [`Response.json_text`](std-http.md#responsejson_text) | `std/http` · Sends a text that is JSON already, such as one from `json.stringify` or from a file. |
 | [`Response.keeps_open`](std-http.md#responsekeeps_open) | `std/http` · Whether the connection can be used again after this response to `request`. |
 | [`Response.new`](std-http.md#responsenew) | `std/http` · A response without content. |
 | [`Response.redirect`](std-http.md#responseredirect) | `std/http` · Sends the browser to another address. |

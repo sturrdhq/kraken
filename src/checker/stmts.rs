@@ -1,3 +1,4 @@
+use super::short_json::wants_json;
 use super::*;
 use crate::types::{CHANNEL, SENDER};
 
@@ -201,7 +202,11 @@ impl<'a> FnChecker<'a> {
                 let around = std::mem::replace(&mut self.let_else, of_let);
                 let of_closure = matches!(value.kind, ExprKind::Closure(_)).then(|| name.name.clone());
                 let around_closure = std::mem::replace(&mut self.named_closure, of_closure);
+                let reported = self.diagnostics.len();
                 let mut val_info = self.check_expr(value, annotated.as_ref());
+                if annotated.is_none() && self.diagnostics.len() > reported {
+                    self.could_be_json(name, value, reported);
+                }
                 self.named_closure = around_closure;
                 self.let_else = around;
                 if self.has_nothing && val_info.ty == Type::Void && annotated.is_none() {
@@ -232,9 +237,11 @@ impl<'a> FnChecker<'a> {
 
                 self.consume_value(&val_info, value.span);
 
-                // `let d = &mut dice()` has an error already.
+                // `let d = &mut dice()` has an error already, and so has `let d = if .. { &dice() } else { .. }`.
                 let is_reported = |d: &Diagnostic| {
-                    d.code == Some(CHANGED_TEMPORARY) && value.span.start <= d.span.start && d.span.end <= value.span.end
+                    matches!(d.code, Some(CHANGED_TEMPORARY | "block-borrows-local"))
+                        && value.span.start <= d.span.start
+                        && d.span.end <= value.span.end
                 };
                 if val_info.value_depth > self.block_depth && !self.diagnostics.iter().any(is_reported) {
                     let found = if matches!(value.kind, ExprKind::Format(_)) {
@@ -1536,12 +1543,12 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The same for a `value` that is written there.
-    pub(super) fn check_value_type(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr) -> Type {
+    pub(super) fn check_value_type(&mut self, expected: &Type, actual: &mut ExprInfo, value: &'a Expr) -> Type {
         self.check_type(expected, actual, Some(value), value.span, Wanted::Here)
     }
 
     /// The same for a `value` that has to have the type of a parameter or of the result.
-    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr, wanted: Wanted) -> Type {
+    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &'a Expr, wanted: Wanted) -> Type {
         self.check_type(expected, actual, Some(value), value.span, wanted)
     }
 
@@ -1549,7 +1556,7 @@ impl<'a> FnChecker<'a> {
         &mut self,
         expected: &Type,
         actual: &mut ExprInfo,
-        value: Option<&Expr>,
+        value: Option<&'a Expr>,
         span: Span,
         wanted: Wanted,
     ) -> Type {
@@ -1559,6 +1566,9 @@ impl<'a> FnChecker<'a> {
             if *expected != actual.ty {
                 self.add_new_views(expected, &mut actual.borrowed_vars);
             }
+            return expected.clone();
+        }
+        if wants_json(expected) && value.is_some_and(|value| self.becomes_json(expected, actual, value)) {
             return expected.clone();
         }
         let after = ExprInfo {

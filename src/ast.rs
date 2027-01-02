@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::sync::{Arc, OnceLock};
 
@@ -17,6 +17,12 @@ pub struct Program {
     /// Where a name ends that is another one because of an `as`: `Settings` with `import { Opts as Settings }`, and
     /// `web.Opts` with `import "net" as web`.
     pub renamed: HashSet<usize>,
+    /// Functions of the library that take a `Json` now, and took its text before. For the place of the name of each one,
+    /// this is the function that takes the text. See `names::goes_to`.
+    pub text_goes_to: HashMap<usize, String>,
+    /// The functions of the standard library that nothing in the program leads to (see `names::left_out`). `None` if all of
+    /// them have to be checked.
+    pub left_out: Option<HashSet<Span>>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or

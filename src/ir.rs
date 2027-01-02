@@ -1146,7 +1146,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
                 }
             }
         }
-        for f in item.functions() {
+        for f in item.functions().iter().filter(|f| !registry.left_out.contains(&f.key())) {
             let f = if in_place.is_empty() { f } else { in_place.get(&f.key()).copied().unwrap_or(f) };
             let mut lowerer = FnLowerer::new(registry, f);
             let shows = |owner: &str| registry.own_string(owner) == Some(&f.name.name);

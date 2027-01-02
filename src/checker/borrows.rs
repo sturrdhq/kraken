@@ -1587,6 +1587,7 @@ impl<'a> FnChecker<'a> {
                 self.vars[root].move_state = MoveState::Moved(span);
                 self.vars[root].moved_parts.clear();
                 self.vars[root].holds_borrows.clear();
+                self.findings.gone.push(span);
             }
             PlaceKind::ThroughIndex | PlaceKind::ThroughArrayIndex => {
                 let found = Diagnostic::error(format!("cannot move `{}` out of a container", info.ty), span)
@@ -1618,6 +1619,7 @@ impl<'a> FnChecker<'a> {
                     self.move_part(root, &place.fields, span);
                 }
                 self.findings.moved_fields.insert(span);
+                self.findings.gone.push(span);
             }
         }
     }

@@ -17,7 +17,7 @@ fn show(text: &str, before: Json) -> Json {
     print(&short)
     print(&long)
     if !reads_back(&short, &value) || !reads_back(&long, &value) { print("another value") }
-    when &value {
+    when value.kind() {
         Int(_) { show_number("Int", text, &value) }
         BigInt(_) { show_number("BigInt", text, &value) }
         Num(_) { show_number("Num", text, &value) }
@@ -30,10 +30,12 @@ fn show(text: &str, before: Json) -> Json {
 
 fn show_number(kind: &str, text: &str, value: &Json) {
     let whole = value.as_int()
-    let float_text = Json.Num(value.as_num() else float.nan).to_text()
+    let number: Json = value.as_num() else float.nan
     let same = Json.from_digits(text)
-    print(kind, whole.is_some() ? f"{whole else 0}" : str("none"), float_text)
-    print("from digits:", same.is_none() ? str("none") : (same else Json.Null).to_text())
+    print(kind, whole.is_some() ? f"{whole else 0}" : str("none"), number.to_text())
+    let is_none = same.is_none()
+    let made: Json = same else none
+    print("from digits:", is_none ? str("none") : made.to_text())
 }
 
 fn reads_back(text: &str, value: &Json) -> bool {
@@ -47,7 +49,7 @@ fn main() {
         return
     }
     let mut at = 0usize
-    let mut value = Json.Null
+    let mut value: Json = none
     while at < texts.len() {
         let start = at + (texts[at..texts.len()].find("\n") else 0) + 1
         let length = (texts[at..start - 1].parse_int() else 0) as usize

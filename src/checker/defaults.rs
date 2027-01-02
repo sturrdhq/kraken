@@ -19,7 +19,7 @@ use super::stmts::is_assignable;
 use super::temporary::name_with_length;
 use super::traits::is_name_of;
 use super::wording::{count, or_similar, short};
-use super::{FnChecker, is_builtin_type, json};
+use super::{FnChecker, is_builtin_type, json, short_json};
 
 /// The hidden places of default values in a function have the numbers from here on. The others that the checker makes are
 /// smaller.
@@ -28,7 +28,7 @@ pub(super) const FIRST_PLACE: usize = 1 << 16;
 /// True for a part of a default value that was put into a call. It was checked where it is written, and what is private there
 /// can be used there.
 pub(super) fn is_put_in(span: Span) -> bool {
-    span.hidden_number().is_some_and(|n| n >= FIRST_PLACE)
+    span.hidden_number().is_some_and(|n| (FIRST_PLACE..short_json::FIRST_PLACE).contains(&n))
 }
 
 /// The same for the ones in the code that reads JSON. A struct in one of them can leave out something as well, and that has
@@ -51,12 +51,12 @@ pub(super) struct LeftOut {
 }
 
 /// Gives out hidden places. Each has a number of its own in this function.
-struct Copies<'n> {
-    next: &'n mut usize,
+pub(super) struct Copies<'n> {
+    pub(super) next: &'n mut usize,
 }
 
 impl Copies<'_> {
-    fn place(&mut self, call: Span) -> Span {
+    pub(super) fn place(&mut self, call: Span) -> Span {
         *self.next += 1;
         call.shown().hidden(*self.next - 1)
     }
@@ -413,21 +413,22 @@ impl<'a> FnChecker<'a> {
 
     /// The message for a function that is used as a value, where the type `wanted` has only the parameters without default
     /// values. Whoever calls the value can't know them.
-    /// `at` is the place of the function, and `is_all` is true if that is all of it, without a type in front or brackets behind.
-    pub(super) fn takes_fewer(&self, sig: &FnSig, wanted: &Type, own: &Type, (at, is_all): (Span, bool)) -> Option<Diagnostic> {
+    /// `at` is the place of its name, and `whole` also has a type in front and brackets behind.
+    pub(super) fn takes_fewer(&self, sig: &FnSig, wanted: &Type, own: &Type, (at, whole): (Span, Span)) -> Option<Diagnostic> {
         let given = wanted.as_fn()?.params.len();
         let left_out = sig.params.get(given..)?;
         if left_out.is_empty() || !left_out.iter().all(|(.., place)| self.registry.defaults.contains_key(place)) {
             return None;
         }
         let names: Vec<&str> = sig.params[..given].iter().map(|(name, ..)| name.trim_start_matches('_')).collect();
-        let names = names.join(", ");
         let found = Diagnostic::error(format!("type mismatch: expected `{wanted}`, found `{own}`"), at).with_code("type-mismatch");
-        Some(if is_all {
-            in_closure(found, &names, at)
-        } else {
-            found.with_note(NO_DEFAULTS).with_help(format!("write a closure that calls it: `|{names}| {}({names})`", sig.name))
-        })
+        let ["self", others @ ..] = &names[..] else { return Some(in_closure(found, &names.join(", "), whole)) };
+        // `Door.width` with a door is `door.width()`.
+        let door = if others.contains(&"it") { "value" } else { "it" };
+        let mut found = in_closure(found, &others.join(", "), whole);
+        let names: Vec<&str> = [door].iter().chain(others).copied().collect();
+        found.change[0] = (Span::new(whole.start, at.start), format!("|{}| {door}.", names.join(", ")));
+        Some(found)
     }
 
     /// Adds the closure to write if a method gives one item to `function`, and all other parameters have default values.

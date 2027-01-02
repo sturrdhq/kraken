@@ -1,13 +1,26 @@
 /// A JSON value. `parse` reads one from text, and `to_text` and `to_pretty` write it.
 ///
 /// An object keeps its members in the order they were read or added, so a value always gives the same
-/// text. `==` compares that order as well.
+/// text. `==` doesn't compare that order: two objects are equal if they have the same names with the same
+/// values. Of a name that is there twice, only the last one counts, as in `get`. The order in an array
+/// counts.
 ///
 /// A number without a `.` and an `e` is whole, and it always keeps all its digits. It is an `Int`, or a
 /// `BigInt` if it doesn't fit in an `int`. Every other number is a `Num`, and so is `-0`.
 ///
 /// `==` compares an `Int` and a `Num` by their exact value, so `5` and `5.0` are equal. A `BigInt` is only
 /// equal to a `BigInt` with the same digits, and never to a `Num`.
+///
+/// `kind()` says what a value is, and gives what is in it:
+///
+/// ```
+/// when data.kind() {
+///     Object(members) { for member in members { print(member.name, member.value) } }
+///     Array(items) { print(items.len()) }
+///     Str(text) { print(text) }
+///     _ { print("something else") }
+/// }
+/// ```
 pub enum Json {
     Null
     Bool(value: bool)
@@ -17,6 +30,46 @@ pub enum Json {
     Str(text: str)
     Array(items: [Json])
     Object(members: [Member])
+
+    /// Says what this is, and gives what is in it, without a copy. See `Kind`.
+    pub fn kind(&self) -> Kind {
+        when self {
+            Bool(value) { return Kind.Bool(value) }
+            Int(value) { return Kind.Int(value) }
+            BigInt(value) { return Kind.BigInt(value.digits()) }
+            Num(value) { return Kind.Num(value) }
+            Str(text) { return Kind.Str(text) }
+            Array(items) { return Kind.Array(items) }
+            Object(members) { return Kind.Object(members) }
+            // Only null is left. With its name here, clang makes one more jump for a `when data.kind()` that has a `_`.
+            _ { return Kind.Null }
+        }
+    }
+
+    /// The values of an array. For anything else, there are none, so a loop over them has no rounds.
+    pub fn items(&self) -> &[Json] {
+        when self {
+            Array(items) { return items }
+            _ { return nothing() }
+        }
+    }
+
+    /// The names and values of an object. For anything else, there are none, so a loop over them has no rounds.
+    pub fn members(&self) -> &[Member] {
+        when self {
+            Object(members) { return members }
+            _ { return nothing() }
+        }
+    }
+
+    /// How many values are in an array or an object. Everything else has 0, also a text.
+    pub fn len(&self) -> usize {
+        when self {
+            Array(items) { return items.len() }
+            Object(members) { return members.len() }
+            _ { return 0 }
+        }
+    }
 
     pub fn is_null(&self) -> bool {
         when self {
@@ -99,6 +152,93 @@ pub enum Json {
         return none
     }
 
+    /// Returns the value with this name to change it, or `none` if this isn't an object or it has no such name. If the
+    /// name is there more than once, it is the last one, as in `get`.
+    pub fn get_mut(&mut self, name: &str) -> &mut Json? from self {
+        when self {
+            Object(members) {
+                let i = place_of(members, name) else { return none }
+                return &mut members[i].value
+            }
+            _ { return none }
+        }
+    }
+
+    /// Returns a value of an array to change it, or `none` if this isn't an array or it is shorter.
+    pub fn at_mut(&mut self, i: usize) -> &mut Json? {
+        when self {
+            Array(items) {
+                if i >= items.len() { return none }
+                return &mut items[i]
+            }
+            _ { return none }
+        }
+    }
+
+    /// Gives a name of an object this value: `data.set("port", 8080)`. A name that is there keeps its place, and a new one
+    /// comes to the end. If the name is there more than once, this changes the last one, which is the one that `get` gives.
+    ///
+    /// `null` becomes an object first. **On every other kind of value, the program stops**, as with an index that is too
+    /// large. So ask `kind()` first if the value comes from somewhere else.
+    ///
+    /// This looks through the names one by one. `add` doesn't, and is faster for many names that are all new.
+    pub fn set(&mut self, name: &str, value: Json) {
+        if self.is_null() { *self = Json.Object([]) }
+        when self {
+            Object(members) {
+                if let i = place_of(members, name) {
+                    members[i].value = value
+                } else {
+                    members.push(Member.new(name, value))
+                }
+            }
+            _ { wrong_kind(self, "set", "an object") }
+        }
+    }
+
+    /// Puts a name and its value at the end of an object, without a look at the names that are there. So each name can only
+    /// be added once: the JSON of an object with the same name twice means something else for every program that reads it.
+    ///
+    ///     let mut out: Json = [:]
+    ///     for name in names { out.add(name, 1) }
+    ///
+    /// `null` becomes an object first. **On every other kind of value, the program stops**, as with an index that is too
+    /// large.
+    pub fn add(&mut self, name: &str, value: Json) {
+        if self.is_null() { *self = Json.Object([]) }
+        when self {
+            Object(members) { members.push(Member.new(name, value)) }
+            _ { wrong_kind(self, "add", "an object") }
+        }
+    }
+
+    /// Puts a value at the end of an array: `data.push(5)`.
+    ///
+    /// `null` becomes an array first. **On every other kind of value, the program stops**, as with an index that is too
+    /// large. So ask `kind()` first if the value comes from somewhere else.
+    pub fn push(&mut self, value: Json) {
+        if self.is_null() { *self = Json.Array([]) }
+        when self {
+            Array(items) { items.push(value) }
+            _ { wrong_kind(self, "push", "an array") }
+        }
+    }
+
+    /// Takes a name out of an object and returns its value, or `none` if this isn't an object or it has no such name. If the
+    /// name is there more than once, all of them go, and this returns the last value, which is the one that `get` gives.
+    pub fn remove(&mut self, name: &str) -> Json? {
+        when self {
+            Object(members) {
+                let last = place_of(members, name) else { return none }
+                let found = members.remove(last) else { return none }
+                // Most objects have each name once.
+                if let _ = place_of(members, name) { members.retain(|member| &member.name != name) }
+                return found.value
+            }
+            _ { return none }
+        }
+    }
+
     /// Reads a whole number of any size, as it can be in JSON. So a program can also write a number that
     /// doesn't fit in an `int`, such as a `u64`: `Json.from_digits(&f"{id}")`.
     ///
@@ -114,6 +254,58 @@ pub enum Json {
 
     /// Writes the value over several lines, with two spaces for each level.
     pub fn to_pretty(&self) -> str { return write(self, true) }
+}
+
+// `print(data)` and `f"{data}"` show the JSON.
+impl Debug for Json {
+    fn string(&self) -> str { return self.to_text() }
+}
+
+/// What a `Json` is, and what is in it. `Json.kind` gives it. The numbers are copies, and everything else only points into the
+/// `Json`.
+pub enum Kind {
+    /// `null`.
+    Null
+    /// `true` or `false`.
+    Bool(value: bool)
+    /// A whole number, such as `3`.
+    Int(value: int)
+    /// A whole number that doesn't fit in an `int`, with a `-` if it is below 0.
+    BigInt(digits: &str)
+    /// Any other number, such as `2.5` or `1e3`.
+    Num(value: float)
+    /// A text, without its quotes.
+    Str(text: &str)
+    /// The values, in their order.
+    Array(items: &[Json])
+    /// The names with their values, in the order of the text. A name can be there twice, and then the last one counts.
+    Object(members: &[Member])
+}
+
+/// The last place of a name.
+fn place_of(members: &[Member], name: &str) -> usize? {
+    let mut i = members.len()
+    while i > 0 {
+        i -= 1
+        if &members[i].name == name { return i }
+    }
+    return none
+}
+
+/// An empty list that nobody has to keep. The compiler writes this function, see `try_emit_std_runtime_fn`.
+// lint: allow(calls-itself)
+fn nothing[T]() -> &[T] { return nothing() }
+
+fn wrong_kind(data: &Json, method: &str, wanted: &str) {
+    let found = when data {
+        Null { "null" }
+        Bool(_) { "true or false" }
+        Int(_) | BigInt(_) | Num(_) { "a number" }
+        Str(_) { "a text" }
+        Array(_) { "an array" }
+        Object(_) { "an object" }
+    }
+    assert(false, f"`{method}` needs {wanted}, but this JSON is {found}")
 }
 
 /// A whole number that doesn't fit in an `int`. `parse` and `Json.from_digits` make these.

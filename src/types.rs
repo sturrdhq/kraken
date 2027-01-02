@@ -1658,6 +1658,12 @@ pub struct TypeRegistry {
     pub file_starts: Vec<usize>,
     /// See `Program::renamed`.
     pub renamed: HashSet<usize>,
+    /// See `Program::text_goes_to`.
+    pub text_goes_to: HashMap<usize, String>,
+    /// The functions of `Program::left_out` by their names, for the later stages.
+    pub left_out: HashSet<String>,
+    /// One of those that is used after all. Then the program has to be checked with all functions.
+    pub missed: Option<String>,
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
     pub c_arms: Vec<Vec<ConstArm>>,
@@ -2068,8 +2074,17 @@ pub enum OwnForm {
     Value(TypeExpr),
     /// A list whose items come one after the other.
     Items(TypeExpr),
-    /// An object whose members do. A loop over a map gives the key and the value, any other loop a struct with both.
-    Members { key: TypeExpr, value: TypeExpr, is_map: bool },
+    /// An object whose members do.
+    Members { key: TypeExpr, value: TypeExpr, each: EachMember },
+}
+
+/// What a loop over the members of an object gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EachMember {
+    /// The key and the value, each by itself. That is a loop over a map.
+    Two,
+    /// A struct with both, or a pointer to one.
+    Struct { is_pointer: bool },
 }
 
 impl OwnForm {

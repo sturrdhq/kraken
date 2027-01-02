@@ -1,6 +1,7 @@
 //! What to write where a value has another type than the one that is needed: why, and the changed line.
 
 use super::numbers::number_behind;
+use super::short_json::{compared_with_json, wants_json};
 use super::written::{Edits, around, at, behind, has_brackets, is_one, is_one_with_dot};
 use super::*;
 use crate::types::IntType;
@@ -87,7 +88,7 @@ fn is_something(value: &Expr) -> bool {
     }
 }
 
-fn is_equality(op: BinaryOp) -> bool {
+pub(super) fn is_equality(op: BinaryOp) -> bool {
     matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
 }
 
@@ -393,6 +394,9 @@ impl FnChecker<'_> {
         if let Some(fit) = self.both_fit(op, l, r) {
             return fit.on(found);
         }
+        if let Some(help) = compared_with_json(l, r).filter(|_| is_equality(op)) {
+            return found.with_help(help);
+        }
         if let Some(help) = how_to_fit(l.0, r.0) {
             return found.with_help(help);
         }
@@ -413,9 +417,9 @@ impl FnChecker<'_> {
         }
         for ((ty, compared), (other, value)) in [(l, r), (r, l)] {
             if let Type::Optional(inner) = other
-                && number_behind(inner).unwrap_or(inner) == ty
+                && (number_behind(inner).unwrap_or(inner) == ty || wants_json(ty) && inner.behind_pointers() == ty)
             {
-                if compares(op) && !(is_equality(op) && is_something(compared)) {
+                if compares(op) && !(is_equality(op) && is_something(compared)) || wants_json(ty) {
                     return Some(Fit::new(compare_what_is_there(value), Vec::new()));
                 }
                 let help = format!("{} can be `none`, so say what to use then", name_of(value));

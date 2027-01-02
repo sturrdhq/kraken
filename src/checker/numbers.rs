@@ -66,7 +66,7 @@ pub(super) fn is_changing_number(ty: &Type) -> bool {
 }
 
 /// How many pointers are in front of the value.
-fn count_pointers(ty: &Type) -> usize {
+pub(super) fn count_pointers(ty: &Type) -> usize {
     match ty {
         Type::Ref { inner, .. } => 1 + count_pointers(inner),
         _ => 0,
@@ -154,7 +154,10 @@ impl<'a> FnChecker<'a> {
     pub(super) fn follow_fallback(&mut self, unwrapped: &mut ExprInfo, fallback: &Type, span: Span) {
         let number = number_behind(&unwrapped.ty).filter(|number| *number == fallback && !can_change(&unwrapped.ty));
         let Some(number) = number.cloned() else {
-            self.findings.expr_types.remove(&span);
+            // It can have been a number in an earlier check. Any other type here is a note from a call, for its argument.
+            if self.findings.expr_types.get(&span).is_some_and(is_number) {
+                self.findings.expr_types.remove(&span);
+            }
             return;
         };
         self.findings.expr_types.insert(span, number.clone());

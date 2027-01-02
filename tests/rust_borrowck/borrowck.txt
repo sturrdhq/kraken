@@ -266,7 +266,7 @@ fn main() {
 === borrow-checker-lifetime-error-46471.rs
 fn main() {
     let mut z = 0           //+
-    let y = {               //= E0597 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
+    let y = {               //= E0597 block result borrows data that is dropped at the end of this block
         let mut z = 0       //-
         &mut z
     }
@@ -4590,7 +4590,7 @@ fn main() {
 # Without the patterns with `ref` and the function `matched`, which has the same mistakes.
 fn let_underscore(cond: bool, num: &mut int) {
     let a = 0               //+
-    let _ = if cond {       //= OK cannot borrow a temporary value
+    let _ = if cond {
         *num += 1
         &*num
     } else {                //= E0597 block result borrows data that is dropped at the end of this block
@@ -4602,7 +4602,7 @@ fn let_underscore(cond: bool, num: &mut int) {
 
 fn let_ascribe(cond: bool, num: &mut int) {
     let a = 0               //+
-    let _: &int = if cond { //= OK cannot borrow a temporary value
+    let _: &int = if cond {
         *num += 1
         &*num
     } else {                //= E0597 block result borrows data that is dropped at the end of this block

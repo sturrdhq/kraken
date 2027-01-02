@@ -138,7 +138,7 @@ pub struct Call {
     }
 
     /// Sends a value as JSON.
-    pub fn json[T](self, value: &T) -> Call {
+    pub fn json[T = json.Json](self, value: &T) -> Call {
         return self.body("application/json", to_bytes(&json.stringify(value)))
     }
 

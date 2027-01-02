@@ -11,13 +11,14 @@ use super::closure_return::CLOSURE_RETURN;
 use super::*;
 use super::calls::results;
 use super::chains::{Chains, ListCall, Places, name_the_chains};
-use super::defaults::{self, Defaults, LeftOut, PutIn};
+use super::defaults::{self, Copies, Defaults, LeftOut, PutIn};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
 use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
 use super::quoted::Late;
+use super::short_json::{self, Part, ShortJson, calculates_with_number};
 use super::stmts::is_assignable;
 use super::numbers::{becomes_number, number_behind, with_stars};
 use super::taken::TakenAlong;
@@ -169,6 +170,8 @@ pub(super) struct Findings {
     pub(super) calls: HashMap<Span, String>,
     /// The versions of a generic `equals` that an `==` uses.
     pub(super) by_itself: BTreeSet<String>,
+    /// Where the name of each function is that this one can call, for `ProgramChecker::waiting_for_a_call`.
+    pub(super) reached: Vec<Span>,
     /// The loops over a type with its own `next`, by where the iterator is written. Nothing inside
     /// them has been checked: see `OwnLoops`.
     pub(super) own_loops: HashMap<Span, Hold>,
@@ -193,6 +196,10 @@ pub(super) struct Findings {
     pub(super) given_keys: HashMap<Span, Edits>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
+    /// Every place that takes a variable or a field of one away. What is only tried out can be in here too.
+    pub(super) gone: Vec<Span>,
+    /// The same for every call that gives something with a `close` of its own.
+    pub(super) closing: Vec<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
     pub(super) by_limit: HashMap<Span, (String, String)>,
     /// The calls of a function that a type parameter has because of a limit, if the `from` of the trait says that the
@@ -224,6 +231,9 @@ pub(super) struct Findings {
     pub(super) nothing: Nothing,
     /// The calls that leave out something with a default value.
     pub(super) defaults: HashMap<Span, Vec<LeftOut>>,
+    /// What stands where a `Json` is needed and becomes one. See `short_json`. If a place is there more than once, the last
+    /// one counts. What is only tried out takes its own away again.
+    pub(super) json: Vec<(Span, Part)>,
 }
 
 // =============================================================================
@@ -470,6 +480,19 @@ impl Rewrite for ReplaceSelf<'_> {
             _ => {}
         }
     }
+}
+
+/// The functions of the library that the compiler can call for `function`, or in place of it, without a word about them in
+/// the program.
+pub(crate) fn also_calls(function: &str) -> Vec<String> {
+    let forms: &[&str] = match function {
+        "std/sync::catch_panic" | "std/sync::spawn" | "std/sync::spawn_os" => &["_only"],
+        WAIT_EACH => &["_only", "_or_fail", "_only_or_fail"],
+        // Without this type, nothing can be a `Json`.
+        json::JSON => return short_json::MAKERS.iter().map(|name| format!("std/json::{name}")).collect(),
+        _ => &[],
+    };
+    forms.iter().map(|form| format!("{function}{form}")).chain(json::calls_in_made(function)).collect()
 }
 
 /// Gives the functions of the library their full names in the code that the compiler makes.
@@ -1688,6 +1711,7 @@ impl<'p> ProgramChecker<'p> {
         let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
         let mut places = Places::new();
         let mut next_copy = defaults::FIRST_PLACE;
+        let mut next_json = short_json::FIRST_PLACE;
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1697,10 +1721,17 @@ impl<'p> ProgramChecker<'p> {
             checker.answers = std::mem::take(&mut self.answers).for_types_in(&self.registry);
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             self.answers = std::mem::take(&mut checker.answers);
-            if !checker.findings.defaults.is_empty() {
+            if !checker.findings.defaults.is_empty() || !checker.findings.json.is_empty() {
                 let calls = std::mem::take(&mut checker.findings.defaults);
+                let parts = std::mem::take(&mut checker.findings.json).into_iter().collect();
+                let gone = std::mem::take(&mut checker.findings.gone);
+                let closing = std::mem::take(&mut checker.findings.closing);
+                let values = std::mem::take(&mut checker.findings.expr_types);
                 let mut found = Defaults { calls, values: &self.registry.defaults, next: &mut next_copy };
-                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut found);
+                let body = &mut decl.get_or_insert_with(|| f.clone()).body;
+                walk_block(body, &mut found);
+                let places = Copies { next: &mut next_json };
+                walk_block(body, &mut ShortJson { parts, places, gone: &gone, closing: &closing, values: &values });
                 continue;
             }
             checker.findings.settled_sites.extend(settled_sites.drain());
@@ -1744,6 +1775,9 @@ impl<'p> ProgramChecker<'p> {
                 if kind != BodyKind::Alone {
                     let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);
                     self.registry.counted.extend(counted);
+                }
+                if kind != BodyKind::Alone && self.within.is_none() {
+                    self.reached.append(&mut findings.reached);
                 }
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
@@ -1828,15 +1862,21 @@ impl<'p> ProgramChecker<'p> {
     /// together with full names, for the later stages.
     pub(super) fn finish_generics(&mut self, program: &Program, checked: Vec<FnDecl>) {
         let mut functions = checked;
-        let ordinary = functions.len();
+        let mut ordinary = functions.len();
         let used_types = loop {
-            while let Some(mut v) = self.used.pop_front() {
+            let mut called = Vec::new();
+            loop {
+                self.check_reached(&mut called);
+                let Some(mut v) = self.used.pop_front() else { break };
                 if self.over_limit.is_some() {
                     self.used.clear();
                     break;
                 }
                 self.in_versions.append(&mut v.found);
                 let key = v.decl.key();
+                if self.is_left_out(&v.decl) {
+                    self.registry.missed.get_or_insert(key.clone());
+                }
                 if self.two_names {
                     let env = v.env.clone();
                     let version = KnownVersion { declared: v.decl.name.span, env, origin: v.origin };
@@ -1845,15 +1885,22 @@ impl<'p> ProgramChecker<'p> {
                 let decl = self.as_version(&v.env, &key, v.origin, |me| me.check_function(&v.decl, &v.env));
                 functions.extend(decl);
             }
+            let before = ordinary;
+            ordinary += called.len();
+            functions.splice(before..before, called);
             let used_types = self.used_types(program, &mut functions);
             let closing = used_types.iter().filter(|name| self.registry.closes_itself(name));
             let closes: Vec<Version> =
                 closing.filter_map(|name| self.waiting.remove(&format!("{name}.close"))).collect();
+            // One that is left out belongs to a type that only stands in a type that nobody uses, as its field.
+            let (unused, closes): (Vec<_>, Vec<_>) = closes.into_iter().partition(|v| self.is_left_out(&v.decl));
+            self.registry.left_out.extend(unused.iter().map(|version| version.decl.key()));
             if closes.is_empty() {
                 break used_types;
             }
             self.used.extend(closes);
         };
+        self.leave_out_the_rest();
         for name in &used_types {
             self.in_versions
                 .extend(self.in_types.remove(name).unwrap_or_default());
@@ -1917,6 +1964,8 @@ impl<'p> ProgramChecker<'p> {
             lengths: Vec::new(),
             file_starts: Vec::new(),
             renamed: HashSet::new(),
+            text_goes_to: Default::default(),
+            left_out: None,
         });
     }
 
@@ -2005,6 +2054,7 @@ impl<'p> ProgramChecker<'p> {
             templates: self.templates.clone(),
             traits: self.traits.clone(),
             written: self.written,
+            left_out: self.left_out,
             alone: true,
             impls_known: true,
             two_names: self.two_names,
@@ -2095,6 +2145,9 @@ impl<'p> ProgramChecker<'p> {
         let mut checked = Vec::new();
         for mut v in own {
             alone.in_versions.append(&mut v.found);
+            if alone.is_left_out(&v.decl) {
+                continue;
+            }
             let before = alone.diagnostics.len();
             let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
             alone.limit_as_in(&template);
@@ -2333,6 +2386,7 @@ struct State {
     reported: usize,
     locks: Held,
     temps: usize,
+    json: usize,
     /// How many states each loop around it has.
     frames: Vec<(usize, usize)>,
 }
@@ -2381,6 +2435,7 @@ impl<'a> FnChecker<'a> {
             reported: self.diagnostics.len(),
             locks: self.held(),
             temps: self.temp_count,
+            json: self.findings.json.len(),
             frames: self.loop_frames.iter().map(|f| (f.break_states.len(), f.continue_states.len())).collect(),
         }
     }
@@ -2390,6 +2445,7 @@ impl<'a> FnChecker<'a> {
         self.settled_loops = before.settled;
         self.take_errors_after(before.reported);
         self.unlock_to(before.locks);
+        self.findings.json.truncate(before.json);
         self.open_temps.retain(|t| t.id < before.temps);
         for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(before.frames) {
             frame.break_states.truncate(breaks);
@@ -2470,7 +2526,10 @@ impl<'a> FnChecker<'a> {
                     self.guessed |= literals && found.len() > before;
                 }
             }
-            if !literals && let (Some(result), Some(expected)) = (result, expected) {
+            if !literals
+                && let (Some(result), Some(expected)) = (result, expected)
+                && !calculates_with_number(result, expected, args)
+            {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
@@ -2559,6 +2618,7 @@ impl<'a> FnChecker<'a> {
         let known: Option<Vec<Type>> =
             wanted.params.iter().map(|p| self.filled_in_call(&p.ty, params, found)).collect();
         let Some(known) = known else { return };
+        let to_json = wanted.return_type.as_ref().and_then(|ty| self.gives_json(ty, found));
         let result = wanted.return_type.as_ref().map_or(Type::Void, |_| Type::Unknown);
         if matches!(&wanted.return_type, Some(TypeExpr { kind: TypeKind::Named(name), .. }) if self.open_results.contains(name))
         {
@@ -2566,12 +2626,22 @@ impl<'a> FnChecker<'a> {
         }
         let error =
             wanted.error_type.as_ref().map(|ty| self.filled_in_call(ty, params, found).unwrap_or(Type::Unknown));
-        let f = FnType::from_written(wanted, known, result, error);
-        let f = Type::Fn(Box::new(f));
-        let expected = match borrowed {
-            Some(mutable) => Type::make_ref(mutable, f),
-            None => f,
+        let of_result = |result: Type| {
+            let f = Type::Fn(Box::new(FnType::from_written(wanted, known.clone(), result, error.clone())));
+            match borrowed {
+                Some(mutable) => Type::make_ref(mutable, f),
+                None => f,
+            }
         };
+        let mut expected = of_result(result);
+        if let Some(result) = to_json {
+            let to_json = of_result(result);
+            // `|u| ["id": u.id]` always makes a `Json`. In a closure that gives a `U?` or a `[U]`, it can be another type.
+            let is_alone = matches!(&wanted.return_type, Some(TypeExpr { kind: TypeKind::Named(_), .. }));
+            if is_alone || self.is_right_as(arg, Some(&to_json), true) || !self.is_right_as(arg, Some(&expected), false) {
+                expected = to_json;
+            }
+        }
         let (ty, _) = self.type_if(arg, Some(&expected));
         self.closure_types.insert(arg.span, Some(expected));
         self.fit(written, &ty, params, found);
@@ -2654,7 +2724,9 @@ impl<'a> FnChecker<'a> {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && is_read_as(expected, &ty))
+            ty.is_none_or(|ty| {
+                is_assignable(me.registry, expected, &ty) || copied && is_read_as(expected, &ty) || short_json::is_given(expected, &ty)
+            })
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
@@ -2688,7 +2760,7 @@ impl<'a> FnChecker<'a> {
                 let (actual, _) = self.type_of(arg);
                 let wanted = self.filled_in_call(written, params, &other);
                 wanted.is_none_or(|wanted| {
-                    if is_assignable(self.registry, &wanted, &actual) || quoted_fits(arg, &wanted) {
+                    if is_assignable(self.registry, &wanted, &actual) || quoted_fits(arg, &wanted) || short_json::is_given(&wanted, &actual) {
                         return true;
                     }
                     has_copies = true;
@@ -2750,7 +2822,7 @@ impl<'a> FnChecker<'a> {
 
     /// The same in a call, for a type that can mention the type parameters `params` of the function that is called. Without
     /// a type for one of them, there is none. While a generic function is checked by itself, their names have a meaning.
-    fn filled_in_call(&self, written: &TypeExpr, params: &[String], found: &HashMap<String, Type>) -> Option<Type> {
+    pub(super) fn filled_in_call(&self, written: &TypeExpr, params: &[String], found: &HashMap<String, Type>) -> Option<Type> {
         let is_open = |name: &str| !found.contains_key(name) && params.iter().any(|param| param == name);
         if mentions(written, &is_open) {
             return None;
@@ -2843,7 +2915,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Reads the types written in the brackets after a name.
-    fn written_types(&mut self, args: &[TypeExpr]) -> Option<Vec<Type>> {
+    pub(super) fn written_types(&mut self, args: &[TypeExpr]) -> Option<Vec<Type>> {
         self.written_types_of(args, false)
     }
 
@@ -3154,8 +3226,12 @@ impl<'a> FnChecker<'a> {
             let before = self.what_follows(name.span, t.decl.error_type.is_some());
             let open_results = self.results_that_can_be_nothing(t.decl);
             let around = std::mem::replace(&mut self.open_results, open_results);
+            let json_results = self.results_that_become_json(t, expected);
+            let around_json = std::mem::replace(&mut self.json_results, json_results);
+            self.written_here_is_json(t, &mut found, &pairs);
             self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before);
             self.open_results = around;
+            self.json_results = around_json;
             self.fill_with_nothing(t, &mut found, &pairs, name.span);
             self.own_the_error(template, &mut found, &pairs, name.span);
             if !self.add_defaults(t, &mut found) {
@@ -3169,11 +3245,47 @@ impl<'a> FnChecker<'a> {
             self.check_args(args);
             return None;
         }
-        let sig = self.version_sig(template, owner, types, name, Origin::call(name.span));
-        if sig.is_none() {
+        let needed = self.needs.len();
+        let sig = self.version_sig(template, owner, types.clone(), name, Origin::call(name.span));
+        if sig.is_none() && self.needs.len() > needed {
+            self.check_args_early(t, owner, &types, has_receiver, args);
+        } else if sig.is_none() {
             self.check_args(args);
         }
         sig
+    }
+
+    /// Checks the arguments of a call whose version isn't written out yet. What they have to be is known already, and a
+    /// `xs.map(|x| 3)` in there has to know it: the loop for it is written after this round.
+    fn check_args_early(
+        &mut self,
+        of: Template,
+        owner: Option<&str>,
+        types: &[Type],
+        has_receiver: bool,
+        args: &'a [CallArg],
+    ) {
+        let owner_args = owner.and_then(|owner| self.registry.instances.get(owner));
+        let owner_args = owner_args.map(|(_, args)| args.clone()).unwrap_or_default();
+        let all = of.owner_params.iter().zip(owner_args).chain(of.decl.type_params.iter().zip(types.iter().cloned()));
+        let found: HashMap<String, Type> = all.map(|(param, ty)| (param.name.clone(), ty)).collect();
+        let names: Vec<String> = found.keys().cloned().collect();
+        let params = &of.decl.params[usize::from(has_receiver)..];
+        for (i, arg) in args.iter().enumerate() {
+            let param = match &arg.name {
+                Some(name) => params.iter().find(|param| param.name.name == name.name),
+                None => params.get(i),
+            };
+            let is_closure = matches!(arg.value.kind, ExprKind::Closure(_));
+            match param.filter(|_| !is_closure).and_then(|param| self.filled_in_call(&param.ty, &names, &found)) {
+                Some(ty) => {
+                    self.check_expr(&arg.value, Some(&ty));
+                }
+                None => {
+                    self.check_alone(&arg.value);
+                }
+            }
+        }
     }
 
     /// Fills in the types that nothing else decides: the `Json` in `fn parse[T = Json](...)`. False if a default that
@@ -3568,12 +3680,13 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks a function that is used as a value: `double`, `first[int]` or `first`, with the types
-    /// written after it, if any. None if no function has this name.
+    /// written after it, if any. None if no function has this name. `whole` is the place of all of it.
     pub(super) fn check_function_value(
         &mut self,
         name: &Ident,
         written: Option<&[TypeExpr]>,
         expected: Option<&Type>,
+        whole: Span,
     ) -> Option<ExprInfo> {
         if self.templates.functions.contains_key(&name.name) {
             if starts_task(&name.name) && written.is_none() {
@@ -3583,10 +3696,10 @@ impl<'a> FnChecker<'a> {
                     // Nobody expects a task from it, so it starts a function without a result.
                     None => Some(self.hidden_form(&format!("{}_only", name.name), name.span)),
                 };
-                return Some(self.function_value(sig.as_ref(), expected, (name.span, true)));
+                return Some(self.function_value(sig.as_ref(), expected, (name.span, whole)));
             }
             let sig = self.version_as_value(&name.name, None, written, expected, name);
-            return Some(self.function_value(sig.as_ref(), expected, (name.span, written.is_none())));
+            return Some(self.function_value(sig.as_ref(), expected, (name.span, whole)));
         }
         let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
         let is_built_in = is_builtin_function(&name.name) || [BUILTIN_ASSERT, REPLACE, SAME_PLACE].contains(&&*name.name);
@@ -3598,7 +3711,7 @@ impl<'a> FnChecker<'a> {
             } else if written.is_some() {
                 (not_generic(&name.name), "not-generic")
             } else {
-                return Some(self.function_value(Some(&sig), expected, (name.span, true)));
+                return Some(self.function_value(Some(&sig), expected, (name.span, whole)));
             }
         } else if matches!(name.name.as_str(), "assert" | "replace" | "same_place") {
             (built_in(&name.name), "not-a-value")
@@ -3610,13 +3723,14 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks `User.new` or `User.is_empty` as a value, where `owner` is a struct or enum. None if it
-    /// has no function called `member`.
+    /// has no function called `member`. `whole` is the place of all of it.
     pub(super) fn check_member_value(
         &mut self,
         owner: &str,
         member: &Ident,
         written: Option<&[TypeExpr]>,
         expected: Option<&Type>,
+        whole: Span,
     ) -> Option<ExprInfo> {
         let by_trait = match self.by_trait(owner, member) {
             Ok(found) => found,
@@ -3649,15 +3763,16 @@ impl<'a> FnChecker<'a> {
             }
             None => sig,
         };
-        Some(self.function_value(sig.as_ref(), expected, (member.span, false)))
+        Some(self.function_value(sig.as_ref(), expected, (member.span, whole)))
     }
 
     /// A function as a value. It gets the type that is expected of it, if it fits that one.
-    /// `is_all` is true if `span` is all of the expression, see `takes_fewer`.
-    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, (span, is_all): (Span, bool)) -> ExprInfo {
+    /// `span` is the place of its name, and `whole` all of the expression.
+    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, (span, whole): (Span, Span)) -> ExprInfo {
         let Some(sig) = sig else {
             return ExprInfo::error();
         };
+        self.findings.reached.push(sig.places.name);
         if self.registry.c_functions.contains(&sig.name) {
             let found = Diagnostic::error(format!("the C function `{}` can only be called", sig.name), span)
                 .with_code("not-a-value")
@@ -3681,7 +3796,7 @@ impl<'a> FnChecker<'a> {
         while let Some(Type::Optional(inner)) = wanted {
             wanted = Some(inner);
         }
-        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, (span, is_all))) {
+        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, (span, whole))) {
             self.report(found);
             return ExprInfo::error();
         }

@@ -3,6 +3,7 @@ use super::borrows::View;
 use super::defaults::is_put_in;
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
+use super::short_json;
 use super::*;
 use crate::names::{module_of, name_before};
 use crate::types::{GET_OR_INSERT, STRING};
@@ -837,7 +838,12 @@ impl<'a> FnChecker<'a> {
             match registry.functions.get(&format!("{name}.{declared}")) {
                 Some(sig) if sig.has_self => has_self(),
                 Some(_) if types.is_some() => no_types(),
-                Some(sig) => return self.check_user_fn_call(sig, None, args, span),
+                Some(sig) => {
+                    let reported = self.diagnostics.len();
+                    let info = self.check_user_fn_call(sig, None, args, span);
+                    self.name_for_finished_text(sig, member.span, reported);
+                    return info;
+                }
                 None if is_enum && types.is_some() => no_types(),
                 None if is_enum => return self.check_enum_ctor(name, member, args, span),
                 None => self.no_function(name, member),
@@ -870,6 +876,7 @@ impl<'a> FnChecker<'a> {
         args: &'a [CallArg],
         span: Span,
     ) -> ExprInfo {
+        self.findings.reached.push(sig.places.name);
         let self_count = usize::from(receiver.is_some());
         if self.has_default(&sig.params[self_count..]) {
             let params: Vec<(&str, Span)> = sig.params[self_count..].iter().map(|(name, _, place)| (name.as_str(), *place)).collect();
@@ -932,7 +939,11 @@ impl<'a> FnChecker<'a> {
                 );
             }
             let errors = self.diagnostics.len();
-            let mut info = self.check_expr(&arg.value, Some(pty));
+            let mut info = match self.finished_branches(sig, pty, &arg.value) {
+                Some(info) => info,
+                None if self.json_without_sign(pty, &arg.value) => ExprInfo::primitive(short_json::json()),
+                None => self.check_expr(&arg.value, Some(pty)),
+            };
             if can_edit && self.diagnostics.len() > errors {
                 self.or_take_the_value(sig, arg_infos.len(), &arg.value);
             }
@@ -944,10 +955,12 @@ impl<'a> FnChecker<'a> {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
+            self.refuse_finished_text(sig, pty, &mut info, &arg.value);
             let errors = self.diagnostics.len();
             // After a mistake, `info` has no type any more.
             let given = leaves_out.then(|| info.ty.clone());
-            self.check_type_for(pty, &mut info, &arg.value, Wanted::Param(*pspan));
+            let wanted = if short_json::is_written(span) { Wanted::Here } else { Wanted::Param(*pspan) };
+            self.check_type_for(pty, &mut info, &arg.value, wanted);
             if let Some(given) = given.filter(|_| self.diagnostics.len() > errors) {
                 self.or_with_name(&sig.params[arg_infos.len()..], &args[arg_infos.len() - self_count..], &given);
             }

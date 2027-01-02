@@ -1,6 +1,6 @@
 import { Docs } from "docs"
 import { Method, Request, Response, Router, Status, percent_encode, to_bytes } from "http"
-import { Json, Member } from "std/json"
+import { Json } from "std/json"
 import "path"
 import { Values, fill } from "template"
 
@@ -142,7 +142,7 @@ pub struct Website[S] {
     fn save(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
         let json = read_json(request) else answer { return answer }
         let program = read_program(&json) else answer { return answer }
-        let default = Json.Int(10800)
+        let default: Json = 10800
         let ttl = (json.get("ttl") else &default).as_int() else 0
         if ttl < 1 || ttl > 86400 {
             return api_error(
@@ -156,8 +156,8 @@ pub struct Website[S] {
         return api_answer(
             Status.Created,
             [
-                Member.new("id", Json.Str(id)),
-                Member.new("expires", Json.Int(snippet.expires)),
+                "id": id,
+                "expires": snippet.expires,
             ],
         )
     }
@@ -172,9 +172,9 @@ pub struct Website[S] {
         return api_answer(
             Status.Ok,
             [
-                Member.new("file", Json.Str(snippet.program.file.copy())),
-                Member.new("code", Json.Str(snippet.program.code.copy())),
-                Member.new("expires", Json.Int(snippet.expires)),
+                "file": snippet.program.file.copy(),
+                "code": snippet.program.code.copy(),
+                "expires": snippet.expires,
             ],
         )
     }

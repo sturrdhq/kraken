@@ -769,11 +769,13 @@ def number_answers(text, value):
 
 
 def json_equal(a, b):
-    """Compares two values as `==` does in Kraken. Python compares an `int` and a `float` exactly too."""
+    """Compares two values as `==` does in Kraken. Python compares an `int` and a `float` exactly too. The order of the names
+    in an object doesn't count, and of a name that is there twice, only the last one does."""
     if type(a) is not type(b):
         return {type(a), type(b)} == {int, float} and a == b
     if isinstance(a, Members):
-        return len(a) == len(b) and all(m == n and json_equal(v, w) for (m, v), (n, w) in zip(a, b))
+        a, b = dict(a), dict(b)
+        return a.keys() == b.keys() and all(json_equal(value, b[name]) for name, value in a.items())
     if isinstance(a, list):
         return len(a) == len(b) and all(map(json_equal, a, b))
     return a == b
@@ -5716,8 +5718,19 @@ def crashing_pages(program):
         if f"GET {name}  127.0.0.1 0".encode() not in got or not got.endswith(b"finished\n"):
             bad.append(f"somebody else got {got}")
 
+    def send_json(body, want):
+        """`data.set("seen", ..)` works for an object, and stops the function for everything else that a visitor sends."""
+        got = server.ask(f"POST /crash/json HTTP/1.0\r\ncontent-length: {len(body)}\r\n\r\n{body}".encode())
+        status, text = got.partition(b"\r\n")[0], got.partition(b"\r\n\r\n")[2]
+        if want is None and b" 500 " not in status or want is not None and (b" 200 " not in status or text != want.encode()):
+            bad.append(f"{body} got {got}")
+
+    wrong_kinds = ["[1, 2]", "[]", "5", '"text"', "true"]
     with concurrent.futures.ThreadPoolExecutor(20) as pool:
         jobs = [pool.submit(ask, way, method) for way in ways for method in ("GET", "HEAD", "POST") for _ in range(5)]
+        jobs += [pool.submit(send_json, body, None) for body in wrong_kinds for _ in range(3)]
+        jobs += [pool.submit(send_json, '{"a": [1]}', '{"a":[1],"seen":10}') for _ in range(15)]
+        jobs += [pool.submit(send_json, "null", '{"seen":4}') for _ in range(5)]
         jobs += [pool.submit(others, f"a{i}") for i in range(60)]
         for job in jobs:
             job.result()
@@ -5737,7 +5750,14 @@ def crashing_pages(program):
     # 15 visitors for each way, and the one that was caught.
     if (count := len(re.findall(r"^ +--> .*fuzz_server\.kr:\d+:\d+$", err, re.M))) != 15 * len(ways) + 1:
         bad.append(f"{count} messages say where it was: {err[-1500:]}")
-    bad += [f"no message has {text!r}: {err[-1500:]}" for text in ways.values() if text not in err]
+    # With the wrong JSON, the library stops. A debug build also says who called it.
+    in_json = r"^ +--> std/json/json\.kr:\d+:\d+$"
+    if "called by" in err:
+        in_json = in_json[:-1] + r"\n +in .*wrong_kind\n +called by .*Json\.set at .*\n +called by crash at .*fuzz_server\.kr:\d+:\d+$"
+    if (count := len(re.findall(in_json, err, re.M))) != 3 * len(wrong_kinds):
+        bad.append(f"{count} messages say where the library stopped: {err[-1500:]}")
+    of_json = [f"`set` needs an object, but this JSON is {kind}" for kind in ("an array", "a number", "a text", "true or false")]
+    bad += [f"no message has {text!r}: {err[-1500:]}" for text in [*ways.values(), *of_json] if text not in err]
     # While a `Mutex` is locked, what is in it can be half changed. So this ends the program.
     server = RunningServer(program)
     got = server.ask(b"GET /crash/locked HTTP/1.0\r\n\r\n")
@@ -5863,6 +5883,8 @@ def main():
         modes["leaks"] = PLAIN
     failed = 0
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        # The compiler adds the name of a library function that it left out, but needed after all (names::note_missed).
+        missed = os.environ["KRAKEN_MISSED"] = os.path.join(folder, "missed.txt")
         jobs = {
             "format": pool.submit(tidy, kraken, ["fmt", "--check"]),
             "lint": pool.submit(tidy, kraken, ["lint"]),
@@ -6009,8 +6031,12 @@ def main():
             if problem:
                 failed += 1
                 print(f"FAILED  {name}: {problem}")
+        if os.path.exists(missed):
+            failed += 1
+            names = sorted(set(open(missed).read().split("\n")) - {""})
+            print(f"FAILED  the compiler left out {', '.join(names)}, but needed it")
     took = time.monotonic() - started
-    print(f"{len(jobs) - failed} of {len(jobs)} passed in {took:.0f} seconds")
+    print(f"{len(jobs) + 1 - failed} of {len(jobs) + 1} passed in {took:.0f} seconds")
     sys.exit(1 if failed else 0)
 
 

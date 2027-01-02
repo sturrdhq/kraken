@@ -389,7 +389,8 @@ fn main() {
     print(odd.keeps_open(&plain), Response.new(Status.Ok).keeps_open(&plain))
 
     print("- other responses")
-    show(&Response.json(Status.Created, "{\"id\": 7}"), &plain)
+    show(&Response.json_text(Status.Created, "{\"id\": 7}"), &plain)
+    show(&Response.json(Status.Created, ["id": 7, "tags": ["a"], "note": none]), &plain)
     show(&Response.file("site/main.css", to_bytes("p {}")), &plain)
     let style = sync.shared(to_bytes("p {}"))
     show(&Response.shared_file("site/main.css", &style), &plain)
@@ -696,6 +697,13 @@ fn main() {
 //> connection: keep-alive
 //>
 //> {"id": 7}
+//> HTTP/1.1 201 Created
+//> content-type: application/json
+//> x-content-type-options: nosniff
+//> content-length: 33
+//> connection: keep-alive
+//>
+//> {"id":7,"tags":["a"],"note":null}
 //> HTTP/1.1 200 OK
 //> content-type: text/css; charset=utf-8
 //> x-content-type-options: nosniff
@@ -775,7 +783,7 @@ fn main() {
 //> line 1, column 2: this isn't valid UTF-8
 //> line 2, column 3: this isn't valid UTF-8
 //> line 1, column 2: this isn't valid UTF-8
-//> [1, 2] Array([Int(1), Int(2)])
+//> [1, 2] [1,2]
 //> - the most exact route
 //> / -> 1
 //>    rest = []

@@ -7,8 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{IrConst, IrFormatPart, IrFunction, IrInst, IrModule, SHOW};
-use crate::names::{is_std, outermost};
+use crate::ast::BinaryOp;
+use crate::ir::{IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, LocalId, SHOW};
+use crate::names::{is_std, note_missed, outermost};
 use crate::types::{Type, TypeRegistry};
 
 /// Finds what is used, beginning with the code of the program itself.
@@ -20,10 +21,15 @@ struct Search<'a> {
     used: HashSet<&'a str>,
     /// The functions that are used, but not searched yet.
     open: Vec<&'a IrFunction>,
+    /// One that is used, but wasn't checked.
+    missed: Option<String>,
 }
 
 impl<'a> Search<'a> {
     fn function(&mut self, name: &str) {
+        if self.registry.left_out.contains(name) {
+            self.missed.get_or_insert(name.to_string());
+        }
         if let Some(&function) = self.functions.get(name)
             && self.used.insert(&function.name)
         {
@@ -52,7 +58,11 @@ impl<'a> Search<'a> {
         // The C code calls these without a call in the program: at the end of a value, to compare two of them, and to
         // look for a key.
         self.function(&format!("{name}.close"));
-        self.function(&format!("{name}.equals"));
+        // See `compared` for one that wasn't checked because nothing seems to compare two of them.
+        let equals = format!("{name}.equals");
+        if !self.registry.left_out.contains(&equals) {
+            self.function(&equals);
+        }
         if let Some((key, _)) = self.registry.own_key(name, &[]) {
             self.function(&key);
         }
@@ -90,6 +100,16 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// `function` compares two values of this type. `sides` are the locals with them. `data.get("a") == none` needs no `equals`.
+    fn compared(&mut self, function: &IrFunction, ty: &Type, sides: &[LocalId]) {
+        for owner in self.registry.compared(ty).by_equals {
+            let equals = format!("{owner}.equals");
+            if !self.registry.left_out.contains(&equals) || !sides.iter().any(|side| is_none(function, *side)) {
+                self.function(&equals);
+            }
+        }
+    }
+
     fn body(&mut self, function: &IrFunction) {
         function.params.iter().for_each(|(_, _, ty)| self.ty(ty));
         self.ty(&function.return_type);
@@ -109,6 +129,18 @@ impl<'a> Search<'a> {
                     parts.iter().filter_map(IrFormatPart::value).for_each(|(_, ty)| self.shown(ty));
                     continue;
                 }
+                IrInst::Binary { op: BinaryOp::Eq | BinaryOp::NotEq, left, right, .. } => {
+                    self.compared(function, &function.locals[*left].ty, &[*left, *right]);
+                    continue;
+                }
+                IrInst::EqBehind { ty, left, right, .. } => {
+                    self.compared(function, ty, &[*left, *right]);
+                    continue;
+                }
+                IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => {
+                    self.compared(function, elem_ty, &[]);
+                    continue;
+                }
                 IrInst::Const { value, .. } => std::slice::from_ref(value),
                 IrInst::ListConst { values, .. } | IrInst::ArrayConst { values, .. } => values,
                 _ => continue,
@@ -122,6 +154,15 @@ impl<'a> Search<'a> {
     }
 }
 
+/// Whether a local is a written `none`, or a pointer to one.
+fn is_none(function: &IrFunction, local: LocalId) -> bool {
+    function.blocks.iter().flat_map(|block| &block.insts).any(|inst| match inst {
+        IrInst::MakeNone { dst, .. } => *dst == local,
+        IrInst::AddrOf { dst, place: IrPlace::Local(of), .. } => *dst == local && *of != local && is_none(function, *of),
+        _ => false,
+    })
+}
+
 /// True for the `fields()` that the compiler reads.
 fn is_for_json(name: &str, registry: &TypeRegistry) -> bool {
     let mut all = registry.json_fields.iter();
@@ -131,8 +172,10 @@ fn is_for_json(name: &str, registry: &TypeRegistry) -> bool {
     })
 }
 
-/// Removes every function and type of the standard library that the program can't reach.
-pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
+/// Removes every function and type of the standard library that the program can't reach. False if it reaches a function
+/// that wasn't checked (see `names::left_out`). Then the program has to be lowered again, after `Project::check_all`.
+#[must_use]
+pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) -> bool {
     let structs = module.structs.iter().map(|s| (&s.name[..], s.fields.iter().map(|(_, ty)| ty).collect()));
     let enums = module.enums.iter().map(|e| {
         let fields = e.variants.iter().flat_map(|variant| &variant.fields);
@@ -144,6 +187,7 @@ pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
         fields: structs.chain(enums).collect(),
         used: HashSet::new(),
         open: Vec::new(),
+        missed: None,
     };
     // A closure belongs to whoever has written it. What is in one of the library is only used if its function is.
     let is_own = |name: &&String| !is_std(outermost(name)) && !is_for_json(name, registry);
@@ -161,8 +205,13 @@ pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
         search.body(function);
     }
 
+    if let Some(missed) = &search.missed {
+        note_missed(missed);
+        return false;
+    }
     let used: HashSet<String> = search.used.into_iter().map(String::from).collect();
     module.functions.retain(|f| used.contains(&f.name));
     module.structs.retain(|s| used.contains(&s.name));
     module.enums.retain(|e| used.contains(&e.name));
+    true
 }

@@ -7,9 +7,15 @@ use super::limits::{EarlyDefault, EarlyType};
 use super::own_names::{KnownVersion, LedTo, OwnName};
 use super::traits::Traits;
 use super::*;
+use crate::modules::LANGUAGE_MODULE;
+use crate::names::{is_std, module_of};
 use crate::slips;
 use crate::types::{EQUALS, SigPlaces, TASK, version_name};
 use std::collections::VecDeque;
+
+/// Functions of a type that run without a call: at the end of a value, in a `for`, for the key of a map, to show a value, and
+/// to read what `fields()` says.
+const CALLED_BY_ITSELF: [&str; 5] = ["close", "next", "key", "string", "fields"];
 
 /// How to treat a source in a `from` that can't lend its borrow to the type that would keep it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,6 +58,13 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) versions: HashMap<String, usize>,
     /// How much code all versions together are.
     pub(super) written: usize,
+    /// See `Program::left_out`.
+    pub(super) left_out: Option<&'p HashSet<Span>>,
+    /// The functions of the standard library that are only checked once something calls them, by the place of their names.
+    /// Most programs need a small part of what the names in them lead to, such as a few methods of a type.
+    pub(super) waiting_for_a_call: HashMap<Span, &'p FnDecl>,
+    /// Where the names of the functions are that were called so far.
+    pub(super) reached: Vec<Span>,
     /// How many versions of types are being written out now, each for a field of the one before.
     pub(super) types_inside: usize,
     /// The error for the version that went over a limit, after every mistake that was found before it. No
@@ -109,9 +122,57 @@ impl<'p> ProgramChecker<'p> {
         self.diagnostics.push(diagnostic);
     }
 
+    /// True for a function of the standard library that the program can't call. Its body isn't checked.
+    pub(super) fn is_left_out(&self, f: &FnDecl) -> bool {
+        self.left_out.is_some_and(|all| all.contains(&f.span))
+    }
+
+    /// True if such a function of the standard library only runs when something that is checked calls it. The compiler calls
+    /// some by itself: what an `impl` has, and a few others by their names. For `equals`, see `use_compared`.
+    fn can_wait(&self, item: &Item, f: &FnDecl) -> bool {
+        let name = match item {
+            Item::Fn(f) => &f.name.name,
+            Item::Struct(s) => &s.name.name,
+            Item::Enum(e) => &e.name.name,
+            _ => return false,
+        };
+        let by_itself = f.owner.is_some() && CALLED_BY_ITSELF.contains(&f.name.name.as_str());
+        self.left_out.is_some() && !by_itself && is_std(name) && module_of(name) != LANGUAGE_MODULE
+    }
+
+    /// Checks a function that isn't generic, and adds it to `checked` if it isn't as it was written.
+    fn check_ordinary(&mut self, f: &FnDecl, checked: &mut Vec<FnDecl>) {
+        let mut decl = self.check_function(f, &HashMap::new());
+        if let Some(same) = decl.as_mut().filter(|decl| **decl == *f) {
+            // `let m: [int: Hold[str]] = [:]` stays as it is, but the later stages need `Hold[str]`.
+            let used = self.types_in(&mut same.body);
+            self.types_in_brackets.extend(used);
+            same.body.stmts = Vec::new();
+            self.registry.as_written.insert(f.key());
+        }
+        checked.extend(decl);
+    }
+
+    /// Checks the functions of `waiting_for_a_call` that were called, and the ones those call in turn.
+    pub(super) fn check_reached(&mut self, checked: &mut Vec<FnDecl>) {
+        while let Some(called) = self.reached.pop() {
+            if let Some(f) = self.waiting_for_a_call.remove(&called) {
+                self.check_ordinary(f, checked);
+            }
+        }
+    }
+
+    /// Nothing calls the functions that still wait.
+    pub(super) fn leave_out_the_rest(&mut self) {
+        let rest = std::mem::take(&mut self.waiting_for_a_call);
+        self.registry.left_out.extend(rest.values().map(|f| f.key()));
+    }
+
     pub(super) fn check_program(&mut self, program: &'p Program) {
+        self.left_out = program.left_out.as_ref();
         self.registry.file_starts.clone_from(&program.file_starts);
         self.registry.renamed.clone_from(&program.renamed);
+        self.registry.text_goes_to.clone_from(&program.text_goes_to);
         self.collect_type_names(program);
         // The types below can have a constant as the length of an array.
         self.collect_consts(program);
@@ -155,23 +216,21 @@ impl<'p> ProgramChecker<'p> {
         }
 
         let mut checked = Vec::new();
-        for f in program.items.iter().flat_map(Item::functions) {
+        for (item, f) in program.items.iter().flat_map(|item| item.functions().iter().map(move |f| (item, f))) {
             // Skip duplicate function definitions already reported.
             if let Some(sig) = self.registry.functions.get(&f.key())
                 && sig.span != f.span
             {
                 continue;
             }
-            if !self.is_generic(f) && !f.is_c {
-                let mut decl = self.check_function(f, &HashMap::new());
-                if let Some(same) = decl.as_mut().filter(|decl| **decl == *f) {
-                    // `let m: [int: Hold[str]] = [:]` stays as it is, but the later stages need `Hold[str]`.
-                    let used = self.types_in(&mut same.body);
-                    self.types_in_brackets.extend(used);
-                    same.body.stmts = Vec::new();
-                    self.registry.as_written.insert(f.key());
+            if self.is_left_out(f) {
+                self.registry.left_out.insert(f.key());
+            } else if !self.is_generic(f) && !f.is_c {
+                if self.can_wait(item, f) {
+                    self.waiting_for_a_call.insert(f.name.span, f);
+                } else {
+                    self.check_ordinary(f, &mut checked);
                 }
-                checked.extend(decl);
             }
         }
         let mut test_idx = 0usize;
@@ -185,6 +244,8 @@ impl<'p> ProgramChecker<'p> {
         if self.has_new_names() {
             self.finish_generics(program, checked);
         } else {
+            self.check_reached(&mut checked);
+            self.leave_out_the_rest();
             self.finish_loops(checked);
         }
         if let Some(found) = self.over_limit.take() {

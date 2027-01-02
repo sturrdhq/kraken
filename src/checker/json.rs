@@ -7,6 +7,8 @@
 //!
 //! The code is written as text and parsed. `T0`, `T1` and so on stand for the types in it.
 
+mod value;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -19,13 +21,13 @@ use crate::parser;
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
 use crate::types::{
-    CODABLE, DECODABLE, ENCODABLE, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, OwnJson, Type, TypeRegistry,
+    CODABLE, DECODABLE, ENCODABLE, EachMember, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, OwnJson, Type, TypeRegistry,
     VariantDef,
 };
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 29] = [
+const OF_LIBRARY: [&str; 52] = [
     "Json",
     "Items",
     "Members",
@@ -51,6 +53,29 @@ const OF_LIBRARY: [&str; 29] = [
     "whole_name",
     "too_deep",
     "is_blank",
+    "take_value",
+    "copy_value",
+    "object_of",
+    "member_of",
+    "array_of",
+    "null_of",
+    "no_json",
+    "some_json",
+    "json_list",
+    "json_part",
+    "json_values",
+    "member_list",
+    "member_part",
+    "member_values",
+    "bool_of",
+    "letter_of",
+    "text_of",
+    "int_of",
+    "u64_of",
+    "i128_of",
+    "u128_of",
+    "num_of",
+    "num32_of",
     "room_of",
     "list_room",
     "fit_text",
@@ -84,7 +109,7 @@ const MOST_IN_ONE: usize = 32;
 /// A text never starts with more bytes than this for its type, and as many for each list in it.
 const MOST_ROOM: usize = 1 << 20;
 /// Only so many items of a list count for the memory at the start.
-const MOST_COUNTED: usize = 8192;
+const MOST_44ED: usize = 8192;
 
 /// A function of the library whose body is made here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +123,11 @@ pub(super) enum Made {
     Fit,
     Write,
     WritePretty,
+    /// A value as a `Json`: taken apart, or only read.
+    Take,
+    Copy,
+    /// A value as a name in an object.
+    Name,
     /// These are for one variant of an enum.
     ReadVariant,
     WriteVariant,
@@ -114,6 +144,9 @@ impl Made {
             "fit_for" => Self::Fit,
             "write_value" => Self::Write,
             "pretty_value" => Self::WritePretty,
+            "take_value" => Self::Take,
+            "copy_value" => Self::Copy,
+            "name_of" => Self::Name,
             "read_variant" => Self::ReadVariant,
             "write_variant" => Self::WriteVariant,
             "pretty_variant" => Self::PrettyVariant,
@@ -125,8 +158,14 @@ impl Made {
         match self {
             Self::Parse | Self::Read | Self::ReadName | Self::ReadVariant => Way::Read,
             Self::Room | Self::Fit | Self::Write | Self::WritePretty | Self::WriteVariant | Self::PrettyVariant => Way::Write,
+            Self::Take | Self::Copy | Self::Name => Way::Write,
         }
     }
+}
+
+/// What `function` can call without a word about it in the library, because its body is made here.
+pub(super) fn calls_in_made(function: &str) -> impl Iterator<Item = String> {
+    Made::of(function).into_iter().flat_map(|_| OF_LIBRARY).filter_map(of_library)
 }
 
 /// Whether a value is read or written. Some types can only be written.
@@ -141,7 +180,7 @@ impl Way {
     pub(super) fn of(template: &str) -> Option<Self> {
         Some(match template {
             "std/json::parse" => Self::Read,
-            "std/json::stringify" | "std/json::pretty" => Self::Write,
+            "std/json::stringify" | "std/json::pretty" | "std/json::value_of" | "std/json::copy_of" => Self::Write,
             _ => return None,
         })
     }
@@ -298,7 +337,7 @@ fn can_be_none(ty: &Type) -> bool {
 enum Shape {
     Value(Type),
     Items(Type),
-    Members { key: Type, value: Type, is_map: bool },
+    Members { key: Type, value: Type, each: EachMember },
 }
 
 impl Shape {
@@ -328,8 +367,8 @@ fn own<'r>(registry: &'r TypeRegistry, name: &str, way: Way) -> Option<Own<'r>> 
     let shape = match form {
         OwnForm::Value(ty) => Shape::Value(known(ty)),
         OwnForm::Items(item) => Shape::Items(known(item)),
-        OwnForm::Members { key, value, is_map } => {
-            Shape::Members { key: known(key), value: known(value), is_map: *is_map }
+        OwnForm::Members { key, value, each } => {
+            Shape::Members { key: known(key), value: known(value), each: *each }
         }
     };
     Some(Own::By(half, shape))
@@ -710,6 +749,15 @@ fn is_text(registry: &TypeRegistry, name: &str, way: Way) -> bool {
     }
 }
 
+/// Whether a `key` can be a name in an object, although it is no text itself.
+pub(super) fn is_name(registry: &TypeRegistry, key: &Type) -> bool {
+    match key.behind_pointers() {
+        key @ Type::Int(_) => !is_large(key),
+        Type::Struct(name) | Type::Enum(name) => is_text(registry, name, Way::Write),
+        _ => false,
+    }
+}
+
 /// True for a number that doesn't fit in an `i64` or a `u64`.
 fn is_large(ty: &Type) -> bool {
     matches!(ty, Type::Int(IntType::I128 | IntType::U128))
@@ -1043,7 +1091,7 @@ pub(super) fn body<'r>(
     start: usize,
 ) -> Option<Body<'r>> {
     // For one variant, the whole enum was looked at already. And a type that is only a name can have no JSON by itself.
-    if variant.is_none() && (made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() || has_mistake(registry, ty, made.way())) {
+    if variant.is_none() && (!matches!(made, Made::ReadName | Made::Name) && problem(registry, ty, made.way(), &[]).is_some() || has_mistake(registry, ty, made.way())) {
         return None;
     }
     let is_pretty = matches!(made, Made::WritePretty | Made::PrettyVariant);
@@ -1076,6 +1124,12 @@ pub(super) fn body<'r>(
         Made::Write | Made::WritePretty => {
             code.write_whole(ty);
             code.flush();
+        }
+        Made::Take => code.value_whole(ty, true),
+        Made::Copy => code.value_whole(ty, false),
+        Made::Name => {
+            let name = code.name(ty, "(*key)", false);
+            code.line(&format!("return {name}"));
         }
         Made::ReadVariant => code.read_variant(ty, &variants(registry, name_in(ty)?)[variant?]),
         Made::WriteVariant | Made::PrettyVariant => {
@@ -1814,7 +1868,7 @@ impl<'r> Code<'r> {
         self.flush();
         let own = self.own(half);
         self.line(&format!("let given = value.{own}()\nlet mut is_first = true"));
-        let is_map = matches!(shape, Shape::Members { is_map: true, .. });
+        let is_map = matches!(shape, Shape::Members { each: EachMember::Two, .. });
         self.line(if is_map { "for key, item in given.values {" } else { "for item in given.values {" });
         self.next_one();
         match shape {
@@ -1863,8 +1917,8 @@ impl<'r> Code<'r> {
             of if is_json(of) => write!(counted, " + room_of(&{place})").expect("a string"),
             Type::Str | Type::StrView => write!(counted, " + {place}.len()").expect("a string"),
             Type::List(item) => {
-                let each = usual_length(registry, item, &mut known).saturating_add(1).min(MOST_ROOM / MOST_COUNTED);
-                write!(counted, " + {place}.len().min({MOST_COUNTED}) * {each}").expect("a string");
+                let each = usual_length(registry, item, &mut known).saturating_add(1).min(MOST_ROOM / MOST_44ED);
+                write!(counted, " + {place}.len().min({MOST_44ED}) * {each}").expect("a string");
                 // What is in the list is counted now, so only the brackets are left of its usual length.
                 if is_sure {
                     room = room.saturating_sub("abcdefgh".len());

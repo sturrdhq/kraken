@@ -2696,6 +2696,10 @@ impl<'a> CGenerator<'a> {
         if self.sharded && stays_a_call {
             return "KR_NOINLINE ";
         }
+        // There is one version for each part of a large JSON value. Together in one function, clang would need minutes.
+        if name.starts_with("std/json::json_part") || name.starts_with("std/json::member_part") {
+            return "KR_NOINLINE ";
+        }
         match self.registry.written_from.get(name).map(String::as_str) {
             Some("std/collections::double" | "std/collections::next_above") => "KR_NOINLINE KR_COLD ",
             Some(TEXT_OF) => "KR_NOINLINE ",
@@ -12618,6 +12622,36 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             .unwrap();
             return true;
         }
+        if template == "std/json::nothing" {
+            // In several lines, or the other parts of a program would get no copy of it, and every loop over a list would call it.
+            writeln!(self.out, "{} {{\n    return ({ret_ct}){{ 0 }};\n}}\n", self.fn_sig_string(f)).unwrap();
+            return true;
+        }
+        if template == "std/json::hash_of" {
+            let text = p(0);
+            // Names are short, and two multiplications with keys of this run take less time than `kr_hash_bytes`.
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   size_t len = v{text}.len;\n\
+                 \x20   if (len > 16u) return kr_hash_bytes(v{text}.ptr, len);\n\
+                 \x20   uint64_t first = 0, last = 0;\n\
+                 \x20   if (len >= 8u) {{\n\
+                 \x20       memcpy(&first, v{text}.ptr, 8);\n\
+                 \x20       memcpy(&last, v{text}.ptr + len - 8u, 8);\n\
+                 \x20   }} else if (len >= 4u) {{\n\
+                 \x20       memcpy(&first, v{text}.ptr, 4);\n\
+                 \x20       memcpy(&last, v{text}.ptr + len - 4u, 4);\n\
+                 \x20   }} else if (len > 0u) {{\n\
+                 \x20       first = (uint64_t)v{text}.ptr[0] | (uint64_t)v{text}.ptr[len >> 1] << 8 | (uint64_t)v{text}.ptr[len - 1u] << 16;\n\
+                 \x20   }}\n\
+                 \x20   return kr_hash_u64(last, kr_hash_u64(first, (uint64_t)len));\n\
+                 }}\n",
+                self.fn_sig_string(f)
+            )
+            .unwrap();
+            return true;
+        }
         if template == "std/json::taken" {
             // Without the line of assembler, clang makes pieces of 16 bytes out of it.
             let from = if self.is_given_by_address(&f.params[0].2) { format!("p{}", p(0)) } else { format!("&v{}", p(0)) };
@@ -14611,6 +14645,7 @@ const MOST_IN_GROUP: usize = 512;
 fn in_text_h(template: &str) -> Option<&'static str> {
     Some(match template {
         "std/json::nearest_float" => "return kr_float_of_digits",
+        "std/json::same_digits" => "return kr_float_of_f32",
         "std/json::plain_end" => "return kr_text_plain_end",
         "std/json::with_room" => "return kr_text_with_room",
         "std/json::list_room" => "return kr_text_power",
@@ -14632,7 +14667,7 @@ fn in_text_h(template: &str) -> Option<&'static str> {
 pub(crate) fn is_a_line_of_c(name: &str) -> bool {
     let template = name.split('[').next().unwrap_or(name);
     in_text_h(template).is_some()
-        || matches!(template, "std/json::put" | "std/json::taken" | "std/json::give_back" | "std/json::take_copy")
+        || matches!(template, "std/json::put" | "std/json::taken" | "std/json::nothing" | "std/json::hash_of" | "std/json::give_back" | "std/json::take_copy")
 }
 
 /// True for the names that C can't have: a version of something generic, such as `Stack[i64]`, or an
@@ -19372,7 +19407,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             let library = if needs_library { LIBRARY } else { "" };
             let src = format!("--- main.kr\n{library}{START}fn main() {{\n {before}\n {ways}\n}}\n");
             let made = std::panic::catch_unwind(|| {
-                let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+                let (program, registry, errors) = crate::modules::tests::project_in(&src).check_all();
                 if errors.is_empty() {
                     let module = ir::lower(&program, &registry);
                     ir::verify(&module).unwrap_or_else(|e| panic!("{e:?}"));
@@ -19409,7 +19444,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             assert!(errors.is_empty(), "{errors:?}");
             let mut module = if in_test { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
             // As in a real build. Before this, the module has all functions of `std/net`.
-            crate::unused::remove_unused_std(&mut module, &registry);
+            assert!(crate::unused::remove_unused_std(&mut module, &registry));
             let parts = emit_c_sharded(&module, &registry, false, in_test, true, "", "");
             [emit_c(&module, &registry), parts.std_main_shard.expect("has std/net")]
         };
@@ -19468,7 +19503,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
     #[test]
     fn a_large_program_has_the_fast_base64_too() {
         let src = "--- main.kr\nimport \"std/encoding\"\nfn main() {\n print(encoding.encode_base64(\"abc\".bytes()))\n}\n";
-        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check_all();
         assert!(errors.is_empty(), "{errors:?}");
         let module = ir::lower(&program, &registry);
         let parts = emit_c_sharded(&module, &registry, false, false, true, "", "");
@@ -19483,7 +19518,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
     fn clang_knows_that_a_checked_result_is_nearly_always_there() {
         let has_hint = |body: &str| {
             let src = format!("--- main.kr\nfn some(a: int) -> int? {{ return if a > 3 {{ a }} else {{ none }} }}\nfn main() {{\n let mut a = 5\n for i in 0..9 {{ {body} }}\n print(a)\n}}\n");
-            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check_all();
             assert!(errors.is_empty(), "{errors:?}");
             emit_c(&ir::lower(&program, &registry), &registry).contains("(bool)(KR_LIKELY(")
         };
@@ -19500,7 +19535,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         let c_of = |modules: &[&str], body: &str| {
             let imports: String = modules.iter().map(|module| format!("import \"std/{module}\"\n")).collect();
             let src = format!("--- main.kr\n{imports}fn main() {{\n {body}\n}}\n");
-            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check_all();
             assert!(errors.is_empty(), "{errors:?}");
             emit_c(&ir::lower(&program, &registry), &registry)
         };
@@ -19521,7 +19556,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         let mut all = checker::tests::programs(include_str!("../tests/programs/debug_run.txt"));
         all.extend(checker::tests::programs(include_str!("../tests/programs/try_run.txt")));
         let run = |(name, src, want): &(&str, String, String)| {
-            let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+            let (program, registry, errors) = crate::modules::tests::project_in(src).check_all();
             assert!(errors.is_empty(), "{name}: {errors:?}");
             run_in_all_modes(&program, &registry, &format!("{want}\n"), true, name.contains("crashes"));
         };
@@ -19555,7 +19590,7 @@ fn main() {
 }
 "#;
         let project = crate::modules::tests::project_in(src);
-        let (program, registry, errors) = project.check();
+        let (program, registry, errors) = project.check_all();
         assert!(errors.is_empty(), "{errors:?}");
         let out = build_and_run_checked(&program, &registry, None);
         let out = String::from_utf8(out.stdout).expect("text");
@@ -19578,7 +19613,7 @@ fn main() {
             let project = crate::modules::tests::project_in(src);
             let mistakes: Vec<_> = project.errors().collect();
             assert!(mistakes.is_empty(), "{name}: {mistakes:?}");
-            let (program, registry, errors) = project.check();
+            let (program, registry, errors) = project.check_all();
             assert!(errors.is_empty(), "{name}: {errors:?}");
             let out = build_and_run_checked(&program, &registry, None);
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), want, "{name}");
@@ -22273,7 +22308,7 @@ fn main() {
         );
         let errs: Vec<_> = project.errors().collect();
         assert!(errs.is_empty(), "project errors: {errs:?}");
-        let (prog, reg, check_errs) = project.check();
+        let (prog, reg, check_errs) = project.check_all();
         assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
         let module = ir::lower(&prog, &reg);
         ir::verify(&module).expect("ir verify failed");
@@ -22403,7 +22438,7 @@ fn main() {
         );
         let errs: Vec<_> = project.errors().collect();
         assert!(errs.is_empty(), "project errors: {errs:?}");
-        let (prog, reg, check_errs) = project.check();
+        let (prog, reg, check_errs) = project.check_all();
         assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
         let module = ir::lower(&prog, &reg);
         ir::verify(&module).expect("ir verify failed");
@@ -22610,7 +22645,7 @@ fn main() {
         );
         let errs: Vec<_> = project.errors().collect();
         assert!(errs.is_empty(), "project errors: {errs:?}");
-        let (prog, reg, check_errs) = project.check();
+        let (prog, reg, check_errs) = project.check_all();
         assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
         let module = ir::lower(&prog, &reg);
         ir::verify(&module).expect("ir verify failed");

@@ -33,7 +33,7 @@ fn gimme(x: &One) -> &int {
 
 fn main() {
     let v = One(n: 22)          //+
-    let x = gimme({             //= E0597 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
+    let x = gimme({             //= E0597 block result borrows data that is dropped at the end of this block
         let v = One(n: 22)      //-
         &v
     })
@@ -89,7 +89,7 @@ fn gimme(x: &One) -> &int {
 
 fn main() {
     let one = One(n: 22)        //+
-    let x = gimme({             //= E0716 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
+    let x = gimme({             //= E0716 block result borrows data that is dropped at the end of this block
         let v = 22
         &One(n: v)              //-
         print(v)                //+
@@ -3005,7 +3005,7 @@ fn main() {
     let five = 5
     let a = &five
     let l = 3                               //+
-    let ptr = {                             //= E0597 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
+    let ptr = {                             //= E0597 block result borrows data that is dropped at the end of this block
         let l = 3                           //-
         let b = &l
         let c = promoted_fn_item_ref(a, b)

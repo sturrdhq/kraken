@@ -2,7 +2,7 @@ import { Address, Tag, Version } from "git"
 import { DAY, Entry, Facts, Known, MOST_SENT, Packages, Release, Sent, State } from "packages"
 import "std/clock"
 import { Method, Request, Response, Router, Status, parse_query, percent_encode } from "std/http"
-import { Json, Member } from "std/json"
+import { Json } from "std/json"
 import "std/json"
 import { Package, PackageLinks, PackagePage, PagePlace, harmless } from "std/docs"
 import escape_html from "std/markdown"
@@ -374,17 +374,14 @@ pub struct PackagePages {
         let mut found = try self.packages.search(words, MOST_FOUND + 1)
         let has_more = found.len() as int > MOST_FOUND
         found.truncate(MOST_FOUND as usize)
-        let list = found.map(
-            |one| Json.Object([
-                Member.new("address", Json.Str(one.address.copy())),
-                Member.new("version", Json.Str(one.version.copy())),
-                Member.new("description", Json.Str(one.description.copy())),
-            ]),
+        let list: [Json] = found.map(
+            |one| [
+                "address": one.address.copy(),
+                "version": one.version.copy(),
+                "description": one.description.copy(),
+            ],
         )
-        return api_answer(
-            Status.Ok,
-            [Member.new("packages", Json.Array(list)), Member.new("more", Json.Bool(has_more))],
-        )
+        return api_answer(Status.Ok, ["packages": list, "more": has_more])
     }
 
     fn publish(&self, request: &Request, visitor: &str, now: int) -> Response fails str {
@@ -409,10 +406,10 @@ pub struct PackagePages {
                 api_answer(
                     Status.Accepted,
                     [
-                        Member.new("state", Json.Str(str("waiting"))),
-                        Member.new("address", Json.Str(address.text())),
-                        Member.new("before", Json.Num(before as float)),
-                        Member.new("page", Json.Str(self.page_of(&address))),
+                        "state": "waiting",
+                        "address": address.text(),
+                        "before": before,
+                        "page": self.page_of(&address),
                     ],
                 )
             }
@@ -429,28 +426,25 @@ pub struct PackagePages {
         let address = Address.read(params.get("address") else "") else err {
             return api_error(Status.BadRequest, &err)
         }
-        let mut out: [Member] = []
-        let mut name = ""
+        let mut out: Json = ["state": "unknown", "address": address.text()]
         let state = try self.packages.state(&address)
         when &state {
-            Unknown { name = "unknown" }
+            Unknown {}
             Waiting(before) {
-                name = "waiting"
-                out.push(Member.new("before", Json.Num(before as float)))
+                out.set("state", "waiting")
+                out.add("before", before)
             }
-            Reading { name = "reading" }
+            Reading { out.set("state", "reading") }
             Ready(version) {
-                name = "ready"
-                out.push(Member.new("version", Json.Str(version.copy())))
-                out.push(Member.new("page", Json.Str(self.page_of(&address))))
+                out.set("state", "ready")
+                out.add("version", version.copy())
+                out.add("page", self.page_of(&address))
             }
             Failed(why) {
-                name = "failed"
-                out.push(Member.new("error", Json.Str(why.copy())))
+                out.set("state", "failed")
+                out.add("error", why.copy())
             }
         }
-        out.insert(0, Member.new("state", Json.Str(str(name))))
-        out.insert(1, Member.new("address", Json.Str(address.text())))
         return api_answer(Status.Ok, out)
     }
 

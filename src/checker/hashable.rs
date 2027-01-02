@@ -149,6 +149,9 @@ impl FnChecker<'_> {
     /// Notes that something at `span` compares two values, which can call the `equals` or the `key` of a type.
     pub(super) fn use_compared(&mut self, compared: Compared, span: Span) {
         for owner in compared.by_equals {
+            if let Some(sig) = self.registry.functions.get(&format!("{owner}.{EQUALS}")) {
+                self.findings.reached.push(sig.places.name);
+            }
             self.use_by_itself(&owner, EQUALS, span);
         }
         self.use_keys(compared.by_key, span);
