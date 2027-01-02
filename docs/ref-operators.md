@@ -88,7 +88,7 @@ print(xs.len() > 0 && xs[0] == 1)   // `xs[0]` never runs
 
 ## Bits
 
-`&` `|` `^` `<<` `>>` and `~` work on integers. `>>` keeps the sign of a signed number. For a shift by as many bits as the type has or more, see [Overflow](ref-integers.md#overflow).
+`&` `|` `^` `<<` `>>` and `~` work on integers. `>>` keeps the sign of a signed number. For a shift by as many bits as the type has or more, see [Overflow](ref-integers.md#overflow). To count bits, a number has [`count_ones`](ref-integers.md#count_ones), `leading_zeros` and `trailing_zeros`.
 
 ```kraken body
 print(6 & 3, 6 | 3, 6 ^ 3, ~5)

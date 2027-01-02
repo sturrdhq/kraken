@@ -196,6 +196,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`cos_f32`](std-math.md#cos_f32) | `std/math` · Computes the 32-bit cosine of `x` (in radians). |
 | [`cosh`](std-math.md#cosh) | `std/math` · Computes the hyperbolic cosine of `x`. |
 | [`.count`](ref-lists.md#count) | How many items f says yes to. |
+| [`.count_ones`](ref-integers.md#count_ones) | How many bits of the number are 1. |
 | [`cpu_count`](std-os.md#cpu_count) | `std/os` · Returns the number of CPU cores available to this process (at least 1), respecting Linux CPU affinity and cgroup CPU limits (rounded down). |
 | [`create`](std-fs.md#create) | `std/fs` · Creates the file at `path` for writing, and keeps it open. |
 | [`cwd`](std-os.md#cwd) | `std/os` · Returns the current working directory as an absolute path. |
@@ -460,6 +461,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | Name | What it is |
 | :--- | :--- |
 | [`.last`](ref-lists.md#last) | A pointer to the last item, or none if the list is empty. |
+| [`.leading_zeros`](ref-integers.md#leading_zeros) | How many zeros the number begins with in binary, from its highest bit. |
 | [`.len`](ref-all-methods.md#len) |  |
 | [`lerp`](std-math.md#lerp) | `std/math` · Linearly interpolates between `a` and `b` by factor `t`. |
 | [`let`](ref-variables.md#let) | let name = value makes a variable. |
@@ -955,6 +957,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Toml.at`](std-toml.md#tomlat) | `std/toml` · Returns a value of an array, or `none` if this isn't an array or it is shorter. |
 | [`Toml.get`](std-toml.md#tomlget) | `std/toml` · Returns the value with this name, or `none` if this isn't a table or it has no such name. |
 | [`Toml.to_text`](std-toml.md#tomlto_text) | `std/toml` · Writes the value on one line, such as `[1, 2]` or `{ name = "Ada" }`. |
+| [`.trailing_zeros`](ref-integers.md#trailing_zeros) | How many zeros the number ends with in binary, which is also the place of its lowest 1. |
 | [`trait`](ref-traits.md) | the same functions for different types. |
 | [`.trim`](ref-all-methods.md#trim) |  |
 | [`true`](ref-bool-and-char.md#bool) | The two values are true and false. |
