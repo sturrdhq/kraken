@@ -56,7 +56,9 @@ pub struct Package {
             fail f"the name or the version of the package has more than {MOST_NAME} letters"
         }
         if let commit = &package.commit {
-            if !is_word(commit, "") { fail "the commit has other signs in it" }
+            if !is_word(commit, "") || commit.len() > MOST_NAME {
+                fail "the commit has other signs in it"
+            }
         }
         for module in &package.modules {
             if !is_word(&module.path, "/") { fail "the name of a module has other signs in it" }
@@ -80,7 +82,7 @@ pub struct Package {
     /// something in a terminal, because `kraken search` prints it there.
     pub fn summary(&self) -> str {
         if !self.description.is_empty() { return one_line(&self.description) }
-        let html = tidy(&render(&self.readme).html, "", true).html
+        let html = tidy(&render(start_of(&self.readme)).html, "", true).html
         let rest = html.trim().strip_prefix("<p>") else { return str("") }
         let paragraph = plain_text(rest[..(rest.find("</p>") else rest.len())])
         return one_line(first_sentence(&paragraph))
@@ -190,9 +192,13 @@ pub struct Package {
 
     fn readme_html(&self, places: &mut [PagePlace]) -> str {
         if self.readme.is_empty() { return str("") }
-        let made = tidy(&render(&self.readme).html, &escape_html(&self.source("", 0)), true)
+        let made = tidy(
+            &render(start_of(&self.readme)).html,
+            &escape_html(&self.source("", 0)),
+            true,
+        )
         places.extend(&made.headings)
-        return made.html.copy()
+        return f"{made.html}{self.readme.len() > MOST_MARKDOWN ? TOO_LONG : ""}"
     }
 
     fn module_list(&self, links: &PackageLinks, places: &mut [PagePlace]) -> str {
@@ -202,7 +208,8 @@ pub struct Package {
         for module in &self.modules {
             let name = escape_html(&module.path)
             out.push_str(&f"<h3><a href=\"{links.to(module)}\"><code>{name}</code></a></h3>\n")
-            out.push_str(&self.item_table(module, &links.to(module)))
+            // The list has all modules, and what is in them as long as there is room.
+            if out.len() < MOST_PAGE { out.push_str(&self.item_table(module, &links.to(module))) }
         }
         return out
     }
@@ -211,6 +218,7 @@ pub struct Package {
     fn item_table(&self, module: &Module, address: &str) -> str {
         let mut rows = str("")
         for item in in_order(module) {
+            if rows.len() > MOST_PAGE { break }
             let about = self.line(first_sentence(&item.text))
             rows.push_str(
                 &f"<tr><td><a href=\"{address}#{item.name}\"><code>{item.name}</code></a></td><td>{about}</td></tr>\n",
@@ -239,6 +247,10 @@ pub struct Package {
         page.intro.push_str(&self.item_table(module, ""))
         let mut group = ""
         for item in in_order(module) {
+            if page.content.len() > MOST_PAGE {
+                if !page.content.ends_with(TOO_LARGE) { page.content.push_str(TOO_LARGE) }
+                break
+            }
             let is_type = item.kind == "struct" || item.kind == "enum" || item.kind == "trait"
             if !is_type && item.kind != group {
                 group = &item.kind
@@ -307,7 +319,13 @@ pub struct Package {
         }
         let mut rows = str("")
         let mut more = str("")
+        // A very long name isn't repeated for each of its methods.
+        let name = item.name.len() > MOST_NAME ? "" : &item.name
         for part in &item.parts {
+            if rows.len() + more.len() > MOST_PAGE {
+                more.push_str(TOO_LARGE)
+                break
+            }
             if part.kind == "field" || part.kind == "variant" {
                 let code = self.signature(&part.code, &part.types, links)
                 rows.push_str(
@@ -316,7 +334,7 @@ pub struct Package {
                 continue
             }
             more.push_str(
-                &f"<h3 id=\"{item.name}.{part.name}\">{item.name}.{part.name}{self.source_link(&item.file, part.line)}</h3>\n",
+                &f"<h3 id=\"{name}.{part.name}\">{name}.{part.name}{self.source_link(&item.file, part.line)}</h3>\n",
             )
             more.push_str(&self.code(&part.code, &part.types, links))
             more.push_str(&self.text(&part.text))
@@ -341,6 +359,11 @@ pub struct Package {
         let mut at = 0usize
         let bytes = code.bytes()
         while at < bytes.len() {
+            // A link can be much longer than the word that it is for, and the word can stand there very often.
+            if out.len() > MOST_COLOURED {
+                out.push_str(&escape_html(code[at..]))
+                break
+            }
             let start = at
             let first = bytes[at]
             if first == '"' {
@@ -369,7 +392,7 @@ pub struct Package {
                 "k" :
                 (is_built_in(word) || word[0..1].to_lower() != word[0..1] ? "y" : "")
             let goal = self.goal_of(word, types, links)
-            if !goal.is_empty() {
+            if !goal.is_empty() && goal.len() <= MOST_ADDRESS {
                 out.push_str(&f"<a class=\"ref y\" href=\"{escape_html(&goal)}\">{word}</a>")
             } else if kind.is_empty() {
                 out.push_str(word)
@@ -408,7 +431,7 @@ pub struct Package {
 
     fn source_link(&self, file: &str, line: int) -> str {
         let goal = self.source(file, line)
-        if goal.is_empty() { return str("") }
+        if goal.is_empty() || goal.len() > MOST_ADDRESS { return str("") }
         return f" <a class=\"src\" href=\"{escape_html(&goal)}\" rel=\"nofollow\">source</a>"
     }
 
@@ -425,9 +448,9 @@ pub struct Package {
 
     /// A comment from the code as HTML.
     fn text(&self, text: &str) -> str {
-        return text.is_empty() ?
-            str("") :
-            tidy(&render(text).html, &escape_html(&self.source("", 0)), false).html
+        if text.is_empty() { return str("") }
+        let made = tidy(&render(start_of(text)).html, &escape_html(&self.source("", 0)), false)
+        return f"{made.html}{text.len() > MOST_MARKDOWN ? TOO_LONG : ""}"
     }
 
     /// The same in one line, for a table.
@@ -587,6 +610,16 @@ const MOST_LINKS: usize = 100
 // A file can have 255 letters in its name on most computers, and a page is a file.
 const MOST_NAME: usize = 200
 
+// A package can come from a stranger, and a small one could make a page that fills the memory of the website. So a page
+// ends soon after so many bytes, a declaration has no colours and links after so many, and a longer address is no link.
+const MOST_PAGE: usize = 2000000
+const MOST_COLOURED: usize = 100000
+const MOST_ADDRESS: usize = 1000
+const MOST_HEADINGS: usize = 1000
+const MOST_MARKDOWN: usize = 250000
+const TOO_LONG: &str = "<p>This text is longer. The rest is in the source.</p>\n"
+const TOO_LARGE: &str = "<p>This page ends here, because it would become too large. The rest is in the source.</p>\n"
+
 // Marks the link to the page that is open.
 fn mark(name: &str, here: &str) -> &str { return name == here ? " aria-current=\"page\"" : "" }
 
@@ -677,6 +710,20 @@ fn is_built_in(word: &str) -> bool {
         "int", "float", "str", "bool", "char", "isize", "usize", "i8", "i16", "i32", "i64", "i128",
         "u8", "u16", "u32", "u64", "u128", "f32", "f64",
     ].contains(&word)
+}
+
+// As much of a README or a comment as a page shows. It ends with a whole line, if there is one.
+fn start_of(text: &str) -> &str {
+    if text.len() <= MOST_MARKDOWN { return text }
+    let bytes = text.bytes()
+    let mut end = MOST_MARKDOWN
+    while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
+    if end == 0 {
+        end = MOST_MARKDOWN
+        // Not inside of a letter.
+        while bytes[end] >= 128 && bytes[end] < 192 { end -= 1 }
+    }
+    return text[..end]
 }
 
 // A text in one line, for a list and for a terminal.
@@ -805,7 +852,10 @@ fn tidy(html: &str, source: &str, is_readme: bool) -> Tidy {
         let rest = part[(end + 1).min(part.len())..]
         if tag.starts_with("a ") {
             in_link = true
-            let goal = web_address(value_of(tag, "href"), source, is_readme)
+            // Each link gets the long address of the repository. After so many, only their texts stay.
+            let goal = out.html.len() > MOST_PAGE ?
+                str("") :
+                web_address(value_of(tag, "href"), source, is_readme)
             has_link = !goal.is_empty()
             if has_link {
                 let rel = goal.starts_with("#") ? "" : " rel=\"nofollow\""
@@ -816,7 +866,9 @@ fn tidy(html: &str, source: &str, is_readme: bool) -> Tidy {
             in_link = false
         } else if tag.starts_with("img ") {
             let about = value_of(tag, "alt")
-            let goal = web_address(value_of(tag, "src"), source, is_readme)
+            let goal = out.html.len() > MOST_PAGE ?
+                str("") :
+                web_address(value_of(tag, "src"), source, is_readme)
             if in_link || goal.is_empty() {
                 out.html.push_str(about)
             } else {
@@ -840,7 +892,9 @@ fn tidy(html: &str, source: &str, is_readme: bool) -> Tidy {
             } else if is_readme {
                 let id = f"readme-{value_of(tag, "id")}"
                 out.html.push_str(&f"<h{shown} id=\"{id}\">")
-                if shown == 2 { out.headings.push(PagePlace(id: id, title: str(rest))) }
+                if shown == 2 && out.headings.len() < MOST_HEADINGS {
+                    out.headings.push(PagePlace(id: id, title: str(rest)))
+                }
             } else {
                 out.html.push_str(&f"<h{shown}>")
             }
