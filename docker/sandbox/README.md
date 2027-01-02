@@ -38,13 +38,21 @@ To format code, it runs one stage in a new folder:
 sandbox format /run/jobs/20018 20018     # prints main.kr, formatted
 ```
 
-The compile stage gives a new folder to the job's user. As this is root, it first makes
+To describe a package for the index, it also runs one stage in a new folder. The website starts
+`ask-launcher read FILE`, and the folder gets that file as `packs` instead of `main.kr`. It has
+the package and its libraries as git packed them, up to 24 MB:
+
+```
+sandbox read /run/jobs/20019 20019       # kraken docs --json --packs packs
+```
+
+The compile and the read stage give a new folder to the job's user. As this is root, it first makes
 sure that it is the folder of a job:
 
 - It is directly inside `TMPDIR`, or `/tmp` if that is not set. The launcher sets it to
   `/run/jobs`.
 - No part of the path is a symbolic link.
-- It belongs to root, has mode 700, and has only `main.kr`, which is not a link.
+- It belongs to root, has mode 700, and has only `main.kr` or `packs`, which is not a link.
 
 If any of this is not true, nothing changes and nothing runs. The format stage makes sure
 of the same things, but the folder stays with root. The sandbox opens `main.kr` itself, and
@@ -54,16 +62,16 @@ The exit codes 123 (too much output), 124 (too much time) and 125 (the sandbox i
 not work) only come from the sandbox. If the program ends with one of them, the sandbox
 ends with 1.
 
-| | Compile stage | Run stage | Format stage |
-| :--- | :--- | :--- | :--- |
-| Runs | `kraken` and `clang` | the compiled program | `kraken fmt` |
-| Can read | `/usr` (compiler, C headers, libraries) and its own folder | the program itself, `libc` and `libm` | `/usr` and the code |
-| Can write | its own folder | nothing | nothing |
-| Network | no | no | no |
-| Can start processes | up to 32 | no, but up to 63 threads | up to 32 |
-| Memory | 1 GB for each process | 384 MB | 1 GB for each process |
-| Time | 10 s, or 8 s of CPU | 5 s, or 3 s of CPU | 5 s, or 3 s of CPU |
-| Output | 64 KB | 256 KB | 1 MB |
+| | Compile stage | Run stage | Format stage | Read stage |
+| :--- | :--- | :--- | :--- | :--- |
+| Runs | `kraken` and `clang` | the compiled program | `kraken fmt` | `kraken docs` and `git` |
+| Can read | `/usr` (compiler, C headers, libraries) and its own folder | the program itself, `libc` and `libm` | `/usr` and the code | `/usr`, its own folder and `/dev/urandom` |
+| Can write | its own folder | nothing | nothing | its own folder |
+| Network | no | no | no | no |
+| Can start processes | up to 32 | no, but up to 63 threads | up to 32 | up to 32 |
+| Memory | 1 GB for each process | 384 MB | 1 GB for each process | 1 GB for each process |
+| Time | 10 s, or 8 s of CPU | 5 s, or 3 s of CPU | 5 s, or 3 s of CPU | 10 s, or 8 s of CPU |
+| Output | 64 KB | 256 KB | 1 MB | 1 MB |
 
 On a Mac, a small program takes about 0.1 s to compile and 0.01 s to run.
 
@@ -100,7 +108,10 @@ resource limits. If one of them is missing, the sandbox does not run the job.
 - It runs two jobs at once. The memory limits are for each process, and Pier gives an app 1 GB
   in total by default. If memory runs out, Linux stops jobs before the server. The tests check
   this.
-- It takes programs of up to 64 KB. 1 MB of simple functions took almost 10 s to compile.
+- If Pier has a database for the package index, it gives the folder to a fixed group, 10000, and
+  puts the website into it. Two versions of the website use this folder at once during a
+  deployment. If something in there isn't right, the website starts without the index.
+- It takes programs of up to 64 KB, and packages of up to 24 MB. 1 MB of simple functions took almost 10 s to compile.
 - It lets the sandbox end by itself, which it does soon after its time limit. If the sandbox or
   the launcher's process for a job is killed, the launcher ends what the job started and
   deletes its folder.
