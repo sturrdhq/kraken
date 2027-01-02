@@ -69,7 +69,7 @@ fn result_item(address: &str, found: &Found) -> str {
 }
 
 /// Builds a standalone search or error page matching `site/css/docs.css`.
-fn simple_page(to_top: &str, title: &str, words: &str, body: &str) -> str {
+pub fn simple_page(to_top: &str, title: &str, words: &str, body: &str) -> str {
     let lines = [
         "<!doctype html>", "<html lang=\"en\">", "<head>", "  <meta charset=\"utf-8\">",
         "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",

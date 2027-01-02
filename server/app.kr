@@ -33,6 +33,9 @@ import {
     Trouble,
     Website,
     add_safety,
+    api_error,
+    html_answer,
+    simple_page,
 } from "website"
 
 /// What the `Website` hooks need. Many requests use it at the same time.
@@ -66,6 +69,8 @@ struct App {
                 add_safety(&mut response)
                 return response
             }
+        } else if is_about_packages(&request.path) {
+            return no_index(request)
         }
         return self.website.handle(&self.state, request, self.visitor(request))
     }
@@ -135,17 +140,53 @@ pub struct Server {
     }
 }
 
-/// Opens the package index, if there is a database for it, and starts to read packages.
+fn is_about_packages(address: &str) -> bool {
+    return address == "/packages" ||
+        address.starts_with("/packages/") ||
+        address == "/api/packages" ||
+        address.starts_with("/api/packages/")
+}
+
+/// The menu of each page leads to the packages, so a website without a database for them has to say so.
+fn no_index(request: &Request) -> Response {
+    let mut response = Response.new(Status.ServiceUnavailable)
+    if request.path.starts_with("/api/") {
+        response = api_error(
+            Status.ServiceUnavailable,
+            "the list of packages isn't available right now",
+        )
+    } else {
+        let mut to_top = str("")
+        for _ in 2..request.raw_path.split("/").len() { to_top.push_str("../") }
+        let body = f"<h1>Packages</h1>\n<p>The list of packages isn't available right now. <code>kraken add</code> works without it.</p>\n<p><a href=\"{to_top}index.html\">Go to the start page</a></p>\n"
+        response = html_answer(
+            Status.ServiceUnavailable,
+            &simple_page(&to_top, "Packages", "", &body),
+        )
+    }
+    add_safety(&mut response)
+    return response
+}
+
+/// Opens the package index, if there is a database for it, and starts to read packages. If the database can't be used,
+/// the rest of the website still works.
 fn open_packages(config: &Config, state: &AppState) -> PackagePages? fails str {
     if config.packages_db.is_empty() { return none }
+    let packages = Packages.open(&config.packages_db) else err {
+        os.eprint(&f"the website has no package index: {err}")
+        return none
+    }
     let pages = try PackagePages.new(
-        try Packages.open(&config.packages_db),
+        packages,
         try fs.read_file(&path.join(&state.site_root, "templates/package.html")),
         try fs.read_file(&path.join(&state.site_root, "templates/packages.html")),
         &config.github,
         &config.home,
     )
-    let own = try Packages.open(&config.packages_db)
+    let own = Packages.open(&config.packages_db) else err {
+        os.eprint(&f"the website has no package index: {err}")
+        return none
+    }
     let runner = state.runner.share()
     sync.spawn_os(|| keep_reading(own, runner))
     return pages
@@ -331,6 +372,32 @@ test "health endpoint, security headers, etags, and every docs page" {
         let answer = get(&srv, &f"/docs/{page.address}")
         assert(answer.status == Status.Ok, &f"failed docs page {page.address}")
     }
+}
+
+test "without a database for the packages, the menu still leads to a page" {
+    let mut srv = make_test_server() else { return }
+    for address in ["/packages", "/packages/", "/packages/add", "/packages/github.com/ada/colors"] {
+        let page = get(&srv, address)
+        assert(page.status == Status.ServiceUnavailable, address)
+        assert(
+            body_of(&page).contains("isn't available right now") && !body_of(&page).contains("{{"),
+            &body_of(&page),
+        )
+        assert(!header_of(&page, "content-security-policy").is_empty())
+    }
+    let said = body_of(&get(&srv, "/api/packages?q=x"))
+    assert(said == "{\"error\":\"the list of packages isn't available right now\"}", &said)
+    assert(get(&srv, "/packagesx").status == Status.NotFound)
+
+    // A database that can't be opened doesn't stop the rest of the website.
+    let mut config = Config.defaults()
+    config.packages_db = str("/nowhere/packages.db")
+    assert(
+        (open_packages(&config, &srv.app.state) else err {
+            assert(false, &err)
+            none
+        }).is_none(),
+    )
 }
 
 test "static files serve cleanly and path traversal is rejected" {
