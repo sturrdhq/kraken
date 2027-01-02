@@ -98,7 +98,7 @@ From 1.4.0 it goes to the newest 1.x, and never to 2.0.0. See [Which version you
 kraken search postgres
 ```
 
-Searches the [packages](libraries.md#find-one) on this website, and prints the address, the newest version and the description of each. Give the address to [`kraken add`](#kraken-add).
+Searches the [packages](libraries.md#find-one) on this website, and prints the address, the newest version and the description of each. Without words, it shows the newest ones. Give the address to [`kraken add`](#kraken-add).
 
 ## kraken publish
 
@@ -108,12 +108,12 @@ kraken publish
 
 Run it in the folder of a library, after you have pushed the tag of a version. It looks for everything that is often forgotten:
 
-- `name`, `version`, `description` and `license` in [`kraken.toml`](tool-project.md#package), and a `README.md`
+- `description` and `license` in [`kraken.toml`](tool-project.md#package), a `README.md`, and a file `LICENSE` with the whole text
 - no library that is only a `path` on your computer
 - no errors, and all tests pass
-- the tag, such as `v1.4.0`, is on the git server
+- the tag, such as `v1.4.0`, is on the git server, and the code behind it is the same as in your folder
 
-Then it sends the address of the repository to this website, and nothing else. See [Publish your own](libraries.md#publish-your-own).
+Then it sends the address of the repository to this website, and nothing else. It waits until the page is there, or says why there can't be one. See [Publish your own](libraries.md#publish-your-own).
 
 ## kraken reach
 
