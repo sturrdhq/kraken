@@ -218,7 +218,7 @@ impl<'a> Found<'a> {
                 }
             }
             IrInst::ListConst { dst, values, .. } => {
-                if values.iter().all(is_plain) {
+                if values.iter().all(is_plain) && !values.iter().any(has_minus_zero) {
                     self.values.insert(*dst, values.clone());
                 } else {
                     self.needs_own(*dst);
@@ -227,7 +227,7 @@ impl<'a> Found<'a> {
             IrInst::ListInit { dst, elems, .. } => {
                 let mut used = HashSet::new();
                 match self.all_values(elems, 0, &mut used) {
-                    Some(values) if !self.repeats(*dst, &values, &used) => {
+                    Some(values) if !values.iter().any(has_minus_zero) && !self.repeats(*dst, &values, &used) => {
                         self.values.insert(*dst, values);
                         self.used.extend(used);
                     }
@@ -469,6 +469,16 @@ fn changes(inst: &IrInst) -> bool {
 /// Whether this can be in a table, without an address in it that only a function knows.
 fn is_plain(value: &IrConst) -> bool {
     !matches!(value, IrConst::Function(_) | IrConst::StrViewPlace(_))
+}
+
+/// Whether there is a `-0.0` in it. clang 14 to 18 for ARM take either zero for the smaller one if they calculate `min` or
+/// `max` while they build, so they must not see the numbers of such a list. See `KR_KNOWS_ZEROS` in the runtime.
+fn has_minus_zero(value: &IrConst) -> bool {
+    match value {
+        IrConst::Float(value, _) => *value == 0.0 && value.is_sign_negative(),
+        IrConst::List(values) | IrConst::Array(values) | IrConst::Struct(values) => values.iter().any(has_minus_zero),
+        _ => false,
+    }
 }
 
 /// How many single values these are.
