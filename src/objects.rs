@@ -62,7 +62,8 @@ struct Symbol {
     addr: u64,
     /// Belongs to a section, so it isn't only a name for something in another file.
     defined: bool,
-    /// The program works without it. Then its address is 0.
+    /// For a name from another file: the program works without it, and then its address is 0. For one that is in this file:
+    /// it is only a default, and the same name in another file replaces it.
     weak: bool,
     /// How long it is, for a function in an ELF file. Everything else has a 0 here.
     len: u64,
@@ -333,7 +334,8 @@ impl Binary {
                     let shared = kind & 0xe0 == 0 && kind & 1 != 0;
                     // Without a section, only a common one has an address, which is its size.
                     let common = shared && kind & 0x0e == 0 && addr != 0;
-                    symbols.push(Symbol { name, addr, defined, weak: more & 0x40 != 0, len: 0, shared, common });
+                    let weak = more & if defined { 0x80 } else { 0x40 } != 0;
+                    symbols.push(Symbol { name, addr, defined, weak, len: 0, shared, common });
                 }
             }
             commands.at = start.checked_add(size)?;
@@ -496,6 +498,11 @@ impl Binary {
     /// The names of what an object file needs from others.
     pub fn needed(&self) -> HashSet<&str> {
         self.symbols.iter().filter(|symbol| symbol.shared && !symbol.defined && !symbol.common && !symbol.weak).map(|symbol| &symbol.name[..]).collect()
+    }
+
+    /// The names of what an object file only has as a default: `__attribute__((weak)) int level = 1;`.
+    pub fn defaults(&self) -> HashSet<&str> {
+        self.symbols.iter().filter(|symbol| symbol.shared && symbol.defined && symbol.weak).map(|symbol| &symbol.name[..]).collect()
     }
 
     /// The names of what an object file has for others.
@@ -1177,6 +1184,8 @@ int second(int x) { return first(x) + 1; }
                 let (given, needed) = names(&before);
                 assert_eq!(given, "first own_to_each second shared soft", "{system} {flags:?}");
                 assert!(needed.starts_with("asked other"), "{system} {flags:?}: {needed}");
+                let object = Binary::read(before.clone()).expect("is an object file");
+                assert_eq!(object.defaults(), HashSet::from(["soft"]), "{system} {flags:?}");
                 // `asked` is from another file of the same library, and `other` from somewhere else.
                 let new = renamed(before.clone(), |name| (name != "other" && name != "maybe" && !name.starts_with("_tlv")).then(|| format!("kr_c.a.{name}"))).expect("is an object file");
                 let (given, needed) = names(&new);

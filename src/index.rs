@@ -60,8 +60,8 @@ pub fn publish(project: &Manifest) -> Result<String, Problem> {
     let (address, version) = (address_of(project).map_err(|(why, help)| wrong(why, help))?, &project.version);
     let parsed = Version::parse(version).ok_or_else(|| wrong(format!("`{version}` is not a version that `kraken add` can take"), None))?;
     let store = Store::open().map_err(|why| wrong(why, None))?;
-    let files = match releases::download(&store, &address, &parsed) {
-        Ok((_, files)) => files,
+    let (commit, files) = match releases::download(&store, &address, &parsed) {
+        Ok((content, files)) => (content.commit, files),
         Err(git::Problem::NoTag) => {
             let has_tag = git::own(manifest::here(&project.root), &["rev-parse", "--quiet", "--verify", &format!("refs/tags/v{version}")]).is_some();
             let tag = if has_tag { String::new() } else { format!("git tag v{version} && ") };
@@ -70,7 +70,7 @@ pub fn publish(project: &Manifest) -> Result<String, Problem> {
         }
         Err(git::Problem::Other(why)) => return Err(wrong(why, None)),
     };
-    if let Some(path) = other_file(project, &files)? {
+    if let Some(path) = other_file(project, &files, &commit)? {
         let help = format!("a version never changes, so raise `version` in `{}`, and push that with a new tag", manifest::FILE);
         return Err(wrong(format!("`{path}` is not the same here as in {version} at {address}"), Some(help)));
     }
@@ -103,7 +103,7 @@ fn is_ready(project: &Manifest) -> Result<(), String> {
     if project.entry.is_some() {
         return Err(format!("`{}` is a program, and only a library can be in the list", project.name));
     }
-    let names: Vec<String> = fs::read_dir(manifest::here(&project.root)).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    let names = at_the_top(project);
     let mut missing = Vec::new();
     for (key, value, example) in [("description", &project.about.description, "Colors for the terminal"), ("license", &project.about.license, "MIT")] {
         if value.trim().is_empty() {
@@ -126,6 +126,12 @@ fn is_ready(project: &Manifest) -> Result<(), String> {
     }
 }
 
+/// The names of all files next to `kraken.toml`.
+fn at_the_top(project: &Manifest) -> Vec<String> {
+    let all = fs::read_dir(manifest::here(&project.root)).into_iter().flatten().flatten();
+    all.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file())).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
+}
+
 /// Where the repository of this library is for everybody.
 fn address_of(project: &Manifest) -> Result<Address, (String, Option<String>)> {
     let top = git::own(manifest::here(&project.root), &["rev-parse", "--show-toplevel"]).ok_or_else(|| ("this folder is not in a git repository".to_string(), None))?;
@@ -145,14 +151,26 @@ fn address_of(project: &Manifest) -> Result<Address, (String, Option<String>)> {
     typed.map_err(|why| (format!("`origin` of this repository is `{}`: {why}", shown(&origin)), None))
 }
 
-/// The first file that is another one in the version that everybody gets.
-fn other_file(project: &Manifest, there: &Files) -> Result<Option<String>, Problem> {
+/// The first file that is another one in the version that everybody gets, which is this commit.
+fn other_file(project: &Manifest, there: &Files, commit: &str) -> Result<Option<String>, Problem> {
     let (texts, c_files) = libraries::check(project)?;
     let c_files = c_files.iter().filter_map(|file| Some(file.strip_prefix(&project.root).ok()?.to_path_buf()));
     let here = texts.keys().map(|file| PathBuf::from(manifest::SOURCES).join(file)).chain(c_files);
-    let here: BTreeSet<String> = here.map(|file| file.display().to_string()).collect();
+    let mut here: BTreeSet<String> = here.map(|file| file.display().to_string()).collect();
+    let top = at_the_top(project);
+    here.extend(top.iter().filter(|name| releases::is_license(name)).cloned());
     let is_other = |path: &&String| fs::read(project.root.join(path)).ok().as_ref() != there.get(*path);
-    Ok(here.iter().chain(there.keys()).find(is_other).cloned())
+    if let Some(path) = here.iter().chain(there.keys()).find(is_other) {
+        return Ok(Some(path.clone()));
+    }
+    // No program needs the text about it, so it isn't in there. Git says if it is the same, unless it doesn't know the commit,
+    // because somebody else has made it.
+    let git = |args: &[&str]| git::own(manifest::here(&project.root), args);
+    if git(&["rev-parse", "--quiet", "--verify", &format!("{commit}^{{commit}}")]).is_none() {
+        return Ok(None);
+    }
+    let is_other = |name: &&String| git(&["hash-object", "--no-filters", "--", name]) != git(&["rev-parse", "--quiet", "--verify", &format!("{commit}:{name}")]);
+    Ok(top.iter().filter(|name| name.eq_ignore_ascii_case("README.md")).find(is_other).cloned())
 }
 
 /// Asks the website. An error is a sentence for a person.

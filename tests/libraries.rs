@@ -124,7 +124,7 @@ fn what_libraries_reach() {
 
 #[test]
 fn libraries_with_c() {
-    check(include_str!("libraries/c.txt"), 27);
+    check(include_str!("libraries/c.txt"), 29);
 }
 
 /// Git leaves an empty folder behind if all files are moved out of it.
