@@ -312,6 +312,10 @@ fn main() { print(hooks.value(), hooks.all(), hooks.direct()) }
 program plain
 [dependencies]
 hooks = { path = "../hooks" }
+[c]
+sources = ["c/main.c"]
+--- plain/c/main.c
+int something_else(void) { return 2; }
 --- plain/src/main.kr
 import "hooks"
 fn main() { print(hooks.value(), hooks.all(), hooks.direct()) }
@@ -359,6 +363,18 @@ $ plain run --release
 1 42 201
 $ shop run
 2 46 202
+
+=== a_c_folder_that_is_src_on_a_mac
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["SRC/red.c"]
+--- colors/SRC/red.c
+int red(void) { return 31; }
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ colors check
+! a library can't have both `src` and `SRC`, because they are the same on a Mac
 
 === a_variable_with_the_same_name
 --- shop/kraken.toml
