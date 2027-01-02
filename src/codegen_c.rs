@@ -12613,7 +12613,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             return true;
         }
         if template == "std/json::nothing" {
-            writeln!(self.out, "{} {{ return ({ret_ct}){{ 0 }}; }}\n", self.fn_sig_string(f)).unwrap();
+            // In several lines, or the other parts of a program would get no copy of it, and every loop over a list would call it.
+            writeln!(self.out, "{} {{\n    return ({ret_ct}){{ 0 }};\n}}\n", self.fn_sig_string(f)).unwrap();
             return true;
         }
         if template == "std/json::hash_of" {
