@@ -581,3 +581,29 @@ fn main() {
 //> 1
 //> cat
 //> 7
+
+=== a_limit_with_debug_beside_an_own_trait
+// The struct and the trait are in the same file.
+struct User { name: str }
+
+trait Row {
+    fn string(&self) -> str
+}
+
+impl Row for User {
+    fn string(&self) -> str { return f"| {self.name} |" }
+}
+
+fn text[T: Debug](a: &T) -> str { return a.string() }
+
+fn row[T: Row](a: &T) -> str { return a.string() }
+
+fn main() {
+    let ada = User(name: "Ada")
+    print(text(&ada))
+    print(f"{ada}")
+    print(row(&ada), ada.string())
+}
+//> User(name: "Ada")
+//> User(name: "Ada")
+//> | Ada | | Ada |
