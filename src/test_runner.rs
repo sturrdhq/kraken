@@ -341,7 +341,8 @@ impl Runner<'_> {
         };
         if goal == Goal::Lint {
             let mut errors: Vec<_> = project.errors().cloned().collect();
-            let lints = if errors.is_empty() { lint::lints_of(&project) } else { Vec::new() };
+            let mut lints = if errors.is_empty() { lint::lints_of(&project) } else { Vec::new() };
+            lints.iter_mut().for_each(|lint| examples::keep_written(&mut lint.notes, &mut lint.labels));
             example.show_in(&mut project, src, &mut errors);
             let text = show(&project, &errors, &plain) + &lint::as_text(&lints, &project);
             return if text.is_empty() { Err("`kraken lint` finds nothing in this example".to_string()) } else { example.says_all(&text) };

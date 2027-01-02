@@ -691,6 +691,25 @@ $ kraken test
 
 2 passed, 1 failed
 
+=== lint_finds_a_mistake_in_lines
+```kraken lint
+print(1)
+return 5
+// expect-error: nothing like this
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        this isn't in the message: nothing like this
+
+        error: `main` returns nothing, so `return` cannot take a value
+         --> src/colors.kr:3:12
+          |
+        3 | /// return 5
+          |            ^
+          = help: add `-> Type` to the function, or return without a value
+
+0 passed, 1 failed
+
 === lint_finds_nothing
 ```kraken lint
 // expect-error: never used
