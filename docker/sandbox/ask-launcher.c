@@ -7,6 +7,7 @@
  * The website starts this, with the rights of the website, which are none. The first line of stderr is always from here
  * and says which stage ended last: `compile`, `run`, `format`, `read`, or `nothing` if there was a problem before that. Behind
  * it comes what the stage has written to stderr. The exit code is that of the stage, or 125 for a problem. */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
