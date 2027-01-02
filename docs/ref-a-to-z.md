@@ -354,6 +354,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | Name | What it is |
 | :--- | :--- |
 | [`Handle`](std-collections.md#handle) | `std/collections` · Points to a value in a `Pool`. |
+| [`harmless`](std-docs.md#harmless) | `std/docs` · A text of a stranger that is safe to print. |
 | [`Header`](std-http.md#header) | `std/http` · One header of a request or a response. |
 | [`Headers`](std-http.md#headers) | `std/http` · The headers of a request or a response. |
 | [`Headers.add`](std-http.md#headersadd) | `std/http` · Adds a header, also if there is one with this name already. |
@@ -535,7 +536,18 @@ Every keyword, operator, type, function and method, with a link to where it is e
 
 | Name | What it is |
 | :--- | :--- |
+| [`Package`](std-docs.md#package) | `std/docs` · A library as `kraken docs --json` describes it, and the pages about it. |
+| [`Package.module`](std-docs.md#packagemodule) | `std/docs` · The page of one module, with everything in it. |
+| [`Package.names`](std-docs.md#packagenames) | `std/docs` · The names of everything that it offers, with spaces between them, for a search. |
+| [`Package.overview`](std-docs.md#packageoverview) | `std/docs` · The first page: what the library is, how to add it, what it can reach, and its README. |
+| [`Package.read`](std-docs.md#packageread) | `std/docs` · Reads the JSON. |
+| [`Package.sidebar`](std-docs.md#packagesidebar) | `std/docs` · The links to all pages of it, as HTML. |
+| [`Package.summary`](std-docs.md#packagesummary) | `std/docs` · The description, or what stands first in the README if there is none. |
+| [`package_pages`](std-docs.md#package_pages) | `std/docs` · Makes all pages about a library from the JSON of `kraken docs --json`. |
+| [`PackageLinks`](std-docs.md#packagelinks) | `std/docs` · Where the links on the pages of a library lead. |
+| [`PackagePage`](std-docs.md#packagepage) | `std/docs` · A page about a library in parts, for a template. |
 | [`Page`](std-markdown.md#page) | `std/markdown` · A page made from Markdown. |
+| [`PagePlace`](std-docs.md#pageplace) | `std/docs` · A heading on a page about a library. |
 | [`Param`](std-http.md#param) | `std/http` · A name with a value, from an address, the path of a route or a cookie. |
 | [`Params`](std-http.md#params) | `std/http` · Values with names, from a query, a form or a path. |
 | [`Params.all`](std-http.md#paramsall) | `std/http` · Returns every value with this name, such as `1` and `2` for `a` in `a=1&a=2`. |

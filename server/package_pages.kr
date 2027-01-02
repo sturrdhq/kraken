@@ -1,10 +1,10 @@
 import { Address, Tag, Version } from "git"
-import { Links, Package, Page, Place, show_turns } from "package"
 import { DAY, Entry, Facts, Known, MOST_SENT, Packages, Release, Sent, State } from "packages"
 import "std/clock"
 import { Method, Request, Response, Router, Status, parse_query, percent_encode } from "std/http"
 import { Json, Member } from "std/json"
 import "std/json"
+import { Package, PackageLinks, PackagePage, PagePlace, harmless } from "std/docs"
 import escape_html from "std/markdown"
 import "std/os"
 import "std/sync"
@@ -220,11 +220,11 @@ pub struct PackagePages {
         }
         let package = try Package.read(&content)
         let own = f"{up}packages/{known.address}/{version}/"
-        let links = Links(
+        let links = PackageLinks(
             docs: f"{up}docs/",
             packages: f"{up}packages/",
+            first: str(own.strip_suffix("/") else &own),
             own: own.copy(),
-            ending: str(""),
         )
         let shown = Shown(
             package: &package,
@@ -240,21 +240,21 @@ pub struct PackagePages {
                 &shown.notes(release, &state),
                 &shown.versions(),
             )
-            page.places.push(Place(id: str("-versions"), title: str("Versions")))
+            page.places.push(PagePlace(id: str("-versions"), title: str("Versions")))
             return try self.package_page(&shown, &page, "", is_busy(&state))
         }
-        let module = package.module(&wanted.module) else {
+        let page = package.module(&wanted.module, &links) else {
             return error_page(request, Status.NotFound)
         }
         // With the name of a file, such as in a link from another package. The browser keeps what is behind the `#`.
-        if module.path != wanted.module { return redirect(&f"{own}{module.path}") }
-        return try self.package_page(&shown, &package.page(module, &links), &module.path, false)
+        if page.module != wanted.module { return redirect(&f"{own}{page.module}") }
+        return try self.package_page(&shown, &page, &page.module, false)
     }
 
     fn package_page(
         &self,
         shown: &Shown,
-        page: &Page,
+        page: &PackagePage,
         here: &str,
         is_busy: bool,
     ) -> Response fails str {
@@ -266,14 +266,14 @@ pub struct PackagePages {
         values.text("github", &self.github)
         values.text("name", &shown.package.name)
         values.text("here", here.is_empty() ? "Overview" : here)
-        values.html("sidebar", &shown.sidebar(here))
+        values.html("sidebar", &shown.package.sidebar(shown.links, here))
         values.html("intro", &page.intro)
         values.html("content", &page.content)
         values.html(
             "toc",
             &page.places.map(|one| f"<li><a href=\"#{one.id}\">{one.title}</a></li>\n").join(""),
         )
-        return html_answer(Status.Ok, &show_turns(&(try fill(&self.page_template, &values))))
+        return html_answer(Status.Ok, &harmless(&(try fill(&self.page_template, &values))))
     }
 
     /// The page of an address that has no package, or none yet.
@@ -358,7 +358,7 @@ pub struct PackagePages {
             os.eprint(&f"packages: {err}")
             return Response.error(Status.InternalServerError)
         }
-        return html_answer(status, &show_turns(&html))
+        return html_answer(status, &harmless(&html))
     }
 
     // ---- Answers for `kraken` ----
@@ -508,7 +508,7 @@ struct Shown {
     package: &Package
     known: &Known
     releases: &[Release]
-    links: &Links
+    links: &PackageLinks
     up: &str
     now: int
 
@@ -577,26 +577,7 @@ struct Shown {
         )
         return f"<h2 id=\"-versions\">Versions</h2>\n<table>\n<thead><tr><th>Version</th><th>Here since</th><th></th></tr></thead>\n<tbody>\n{rows}</tbody>\n</table>\n{button}"
     }
-
-    fn sidebar(&self, here: &str) -> str {
-        let own = &self.links.own
-        let first = own.strip_suffix("/") else own
-        let mut out = f"<h2>{escape_html(&self.package.name)} {escape_html(&self.package.version)}</h2>\n<ul>\n<li><a href=\"{first}\"{mark("", here)}>Overview</a></li>\n</ul>\n"
-        if self.package.modules.is_empty() { return out }
-        out.push_str("<h2>Modules</h2>\n<ul>\n")
-        for module in &self.package.modules {
-            let name = escape_html(&module.path)
-            out.push_str(
-                &f"<li><a href=\"{own}{name}\"{mark(&module.path, here)}>{name}</a></li>\n",
-            )
-        }
-        out.push_str("</ul>\n")
-        return out
-    }
 }
-
-/// Marks the link to the page that is open.
-fn mark(name: &str, here: &str) -> &str { return name == here ? " aria-current=\"page\"" : "" }
 
 fn bad_note(html: &str) -> str { return f"<blockquote class=\"bad\"><p>{html}</p></blockquote>\n" }
 

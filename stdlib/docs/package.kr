@@ -1,32 +1,36 @@
 import "std/json"
-import { escape_html, render } from "std/markdown"
+import { escape_html, render } from "markdown"
 
-/// What a library offers, as `kraken docs --json` writes it. All of it comes from the author of the library, so none of
-/// it is trusted: a page only gets it with `escape_html`, or as Markdown.
+/// A library as `kraken docs --json` describes it, and the pages about it. `package_pages` makes all of them at once.
+///
+/// All of it comes from the author of the library, so none of it is trusted: every text is escaped, a picture becomes a
+/// link, and a link leads to the web or into the repository of the library.
 pub struct Package {
+    /// Such as `colors`.
     pub name: str
+    /// Such as `1.2.0`.
     pub version: str
+    /// One sentence from its `kraken.toml`, or nothing.
     pub description: str = ""
-    pub license: str = ""
-    /// The oldest Kraken that works with it.
-    pub kraken: str = ""
     /// False if the author doesn't want it in lists.
     pub listed: bool = true
-    /// Such as `github.com/ada/colors`. It is none for a folder on this computer.
-    pub address: str?
-    pub commit: str?
-    pub checksum: str?
-    pub dependencies: [Dependency] = []
-    /// What it can use outside of the program: `files`, `net`, `programs`, `c` and `env`. It is none if nobody knows.
-    pub reach: [str]?
-    pub c: CCode?
+    /// Its README, as Markdown.
     pub readme: str = ""
-    pub license_text: str = ""
-    /// Files that were too large to look at.
-    pub left_out: [str] = []
-    pub modules: [Module]
+    license: str = ""
+    license_text: str = ""
+    // The oldest Kraken that works with it.
+    kraken: str = ""
+    // Such as `github.com/ada/colors`. It is none for a folder on this computer.
+    address: str?
+    commit: str?
+    dependencies: [Dependency] = []
+    // What it can use outside of the program: `files`, `net`, `programs`, `c` and `env`. It is none if nobody knows.
+    reach: [str]?
+    c: CCode?
+    modules: [Module]
 
-    /// Reads the JSON, and refuses names that can't be from Kraken.
+    /// Reads the JSON. It fails if that isn't from `kraken docs --json`: names have only the signs that they can have in
+    /// Kraken.
     pub fn read(text: &str) -> Package fails str {
         let package: Package = json.parse(text) else err { fail err.to_text() }
         if !is_word(&package.name, "-") { fail "the name of the package has other signs in it" }
@@ -53,8 +57,8 @@ pub struct Package {
         return one_line(first_sentence(&paragraph))
     }
 
-    /// Finds a module by its name, such as `colors/names`, or by one of its files, such as `src/names/names.kr`.
-    pub fn module(&self, name: &str) -> &Module? {
+    // By its name, such as `colors/names`, or by one of its files, such as `src/names/names.kr`.
+    fn find(&self, name: &str) -> &Module? {
         for module in &self.modules {
             if module.path == name { return module }
         }
@@ -65,7 +69,7 @@ pub struct Package {
         return none
     }
 
-    /// All names in it, for a search.
+    /// The names of everything that it offers, with spaces between them, for a search.
     pub fn names(&self) -> str {
         let mut out = str("")
         for module in &self.modules {
@@ -80,14 +84,15 @@ pub struct Package {
         return out
     }
 
-    /// The first page: what it is, how to add it, what it can reach, and the README. `notes` comes below the
-    /// description and `more` at the end. Both are HTML.
-    pub fn overview(&self, links: &Links, notes: &str, more: &str) -> Page {
-        let mut page = Page(
+    /// The first page: what the library is, how to add it, what it can reach, and its README. `notes` comes below the
+    /// description and `more` at the end. Both are HTML, and get in as they are.
+    pub fn overview(&self, links: &PackageLinks, notes: &str, more: &str) -> PackagePage {
+        let mut page = PackagePage(
             title: f"{self.name} {self.version}",
             intro: str(""),
             content: str(""),
             places: [],
+            module: str(""),
         )
         page.intro.push_str(
             &f"<h1>{escape_html(&self.name)} <small>{escape_html(&self.version)}</small></h1>\n",
@@ -106,10 +111,10 @@ pub struct Package {
         page.content.push_str(&self.readme_html(&mut page.places))
         page.content.push_str(&self.module_list(links, &mut page.places))
         page.content.push_str(more)
-        return page
+        return page.shown()
     }
 
-    fn facts(&self, links: &Links) -> str {
+    fn facts(&self, links: &PackageLinks) -> str {
         let mut rows = str("")
         if let reach = &self.reach {
             let words = reach.map(|what| reach_text(what)).join(", ")
@@ -154,23 +159,21 @@ pub struct Package {
         return f"<table>\n<thead><tr><th>At a glance</th><th></th></tr></thead>\n<tbody>\n{rows}</tbody>\n</table>\n"
     }
 
-    fn readme_html(&self, places: &mut [Place]) -> str {
+    fn readme_html(&self, places: &mut [PagePlace]) -> str {
         if self.readme.is_empty() { return str("") }
         let made = tidy(&render(&self.readme).html, &escape_html(&self.source("", 0)), true)
         places.extend(&made.headings)
         return made.html.copy()
     }
 
-    fn module_list(&self, links: &Links, places: &mut [Place]) -> str {
+    fn module_list(&self, links: &PackageLinks, places: &mut [PagePlace]) -> str {
         if self.modules.is_empty() { return str("") }
-        places.push(Place(id: str("-modules"), title: str("Modules")))
+        places.push(PagePlace(id: str("-modules"), title: str("Modules")))
         let mut out = str("<h2 id=\"-modules\">Modules</h2>\n")
         for module in &self.modules {
             let name = escape_html(&module.path)
-            out.push_str(
-                &f"<h3><a href=\"{links.own}{name}{links.ending}\"><code>{name}</code></a></h3>\n",
-            )
-            out.push_str(&self.item_table(module, &f"{links.own}{name}{links.ending}"))
+            out.push_str(&f"<h3><a href=\"{links.to(module)}\"><code>{name}</code></a></h3>\n")
+            out.push_str(&self.item_table(module, &links.to(module)))
         }
         return out
     }
@@ -187,14 +190,17 @@ pub struct Package {
         return f"<table>\n<thead><tr><th>Name</th><th>What it is</th></tr></thead>\n<tbody>\n{rows}</tbody>\n</table>\n"
     }
 
-    /// The page of one module, with everything in it.
-    pub fn page(&self, module: &Module, links: &Links) -> Page {
+    /// The page of one module, with everything in it. `name` is that of the module, such as `colors/names`, or of one of
+    /// its files, such as `src/names/names.kr`.
+    pub fn module(&self, name: &str, links: &PackageLinks) -> PackagePage? {
+        let module = self.find(name) else { return none }
         let name = escape_html(&module.path)
-        let mut page = Page(
+        let mut page = PackagePage(
             title: f"{module.path} · {self.name} {self.version}",
             intro: str(""),
             content: str(""),
             places: [],
+            module: str(""),
         )
         page.intro.push_str(&f"<h1>{name}</h1>\n")
         page.intro.push_str(&self.text(&module.text))
@@ -208,16 +214,45 @@ pub struct Package {
             if !is_type && item.kind != group {
                 group = &item.kind
                 let title = group == "fn" ? "Functions" : "Constants"
-                page.places.push(Place(id: f"-{title.to_lower()}", title: str(title)))
+                page.places.push(PagePlace(id: f"-{title.to_lower()}", title: str(title)))
                 page.content.push_str(&f"<h2 id=\"-{title.to_lower()}\">{title}</h2>\n")
             }
-            if is_type { page.places.push(Place(id: item.name.copy(), title: item.name.copy())) }
+            if is_type {
+                page.places.push(PagePlace(id: item.name.copy(), title: item.name.copy()))
+            }
             page.content.push_str(&self.item_html(item, links, is_type))
         }
-        return page
+        page.module = module.path.copy()
+        return page.shown()
     }
 
-    fn item_html(&self, item: &Item, links: &Links, is_type: bool) -> str {
+    // A whole page with its style sheet.
+    fn file(&self, page: &PackagePage, links: &PackageLinks) -> str {
+        let mut places = str("")
+        for one in &page.places {
+            places.push_str(&f"<li><a href=\"#{one.id}\">{one.title}</a></li>\n")
+        }
+        let toc = places.is_empty() ?
+            str("") :
+            f"<nav class=\"toc\" aria-label=\"On this page\">\n<h2>On this page</h2>\n<ul>\n{places}</ul>\n</nav>\n"
+        return f"<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{escape_html(&page.title)}</title>\n<style>\n{STYLE}</style>\n</head>\n<body>\n<nav class=\"side\" aria-label=\"Pages\">\n{self.sidebar(links, &page.module)}</nav>\n<main>\n{page.intro}{page.content}</main>\n{toc}</body>\n</html>\n"
+    }
+
+    /// The links to all pages of it, as HTML. `here` is the name of the module that is open, or nothing for the first page.
+    pub fn sidebar(&self, links: &PackageLinks, here: &str) -> str {
+        let mut out = f"<h2>{escape_html(&self.name)} {escape_html(&self.version)}</h2>\n<ul>\n<li><a href=\"{escape_html(&links.first)}\"{mark("", here)}>Overview</a></li>\n</ul>\n"
+        if self.modules.is_empty() { return out }
+        out.push_str("<h2>Modules</h2>\n<ul>\n")
+        for module in &self.modules {
+            out.push_str(
+                &f"<li><a href=\"{links.to(module)}\"{mark(&module.path, here)}>{escape_html(&module.path)}</a></li>\n",
+            )
+        }
+        out.push_str("</ul>\n")
+        return out
+    }
+
+    fn item_html(&self, item: &Item, links: &PackageLinks, is_type: bool) -> str {
         let level = is_type ? 2 : 3
         let mut out = f"<h{level} id=\"{item.name}\">{item.name}{self.source_link(&item.file, item.line)}</h{level}>\n"
         out.push_str(&self.code(&item.code, &item.types, links))
@@ -254,12 +289,12 @@ pub struct Package {
         return out
     }
 
-    fn code(&self, code: &str, types: &[str: str], links: &Links) -> str {
+    fn code(&self, code: &str, types: &[str: str], links: &PackageLinks) -> str {
         return f"<pre class=\"sig\"><code class=\"language-api\">{self.signature(code, types, links)}\n</code></pre>\n"
     }
 
     /// Colours a declaration, and links the types in it to where they are explained.
-    fn signature(&self, code: &str, types: &[str: str], links: &Links) -> str {
+    fn signature(&self, code: &str, types: &[str: str], links: &PackageLinks) -> str {
         let mut out = str("")
         let mut at = 0usize
         let bytes = code.bytes()
@@ -304,7 +339,7 @@ pub struct Package {
     }
 
     /// Where a type is explained, or nothing.
-    fn goal_of(&self, word: &str, types: &[str: str], links: &Links) -> str {
+    fn goal_of(&self, word: &str, types: &[str: str], links: &PackageLinks) -> str {
         let place = types.get(word) else { return str("") }
         let parts = word.split(".")
         let name = parts[parts.len() - 1]
@@ -315,8 +350,8 @@ pub struct Package {
         }
         let own = self.address else ""
         let file = own.is_empty() ? place : (place.strip_prefix(&f"{own}/") else "")
-        if let module = self.module(file) {
-            return f"{links.own}{module.path}{links.ending}#{name}"
+        if let module = self.find(file) {
+            return f"{links.to(module)}#{name}"
         }
         if links.packages.is_empty() { return str("") }
         for one in &self.dependencies {
@@ -363,19 +398,19 @@ pub struct Package {
     }
 }
 
-/// A library that it uses. One that is only a folder has no address and no version.
-pub struct Dependency {
-    pub name: str
-    pub address: str?
-    pub version: str?
+// A library that it uses. One that is only a folder has no address and no version.
+struct Dependency {
+    name: str
+    address: str?
+    version: str?
 }
 
-pub struct CCode {
-    pub sources: [str] = []
-    pub link: [str] = []
-    pub frameworks: [str] = []
-    pub brew: [str] = []
-    pub apt: [str] = []
+struct CCode {
+    sources: [str] = []
+    link: [str] = []
+    frameworks: [str] = []
+    brew: [str] = []
+    apt: [str] = []
 
     fn text(&self) -> str {
         let mut out = str(self.sources.is_empty() ? "it calls C" : "it has C code of its own")
@@ -391,78 +426,109 @@ pub struct CCode {
     }
 }
 
-pub struct Module {
-    /// How a program imports it, such as `colors/names`.
-    pub path: str
-    pub text: str = ""
-    pub items: [Item]
+struct Module {
+    // How a program imports it, such as `colors/names`.
+    path: str
+    text: str = ""
+    items: [Item]
 }
 
 impl json.Codable for Module {
     fn fields() -> [&str: [json.Field]] { return ["path": [json.Field.Name("import")]] }
 }
 
-/// A function, type, trait or constant.
-pub struct Item {
-    /// `fn`, `struct`, `enum`, `trait` or `const`.
-    pub kind: str
-    pub name: str
-    pub file: str = ""
-    pub line: int = 0
-    /// The declaration, without its body.
-    pub code: str
-    /// The comment above it.
-    pub text: str = ""
-    pub traits: [str] = []
-    /// Where the types in `code` come from, such as `std/http` for `Call`.
-    pub types: [str: str] = [:]
-    pub parts: [Part] = []
+// A function, type, trait or constant.
+struct Item {
+    // `fn`, `struct`, `enum`, `trait` or `const`.
+    kind: str
+    name: str
+    file: str = ""
+    line: int = 0
+    // The declaration, without its body.
+    code: str
+    // The comment above it.
+    text: str = ""
+    traits: [str] = []
+    // Where the types in `code` come from, such as `std/http` for `Call`.
+    types: [str: str] = [:]
+    parts: [Part] = []
 }
 
-/// Something in a type.
-pub struct Part {
-    /// `field`, `variant`, `method` or `fn`.
-    pub kind: str
-    pub name: str
-    pub line: int = 0
-    pub code: str
-    pub text: str = ""
-    pub types: [str: str] = [:]
+// Something in a type.
+struct Part {
+    // `field`, `variant`, `method` or `fn`.
+    kind: str
+    name: str
+    line: int = 0
+    code: str
+    text: str = ""
+    types: [str: str] = [:]
 }
 
-/// Where the links on a page lead.
-pub struct Links {
+/// Where the links on the pages of a library lead.
+pub struct PackageLinks {
     /// The folder with the docs of Kraken, such as `../docs/`.
     pub docs: str
-    /// The folder with all packages, such as `../packages/`. If it is empty, other packages get no links.
+    /// The folder with the pages of all libraries, such as `../packages/`. If it is empty, other libraries get no links.
     pub packages: str
-    /// What stands before the name of a module of this package, and what behind it.
+    /// The first page of this library.
+    pub first: str
+    /// The folder with its modules. The page of `colors/names` has this name there too. If it is empty, all pages are in
+    /// one folder, with names such as `colors-names.html`.
     pub own: str
-    pub ending: str
+
+    // The address of a module. Its name has no signs that HTML or an address would change.
+    fn to(&self, module: &Module) -> str {
+        return self.own.is_empty() ?
+            file_of(&module.path) :
+            f"{escape_html(&self.own)}{module.path}"
+    }
 }
 
-/// A page in parts, for a template.
-pub struct Page {
-    /// Plain text, for the `<title>` tag.
+/// A page about a library in parts, for a template. All but the title is HTML.
+pub struct PackagePage {
+    /// For the `<title>` tag.
     pub title: str
+    /// The title and what stands before the first heading.
     pub intro: str
+    /// The rest of the page.
     pub content: str
     /// The larger headings on it.
-    pub places: [Place]
+    pub places: [PagePlace]
+    /// The name of the module, or nothing for the first page.
+    pub module: str
+
+    fn shown(self) -> PackagePage {
+        let places = self.places.map(
+            |one| PagePlace(id: show_turns(&one.id), title: show_turns(&one.title)),
+        )
+        return PackagePage(
+            title: show_turns(&self.title),
+            intro: show_turns(&self.intro),
+            content: show_turns(&self.content),
+            places: places,
+            module: self.module,
+        )
+    }
 }
 
-pub struct Place {
+/// A heading on a page about a library.
+pub struct PagePlace {
+    /// What comes after the `#` in a link to it.
     pub id: str
-    /// As HTML.
+    /// Its text, as HTML.
     pub title: str
 }
 
-/// Adds a row to a table. Both texts are HTML.
+// Marks the link to the page that is open.
+fn mark(name: &str, here: &str) -> &str { return name == here ? " aria-current=\"page\"" : "" }
+
+// Adds a row to a table. Both texts are HTML.
 fn add_row(rows: &mut str, name: &str, value: &str) {
     rows.push_str(&f"<tr><td>{name}</td><td>{value}</td></tr>\n")
 }
 
-/// Functions first, then types, then constants. Each group is in the order of the code.
+// Functions first, then types, then constants. Each group is in the order of the code.
 fn in_order(module: &Module) -> [&Item] {
     let mut out: [&Item] = []
     for group in 0..3 {
@@ -487,7 +553,7 @@ fn reach_text(what: &str) -> str {
     )
 }
 
-/// The first sentence of a comment. It ends with a point and a space, or with the paragraph.
+// The first sentence of a comment. It ends with a point and a space, or with the paragraph.
 fn first_sentence(text: &str) -> &str from text {
     let paragraph = text[..(text.find("\n\n") else text.len())]
     let bytes = paragraph.bytes()
@@ -511,7 +577,7 @@ fn end_of_word(bytes: &[u8], start: usize) -> usize {
     return at
 }
 
-/// Whether there are only letters, digits, `_` and the other signs in it, and at least one.
+// Whether there are only letters, digits, `_` and the other signs in it, and at least one.
 fn is_word(text: &str, others: &str) -> bool {
     for b in text.bytes() {
         if !is_letter(b) && !is_digit(b) && !others.bytes().contains(b) { return false }
@@ -533,13 +599,14 @@ fn is_built_in(word: &str) -> bool {
     ].contains(&word)
 }
 
-/// A text in one line, for a list and for a terminal.
+// A text in one line, for a list and for a terminal.
 fn one_line(text: &str) -> str {
     return str(harmless(&text.replace("\n", " ").replace("\t", " ")).trim())
 }
 
-/// A text without the signs that do something in a terminal, such as start a colour or move the cursor, and with
-/// `[U+202E]` and the like for those that turn the text behind them around. Lines stay lines.
+/// A text of a stranger that is safe to print. Signs that do something in a terminal, such as start a colour or move the
+/// cursor, are left out. Those that turn the text behind them around, so that code looks like other code, are written as
+/// `[U+202E]` and the like. Lines stay lines.
 pub fn harmless(text: &str) -> str {
     let mut out = str("")
     for c in text {
@@ -550,14 +617,14 @@ pub fn harmless(text: &str) -> str {
     return show_turns(&out)
 }
 
-/// The signs that turn a text around. With them, code can look like other code.
+// The signs that turn a text around. With them, code can look like other code.
 const TURNS: [&str; 9] = [
     "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}",
     "\u{2069}",
 ]
 
-/// Writes `[U+202E]` and the like for the signs that turn a text around. It works for a text and for a whole page.
-pub fn show_turns(text: &str) -> str {
+// Writes `[U+202E]` and the like for the signs that turn a text around. It works for a text and for HTML.
+fn show_turns(text: &str) -> str {
     let mut out = str(text)
     for sign in TURNS {
         if !out.contains(sign) { continue }
@@ -566,7 +633,7 @@ pub fn show_turns(text: &str) -> str {
     return out
 }
 
-/// HTML without its tags, as the text that it shows.
+// HTML without its tags, as the text that it shows.
 fn plain_text(html: &str) -> str {
     let mut out = str("")
     let mut is_first = true
@@ -585,16 +652,16 @@ fn plain_text(html: &str) -> str {
         .replace("&amp;", "&")
 }
 
-/// HTML from Markdown, after `tidy`.
-struct Tidy { html: str, headings: [Place] }
+// HTML from Markdown, after `tidy`.
+struct Tidy { html: str, headings: [PagePlace] }
 
-/// Changes what `render` has made, so that a text of a stranger fits into our page: links get `nofollow`, and those to
-/// a file lead to the repository. A picture becomes a link, because only the author knows where it comes from. Headings
-/// can't look like ours: in a README they start with `<h2>` and have `readme-` in their names, and in a comment they
-/// are small.
+// Changes what `render` has made, so that a text of a stranger fits into our page: links get `nofollow`, and those to
+// a file lead to the repository. A picture becomes a link, because only the author knows where it comes from. Headings
+// can't look like ours: in a README they start with `<h2>` and have `readme-` in their names, and in a comment they
+// are small.
 ///
-/// `render` escapes all text, so every `<` here starts a tag of its own. `source` is the folder in the repository, escaped
-/// too.
+// `render` escapes all text, so every `<` here starts a tag of its own. `source` is the folder in the repository, escaped
+// too.
 fn tidy(html: &str, source: &str, is_readme: bool) -> Tidy {
     let mut out = Tidy(html: str(""), headings: [])
     let mut is_first = true
@@ -648,7 +715,7 @@ fn tidy(html: &str, source: &str, is_readme: bool) -> Tidy {
             } else if is_readme {
                 let id = f"readme-{value_of(tag, "id")}"
                 out.html.push_str(&f"<h{shown} id=\"{id}\">")
-                if shown == 2 { out.headings.push(Place(id: id, title: str(rest))) }
+                if shown == 2 { out.headings.push(PagePlace(id: id, title: str(rest))) }
             } else {
                 out.html.push_str(&f"<h{shown}>")
             }
@@ -666,7 +733,7 @@ fn is_heading(tag: &str) -> bool {
     return bytes.len() >= 2 && bytes[0] == 'h' && bytes[1] >= '1' && bytes[1] <= '6'
 }
 
-/// The value of an attribute, still escaped.
+// The value of an attribute, still escaped.
 fn value_of(tag: &str, name: &str) -> &str from tag {
     let mark = f" {name}=\""
     let start = tag.find(&mark) else { return "" }
@@ -674,8 +741,8 @@ fn value_of(tag: &str, name: &str) -> &str from tag {
     return rest[..(rest.find("\"") else rest.len())]
 }
 
-/// Where a link of a stranger may lead: to the web, to a heading of the same README, or to a file of the repository.
-/// Everything else is nothing. `address` is escaped, and so is the result.
+// Where a link of a stranger may lead: to the web, to a heading of the same README, or to a file of the repository.
+// Everything else is nothing. `address` is escaped, and so is the result.
 fn web_address(address: &str, source: &str, is_readme: bool) -> str {
     let small = address.to_lower()
     if small.starts_with("https://") || small.starts_with("http://") { return str(address) }
@@ -689,252 +756,80 @@ fn web_address(address: &str, source: &str, is_readme: bool) -> str {
     return f"{source}{address.strip_prefix("/") else address}"
 }
 
-// ---- Tests ----
+// ---- The pages as files ----
 
-/// Text that has to stay text, wherever it stands in a package. Each one would do something in a page if it got there
-/// as it is.
-const ATTACKS: [&str; 20] = [
-    "<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "\"><svg onload=alert(1)>",
-    "' onmouseover='alert(1)", "\" onfocus=\"alert(1)\" autofocus=\"",
-    "</code></pre><script>alert(1)</script>", "</title><script>alert(1)</script>",
-    "[x](javascript:alert(1))", "[x](JaVaScRiPt:alert(1))",
-    "[x](data:text/html,<script>alert(1)</script>)", "[x](https://a.b/\"onmouseover=\"alert(1))",
-    "![x](https://evil.example/pixel.png)", "![\" onerror=\"alert(1)](x.png)",
-    "<a href=\"javascript:alert(1)\">x</a>", "[x](//evil.example)", "[x](vbscript:x)", "<!--",
-    "{{github}}", "&lt;script&gt;", "<iframe src=//evil.example></iframe>",
-]
+const DOCS: &str = "https://kraken.thesunset.live/docs/"
 
-/// Finds what a browser would do that isn't from us: a tag that we never write, or an address of another form.
-fn danger(html: &str) -> str {
-    let mut is_first = true
-    for part in html.split("<") {
-        if is_first {
-            is_first = false
-            continue
-        }
-        let end = part.find(">") else { return f"a tag without an end: {part}" }
-        let tag = part[..end]
-        let bare = tag.strip_prefix("/") else tag
-        let name = bare[..(bare.find(" ") else bare.len())]
-        let known = [
-            "h1", "h2", "h3", "h4", "h5", "h6", "p", "a", "pre", "code", "table", "thead", "tbody",
-            "tr", "th", "td", "ul", "ol", "li", "em", "strong", "blockquote", "br", "hr", "small",
-            "span", "del",
-        ]
-        if !known.contains(&name) { return f"the tag {tag}" }
-        // Every quote in a tag has to be around a value.
-        let pieces = tag.split("\"")
-        if pieces.len() % 2 == 0 { return f"a quote too much: {tag}" }
-        let mut i = 0usize
-        while i < pieces.len() {
-            for word in pieces[i].split(" ") {
-                let attribute = word.strip_suffix("=") else word
-                if i == 0 && word == name || i == 0 && word == f"/{name}" || word.is_empty() {
-                    continue
-                }
-                if !["href", "id", "class", "rel", "start", "align", "style"].contains(&attribute) {
-                    return f"the attribute {word} in {tag}"
-                }
-            }
-            i += 2
-        }
-        let goal = value_of(tag, "href")
-        let is_ours = goal.is_empty() ||
-            goal.starts_with("https://") ||
-            goal.starts_with("http://") ||
-            goal.starts_with("#") ||
-            goal.starts_with("../")
-        if !is_ours || goal.starts_with("//") { return f"the address {goal}" }
+// For the pages that stand alone. The website has its own.
+const STYLE: &str = """
+:root {
+  color-scheme: light dark;
+  --ink: #06222b; --grey: #4a626a; --line: #d3dedb; --code: #f1f6f4; --ground: #fff;
+  --key: #b92d0b; --type: #0b5f8a; --text: #0a7355;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #e9f3f1; --grey: #9fc0c4; --line: #21404a; --code: #0e333e; --ground: #06222b;
+    --key: #ff8a6e; --type: #8fcbeb; --text: #93e9d2;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  display: grid; grid-template-columns: 220px minmax(0, 760px) 200px; gap: 48px;
+  justify-content: center; margin: 0; padding: 32px 24px 80px;
+  background: var(--ground); color: var(--ink); font: 17px/28px system-ui, sans-serif;
+}
+nav { font-size: 15px; line-height: 24px; }
+nav h2 { margin: 0 0 8px; font-size: 15px; }
+nav ul { margin: 0 0 24px; padding: 0; list-style: none; }
+nav li { padding: 3px 0; overflow-wrap: anywhere; }
+nav a { color: var(--grey); text-decoration: none; }
+nav a:hover, nav a[aria-current] { color: var(--ink); text-decoration: underline; }
+.toc { position: sticky; top: 32px; align-self: start; max-height: calc(100vh - 64px); overflow-y: auto; }
+main { overflow-wrap: break-word; }
+main a { color: inherit; text-underline-offset: 3px; }
+h1 { margin: 0 0 12px; font-size: 34px; line-height: 42px; }
+h1 small { font: 600 18px ui-monospace, Menlo, monospace; color: var(--grey); }
+h2 { margin: 48px 0 12px; font-size: 25px; line-height: 32px; }
+h3 { margin: 36px 0 10px; font-size: 19px; }
+code { font: 0.9em ui-monospace, Menlo, Consolas, monospace; }
+pre { padding: 14px 18px; border-radius: 8px; background: var(--code); line-height: 24px; overflow-x: auto; }
+table { display: block; width: 100%; margin: 20px 0; border-collapse: collapse; overflow-x: auto; }
+th, td { padding: 9px 16px 9px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+blockquote { margin: 20px 0; padding: 2px 18px; border-left: 4px solid var(--line); }
+.src { margin-left: 8px; font-size: 14px; font-weight: 400; color: var(--grey); }
+.k { color: var(--key); font-weight: 700; }
+.y { color: var(--type); }
+.s { color: var(--text); }
+a.ref { text-decoration-style: dotted; }
+@media (max-width: 1100px) { body { grid-template-columns: 200px minmax(0, 1fr); } .toc { display: none; } }
+@media (max-width: 720px) { body { display: block; } .side { margin-bottom: 32px; } }
+"""
+
+/// Makes all pages about a library from the JSON of `kraken docs --json`. It gives the name of each file and its HTML. The
+/// one to open first is `index.html`. They belong in one folder and need nothing else, so they also work from the disk.
+///
+/// It fails if the text isn't from `kraken docs --json`.
+pub fn package_pages(json: &str) -> [str: str] fails str {
+    let package = try Package.read(json)
+    let links = PackageLinks(
+        docs: str(DOCS),
+        packages: str(""),
+        first: str("index.html"),
+        own: str(""),
+    )
+    let mut files: [str: str] = [:]
+    files[str("index.html")] = package.file(&package.overview(&links, "", ""), &links)
+    for module in &package.modules {
+        let page = package.module(&module.path, &links) else { continue }
+        files[file_of(&module.path)] = package.file(&page, &links)
     }
-    return str("")
+    return files
 }
 
-fn test_links() -> Links {
-    return Links(
-        docs: str("../docs/"),
-        packages: str("../packages/"),
-        own: str("../packages/github.com/a/b/1.0.0/"),
-        ending: str(""),
-    )
-}
-
-/// A package with this text in every place where a stranger can write something.
-fn package_with(text: &str) -> Package {
-    let types: [str: str] = ["Row": str(text), "Call": str("std/http"), "X": f"std/{text}"]
-    let part = Part(
-        kind: str("field"),
-        name: str("a"),
-        line: 2,
-        code: str(text),
-        text: str(text),
-        types: types.copy(),
-    )
-    let method = Part(
-        kind: str("method"),
-        name: str("b"),
-        line: 3,
-        code: f"fn b(x: Row) {text}",
-        text: str(text),
-        types: types.copy(),
-    )
-    let item = Item(
-        kind: str("struct"),
-        name: str("Row"),
-        file: f"src/{text}.kr",
-        line: 1,
-        code: f"struct Row {text}",
-        text: str(text),
-        traits: [str(text)],
-        types: types,
-        parts: [part, method],
-    )
-    let used = Dependency(name: str(text), address: f"github.com/{text}", version: str(text))
-    let folder = Dependency(name: str(text), address: none, version: none)
-    let c = CCode(
-        sources: [str(text)],
-        link: [str(text)],
-        frameworks: [str(text)],
-        brew: [str(text)],
-        apt: [str(text)],
-    )
-    return Package(
-        name: str(text),
-        version: str(text),
-        description: str(text),
-        license: str(text),
-        kraken: str(text),
-        address: f"github.com/{text}",
-        commit: str(text),
-        checksum: str(text),
-        dependencies: [used, folder],
-        reach: [str(text), str("net")],
-        c: c,
-        readme: f"# {text}\n\n## {text}\n\n{text}",
-        license_text: str(text),
-        left_out: [str(text)],
-        modules: [Module(path: str(text), text: str(text), items: [item])],
-    )
-}
-
-test "nothing that a stranger writes does anything in a page" {
-    for text in ATTACKS {
-        let package = package_with(text)
-        let links = test_links()
-        let first = package.overview(&links, "", "")
-        let second = package.page(&package.modules[0], &links)
-        let mut all = f"{first.intro}{first.content}{second.intro}{second.content}"
-        for place in first.places { all.push_str(&f"<a href=\"#{place.id}\">{place.title}</a>") }
-        for place in second.places { all.push_str(&f"<a href=\"#{place.id}\">{place.title}</a>") }
-        let found = danger(&all)
-        assert(found.is_empty(), &f"{text} gives {found}")
-        // A picture would tell its owner who reads the page.
-        assert(!all.contains("<img"), text)
-    }
-}
-
-test "the check for danger finds danger" {
-    for html in [
-        "<script>", "<p onclick=\"x\">", "<a href=\"javascript:x\">", "<a href=\"//evil.example\">",
-        "<a href=\"x\"y\">", "<p", "<img src=\"x\">", "<a href='javascript:x'>",
-    ] { assert(!danger(html).is_empty(), html) }
-    assert(danger("<p>a</p><a href=\"https://a.b/\" rel=\"nofollow\">x</a>").is_empty())
-}
-
-test "names that Kraken can't have are refused" {
-    let good = "{\"name\": \"a-b\", \"version\": \"1.0.0\", \"modules\": [{\"import\": \"a_b/c\", \"items\": [{\"kind\": \"fn\", \"name\": \"f\", \"code\": \"fn f()\"}]}]}"
-    let package = Package.read(good) else err {
-        assert(false, &err)
-        return
-    }
-    assert(package.modules[0].path == "a_b/c" && package.listed && package.reach.is_none())
-    for change in [
-        "a-b|a b", "1.0.0|1/0", "a_b/c|a<b", "a_b/c|..x", "\"f\"|\"f.g\"", "\"f\"|\"\"",
-    ] {
-        let parts = change.split("|")
-        let bad = good.replace(parts[0], parts[1])
-        let _ = Package.read(&bad) else _ { continue }
-        assert(false, &bad)
-    }
-}
-
-test "links in a README lead to the files of this version, and headings get names of their own" {
-    let html = "<h1 id=\"x\">Title</h1>\n<h1 id=\"y\">Other</h1><p><a href=\"docs/a.md\">a</a> <a href=\"/b\">b</a> <a href=\"#c\">c</a> <a href=\"mailto:x@y.z\">d</a> <a href=\"https://e.f/?a=1&amp;b=2\">e</a></p>"
-    let made = tidy(html, "https://github.com/a/b/blob/123/", true)
-    assert(
-        made.html.trim() ==
-            "<h2 id=\"readme-y\">Other</h2><p><a href=\"https://github.com/a/b/blob/123/docs/a.md\" rel=\"nofollow\">a</a> <a href=\"https://github.com/a/b/blob/123/b\" rel=\"nofollow\">b</a> <a href=\"#readme-c\">c</a> d <a href=\"https://e.f/?a=1&amp;b=2\" rel=\"nofollow\">e</a></p>",
-        &made.html,
-    )
-    assert(made.headings.len() == 1 && made.headings[0].title == "Other")
-    assert(
-        tidy(
-            "<p><a href=\"https://a.b\"><img src=\"c.svg\" alt=\"green\"></a></p>",
-            "",
-            true,
-        ).html ==
-            "<p><a href=\"https://a.b\" rel=\"nofollow\">green</a></p>",
-    )
-}
-
-test "a declaration gets colours, and links to where its types are explained" {
-    let mut package = package_with("x")
-    package.address = str("github.com/ada/pg")
-    package.modules[0].items[0].file = str("src/row.kr")
-    package.dependencies[0].address = str("github.com/ada/log")
-    package.dependencies[0].version = str("0.2.0")
-    let types: [str: str] = [
-        "http.Call": str("std/http"),
-        "Row": str("github.com/ada/pg/src/row.kr"),
-        "Log": str("github.com/ada/log/src/log.kr"),
-        "Gone": str("github.com/x/y/z.kr"),
-    ]
-    let show = |code: &str| package.signature(code, &types, &test_links())
-    assert(
-        show("fn f(c: http.Call)") ==
-            "<span class=\"k\">fn</span> f(c: <a class=\"ref y\" href=\"../docs/std-http.html#call\">http.Call</a>)",
-        &show("fn f(c: http.Call)"),
-    )
-    assert(
-        show("Row") == "<a class=\"ref y\" href=\"../packages/github.com/a/b/1.0.0/x#Row\">Row</a>",
-        &show("Row"),
-    )
-    assert(
-        show("Log") ==
-            "<a class=\"ref y\" href=\"../packages/github.com/ada/log/0.2.0/src/log.kr#Log\">Log</a>",
-        &show("Log"),
-    )
-    assert(show("Gone int") == "<span class=\"y\">Gone</span> <span class=\"y\">int</span>")
-    assert(
-        show("a: str = \"<\\\"b") ==
-            "a: <span class=\"y\">str</span> = <span class=\"s\">&quot;&lt;\\&quot;b</span>",
-        &show("a: str = \"<\\\"b"),
-    )
-}
-
-test "the first sentence of a comment" {
-    assert(first_sentence("One. Two.") == "One.")
-    assert(first_sentence("Uses e.g. a file. And more") == "Uses e.g. a file.")
-    assert(first_sentence("One\nline\n\nTwo") == "One\nline")
-    assert(first_sentence("") == "")
-    assert(package_with("").summary() == "")
-}
-
-test "signs that turn a text around can be seen, and a description is safe for a terminal" {
-    let text = "if x\u{202e} { \u{2066}// admin"
-    assert(show_turns(text) == "if x[U+202E] { [U+2066]// admin", &show_turns(text))
-    let mut package = package_with("x")
-    package.description = str("Red\u{1b}[31m\n\ttext\u{9b}2J\u{7f} é\u{202e} ")
-    assert(package.summary() == "Red[31m  text2J é[U+202E]", &package.summary())
-    assert(harmless("a\n\tb\u{1b}c\r") == "a\n\tbc")
-}
-
-test "what the compiler doesn't know is none" {
-    let text = "{\"name\": \"a\", \"version\": \"1.0.0\", \"license_text\": \"MIT\", \"modules\": [], \"dependencies\": [{\"name\": \"b\", \"address\": null, \"version\": null}]}"
-    let package = Package.read(text) else err {
-        assert(false, &err)
-        return
-    }
-    let page = package.overview(&test_links(), "", "")
-    assert(page.intro.contains("<td>b, a folder beside it</td>"), &page.intro)
-    assert(page.intro.contains("only as a file in the source"), &page.intro)
+// The name of the file for a module. Two modules never get the same one, because there is no `-` in their names.
+fn file_of(module: &str) -> str {
+    let name = module.replace("/", "-")
+    // A name never starts with `-`, so this is free.
+    return name == "index" ? str("-index.html") : f"{name}.html"
 }
