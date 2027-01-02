@@ -194,6 +194,10 @@ pub(super) struct Findings {
     pub(super) given_keys: HashMap<Span, Edits>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
+    /// Every place that takes a variable or a field of one away. What is only tried out can be in here too.
+    pub(super) gone: Vec<Span>,
+    /// The same for every call that gives something with a `close` of its own.
+    pub(super) closing: Vec<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
     pub(super) by_limit: HashMap<Span, (String, String)>,
     /// The calls of a function that a type parameter has because of a limit, if the `from` of the trait says that the
@@ -1705,10 +1709,14 @@ impl<'p> ProgramChecker<'p> {
             if !checker.findings.defaults.is_empty() || !checker.findings.json.is_empty() {
                 let calls = std::mem::take(&mut checker.findings.defaults);
                 let parts = std::mem::take(&mut checker.findings.json).into_iter().collect();
+                let gone = std::mem::take(&mut checker.findings.gone);
+                let closing = std::mem::take(&mut checker.findings.closing);
+                let values = std::mem::take(&mut checker.findings.expr_types);
                 let mut found = Defaults { calls, values: &self.registry.defaults, next: &mut next_copy };
                 let body = &mut decl.get_or_insert_with(|| f.clone()).body;
                 walk_block(body, &mut found);
-                walk_block(body, &mut ShortJson { parts, places: Copies { next: &mut next_json } });
+                let places = Copies { next: &mut next_json };
+                walk_block(body, &mut ShortJson { parts, places, gone: &gone, closing: &closing, values: &values });
                 continue;
             }
             checker.findings.settled_sites.extend(settled_sites.drain());

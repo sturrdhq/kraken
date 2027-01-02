@@ -350,6 +350,13 @@ impl<'a> FnChecker<'a> {
             self.read_place(&mut info, expr.span);
         }
         self.open_temp(&mut info, as_place);
+        if self.in_json
+            && matches!(expr.kind, ExprKind::Call { .. })
+            && info.place.is_none()
+            && !self.registry.closers(&info.ty).is_empty()
+        {
+            self.findings.closing.push(expr.span);
+        }
         if written != expr.span {
             self.check_late_copy(written, &info);
         }

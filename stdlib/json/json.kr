@@ -1,7 +1,9 @@
 /// A JSON value. `parse` reads one from text, and `to_text` and `to_pretty` write it.
 ///
 /// An object keeps its members in the order they were read or added, so a value always gives the same
-/// text. `==` compares that order as well.
+/// text. `==` doesn't compare that order: two objects are equal if they have the same names with the same
+/// values. Of a name that is there twice, only the last one counts, as in `get`. The order in an array
+/// counts.
 ///
 /// A number without a `.` and an `e` is whole, and it always keeps all its digits. It is an `Int`, or a
 /// `BigInt` if it doesn't fit in an `int`. Every other number is a `Num`, and so is `-0`.
