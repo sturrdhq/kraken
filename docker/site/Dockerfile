@@ -35,9 +35,6 @@ RUN taskset -c 0,1 kraken build --release server/main.kr -o kraken-site && rm -r
 COPY site ./site
 COPY docs ./docs
 COPY download ./download
-# glibc gives a freed block of this size or more back to Linux at once. Without this line, each thread keeps some of them, and
-# many visitors at once need up to twice the memory. The sandbox has its own environment, so no program of a visitor gets it.
-ENV MALLOC_MMAP_THRESHOLD_=262144
 ENV KRAKEN_HOST=0.0.0.0 \
     KRAKEN_DB_PATH=/var/lib/kraken-site/site.db \
     KRAKEN_BIN=/usr/local/bin/kraken \
