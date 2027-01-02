@@ -948,6 +948,7 @@ impl<'a> FnChecker<'a> {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
+            self.refuse_finished_text(sig, pty, &mut info, &arg.value, span);
             let errors = self.diagnostics.len();
             // After a mistake, `info` has no type any more.
             let given = leaves_out.then(|| info.ty.clone());

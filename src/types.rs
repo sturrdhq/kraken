@@ -1658,6 +1658,8 @@ pub struct TypeRegistry {
     pub file_starts: Vec<usize>,
     /// See `Program::renamed`.
     pub renamed: HashSet<usize>,
+    /// See `Program::text_goes_to`.
+    pub text_goes_to: HashMap<usize, String>,
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
     pub c_arms: Vec<Vec<ConstArm>>,

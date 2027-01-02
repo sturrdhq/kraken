@@ -1,3 +1,4 @@
+import { Json } from "std/json"
 import { Shared } from "std/sync"
 
 /// The content of a response.
@@ -50,7 +51,18 @@ pub struct Response {
         return Response.with_type(status, "text/html; charset=utf-8", to_bytes(body))
     }
 
-    pub fn json(status: Status, body: &str) -> Response {
+    /// Sends a value as JSON:
+    ///
+    ///     return Response.json(Status.Ok, ["ok": true, "count": users.len()])
+    ///
+    /// A text that is JSON already goes to `json_text`.
+    // kraken: a text goes to json_text
+    pub fn json(status: Status, body: Json) -> Response {
+        return Response.json_text(status, &body.to_text())
+    }
+
+    /// Sends a text that is JSON already, such as one from `json.stringify` or from a file.
+    pub fn json_text(status: Status, body: &str) -> Response {
         return Response.with_type(status, "application/json", to_bytes(body))
     }
 

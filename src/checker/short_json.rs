@@ -449,6 +449,28 @@ impl<'a> FnChecker<'a> {
             && self.is_right_as(value, Some(&json()), true)
     }
 
+    /// Refuses a text for a function that took finished JSON until now, and takes a `Json` since then. See `names::goes_to`.
+    pub(super) fn refuse_finished_text(&mut self, sig: &FnSig, param: &Type, info: &mut ExprInfo, value: &Expr, call: Span) {
+        let Some(other) = self.registry.text_goes_to.get(&sig.places.name.start) else { return };
+        if !wants_json(param) || !info.ty.behind_pointers().is_text() {
+            return;
+        }
+        let name = sig.name.rsplit("::").next().unwrap_or(&sig.name);
+        let (owner, now) = name.rsplit_once('.').map_or(("", name), |(owner, now)| (owner, now));
+        let to_call = if owner.is_empty() { other.clone() } else { format!("{owner}.{other}") };
+        let mut names = self.findings.names.iter().rev();
+        let written = names.find(|(at, used)| at.start >= call.start && at.end <= value.span.start && used == now);
+        let mut change: Edits = written.map(|(at, _)| (*at, other.clone())).into_iter().collect();
+        if info.ty == Type::Str && !gives_text(value) {
+            change.extend(in_front(value, "&"));
+        }
+        let found = Diagnostic::error(format!("this text would become one JSON text, in quotes, because `{name}` takes a `Json`"), value.span)
+            .with_code("finished-json")
+            .with_help(format!("for a text that is JSON already, use `{to_call}`"));
+        self.report(Diagnostic { change, ..found });
+        *info = ExprInfo { diverges: info.diverges, ..ExprInfo::error() };
+    }
+
     /// True for a struct with a field `copy`, which could be a function of the program.
     fn has_field_copy(&self, ty: &Type) -> bool {
         let Type::Struct(name) = ty else { return false };

@@ -76,6 +76,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
         lengths: Vec::new(),
         file_starts: project.files.iter().map(|file| file.start).collect(),
         renamed: HashSet::new(),
+        text_goes_to: HashMap::new(),
     };
     let mut errors = Vec::new();
     let mut opened = BTreeMap::new();
@@ -138,6 +139,9 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
         errors.append(&mut names.errors);
         program.lengths.append(&mut names.lengths);
         program.renamed.extend(names.renamed);
+        if names.is_bundled {
+            program.text_goes_to.extend(goes_to(&file.source.src).map(|(at, name)| (file.start + at, name)));
+        }
         opened.append(&mut names.opened);
     }
     open_traits(&mut program, opened);
@@ -364,6 +368,20 @@ pub fn name_now(old: &str) -> Option<&'static str> {
 
 pub fn name_before(now: &str) -> Option<&'static str> {
     RENAMED.iter().find(|(_, name)| *name == now).map(|(before, _)| *before)
+}
+
+/// A line of the library above a function that took a finished JSON text until now, and takes a `Json` since then. A text
+/// becomes a `Json` too, so an old program would send the text in quotes. So the checker refuses a text there, and names the
+/// function that takes it: `// kraken: a text goes to json_text`. The line can go when nobody has old programs any more.
+const TEXT_GOES_TO: &str = "// kraken: a text goes to ";
+
+/// For each of these lines in `text`, the place where the name of the function below it starts, and the other function.
+fn goes_to(text: &str) -> impl Iterator<Item = (usize, String)> + '_ {
+    text.match_indices(TEXT_GOES_TO).filter_map(|(at, mark)| {
+        let (name, _) = text[at + mark.len()..].split_once('\n')?;
+        let function = at + text[at..].find("fn ")? + 3;
+        Some((function, name.trim().to_string()))
+    })
 }
 
 /// The module in a full name. Empty for the module of the opened file. Only the part before the
