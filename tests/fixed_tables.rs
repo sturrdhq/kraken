@@ -109,6 +109,35 @@ fn the_result_of_a_division_by_a_table_is_in_a_register() {
     }
 }
 
+/// clang 18 for ARM would calculate `min` and `max` of a table itself, and take the wrong zero.
+#[test]
+fn a_list_with_a_minus_zero_is_built_at_each_call() {
+    let program = |list: &str, value: &str, zero: &str| {
+        let loops = format!("let mut least = {zero}\n    for _ in 0..n {{ for x in &numbers {{ least = least.min({value}) }} }}");
+        format!(
+            "const MINUS = -0.0\n\nstruct Point {{\n    x: float\n    y: float\n}}\n\nfn go(n: int) -> str {{\n    \
+             let numbers = {list}\n    {loops}\n    return f\"{{least}}\"\n}}\n\nfn main() {{ print(go(1)) }}\n"
+        )
+    };
+    let zeros = |minus: &str| format!("[0.0, {minus}, {}]", ["0.0"; 14].join(", "));
+    for (list, value, zero, want, kept) in [
+        (zeros("-0.0"), "x", "0.0", "-0\n", 0),
+        (zeros("-0.0f32").replace("0.0,", "0.0f32,"), "x", "0.0f32", "-0\n", 0),
+        (zeros("MINUS"), "x", "0.0", "-0\n", 0),
+        ("[Point(x: 0.0, y: 1.5), Point(x: -0.0, y: 2.5)]".into(), "x.x", "0.0", "-0\n", 0),
+        ("[[0.0, 1.0], [2.0, -0.0]]".into(), "x[1]", "0.0", "-0\n", 0),
+        (zeros("0.0"), "x", "0.0", "0\n", 1),
+        (zeros("-0.5"), "x", "0.0", "-0.5\n", 1),
+    ] {
+        let code = program(&list, value, zero);
+        for build in ["--debug", "--release"] {
+            let out = Source::new("minus_zero", &code).kraken(&["run", build]);
+            assert_eq!(text(&out.stdout), want, "{build} {list}{}", text(&out.stderr));
+        }
+        assert_eq!(tables(&c_code(&code)).len(), kept, "{list}");
+    }
+}
+
 #[test]
 fn a_table_does_not_repeat_many_values() {
     let numbers: Vec<String> = (0..600).map(|n| n.to_string()).collect();

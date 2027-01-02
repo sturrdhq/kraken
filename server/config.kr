@@ -12,8 +12,8 @@ pub const DEFAULT_DB_PATH: &str = "kraken-site.db"
 
 pub const DEFAULT_KRAKEN_BIN: &str = "kraken"
 
-/// There is no public repository yet. Without an address, `site/css/site.css` hides the links to it.
-pub const DEFAULT_GITHUB: &str = ""
+/// The public repository. Without an address, `site/css/site.css` hides the links to it.
+pub const DEFAULT_GITHUB: &str = "https://github.com/lenajeremy/kraken-lang"
 
 /// Runtime configuration loaded from environment variables and optional CLI flags.
 pub struct Config {

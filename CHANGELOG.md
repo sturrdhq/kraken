@@ -8,6 +8,26 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **A library can have C code.** `[c]` in its `kraken.toml` and `extern "C"` work as in a program, so a library can bring C files, or use a C library of the system. Each one is built with its own headers. Everything in the folders of `sources` and `include` belongs to it, and these have to be inside of its own folder. `folders` is only for its own tests and examples: a program that uses the library says itself where a C library is.
+  - C code can do everything, and Kraken can't check it. So `kraken add` and `kraken update` ask before they bring it into your program for the first time, also if another library needs it. Without a terminal, they need `--allow c`. `kraken.lock` and `kraken reach` show which library has C code. No part of a library runs while you build.
+  - The C functions of each library are only for the library itself. So two libraries can have functions with the same names, or both bring the same C files, such as `stb_image.h`.
+- **C code of a program can use the same C libraries as Kraken.** Kraken has copies of AWS-LC for `https`, of SQLite and of libdeflate. If a C file of your program had a function with the same name, such as `SHA256_Init`, or if you used the OpenSSL of the system, the program could call the wrong one and stop without a message. The functions in Kraken's copies now have names of their own.
+- **`kraken docs --json`** writes everything about a library that a page about it needs: its public names with their exact code and comments, its README and license, and what it can reach. Nothing of the library runs for that.
+- **`kraken search postgres`** finds libraries in the list at kraken.thesunset.live/packages, and **`kraken publish`** puts your own one there. You need no account. `kraken publish` checks that everything is there, runs the tests, and compares your files with the version that `kraken add` downloads. Then it sends the address of your repository, and nothing else. Kraken works without the list, too.
+- **`description`, `license` and `listed` in `[package]`** are for people who look for a library.
+- **`kraken add example.com/ada/colors@2.0.0` changes the version** if your program has this library already. Before, it said that another library has that name.
+- **`brew` and `apt` in `[c]`** name the packages with a C library, as in `brew = ["raylib"]` and `apt = ["libraylib-dev"]`. If it is missing, the message shows the command that installs it. On a Mac, Kraken also finds the headers and libraries of these Homebrew packages by itself, so nobody has to set `CPATH` and `LIBRARY_PATH`.
+
+### Repaired
+
+- **A mistake in the `kraken.toml` of a library is shown in its tests and examples.** Until now, they only said that the module with the name of the library can't be found.
+
+## 0.8.0
+
+Parameters and fields can have default values, `if let` works with functions that can fail, lists have `sum()`, `min()` and `max()`, and JSON and fixed lists are faster. One change breaks programs: a closure with a body in `{ }` needs `return` for its value.
+
 ### Changes that break programs
 
 **A closure with a body in `{ }` needs `return` for its value**, as a function does. Until now, its last line was the value. Without the `{ }`, nothing changes: `|x| x * 2` still needs no `return`, and neither does `|x| if x > 0 { 1 } else { 2 }`. `kraken lint --fix` puts each missing `return` into your programs, so they do the same as before.
@@ -47,25 +67,16 @@ If the last line is a call such as `save(x)`, and something uses the call that t
 - **Formatted text in a branch is a `str` by itself**: `let made = if n == 0 { "none" } else { f"a{n}" }` was an error, because the text would have been gone after its block. The same goes for the arms of a `when`.
 - **A condition that goes on with an operator on the next line says that it ends on the line before.** That is the case for `if`, `while`, `when` and `for`, and the message shows both lines with the operator at the end of the first one. Before, it was "expected `{`". It still is if the next line can be the first line of the block, as `*m = 3` after `if a > 1`. And `|| name == "Ada"` after a line that can go on says that the line does nothing, and no longer that a closure can't take `name` along.
 
-- **A library can have C code.** `[c]` in its `kraken.toml` and `extern "C"` work as in a program, so a library can bring C files, or use a C library of the system. Each one is built with its own headers. Everything in the folders of `sources` and `include` belongs to it, and these have to be inside of its own folder. `folders` is only for its own tests and examples: a program that uses the library says itself where a C library is.
-  - C code can do everything, and Kraken can't check it. So `kraken add` and `kraken update` ask before they bring it into your program for the first time, also if another library needs it. Without a terminal, they need `--allow c`. `kraken.lock` and `kraken reach` show which library has C code. No part of a library runs while you build.
-  - The C functions of each library are only for the library itself. So two libraries can have functions with the same names, or both bring the same C files, such as `stb_image.h`.
-- **C code of a program can use the same C libraries as Kraken.** Kraken has copies of AWS-LC for `https`, of SQLite and of libdeflate. If a C file of your program had a function with the same name, such as `SHA256_Init`, or if you used the OpenSSL of the system, the program could call the wrong one and stop without a message. The functions in Kraken's copies now have names of their own.
-- **`kraken docs --json`** writes everything about a library that a page about it needs: its public names with their exact code and comments, its README and license, and what it can reach. Nothing of the library runs for that.
-- **`kraken search postgres`** finds libraries in the list at kraken.thesunset.live/packages, and **`kraken publish`** puts your own one there. You need no account. `kraken publish` checks that everything is there, runs the tests, and compares your files with the version that `kraken add` downloads. Then it sends the address of your repository, and nothing else. Kraken works without the list, too.
-- **`description`, `license` and `listed` in `[package]`** are for people who look for a library.
-- **`kraken add example.com/ada/colors@2.0.0` changes the version** if your program has this library already. Before, it said that another library has that name.
-- **`brew` and `apt` in `[c]`** name the packages with a C library, as in `brew = ["raylib"]` and `apt = ["libraylib-dev"]`. If it is missing, the message shows the command that installs it. On a Mac, Kraken also finds the headers and libraries of these Homebrew packages by itself, so nobody has to set `CPATH` and `LIBRARY_PATH`.
-
 ### Faster
 
-- **A fixed list in a function is no longer built again at each call.** In `let lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]`, all values are written out. If the function only reads such a list, it is now a part of the program, as a `const` outside of the function is, and takes no memory while the program runs. That goes for numbers, `bool`, characters and texts in quotes, and for lists, arrays and structs of these. On a Mac with an M1 Pro, checking a board of tic-tac-toe with a table of its lines takes about 75% less time, finding a word in a list of 35 words about 60% less, and reading one of 128 numbers in a list about 95% less. A program with 10,000 numbers in lists of lists is about 55% smaller. With one plain list it has the same size as before.
+- **A fixed list in a function is no longer built again at each call.** In `let lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]`, all values are written out. If the function only reads such a list, it is now a part of the program, as a `const` outside of the function is, and takes no memory while the program runs. That goes for numbers, `bool`, characters and texts in quotes, and for lists, arrays and structs of these. Only a list with a `-0.0` in it is built at each call, as before. On a Mac with an M1 Pro, checking a board of tic-tac-toe with a table of its lines takes about 75% less time, finding a word in a list of 35 words about 60% less, and reading one of 128 numbers in a list about 95% less. A program with 10,000 numbers in lists of lists is about 55% smaller. With one plain list it has the same size as before.
   - A list that the function changes, gives back, gives away or hands to a C function is built at each call, as before. The same goes for a list whose numbers another function divides by. So are lists with `str`, `none` or the cases of an enum in them.
   - A function with very many such lists is also built much faster: with 3,333 of them, in about 98% less time.
-
-### Repaired
-
-- **A mistake in the `kraken.toml` of a library is shown in its tests and examples.** Until now, they only said that the module with the name of the library can't be found.
+  - What got worse: on Linux with an AMD processor, a loop over a list of two to six small structs that does almost nothing else takes up to 15% longer, and a program that turns DNA text around about 3%.
+- **Reading JSON of an unknown shape into a `Json` is faster and can need less memory.** On Linux with an AMD processor, a short message takes about 20% less time if it is given back before the next one is read, and about 10% less if all of them stay in memory. Files read as a whole take about 25% less time with many small objects, 35% less with many numbers in small objects, and 20% less with long texts. With an ARM processor, short messages take 5 to 15% less time. A list whose objects all have the same names needs up to 55% less memory. Writing a `Json` with many names takes about 10 to 15% less time. What got worse: reading a list of nothing but short numbers takes up to 5% more time. The values and the messages for wrong texts are the same.
+- **Writing short values as JSON is faster.** The compiler works out from the type how long the text usually gets, so it rarely has to grow. This goes for `json.stringify` and `json.pretty`. On Linux with an AMD processor, a struct with 30 to 90 characters of JSON takes about 20 to 65% less time, `{"id":5}` about 50% less, a list of 3 to 10 whole numbers about 25 to 70% less, and a list of 5 to 30 `bool` about 15 to 25% less. Large files take the same time as before or a little less.
+  - A program that keeps many such texts needs about 10 to 35% less memory for many structs, and no more than before for the others.
+  - What got worse: a list with only two or three `bool` takes longer, up to 50% with two. And a program that writes many kinds of values as JSON gets larger: with 20 kinds, it was about 10 to 20%.
 
 ## 0.7.1
 
