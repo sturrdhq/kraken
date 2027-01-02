@@ -10,6 +10,11 @@ install -d -m 1777 /jobs # like /tmp, where everybody can make files
 echo "server secret" >/srv/secret.txt
 chmod 644 /srv/secret.txt
 : >/srv/empty.db
+# As the folder of the package index would be without the launcher: open to everybody. Then only the sandbox is left.
+install -d -m 777 /srv/open
+echo "packages" >/srv/open/data.db-wal
+: >/srv/open/data.db
+chmod 666 /srv/open/data.db /srv/open/data.db-wal
 export SERVER_SECRET=1
 count=0
 wanted=2 # the two checks for things left behind
@@ -396,6 +401,37 @@ fn main() {
     print(worked, "of", ways.len(), "worked")
 }
 K
+kraken_test open_folder 0 "^0 of 6 worked" <<'K'
+import "std/fs"
+import { Db } from "std/sqlite"
+
+fn reads(path: &str) fails str { let _ = try fs.open(path) }
+fn adds(path: &str) fails str { let _ = try fs.open_append(path) }
+fn makes(path: &str) fails str { let _ = try fs.create(path) }
+fn lists(path: &str) fails str { let _ = try fs.list_dir(path) }
+fn queries(path: &str) fails str { try (try Db.open_readonly(path)).exec("SELECT count(*) FROM sqlite_schema") }
+fn changes(path: &str) fails str { try (try Db.open(path)).exec("CREATE TABLE mine (a INTEGER)") }
+
+struct Way { name: str, path: str, open: fn(&str) fails str }
+
+fn main() {
+    let ways = [
+        Way(name: "lists", path: "/srv/open", open: lists),
+        Way(name: "makes", path: "/srv/open/new", open: makes),
+        Way(name: "reads", path: "/srv/open/data.db", open: reads),
+        Way(name: "adds", path: "/srv/open/data.db-wal", open: adds),
+        Way(name: "queries", path: "/srv/open/data.db", open: queries),
+        Way(name: "changes", path: "/srv/open/data.db", open: changes),
+    ]
+    let mut worked = 0
+    for way in &ways {
+        way.open(&way.path) else _ { continue }
+        print(way.name, way.path)
+        worked += 1
+    }
+    print(worked, "of", ways.len(), "worked")
+}
+K
 kraken_test programs 0 "^4 of 4 refused, 0 started, none" <<'K'
 import "std/exec"
 import "std/os"
@@ -521,6 +557,7 @@ closed_header c_header_secret ../../srv/secret.txt
 closed_header c_header_other_job ../other/main.kr
 closed_header c_header_passwd ../../etc/passwd
 closed_header c_header_environ ../../proc/self/environ
+closed_header c_header_open_folder ../../srv/open/data.db-wal
 
 # ---- the run stage, taken over ----
 c_test attack_run 0 "attacks tried, 0 escaped" </opt/sandbox/attack.c
