@@ -98,6 +98,8 @@ fn main() {
 - "Gone too early" marks the value that something still points into, also if the same value is copied next to it, and one mistake gives one message.
 - **A value with `else` works as the argument of each call.** `str.from_utf8(load() else [])`, `data.contains(part else other)` with several bytes, a pointer for C with an `else`, and `total(&(two() else other))` with fixed lists for a `&[int]` stopped the build with an internal error.
 - **A `Call` with a condition isn't sent a second time by itself.** If a server closes a connection that was used before, `PUT` and `DELETE` go out again over a new one. With a header such as `if-none-match` or `if-match`, the second one could fail because the first one had worked, and a program took its own file for one of somebody else. Now the call fails with `CallError.Broken`, as a `POST` does.
+- **`a.equals(b)` works in generic code for every type that `T: Equatable` takes.** For a `Json`, a `Deque`, a `BTreeMap`, or a struct of another module with an `equals` without `pub`, it was an error that `equals` is private. `a == b` worked before, too.
+- **In generic code, `T: Equatable` and `T: Debug` mean their own `equals` and `string`.** If a program also has a trait of its own with one of these names, `a.equals(b)` or `a.string()` could call the function of that trait, without an error.
 
 ## 0.8.0
 

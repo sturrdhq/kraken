@@ -808,7 +808,10 @@ impl<'a> FnChecker<'a> {
     /// The function that a limit has decided on, if this is a version of generic code. None if it has not.
     fn of_limit(&self, owner: &str, name: &Ident) -> Option<Lookup> {
         let of_trait = self.registry.by_limit.get(&name.span)?;
-        let stored = self.registry.function_of_trait(owner, of_trait, &name.name)?;
+        let Some(stored) = self.registry.function_of_trait(owner, of_trait, &name.name) else {
+            // `T: Equatable` and `T: Debug` also take a type without an `impl`. Then no other trait is meant.
+            return matches!(of_trait.as_str(), EQUATABLE | DEBUG).then_some(Ok(None));
+        };
         if self.registry.is_wrong_impl(owner, of_trait, &name.name) {
             return Some(Err(None));
         }
@@ -1124,6 +1127,13 @@ impl<'a> FnChecker<'a> {
         of_trait == EQUATABLE
             && !has_own
             && self.registry.has_trait(value, EQUATABLE, self.limits) == HasTrait::Yes
+    }
+
+    /// The mistake in using the function `name` of `owner` here, if it is private. In generic code, `T: Equatable` says that
+    /// `a.equals(b)` is the same as `a == b`, and for that it doesn't matter who can call the `equals` of the type.
+    pub(super) fn private_function(&self, owner: &str, name: &Ident) -> Option<Diagnostic> {
+        let by_limit = name.name == EQUALS && self.registry.by_limit.get(&name.span).is_some_and(|of_trait| of_trait == EQUATABLE);
+        if by_limit { None } else { self.registry.private_member(&self.fn_name, owner, name, true) }
     }
 
     /// Checks `a.equals(b)` in a version of generic code for a type without an `equals`. The limit `T: Equatable` has
