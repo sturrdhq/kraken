@@ -937,7 +937,8 @@ mod tests {
     fn only_a_second_main_is_one() {
         let sources = ["c/a.c", "c/b.c", "c/m.c"].map(PathBuf::from).to_vec();
         let objects = ["/k/c-1.o", "/k/c-2.o", "/k/c-3.o"].map(PathBuf::from).to_vec();
-        let parts = CParts { objects, settings: Settings { sources, ..Settings::default() }, ..CParts::default() };
+        let source = |(object, source): (PathBuf, PathBuf)| Source { object, shown: shown_source(&source, None), is_objective_c: false };
+        let parts = CParts { sources: objects.into_iter().zip(sources).map(source).collect(), ..CParts::default() };
         let twice = |name: &str, files: [&str; 2]| {
             let [a, b] = files.map(|file| format!(">>> defined at x.c\n>>>            {file}:({name})\n"));
             format!("ld.lld: error: duplicate symbol: {name}\n{a}{b}\n")

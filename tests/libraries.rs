@@ -2,6 +2,7 @@
 //!
 //! Each case in `tests/libraries/*.txt` has files, and commands with what they have to print. `library colors` and
 //! `program shop` in a `kraken.toml` stand for a whole `[package]`. A line with `! ` has to be in the error, in this order.
+//! `! $install x` is the command for this system that installs the package `x`.
 
 use std::env;
 use std::fs;
@@ -87,6 +88,8 @@ fn check(file: &str, least: usize) {
             let (code, out, err) = folder.kraken(inside, args);
             let (errors, lines): (Vec<&str>, Vec<&str>) = want.trim_end().lines().partition(|line| line.starts_with("! "));
             let mut rest = err.as_str();
+            let how = if cfg!(target_os = "macos") { "`brew install" } else { "`sudo apt install" };
+            let errors: Vec<String> = errors.iter().map(|line| line.replace("! $install ", &format!("! {how} "))).collect();
             let missing = errors.iter().find(|line| match rest.split_once(&line[2..]) {
                 Some((_, after)) => {
                     rest = after;
@@ -115,6 +118,82 @@ fn libraries_work() {
 #[test]
 fn what_libraries_reach() {
     check(include_str!("libraries/reach.txt"), 4);
+}
+
+#[test]
+fn libraries_with_c() {
+    check(include_str!("libraries/c.txt"), 18);
+}
+
+/// Nothing in `[c]` of a library can lead out of its folder, or be an option for clang or a command in a message.
+#[test]
+fn c_code_stays_inside_of_a_library() {
+    let folder = Folder::new();
+    let header = "int one(void);\n";
+    for file in ["c/a.c", "a.c", "@a.c", "c/@a.c", "c/-a.c", ".c/a.c", "../out/a.c", "c/a b.c"] {
+        folder.write(&format!("colors/{file}"), "int one(void) { return 1; }\n");
+    }
+    for file in ["c/a.h", "../out/a.h", "-I../a.h", "-include/a.h"] {
+        folder.write(&format!("colors/{file}"), header);
+    }
+    folder.write("colors/src/c.kr", "pub fn red() -> int { return 1 }\n");
+    let outside = "can't be a part of a library";
+    let no_folder = "the C code of a library needs a folder of its own";
+    let out = folder.0.join("out").display().to_string();
+    for (setting, message) in [
+        ("include = [\"../out\"]", outside),
+        ("include = [\"c/../../out\"]", outside),
+        ("include = [\"c/..\"]", outside),
+        ("include = [\"-I..\"]", outside),
+        ("include = [\"-include\"]", outside),
+        ("include = [\".c\"]", outside),
+        ("include = [\"\"]", outside),
+        ("include = [\".\"]", no_folder),
+        ("include = [\"./\"]", no_folder),
+        (&format!("include = [\"{out}\"]"), outside),
+        ("sources = [\"../out/a.c\"]", outside),
+        ("sources = [\"@a.c\"]", outside),
+        ("sources = [\"c/@a.c\"]", outside),
+        ("sources = [\"c/-a.c\"]", outside),
+        ("sources = [\"c/a b.c\"]", outside),
+        ("sources = [\"-fplugin=x.c\"]", outside),
+        (&format!("sources = [\"{out}/a.c\"]"), outside),
+        ("sources = [\"a.c\"]", no_folder),
+        ("sources = [\"c/b.c\"]", "the file `c/b.c` in `sources` does not exist"),
+        ("sources = [\"c/a.h\"]", "`sources` can only have `.c` and `.m` files"),
+        ("folders = [\"c\"]", "a library can't have `folders` in `[c]`"),
+        ("link = [\"-Xclang\"]", "`link` needs only the name of a library"),
+        ("link = [\"@file\"]", "`link` needs only the name of a library"),
+        ("link = [\"a,-B,x\"]", "`link` needs only the name of a library"),
+        ("link = [\"../out/a\"]", "`link` needs only the name of a library"),
+        ("frameworks = [\"-specs=x\"]", "`frameworks` needs only the name of a framework"),
+        ("brew = [\"raylib; true\"]", "`brew` needs only the name of a package"),
+        ("brew = [\"ada/tap/raylib\"]", "`brew` needs only the name of a package"),
+        ("apt = [\"-y\"]", "`apt` needs only the name of a package"),
+        ("apt = [\"$(true)\"]", "`apt` needs only the name of a package"),
+        ("flags = [\"-I..\"]", "unknown key `flags` in `[c]`"),
+        ("include = [\"c\"]", "a library can't have the name `"),
+    ] {
+        let toml = format!("[package]\nname = \"colors\"\nversion = \"1.4.0\"\nkraken = \"{THIS}\"\n[c]\n{setting}\n");
+        folder.write("colors/kraken.toml", &toml);
+        let (code, out, err) = folder.kraken("colors", "check");
+        assert!(code == Some(1) && err.contains(message), "{setting}: {code:?}\n{out}{err}");
+    }
+    for file in ["c/@a.c", "c/-a.c", "c/a b.c"] {
+        fs::remove_file(folder.0.join("colors").join(file)).expect("is there");
+    }
+    assert_eq!(folder.kraken("colors", "check").0, Some(0));
+    for (from, to) in [("colors/c/link.c", "../../out/a.c"), ("colors/c/deep", "../../out")] {
+        symlink(to, folder.0.join(from)).expect("makes the link");
+        let (code, _, err) = folder.kraken("colors", "check");
+        assert!(code == Some(1) && err.contains("is a link, and a library can't have links"), "{from}: {err}");
+        fs::remove_file(folder.0.join(from)).expect("is there");
+    }
+    // The folder itself can be a link too.
+    fs::rename(folder.0.join("colors/c"), folder.0.join("moved")).expect("moves it");
+    symlink("../moved", folder.0.join("colors/c")).expect("makes the link");
+    let (code, _, err) = folder.kraken("colors", "check");
+    assert!(code == Some(1) && err.contains("`c` is a link, and a library can't have links"), "{err}");
 }
 
 #[test]

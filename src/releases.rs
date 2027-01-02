@@ -9,7 +9,7 @@ use std::thread;
 
 use crate::diagnostics::why_unreadable;
 use crate::git::{self, Entry, Fetched, Kind, Problem as Refused};
-use crate::libraries::{self, Library, MAX_BYTES, SHOWN, Texts, Which, problem};
+use crate::libraries::{self, MAX_BYTES, SHOWN, Texts, Which, problem};
 use crate::lock::{self, Content, Locked};
 use crate::manifest::{self, Dependency, From, Manifest, Problem, SOURCES, in_file};
 use crate::modules;
@@ -626,17 +626,28 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
     let mut wants = Vec::new();
     let mut first_time = String::new();
     let mut words = allowed.kinds.clone();
-    let mut with_c = Vec::new();
-    // Somebody at the terminal is asked about C code below.
+    // What the lock says about the same version, or about another one in its place. Without any, somebody asked for a new
+    // library.
+    let before_of = |release: &Release| {
+        let same = old.iter().filter(|old| old.address.key() == release.0 && old.is_built());
+        let is_near = |old: &&Locked| (old.version == release.1, old.version.line() == release.1.line());
+        same.max_by_key(is_near).and_then(|old| old.uses.as_ref())
+    };
+    let new_with_c = all.libraries.iter().filter_map(|library| {
+        let release = library.release.as_ref().filter(|_| library.has_c())?;
+        let before = before_of(release);
+        let update = before.map(|_| release.1.clone());
+        let is_known = before.is_some_and(|before| before.contains(&reach::Kind::C));
+        (!is_known).then(|| WithC { name: library.name.clone(), by: names::way_to(&library.path).map(str::to_string), update })
+    });
+    let with_c: Vec<WithC> = new_with_c.collect();
+    // Somebody at the terminal is asked about it below.
     let mut accepted = allowed.kinds.clone();
-    accepted.extend(allowed.ask.map(|_| reach::Kind::C));
+    accepted.extend(allowed.ask.filter(|_| !with_c.is_empty()).map(|_| reach::Kind::C));
     for list in &lists {
         let Part::Library(library) = list.part else { continue };
         let Some(release) = &all.libraries[library].release else { continue };
-        // The same version, or another one in its place. Without any, somebody asked for a new library.
-        let same = old.iter().filter(|old| old.address.key() == release.0 && old.is_built());
-        let is_near = |old: &&Locked| (old.version == release.1, old.version.line() == release.1.line());
-        let before = same.max_by_key(is_near).and_then(|old| old.uses.as_ref());
+        let before = before_of(release);
         let new = list.more_than(before.unwrap_or(&Vec::new()), &all).map(|(text, _)| text);
         if let Some(before) = before
             && let Some((text, _)) = list.more_than(&[&before[..], &accepted].concat(), &all)
@@ -646,10 +657,6 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
         }
         if let (None, Some(new)) = (before, &new) {
             first_time += &format!("\n  new in this program: {} {}, which can reach {new}", release.0, release.1);
-        }
-        if list.kinds().contains(&reach::Kind::C) && !before.is_some_and(|before| before.contains(&reach::Kind::C)) {
-            let Library { name, path, .. } = &all.libraries[library];
-            with_c.push(WithC { name: name.clone(), by: names::way_to(path).map(str::to_string), update: before.map(|_| release.1.clone()) });
         }
         uses.insert(release.clone(), Uses { kinds: list.kinds(), new });
     }

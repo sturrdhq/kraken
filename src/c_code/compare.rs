@@ -708,18 +708,23 @@ impl CFile<'_> {
 
     pub fn wrong_header(&self, error: &CError, settings: &Settings) -> Diagnostic {
         if let Some(missing) = missing_header(&error.message) {
+            let here = if self.library.is_some() { "the `kraken.toml` of this program" } else { "`kraken.toml`" };
             let help = match folder_with(missing) {
+                _ if settings.is_library && self.folder.join(missing).is_file() => {
+                    "move it to a folder such as `c`, and name that in `include` in `[c]`. A library has no headers next to its `.kr` files".to_string()
+                }
                 _ if settings.how_to_install().is_some() => settings.how_to_install().unwrap_or_default(),
                 Some(folder) => format!("add its folder to `kraken.toml`: `include = [\"{}\"]` in `[c]`", folder.display()),
-                None => "install the library that it belongs to, or add its folder to `include` in `[c]` inside `kraken.toml`".to_string(),
+                None => format!("install the library that it belongs to, or add its folder to `include` in `[c]` inside {here}"),
             };
             let header = self.headers.iter().find(|header| header.name == missing);
-            let (message, span) = match header {
-                Some(header) => (format!("the C header \"{missing}\" wasn't found"), header.span),
-                // One of its own headers includes it.
-                None => (format!("the C header \"{missing}\" wasn't found, which {} needs", self.shown_headers()), self.headers[0].span),
+            let message = format!("the C header \"{missing}\" wasn't found");
+            let found = match header {
+                Some(header) => Diagnostic::error(message, header.span),
+                // One of its own headers includes it, and clang says in which line.
+                None => Diagnostic::error(format!("{message}, which {} needs", self.shown_headers()), self.headers[0].span).with_note(error.line.clone()),
             };
-            return Diagnostic::error(message, span).with_code("c-header").with_help(help);
+            return found.with_code("c-header").with_help(help);
         }
         let shown = self.shown_headers();
         let (message, help) = if error.is_in_objective_c() {

@@ -24,6 +24,9 @@ pub struct Part<'a> {
 #[derive(Debug, Default)]
 pub struct Given(HashMap<String, (String, String)>);
 
+/// A C file: the number of its part, and what a message calls it.
+type File<'a> = (usize, &'a str);
+
 /// How clang starts the names of what it makes for blocks and protocols in Objective-C. Every file has its own copy, and
 /// they are all the same.
 const SAME_IN_ALL: [&str; 4] = ["__block_descriptor_", "__copy_helper_block_", "__destroy_helper_block_", "_OBJC_"];
@@ -59,9 +62,9 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
         return Ok(Given::default());
     }
     let unreadable = |why: String| Failure::new("c-names", why);
-    // Each name, with the number of its part and the file.
-    let mut given: HashMap<String, (usize, &str)> = HashMap::new();
-    let mut twice: Vec<(String, (usize, &str), (usize, &str))> = Vec::new();
+    // Each name with the file that has it.
+    let mut given: HashMap<String, File> = HashMap::new();
+    let mut twice: Vec<(String, [File; 2])> = Vec::new();
     let mut needed: Vec<HashSet<String>> = Vec::new();
     for (at, part) in parts.iter().enumerate() {
         let mut needs = part.called.clone();
@@ -72,7 +75,7 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
                 match given.get(name) {
                     // The linker says this, because its author sees it without any other library.
                     Some((other, _)) if *other == at => {}
-                    Some(other) => twice.push((name.to_string(), *other, (at, file))),
+                    Some(other) => twice.push((name.to_string(), [*other, (at, file)])),
                     None => _ = given.insert(name.to_string(), (at, file)),
                 }
             }
@@ -83,20 +86,19 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
         needed.push(needs);
     }
     twice.sort();
-    if let Some((name, first, second)) = twice.first() {
-        let same = |other: &&(String, (usize, &str), (usize, &str))| (other.1.0, other.2.0) == (first.0, second.0);
-        let more = match twice.iter().filter(same).count() - 1 {
-            0 => String::new(),
-            more => format!(" The same is true for {more} more."),
+    if let Some((name, files @ [first, second])) = twice.first() {
+        let more = match twice.iter().filter(|(_, others)| others.map(|(at, _)| at) == files.map(|(at, _)| at)).count() {
+            1 => String::new(),
+            all => format!(". These two have {all} such names"),
         };
-        let message = format!("the C name `{name}` is there twice: in {} and in {}.{more}", in_part(parts, first), in_part(parts, second));
+        let message = format!("the C name `{name}` is there twice: in {} and in {}{more}", in_part(parts, first), in_part(parts, second));
         let help = match (&parts[first.0].library, &parts[second.0].library) {
             (Some(first), Some(second)) => format!("a program can't have both yet. Use only one of `{first}` and `{second}`, or ask their authors to give their C functions other names"),
             _ => "give it another name in the C file of this program, or write `static` in front of it".to_string(),
         };
-        return Err(Failure::new("c-names", message.trim_end_matches('.')).with_help(help));
+        return Err(Failure::new("c-names", message).with_help(help));
     }
-    let mut wrong: Vec<(&String, usize, (usize, &str))> = Vec::new();
+    let mut wrong: Vec<(&String, usize, File)> = Vec::new();
     for (at, needs) in needed.iter().enumerate() {
         wrong.extend(needs.iter().filter_map(|name| Some((name, at, *given.get(name).filter(|(owner, _)| *owner != at)?))));
     }
@@ -110,11 +112,12 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
     let of_libraries = given.into_iter().filter_map(|(name, (at, file))| Some((name, (parts[at].library.clone()?, file.to_string()))));
     // The program calls these on purpose.
     let called: HashSet<&String> = parts.iter().flat_map(|part| &part.called).collect();
-    Ok(Given(of_libraries.filter(|(name, _)| !called.contains(name)).collect()))
+    // There is a better message for a second `main`, see `CParts::explain_main`.
+    Ok(Given(of_libraries.filter(|(name, _)| !called.contains(name) && name != "main").collect()))
 }
 
 /// The file with a name: `c/names.c` of the library `colors`.
-fn in_part(parts: &[Part], (at, file): &(usize, &str)) -> String {
+fn in_part(parts: &[Part], (at, file): &File) -> String {
     if parts[*at].library.is_some() { file.to_string() } else { format!("{file} of this program") }
 }
 

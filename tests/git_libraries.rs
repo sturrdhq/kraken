@@ -431,7 +431,7 @@ fn repositories_that_are_no_library() {
     let refused = |message: &str| {
         computer.kraken("add").says(&[message]);
         let kept = fs::read_dir(computer.0.join("home/.cache/kraken/libraries")).into_iter().flatten().flatten();
-        let is_allowed = message.contains("[build]") || message.contains("use C") || message.contains("needs Kraken");
+        let is_allowed = message.contains("[build]") || ["`folders`", "gone.c", "../"].iter().any(|part| message.contains(part)) || message.contains("needs Kraken");
         assert_eq!(kept.filter(|entry| entry.file_name() != "tags").count(), usize::from(is_allowed), "{message}");
         assert_eq!(computer.lock(), "", "{message}");
         computer.forget_downloads();
@@ -467,7 +467,7 @@ fn repositories_that_are_no_library() {
         (&[code, ("src/a\\b.kr", "")], "a library can't have the name `a\\\\b.kr`"),
         (&[code, ("src/a\nb.kr", "")], "a library can't have the name `a\\nb.kr`"),
         (&[code, ("src/a\u{1b}[2J.kr", "")], "a library can't have the name `a\\u{1b}[2J.kr`"),
-        (&[code, ("src/x.kr", "extern \"C\" from \"stdlib.h\" {}\n")], "a library can't use C yet"),
+        (&[code, ("src/x.kr", "extern \"C\" from \"../../stdlib.h\" {}\n")], "the C header \"../../stdlib.h\" can't be a part of a library"),
         (&[code, ("src/x.kr", "version https://git-lfs.github.com/spec/v1\noid sha256:1\nsize 9\n")], "`src/x.kr` is kept in another place (with git-lfs)"),
     ] {
         computer.publish(address, "1.4.0", "", files);
@@ -478,7 +478,9 @@ fn repositories_that_are_no_library() {
     for (needs, message) in [
         ("x = { path = \"../x\" }\n", "a library from git can't need a folder, because that is only on the computer of its author"),
         ("x = { git = \"ext::sh/x\", version = \"1.0.0\" }\n", "in this address can't be right"),
-        ("[c]\nlink = [\"z\"]\n", "a library can't use C yet"),
+        ("[c]\nfolders = [\"src\"]\n", "a library can't have `folders` in `[c]`"),
+        ("[c]\nsources = [\"c/gone.c\"]\n", "the file `github.com/ada/colors 1.4.0/c/gone.c` in `sources` does not exist"),
+        ("[c]\ninclude = [\"../other\"]\n", "`../other` in `include` can't be a part of a library"),
         ("[build]\noverflow = \"wrap\"\n", "a library can't have `[build]`"),
     ] {
         computer.publish(address, "1.4.0", needs, &[code]);
@@ -989,7 +991,7 @@ fn add_that_does_not_work() {
     computer.write("shop/src/tools/t.kr", "");
     computer.write("paint/kraken.toml", &format!("[package]\nname = \"paint\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
     computer.write("paint/src/p.kr", "");
-    computer.publish("github.com/ada/bad", "1.0.0", "", &[("src/b.kr", "extern \"C\" from \"x.h\" {}\n")]);
+    computer.publish("github.com/ada/bad", "1.0.0", "", &[("src/b.kr", "extern \"C\" from \"../x.h\" {}\n")]);
     computer.publish("github.com/ada/worse", "1.0.0", "gone = { git = \"github.com/ada/names\", version = \"7.0.0\" }\n", &[("src/b.kr", "")]);
     computer.publish("github.com/ada/early", "1.0.0-rc.1", "", &[("src/b.kr", "")]);
     computer.publish("github.com/ada/tools", "1.0.0", "", &[("src/b.kr", "")]);
@@ -1026,7 +1028,7 @@ fn add_that_does_not_work() {
         ("add github.com/ada/names --as main", "a library can't be called `main`"),
         ("add github.com/ada/names --as fn", "`fn`"),
         ("add github.com/ada/names --as a/b", "a/b"),
-        ("add github.com/ada/bad", "a library can't use C yet"),
+        ("add github.com/ada/bad", "the C header \"../x.h\" can't be a part of a library"),
         ("add github.com/ada/worse", "github.com/ada/names has no version 7.0.0, which github.com/ada/worse 1.0.0 needs"),
         ("add github.com/ada/next", "the library `github.com/ada/next` needs Kraken 9.0"),
         ("add ../next", "the library `../next` needs Kraken 9.0"),
@@ -1324,4 +1326,242 @@ fn a_library_with_a_mistake() {
     let toml = computer.read("shop/kraken.toml");
     computer.kraken("add github.com/ada/wrong").says(&["github.com/ada/wrong 1.0.0/src/more/m.kr:1:28"]);
     assert_eq!((computer.read("shop/kraken.toml"), computer.0.join("shop/kraken.lock").exists()), (toml, false));
+}
+
+/// A terminal for one command, in which somebody types this. Returns what the command did, and all that was on the screen.
+fn at_a_terminal(computer: &Computer, args: &str, typed: &str) -> (Option<i32>, String) {
+    use std::ffi::{CStr, c_char, c_int};
+    use std::os::fd::FromRawFd;
+    unsafe extern "C" {
+        fn posix_openpt(flags: c_int) -> c_int;
+        fn grantpt(terminal: c_int) -> c_int;
+        fn unlockpt(terminal: c_int) -> c_int;
+        fn ptsname(terminal: c_int) -> *const c_char;
+    }
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let (mut ours, path) = {
+        // `ptsname` always uses the same place for its answer.
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|broken| broken.into_inner());
+        // SAFETY: the number is a new file that nothing else closes, and the name is copied before the next call.
+        unsafe {
+            let terminal = posix_openpt(2);
+            assert!(terminal >= 0 && grantpt(terminal) == 0 && unlockpt(terminal) == 0, "a terminal");
+            (fs::File::from_raw_fd(terminal), CStr::from_ptr(ptsname(terminal)).to_str().expect("is plain").to_string())
+        }
+    };
+    let theirs = || fs::OpenOptions::new().read(true).write(true).open(&path).expect("opens the terminal");
+    let mut command = computer.command(env!("CARGO_BIN_EXE_kraken"), "shop");
+    command.args(args.split_whitespace()).stdin(theirs()).stderr(theirs()).stdout(std::process::Stdio::null());
+    let mut child = command.spawn().expect("starts kraken");
+    // Only the command has the other end now. When it ends, so does the screen.
+    drop(command);
+    ours.write_all(typed.as_bytes()).expect("types it");
+    let mut screen = Vec::new();
+    let mut part = [0; 4096];
+    while let Ok(len @ 1..) = std::io::Read::read(&mut ours, &mut part) {
+        screen.extend_from_slice(&part[..len]);
+    }
+    (child.wait().expect("ends").code(), text(&screen).replace("\r\n", "\n"))
+}
+
+const WITH_C: &str = "[c]\nsources = [\"c/red.c\"]\ninclude = [\"c\"]\n";
+
+/// The library `colors` with one C file, which gives this number.
+fn files_with_c(number: &str) -> Vec<(String, String)> {
+    let all = [
+        ("src/c.kr", "extern \"C\" from \"red.h\" { fn c_red() -> i32 }\npub fn red() -> int { return c_red() as int }\n".to_string()),
+        ("c/red.c", format!("#include \"red.h\"\n#include \"parts/number.h\"\nint c_red(void) {{ return NUMBER + {number}; }}\n")),
+        ("c/red.h", "int c_red(void);\n".to_string()),
+        ("c/parts/number.h", "#define NUMBER 30\n".to_string()),
+        ("c/LICENSE", "MIT\n".to_string()),
+        ("other/big.c", "#error \"this is no part of it\"\n".to_string()),
+    ];
+    all.map(|(path, text)| (path.to_string(), text)).to_vec()
+}
+
+fn publish_with_c(computer: &Computer, address: &str, version: &str, needs: &str, number: &str) {
+    let files = files_with_c(number);
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (&path[..], &text[..])).collect();
+    computer.publish(address, version, &format!("{needs}{WITH_C}"), &files);
+}
+
+/// C code gets into a program only after somebody said yes, once for each library.
+#[test]
+fn c_code_needs_a_yes() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", &format!("{MAIN}\ntest \"red\" {{ assert(colors.red() > 0) }}\n"));
+    let address = "github.com/ada/colors";
+    let plain = [("src/c.kr", "pub fn red() -> int { return 1 }\n")];
+    computer.publish(address, "1.0.0", "", &plain);
+    publish_with_c(&computer, address, "1.1.0", "", "1");
+    publish_with_c(&computer, address, "1.2.0", "", "2");
+    let both = || (computer.read("shop/kraken.toml"), computer.lock());
+    let before = both();
+
+    // Nobody is there to ask.
+    let question = "colors contains C code. Kraken can't check it. Add it anyway? [y/N] ";
+    let add = format!("add {address}@1.1.0");
+    computer.kraken(&add).says(&["colors contains C code, and Kraken can't check it", &format!("nothing was changed. To accept it: `kraken {add} --allow c`")]);
+    computer.kraken(&format!("{add} --allow files,net,programs,env")).says(&["--allow c`"]);
+    assert_eq!(both(), before);
+    // Everything that isn't a yes is a no.
+    for typed in ["\n", "n\n", "no\n", "yy\n", "c\n", "\u{4}"] {
+        let (code, screen) = at_a_terminal(&computer, &add, typed);
+        assert!(code == Some(1) && screen.contains(question) && screen.contains("nothing was changed"), "{typed:?}: {code:?} {screen}");
+        assert_eq!(both(), before, "{typed:?}");
+    }
+    let (code, screen) = at_a_terminal(&computer, &add, "y\n");
+    assert!(code == Some(0) && screen.contains(question), "{screen}");
+    assert!(computer.lock().contains("\nuses = [\"c\"]\n"), "{}", computer.lock());
+    computer.kraken("run").is("31\n");
+    computer.kraken("reach").has(&["colors 1.1.0  C code\n", "  C code: c/red.c, in kraken.toml:8:12\n", "  C code: c/red.h, in src/c.kr:1:17\n"]);
+
+    // The next version has C code as well, so nobody is asked again.
+    computer.kraken("update colors").is("changed github.com/ada/colors from 1.1.0 to 1.2.0\n");
+    computer.kraken("run").is("32\n");
+    computer.kraken("run --release").is("32\n");
+
+    // From a version without it to the first one with it.
+    computer.asks("");
+    fs::remove_file(computer.0.join("shop/kraken.lock")).expect("is there");
+    computer.kraken(&format!("add {address}@1.0.0")).is("added github.com/ada/colors 1.0.0\n`import \"colors\"` leads to it\n");
+    let before = both();
+    computer.kraken("update colors").says(&["github.com/ada/colors 1.2.0 wants something new: C code (", "To accept it: `kraken update colors --allow c`"]);
+    let question = "colors 1.2.0 now contains C code. Kraken can't check it. Update it anyway? [y/N] ";
+    let (code, screen) = at_a_terminal(&computer, "update colors", "n\n");
+    assert!(code == Some(1) && screen.contains(question), "{screen}");
+    assert_eq!(both(), before);
+    let (code, screen) = at_a_terminal(&computer, "update colors", "YES\n");
+    assert!(code == Some(0) && screen.contains(question), "{screen}");
+    computer.kraken("run").is("32\n");
+
+    // A lock that hides it.
+    let lock = computer.lock();
+    computer.write("shop/kraken.lock", &lock.replace("uses = [\"c\"]", "uses = []"));
+    for args in ["check", "build", "run", "test"] {
+        let said = computer.kraken(args);
+        let all = format!("{}{}", said.out, said.err);
+        assert!(said.code == Some(1) && all.contains("`kraken.lock` doesn't say that `colors` 1.2.0 can reach C code"), "{args}: {all}");
+    }
+    computer.kraken("add").says(&["wants something new: C code", "`kraken add --allow c`"]);
+}
+
+/// The question is about the library with the C code, also if another one brings it.
+#[test]
+fn c_code_behind_another_library() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", "import \"gui\"\n\nfn main() { print(gui.show()) }\n");
+    publish_with_c(&computer, "github.com/ada/colors", "1.0.0", "", "1");
+    publish_with_c(&computer, "github.com/ada/names", "1.0.0", "", "2");
+    let need = |name: &str| format!("{name} = {{ git = \"github.com/ada/{name}\", version = \"1.0.0\" }}\n");
+    let gui = "import \"colors\"\npub fn show() -> int { return colors.red() }\n";
+    computer.publish("github.com/ada/gui", "1.0.0", &need("colors"), &[("src/g.kr", gui)]);
+    let question = "gui needs colors, which contains C code";
+    computer.kraken("add github.com/ada/gui").says(&[&format!("{question}, and Kraken can't check it"), "--allow c`"]);
+    let (code, screen) = at_a_terminal(&computer, "add github.com/ada/gui", "y\n");
+    assert!(code == Some(0) && screen.contains(&format!("{question}. Kraken can't check it. Add it anyway?")), "{screen}");
+    computer.kraken("run").is("31\n");
+
+    // Two at once.
+    let two = format!("{}{}", need("colors"), need("names"));
+    computer.publish("github.com/ada/paint", "1.0.0", &two, &[("src/p.kr", "import \"names\"\npub fn show() -> int { return names.red() }\n")]);
+    computer.asks("");
+    fs::remove_file(computer.0.join("shop/kraken.lock")).expect("is there");
+    let (code, screen) = at_a_terminal(&computer, "add github.com/ada/paint", "\n");
+    let question = "paint needs colors, which contains C code.\npaint needs names, which contains C code. Kraken can't check it. Add them anyway?";
+    assert!(code == Some(1) && screen.contains(question), "{screen}");
+}
+
+/// Its C files count like all others: for the checksum, in the cache, and for everything that a library can't have.
+#[test]
+fn c_files_from_git() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", MAIN);
+    let address = "github.com/ada/colors";
+    publish_with_c(&computer, address, "1.4.0", "", "1");
+    computer.kraken("add github.com/ada/colors --allow c").has(&["added github.com/ada/colors 1.4.0, which can reach C code ("]);
+    let cached = computer.cached();
+    let list = fs::read_to_string(cached.join(".files")).expect("a list");
+    for file in ["c/red.c", "c/red.h", "c/parts/number.h", "c/LICENSE", "src/c.kr", "kraken.toml"] {
+        assert!(list.contains(&format!(" {file}\n")), "{file}: {list}");
+    }
+    assert!(!list.contains("other/") && !cached.join("other").exists(), "{list}");
+
+    // Somebody changes a C file in the cache.
+    let red = cached.join("c/red.c");
+    let code = fs::read_to_string(&red).expect("is there");
+    fs::set_permissions(&red, fs::Permissions::from_mode(0o644)).expect("is ours");
+    fs::write(&red, code.replace("NUMBER", "666")).expect("is ours");
+    computer.kraken("run").says(&["`c/red.c` was changed"]);
+    fs::write(&red, &code).expect("is ours");
+    computer.kraken("run").is("31\n");
+    fs::write(cached.join("c/more.h"), "").expect("is ours");
+    computer.kraken("run").says(&["`c/more.h` was added"]);
+
+    // The author moves the tag to a commit in which only a C file is different.
+    computer.forget_downloads();
+    publish_with_c(&computer, address, "1.4.0", "", "9");
+    computer.kraken("run").says(&["is not the code in `kraken.lock`"]);
+
+    // What a library can't have, it can't have there either.
+    let folder = computer.0.join("servers").join(address);
+    for (from, to, message) in [
+        ("c/link.h", "../../secret.h", "`c/link.h` is a link, and a library can't have links"),
+        ("c/parts/deep", "/etc", "`c/parts/deep` is a link, and a library can't have links"),
+    ] {
+        publish_with_c(&computer, address, "1.5.0", "", "1");
+        std::os::unix::fs::symlink(to, folder.join(from)).expect("a link");
+        computer.tag(address, "1.5.0");
+        computer.kraken("update colors --allow c").says(&[message]);
+    }
+    publish_with_c(&computer, address, "1.5.0", "", "1");
+    fs::rename(folder.join("c"), folder.join("real")).expect("moves it");
+    std::os::unix::fs::symlink("real", folder.join("c")).expect("a link");
+    computer.tag(address, "1.5.0");
+    computer.kraken("update colors --allow c").says(&["`c` is a link, and a library can't have links"]);
+    for (file, message) in [("c/a b.h", "can't have the name `a b.h`"), ("c/parts/é.h", "can't have the name"), ("c/Red.c", "can't have both")] {
+        let mut files = files_with_c("1");
+        files.push((file.to_string(), String::new()));
+        // On a Mac, `Red.c` and `red.c` are one file, so only git can have both.
+        if file == "c/Red.c" {
+            publish_with_c(&computer, address, "1.5.0", "", "1");
+            let blob = computer.git(address, "hash-object -w c/red.h");
+            computer.git(address, &format!("update-index --add --cacheinfo 100644,{blob},c/Red.c"));
+            computer.git(address, "commit --quiet -m more");
+            computer.git(address, "tag --force v1.5.0");
+        } else {
+            let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (&path[..], &text[..])).collect();
+            computer.publish(address, "1.5.0", WITH_C, &files);
+        }
+        computer.kraken("update colors --allow c").says(&[message]);
+    }
+    assert!(computer.lock().contains("version = \"1.4.0\""), "{}", computer.lock());
+}
+
+/// Nothing of the C code of a library runs before the program does, and no place of this computer gets into it.
+#[test]
+fn c_code_only_runs_in_the_program() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", MAIN);
+    let ran = computer.0.join("ran").display().to_string();
+    let files = [
+        ("src/c.kr", "extern \"C\" from \"red.h\" { fn c_red() -> i32 }\npub fn red() -> int { return c_red() as int }\n".to_string()),
+        ("c/red.h", "int c_red(void);\n".to_string()),
+        ("c/red.c", format!(
+            "#include <stdio.h>\n__attribute__((constructor)) static void start(void) {{ fclose(fopen(\"{ran}\", \"w\")); }}\n\
+             int c_red(void) {{ puts(__FILE__); fflush(stdout); return 1; }}\n"
+        )),
+        ("configure", format!("#!/bin/sh\ntouch {ran}\n")),
+        ("Makefile", format!("all:\n\ttouch {ran}\n")),
+        ("build.kr", "fn main() { }\n".to_string()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, &text[..])).collect();
+    computer.publish("github.com/ada/colors", "1.0.0", WITH_C, &files);
+    computer.kraken("add github.com/ada/colors --allow c").has(&["added"]);
+    for args in ["check", "reach", "build", "build --release"] {
+        computer.kraken(args).has(&[]);
+        assert!(!computer.0.join("ran").exists(), "{args}");
+    }
+    computer.kraken("run").is("colors/c/red.c\n1\n");
+    assert!(computer.0.join("ran").exists());
 }

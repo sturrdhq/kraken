@@ -590,6 +590,7 @@ impl<'a> Reader<'a> {
         }
 
         let c = self.table("c").map(|c| self.c_settings(root, c)).unwrap_or_default();
+        let c = c_code::Settings { is_library: self.is_library, ..c };
 
         let package = package?;
         self.check_keys(package, "package", &["name", "version", "edition", "kraken", "entry"]);
@@ -750,7 +751,7 @@ impl<'a> Reader<'a> {
         let mut link = Vec::new();
         for (name, span) in self.strings(table, "link") {
             let short = name.strip_prefix("lib").unwrap_or(name).split('.').next().unwrap_or(name);
-            if name.is_empty() || name.starts_with('-') || name.contains(['/', '\\', '.']) || name.contains(char::is_whitespace) {
+            if name.is_empty() || name.starts_with('-') || name.contains(['/', '\\', '.', '@', ',']) || name.contains(char::is_whitespace) {
                 let mistake = Diagnostic::error("`link` needs only the name of a library", span).with_code("wrong-value");
                 let help = (name.contains('.') && !short.is_empty() && !short.contains('/')).then(|| format!("write `\"{short}\"`"));
                 self.mistakes.push(mistake.with_help(help.unwrap_or("write a name such as `\"sqlite3\"`".to_string())));
@@ -813,8 +814,7 @@ impl<'a> Reader<'a> {
             found
         };
         let [sources, include, folders] = [("sources", false), ("include", true), ("folders", true)].map(|(key, is_folder)| paths(key, is_folder));
-        let is_library = self.is_library;
-        c_code::Settings { link, sources, include, folders, frameworks, brew, apt, only_on_a_mac, entries, is_library, files: None }
+        c_code::Settings { link, sources, include, folders, frameworks, brew, apt, only_on_a_mac, entries, ..Default::default() }
     }
 
     /// The packages that `brew` or `apt` name. A message shows them in a command for the terminal, so nothing else can be in

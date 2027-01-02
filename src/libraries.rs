@@ -51,6 +51,17 @@ pub struct Library {
     pub c: Settings,
 }
 
+impl Library {
+    /// Whether it brings C code itself, and not only through another library.
+    pub fn has_c(&self) -> bool {
+        has_c(&self.c, &self.texts)
+    }
+}
+
+fn has_c(c: &Settings, texts: &Texts) -> bool {
+    !c.entries.is_empty() || texts.values().any(|text| !headers_in(text).is_empty())
+}
+
 /// The `.kr` files of a library by their paths below `src`. They were checked, so they are never read from the disk again.
 pub type Texts = BTreeMap<PathBuf, String>;
 
@@ -230,14 +241,13 @@ fn open(word: &str, folder: PathBuf) -> Result<(Manifest, Texts), Problem> {
 /// The libraries in folders that a project needs and that have C code, each with its folder.
 pub fn folders_with_c(project: &Manifest) -> Result<BTreeMap<PathBuf, WithC>, Problem> {
     let folders = folders(project).map_err(|(_, problem)| problem)?;
-    let has_c = |opened: &Opened| !opened.manifest.c.entries.is_empty() || opened.texts.values().any(|text| !headers_in(text).is_empty());
     let with_c = |(id, opened): (&Id, &Opened)| {
         let direct = folders.first.iter().find(|(_, other)| other == id).map(|(word, _)| word.clone());
         let by = folders.opened.values().find(|by| by.needs.iter().any(|(_, other)| other == id)).map(|by| by.manifest.word());
         let by = by.filter(|_| direct.is_none());
         (opened.manifest.root.clone(), WithC { name: direct.unwrap_or_else(|| opened.manifest.word()), by, update: None })
     };
-    Ok(folders.opened.iter().filter(|(_, opened)| has_c(opened)).map(with_c).collect())
+    Ok(folders.opened.iter().filter(|(_, opened)| has_c(&opened.manifest.c, &opened.texts)).map(with_c).collect())
 }
 
 /// The first file of a library, to open it with all others.

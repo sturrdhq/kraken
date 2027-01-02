@@ -1,0 +1,571 @@
+=== a_function_of_the_system
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
+pub fn red() -> int { return abs(-3) as int }
+$ shop run
+3
+$ colors check
+ok: src (0 structs, 0 enums, 2 functions)
+$ shop reach
+main          C code
+  C code: colors, in src/main.kr:2:26
+colors 1.4.0  C code
+  C code: stdlib.h of the system, in src/c.kr:1:17
+
+=== each_library_has_its_own_headers
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+link = ["m"]
+--- colors/c/colors.c
+#include "shared.h"
+#include "parts/more.h"
+int colors_red(void) { return MORE + RED; }
+--- colors/c/shared.h
+#define RED 1
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- colors/c/parts/more.h
+#define MORE 30
+--- colors/src/c_test.kr
+test "red" { assert(red() == 31) }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.c"]
+include = ["c"]
+--- deep/c/deep.c
+#include "shared.h"
+int deep_red(void) { return RED; }
+--- deep/c/shared.h
+#define RED 200
+int deep_red(void);
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_red() -> i32 }
+pub fn red() -> int { return deep_red() as int }
+$ shop run
+31 200
+$ shop run --release
+31 200
+$ shop reach
+main          C code
+  C code: colors, in src/main.kr:3:26
+  C code: deep, in src/main.kr:3:38
+colors 1.4.0  C code
+  C code: the library m, in kraken.toml:8:9
+  C code: c/colors.c, in kraken.toml:6:12
+  C code: c/shared.h, in src/c.kr:1:17
+deep 1.4.0    C code
+  C code: c/deep.c, in kraken.toml:6:12
+  C code: c/shared.h, in src/c.kr:1:17
+
+=== the_folders_of_the_program_count_for_its_libraries
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+[c]
+include = ["more"]
+--- shop/more/far.h
+#define FAR 7
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+#include "far.h"
+int colors_red(void) { return FAR; }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+7
+
+=== a_module_without_c_does_not_need_it
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors/plain"
+fn main() { print(plain.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+#error "this is never built"
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- colors/src/plain/p.kr
+pub fn red() -> int { return 31 }
+$ shop run
+31
+
+=== an_example_of_a_library_with_c
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int colors_red(void) { return 31; }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- colors/examples/show.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/tests/red.kr
+import "colors"
+test "red" { assert(colors.red() == 31) }
+$ colors run examples/show.kr
+31
+
+=== two_functions_with_one_name
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int mix(void) { return 1; }
+int colors_red(void) { return mix(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.c"]
+include = ["c"]
+--- deep/c/deep.c
+int mix(void) { return 2; }
+int deep_red(void) { return mix(); }
+--- deep/c/shared.h
+int deep_red(void);
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_red() -> i32 }
+pub fn red() -> int { return deep_red() as int }
+$ shop run
+! the C name `mix` is there twice: in `c/colors.c` of the library `colors` and in `c/deep.c` of the library `deep`
+! a program can't have both yet
+$ shop run --release
+! the C name `mix` is there twice
+
+=== a_weak_function_with_the_same_name
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int mix(void) { return 1; }
+int colors_red(void) { return mix(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.c"]
+include = ["c"]
+--- deep/c/deep.c
+__attribute__((weak)) int mix(void) { return 2; }
+int deep_red(void) { return mix(); }
+--- deep/c/shared.h
+int deep_red(void);
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_red() -> i32 }
+pub fn red() -> int { return deep_red() as int }
+$ shop run
+! the C name `mix` is there twice
+
+=== a_variable_with_the_same_name
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+__attribute__((common)) int mix;
+int colors_red(void) { return mix; }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.c"]
+include = ["c"]
+--- deep/c/deep.c
+__attribute__((common)) int mix;
+int deep_red(void) { return ++mix; }
+--- deep/c/shared.h
+int deep_red(void);
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_red() -> i32 }
+pub fn red() -> int { return deep_red() as int }
+$ shop run
+! the C name `mix` is there twice
+
+=== a_function_that_only_another_library_has
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int mix(void) { return 1; }
+int colors_red(void) { return mix(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.c"]
+include = ["c"]
+--- deep/c/deep.c
+int mix(void);
+int deep_red(void) { return mix(); }
+--- deep/c/shared.h
+int deep_red(void);
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_red() -> i32 }
+pub fn red() -> int { return deep_red() as int }
+$ shop run
+! the C code of the library `deep` needs `mix`, and would get the one in `c/colors.c` of the library `colors`
+
+=== a_declaration_for_the_function_of_another_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int mix(void) { return 1; }
+int colors_red(void) { return mix(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- deep/kraken.toml
+library deep
+[c]
+include = ["c"]
+--- deep/c/mix.h
+int mix(void);
+--- deep/src/d.kr
+extern "C" from "mix.h" { fn mix() -> i32 }
+pub fn red() -> int { return mix() as int }
+$ shop run
+! the C code of the library `deep` needs `mix`
+
+=== static_functions_with_one_name
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+static int mix(void) { return 1; }
+int colors_red(void) { return mix(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.c"]
+include = ["c"]
+--- deep/c/deep.c
+static int mix(void) { return 2; }
+int deep_red(void) { return mix(); }
+--- deep/c/shared.h
+int deep_red(void);
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_red() -> i32 }
+pub fn red() -> int { return deep_red() as int }
+$ shop run
+1 2
+
+=== a_name_of_the_program_itself
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+[c]
+sources = ["own.c"]
+--- shop/own.c
+int mix(void) { return 5; }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int mix(void) { return 1; }
+int colors_red(void) { return mix(); }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! the C name `mix` is there twice: in `own.c` of this program and in `c/colors.c` of the library `colors`
+! give it another name in the C file of this program
+
+=== a_name_of_the_system
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+#include <stddef.h>
+long write(int to, const void *from, size_t count) { return (long)count; }
+int colors_red(void) { return 1; }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! Kraken itself needs `write`, and would get the one in `c/colors.c` of the library `colors`
+$ shop run --release
+! Kraken itself needs `write`
+
+=== a_main_in_a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+--- colors/c/colors.c
+int colors_red(void) { return 1; }
+int main(void) { return 0; }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! `c/colors.c` of the library `colors` has a `main` too
+
+=== a_c_library_that_is_not_there
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+link = ["kraken_no_such_library"]
+brew = ["no-such-package"]
+apt = ["no-such-package"]
+--- colors/c/colors.c
+int colors_red(void) { return 1; }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! the C library `kraken_no_such_library` wasn't found, and the library `colors` needs it
+! $install no-such-package
+! in `[c]` inside the `kraken.toml` of this program
+
+=== a_header_that_is_not_there
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+brew = ["no-such-package"]
+apt = ["no-such-package"]
+--- colors/c/colors.c
+#include <kraken_no_such_header.h>
+int colors_red(void) { return 1; }
+--- colors/c/shared.h
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! could not build the C file `c/colors.c` of the library `colors`:
+! $install no-such-package
+
+=== a_header_that_its_own_header_needs
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c"]
+include = ["c"]
+brew = ["no-such-package"]
+apt = ["no-such-package"]
+--- colors/c/colors.c
+int colors_red(void) { return 1; }
+--- colors/c/shared.h
+#include <kraken_no_such_header.h>
+int colors_red(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+$ shop run
+! the C header "kraken_no_such_header.h" wasn't found, which "shared.h" needs
+! $install no-such-package
+
+=== a_header_next_to_a_file_of_kraken
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+extern "C" from "near.h" { fn colors_red() -> i32 }
+pub fn red() -> int { return colors_red() as int }
+--- colors/src/near.h
+#error "SECRET"
+$ shop run
+! the C header "near.h" wasn't found
+! A library has no headers next to its `.kr` files
