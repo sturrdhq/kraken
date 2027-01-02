@@ -569,3 +569,154 @@ pub fn red() -> int { return colors_red() as int }
 $ shop run
 ! the C header "near.h" wasn't found
 ! A library has no headers next to its `.kr` files
+
+=== two_with_objective_c (mac)
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.m"]
+include = ["c"]
+frameworks = ["Foundation"]
+--- colors/c/shared.h
+int colors_red(int x);
+--- colors/c/colors.m
+#import <Foundation/Foundation.h>
+#import "shared.h"
+@protocol Colored <NSObject>
+- (int)value;
+@end
+@interface ColorsPen : NSObject <Colored>
+@end
+@implementation ColorsPen
+- (int)value { return 5; }
+@end
+int colors_red(int x) {
+    @autoreleasepool {
+        __block int sum = 0;
+        NSString *text = [NSString stringWithFormat:@"%d", x];
+        [@[@1, @2] enumerateObjectsUsingBlock:^(NSNumber *n, NSUInteger i, BOOL *stop) { sum += n.intValue + (int)text.length; }];
+        id<Colored> own = [ColorsPen new];
+        return sum + [own value];
+    }
+}
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red(x: i32) -> i32 }
+pub fn red() -> int { return colors_red(3) as int }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.m"]
+include = ["c"]
+frameworks = ["Foundation"]
+--- deep/c/shared.h
+int deep_red(int x);
+--- deep/c/deep.m
+#import <Foundation/Foundation.h>
+#import "shared.h"
+@protocol Colored <NSObject>
+- (int)value;
+@end
+@interface DeepPen : NSObject <Colored>
+@end
+@implementation DeepPen
+- (int)value { return 5; }
+@end
+int deep_red(int x) {
+    @autoreleasepool {
+        __block int sum = 0;
+        NSString *text = [NSString stringWithFormat:@"%d", x];
+        [@[@1, @2] enumerateObjectsUsingBlock:^(NSNumber *n, NSUInteger i, BOOL *stop) { sum += n.intValue + (int)text.length; }];
+        id<Colored> own = [DeepPen new];
+        return sum + [own value];
+    }
+}
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_red(x: i32) -> i32 }
+pub fn red() -> int { return deep_red(3) as int }
+$ shop run
+10 10
+
+=== two_classes_with_one_name (mac)
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.red(), deep.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.m"]
+include = ["c"]
+frameworks = ["Foundation"]
+--- colors/c/shared.h
+int colors_red(int x);
+--- colors/c/colors.m
+#import <Foundation/Foundation.h>
+#import "shared.h"
+@protocol Colored <NSObject>
+- (int)value;
+@end
+@interface Pen : NSObject <Colored>
+@end
+@implementation Pen
+- (int)value { return 5; }
+@end
+int colors_red(int x) {
+    @autoreleasepool {
+        __block int sum = 0;
+        NSString *text = [NSString stringWithFormat:@"%d", x];
+        [@[@1, @2] enumerateObjectsUsingBlock:^(NSNumber *n, NSUInteger i, BOOL *stop) { sum += n.intValue + (int)text.length; }];
+        id<Colored> own = [Pen new];
+        return sum + [own value];
+    }
+}
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_red(x: i32) -> i32 }
+pub fn red() -> int { return colors_red(3) as int }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.m"]
+include = ["c"]
+frameworks = ["Foundation"]
+--- deep/c/shared.h
+int deep_red(int x);
+--- deep/c/deep.m
+#import <Foundation/Foundation.h>
+#import "shared.h"
+@protocol Colored <NSObject>
+- (int)value;
+@end
+@interface Pen : NSObject <Colored>
+@end
+@implementation Pen
+- (int)value { return 5; }
+@end
+int deep_red(int x) {
+    @autoreleasepool {
+        __block int sum = 0;
+        NSString *text = [NSString stringWithFormat:@"%d", x];
+        [@[@1, @2] enumerateObjectsUsingBlock:^(NSNumber *n, NSUInteger i, BOOL *stop) { sum += n.intValue + (int)text.length; }];
+        id<Colored> own = [Pen new];
+        return sum + [own value];
+    }
+}
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_red(x: i32) -> i32 }
+pub fn red() -> int { return deep_red(3) as int }
+$ shop run
+! the Objective-C class `Pen` is there twice: in `c/colors.m` of the library `colors` and in `c/deep.m` of the library `deep`
+! a program can't have both yet

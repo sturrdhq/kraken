@@ -122,7 +122,7 @@ fn what_libraries_reach() {
 
 #[test]
 fn libraries_with_c() {
-    check(include_str!("libraries/c.txt"), 18);
+    check(include_str!("libraries/c.txt"), 20);
 }
 
 /// Nothing in `[c]` of a library can lead out of its folder, or be an option for clang or a command in a message.

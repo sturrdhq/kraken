@@ -28,8 +28,8 @@ pub struct Given(HashMap<String, (String, String)>);
 type File<'a> = (usize, &'a str);
 
 /// How clang starts the names of what it makes for blocks and protocols in Objective-C. Every file has its own copy, and
-/// they are all the same.
-const SAME_IN_ALL: [&str; 4] = ["__block_descriptor_", "__copy_helper_block_", "__destroy_helper_block_", "_OBJC_"];
+/// they are all the same. Each class has a second name too, which would only count it twice.
+const NOT_COMPARED: [&str; 5] = ["__block_descriptor_", "__copy_helper_block_", "__destroy_helper_block_", "_OBJC_", "OBJC_METACLASS_$_"];
 
 /// How the error starts if it is about Kraken itself.
 const BY_KRAKEN: &str = "Kraken itself needs ";
@@ -71,7 +71,7 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
         for (object, file) in &part.sources {
             let object = read(object).map_err(unreadable)?;
             needs.extend(object.needed().into_iter().map(str::to_string));
-            for name in object.given().into_iter().filter(|name| !SAME_IN_ALL.iter().any(|start| name.starts_with(start))) {
+            for name in object.given().into_iter().filter(|name| !NOT_COMPARED.iter().any(|start| name.starts_with(start))) {
                 match given.get(name) {
                     // The linker says this, because its author sees it without any other library.
                     Some((other, _)) if *other == at => {}
@@ -91,9 +91,9 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
             1 => String::new(),
             all => format!(". These two have {all} such names"),
         };
-        let message = format!("the C name `{name}` is there twice: in {} and in {}{more}", in_part(parts, first), in_part(parts, second));
+        let message = format!("{} is there twice: in {} and in {}{more}", shown_name(name, "the C name "), in_part(parts, first), in_part(parts, second));
         let help = match (&parts[first.0].library, &parts[second.0].library) {
-            (Some(first), Some(second)) => format!("a program can't have both yet. Use only one of `{first}` and `{second}`, or ask their authors to give their C functions other names"),
+            (Some(first), Some(second)) => format!("a program can't have both yet. Use only one of `{first}` and `{second}`, or ask their authors for other names in the C code"),
             _ => "give it another name in the C file of this program, or write `static` in front of it".to_string(),
         };
         return Err(Failure::new("c-names", message).with_help(help));
@@ -104,7 +104,7 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
     }
     wrong.sort();
     if let Some((name, by, owner)) = wrong.first() {
-        let message = format!("the C code of {} needs `{name}`, and would get the one in {}", parts[*by].shown(), in_part(parts, owner));
+        let message = format!("the C code of {} needs {}, and would get the one in {}", parts[*by].shown(), shown_name(name, ""), in_part(parts, owner));
         let help = "only the C code of one library or program can share a name. If it comes from a C library, name that in `link` in `[c]`. \
                     Otherwise one of the two needs another name";
         return Err(Failure::new("c-names", message).with_help(help));
@@ -114,6 +114,14 @@ pub fn compare(parts: &[Part]) -> Result<Given, Failure> {
     let called: HashSet<&String> = parts.iter().flat_map(|part| &part.called).collect();
     // There is a better message for a second `main`, see `CParts::explain_main`.
     Ok(Given(of_libraries.filter(|(name, _)| !called.contains(name) && name != "main").collect()))
+}
+
+/// A name as its author wrote it: `open_image`, or ``the Objective-C class `Window` ``.
+fn shown_name(name: &str, kind: &str) -> String {
+    match name.strip_prefix("OBJC_CLASS_$_") {
+        Some(class) => format!("the Objective-C class `{class}`"),
+        None => format!("{kind}`{name}`"),
+    }
 }
 
 /// The file with a name: `c/names.c` of the library `colors`.
