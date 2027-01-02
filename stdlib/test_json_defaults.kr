@@ -49,11 +49,11 @@ fn any_value() -> Json { return "mine" }
 
 struct Loose {
     id: int
-    any: Json = Json.Str("mine")
-    maybe: Json? = Json.Int(3)
-    many: [Json] = [Json.Null, Json.Array([])]
-    left: Json? = Json.Bool(true)
-    empty: [Json] = [Json.Null]
+    any: Json = "mine"
+    maybe: Json? = 3
+    many: [Json] = [none, []]
+    left: Json? = true
+    empty: [Json] = [none]
 }
 
 impl Codable for Loose {
