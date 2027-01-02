@@ -101,3 +101,60 @@ fn a_large_value_closes_what_it_made_at_its_end() {
     let wanted: String = (0..120).rev().map(|i| format!("{i}\n")).collect();
     assert_eq!((printed, left), (wanted + "true\n", 0));
 }
+
+/// `kraken lint --fix` writes the short form. The program does the same after it, and nothing of the long form is left.
+#[test]
+fn the_long_form_becomes_the_short_one() {
+    let old = r#"import { Json, Member, parse } from "std/json"
+
+struct Page { title: str, more: Json, maybe: Json? }
+
+fn page(title: str, n: int, x: float) -> Json {
+    let head = Json.Object([
+        Member.new("title", Json.Str(title.copy())),
+        Member.new(&title, Json.Array([Json.Int(n), Json.Num(x), Json.Num(3), Json.Num(-3), Json.Null])),
+        Member(name: str("quote \" here"), value: Json.Str(f"{title}: {n}")),
+    ])
+    return Json.Object([Member.new("head", head), Member.new("title", Json.Str(title)), Member.new("big", Json.Bool(n > 3))])
+}
+
+fn size(data: &Json) -> int {
+    return when data {
+        Json.Null | Json.Bool(_) { 1 }
+        Json.Str(text) { text.len() as int }
+        Json.Array(items) { items.len() as int * 10 }
+        Json.Object(members) { members.len() as int * 100 }
+        _ { 2 }
+    }
+}
+
+fn names(data: &Json) {
+    for member in data.as_object() else { return } {
+        print(member.name, size(&member.value))
+        for item in member.value.as_array() else { continue } { print("  item", size(item)) }
+    }
+}
+
+fn main() {
+    let made = page(str("Ada"), 5, 0.5)
+    print(made.to_text(), size(&made))
+    names(&made)
+    names(&parse("{\"a\":[1,null],\"b\":\"text\"}") else { return })
+    let all = Page(title: str("x"), more: Json.Array([]), maybe: Json.Null)
+    print(all.more.to_text(), all.maybe == none)
+    let mut list: [Json] = [Json.Object([])]
+    list.push(Json.Null)
+    print(Json.Array(list).to_text())
+}
+"#;
+    let source = Source::new("long_form", old);
+    let before = text(&source.kraken(&["run"]).stdout);
+    let fixed = source.kraken(&["lint", "--fix"]);
+    let new = std::fs::read_to_string(source.0.join("main.kr")).expect("the new program");
+    assert_eq!(text(&source.kraken(&["run"]).stdout), before, "{new}");
+    assert!(before.lines().count() > 12, "{before}");
+    // In `Json?`, a `none` would be no value at all. And nothing says that a `Json` is needed before `.to_text()`.
+    let left: Vec<&str> = new.lines().filter(|line| line.contains("Json.") || line.contains("Member")).map(str::trim).collect();
+    let stays = left.len() == 2 && left[0].contains("maybe: Json.Null") && left[1] == "print(Json.Array(list).to_text())";
+    assert!(stays, "{left:?}\n{new}\n{}", text(&fixed.stdout));
+}
