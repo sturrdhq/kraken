@@ -100,7 +100,7 @@ const NOTHING: &str = "the server shows no repository there, or an empty one";
 pub fn versions(address: &Address, folder: &Path) -> Result<Vec<Version>, Problem> {
     let mut git = command(folder);
     git.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", "refs/tags/v*"]);
-    let said = run(git, folder, &[], MAX_NAMES).map_err(|failed| cannot(address, None, &failed.why))?;
+    let said = ask(git, folder, MAX_NAMES).map_err(|failed| cannot(address, None, &failed.why))?;
     if said.is_empty() {
         return Err(cannot(address, None, NOTHING));
     }
@@ -120,16 +120,16 @@ pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Resu
     let tag = format!("refs/tags/v{version}");
     let mut fetch = command(folder);
     fetch.args(["fetch", "--progress", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", &address.url(), &tag]);
-    if let Err(why) = run(fetch, folder, &[], 1000) {
+    if let Err(why) = ask(fetch, folder, 1000) {
         // A server that says nothing would hold this up for the same time again.
         if !why.is_from_git {
             return Err(failed(why));
         }
         // Only the server itself can say that there is no such tag. If it shows nothing at all, it can be a web page.
         // All versions are asked for, because a repository can have tags and no branch.
-        let mut ask = command(folder);
-        ask.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", "refs/tags/v*"]);
-        return Err(match run(ask, folder, &[], MAX_NAMES) {
+        let mut names = command(folder);
+        names.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", "refs/tags/v*"]);
+        return Err(match ask(names, folder, MAX_NAMES) {
             Ok(names) if names.is_empty() => wrong(NOTHING),
             Ok(names) if !String::from_utf8_lossy(&names).lines().any(|line| line.ends_with(&format!("\t{tag}"))) => Problem::NoTag,
             _ => failed(why),
@@ -350,7 +350,7 @@ const HANG_UP: i32 = 1;
 /// What `signal` takes and gives for a signal that does nothing.
 const IGNORED: usize = 1;
 
-/// Every git that runs now, for Ctrl-C. It is in a session of its own, so it doesn't get that itself.
+/// Every git that runs now, for Ctrl-C. It is in a group of its own, so it doesn't get that itself.
 static RUNNING: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
 
 extern "C" fn stop_all(number: i32) {
@@ -374,7 +374,9 @@ struct Running {
 }
 
 impl Running {
-    fn start(mut git: Command) -> Result<Running, Failed> {
+    /// Only what asks a server gets a session of its own. Everything else gets a group of its own, which is enough to stop it.
+    /// For a session, Rust needs a pair of sockets on Linux, and the website makes its pages where no program can have one.
+    fn start(mut git: Command, asks_a_server: bool) -> Result<Running, Failed> {
         static HANDLERS: std::sync::Once = std::sync::Once::new();
         HANDLERS.call_once(|| {
             for number in [INTERRUPT, TERMINATE, HANG_UP] {
@@ -387,14 +389,18 @@ impl Running {
             }
         });
         git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        // Without a terminal, ssh can't ask for a password there. It fails at once instead.
-        // SAFETY: `setsid` can be called between `fork` and `exec`.
-        unsafe {
-            git.pre_exec(|| {
-                setsid();
-                Ok(())
-            })
-        };
+        if asks_a_server {
+            // Without a terminal, ssh can't ask for a password there. It fails at once instead.
+            // SAFETY: `setsid` can be called between `fork` and `exec`.
+            unsafe {
+                git.pre_exec(|| {
+                    setsid();
+                    Ok(())
+                })
+            };
+        } else {
+            git.process_group(0);
+        }
         let child = git.spawn().map_err(|err| {
             let why = match err.kind() {
                 std::io::ErrorKind::NotFound => "`git` is not installed, and libraries come with it".to_string(),
@@ -467,14 +473,19 @@ impl<Pipe: Read + AsRawFd> Said<Pipe> {
     }
 }
 
-/// Runs git to its end, and gives what it printed: at most `most` bytes. An error says why it failed.
+/// Runs git to its end, and gives what it printed: at most `most` bytes. An error says why it failed. This is for what is on
+/// this computer already.
 fn run(git: Command, folder: &Path, input: &[u8], most: usize) -> Result<Vec<u8>, Failed> {
-    run_for(git, folder, input, most, SILENT, LONGEST)
+    run_for(Running::start(git, false)?, folder, input, most, SILENT, LONGEST)
 }
 
-fn run_for(git: Command, folder: &Path, input: &[u8], most: usize, silent: Duration, longest: Duration) -> Result<Vec<u8>, Failed> {
+/// The same for what asks a server.
+fn ask(git: Command, folder: &Path, most: usize) -> Result<Vec<u8>, Failed> {
+    run_for(Running::start(git, true)?, folder, &[], most, SILENT, LONGEST)
+}
+
+fn run_for(mut running: Running, folder: &Path, input: &[u8], most: usize, silent: Duration, longest: Duration) -> Result<Vec<u8>, Failed> {
     let started = Instant::now();
-    let mut running = Running::start(git)?;
     let mut stdin = running.child.stdin.take();
     let (mut out, mut errors) = (Said::new(running.child.stdout.take()), Said::new(running.child.stderr.take()));
     // Reads what is there, and waits for it at most this long. False if nothing came.
@@ -585,11 +596,18 @@ mod tests {
 
     #[test]
     fn a_program_that_does_not_end() {
+        thread::scope(|scope| {
+            scope.spawn(|| check_endings(false));
+            check_endings(true);
+        });
+    }
+
+    fn check_endings(asks_a_server: bool) {
         let folder = std::env::temp_dir();
         // What has to work gets a lot of time, because on a busy computer `sh` alone can need a second to start. Only what has
         // to be stopped gets a short limit.
         let short = Duration::from_millis(300);
-        let run_within = |script: &str, most, silent, longest| run_for(sh(script), &folder, b"in\n", most, silent, longest);
+        let run_within = |script: &str, most, silent, longest| run_for(Running::start(sh(script), asks_a_server)?, &folder, b"in\n", most, silent, longest);
         let run = |script: &str, most| run_within(script, most, LONGEST, LONGEST);
         let from_git = |why: &str| Err(Failed { why: why.to_string(), is_from_git: true });
         let stopped = |why: &str| Err(Failed { why: why.to_string(), is_from_git: false });
@@ -608,7 +626,7 @@ mod tests {
         assert_eq!(run("kill -9 $$", 1000), from_git("git was stopped by signal 9"));
 
         // Everything that it started is stopped too.
-        let file = folder.join(format!("kraken_git_{}", std::process::id()));
+        let file = folder.join(format!("kraken_git_{}_{asks_a_server}", std::process::id()));
         let script = format!("(while :; do echo x >> '{}'; sleep 0.05; done) & sleep 60", file.display());
         // With the shortest limit it may be stopped before it has started anything.
         let has_started = [1, 4, 16, 64].iter().any(|&times| {

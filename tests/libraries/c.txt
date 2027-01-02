@@ -238,6 +238,144 @@ $ shop run
 $ shop run --release
 1 2
 
+=== variables_that_the_linker_makes
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+import "deep"
+fn main() { print(colors.add(1), deep.add(20), colors.add(1), deep.add(20)) }
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["c/colors.c", "c/more.c"]
+include = ["c"]
+--- colors/c/colors.c
+#include "shared.h"
+__attribute__((common)) int total;
+int colors_add(int by) { total += by; return colors_seen(); }
+--- colors/c/more.c
+#include "shared.h"
+__attribute__((common)) int total;
+int colors_seen(void) { return total; }
+--- colors/c/shared.h
+int colors_add(int by);
+int colors_seen(void);
+--- colors/src/c.kr
+extern "C" from "shared.h" { fn colors_add(by: i32) -> i32 }
+pub fn add(by: i32) -> int { return colors_add(by) as int }
+--- deep/kraken.toml
+library deep
+[c]
+sources = ["c/deep.c", "c/more.c"]
+include = ["c"]
+--- deep/c/deep.c
+#include "shared.h"
+__attribute__((common)) int total;
+int deep_add(int by) { total += by; return deep_seen(); }
+--- deep/c/more.c
+#include "shared.h"
+__attribute__((common)) int total;
+int deep_seen(void) { return total; }
+--- deep/c/shared.h
+int deep_add(int by);
+int deep_seen(void);
+--- deep/src/c.kr
+extern "C" from "shared.h" { fn deep_add(by: i32) -> i32 }
+pub fn add(by: i32) -> int { return deep_add(by) as int }
+$ shop run
+1 20 2 40
+$ shop run --release
+1 20 2 40
+
+=== the_program_replaces_a_default_of_a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+hooks = { path = "../hooks" }
+[c]
+sources = ["c/main.c"]
+--- shop/c/main.c
+/* The program gives its own values instead of the defaults of the library. The last three are only for itself. */
+int hook_value(void) { return 2; }
+int level = 5;
+int red(void) { return 20; }
+int table = 7;
+int own_hook(void) { return 9; }
+--- shop/src/main.kr
+import "hooks"
+fn main() { print(hooks.value(), hooks.all(), hooks.direct()) }
+--- plain/kraken.toml
+program plain
+[dependencies]
+hooks = { path = "../hooks" }
+[c]
+sources = ["c/main.c"]
+--- plain/c/main.c
+int something_else(void) { return 2; }
+--- plain/src/main.kr
+import "hooks"
+fn main() { print(hooks.value(), hooks.all(), hooks.direct()) }
+--- hooks/kraken.toml
+library hooks
+[c]
+sources = ["c/hooks.c", "c/more.c"]
+include = ["c"]
+--- hooks/c/hooks.h
+int hook_value(void);
+int own_hook(void);
+int hooks_value(void);
+int hooks_all(void);
+--- hooks/c/hooks.c
+#include "hooks.h"
+__attribute__((weak)) int hook_value(void) { return 1; }
+__attribute__((weak)) int level = 1;
+/* In the other file of this library, it is more than a default. */
+__attribute__((weak)) int own_hook(void) { return 100; }
+int red(void) { return 11; }
+static int blue(void) { return 30; }
+int (*const table[2])(void) = { red, blue };
+int hooks_value(void) { return hook_value(); }
+int hooks_all(void) { return table[0]() + table[1]() + level; }
+--- hooks/c/more.c
+#include "hooks.h"
+int own_hook(void) { return 200; }
+--- hooks/src/hooks.kr
+extern "C" from "hooks.h" {
+    fn hooks_value() -> i32
+    fn hooks_all() -> i32
+    fn hook_value() -> i32
+    fn own_hook() -> i32
+}
+pub fn value() -> int { return hooks_value() as int }
+pub fn all() -> int { return hooks_all() as int }
+pub fn direct() -> int { return (hook_value() + own_hook()) as int }
+$ shop run
+2 46 202
+$ plain run
+1 42 201
+$ shop run --release
+2 46 202
+$ plain run --release
+1 42 201
+$ shop run
+2 46 202
+
+=== a_c_folder_that_is_src_on_a_mac
+--- colors/kraken.toml
+library colors
+[c]
+sources = ["SRC/red.c"]
+--- colors/SRC/red.c
+int red(void) { return 31; }
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ colors check
+! a library can't have both `src` and `SRC`, because they are the same on a Mac
+
 === a_variable_with_the_same_name
 --- shop/kraken.toml
 program shop

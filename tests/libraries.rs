@@ -124,7 +124,21 @@ fn what_libraries_reach() {
 
 #[test]
 fn libraries_with_c() {
-    check(include_str!("libraries/c.txt"), 27);
+    check(include_str!("libraries/c.txt"), 30);
+}
+
+/// An earlier build leaves the object files of the library in the cache. What the program replaces can change without them.
+#[test]
+fn a_program_replaces_a_default_later() {
+    let (_, case) = include_str!("libraries/c.txt").split_once("=== the_program_replaces_a_default_of_a_library\n").expect("is there");
+    let (folder, _) = set_up(case.split("=== ").next().expect("is there"));
+    let own = fs::read_to_string(folder.0.join("shop/c/main.c")).expect("is there");
+    // An object is only kept if its files haven't changed for two seconds.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    for (code, expected) in [("int other;\n", "1 42 201\n"), (&own, "2 46 202\n"), ("int other;\n", "1 42 201\n")] {
+        folder.write("shop/c/main.c", code);
+        assert_eq!(folder.kraken("shop", "run"), (Some(0), expected.to_string(), String::new()));
+    }
 }
 
 /// Git leaves an empty folder behind if all files are moved out of it.

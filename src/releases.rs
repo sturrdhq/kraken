@@ -618,6 +618,12 @@ pub fn from_packs(packs: &[Pack], folder: &Path) -> Result<Unpacked, Problem> {
     Ok(Unpacked { manifest, commit, checksum, readme, files, left_out, libraries, addresses, needs })
 }
 
+/// Whether a file with this name at the top of a library comes with it.
+pub fn is_license(name: &str) -> bool {
+    let is_plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+    is_plain && ["LICENSE", "COPYING", "NOTICE"].iter().any(|start| name.starts_with(start))
+}
+
 /// Takes the files that count from a commit. All names and lengths are checked before a file is read.
 fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     let unusable = |why: String| format!("{library} can't be used: {why}");
@@ -649,12 +655,7 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     let text = fetched.read(&[toml]).map_err(unusable)?.remove(0);
     let with_c = c_files_of(fetched, &String::from_utf8_lossy(&text), library).map_err(unusable)?;
     // The license has to stay with the code. Everything else is left out.
-    let is_license = |entry: &&Entry| {
-        let is_plain = entry.path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
-        let starts = ["LICENSE", "COPYING", "NOTICE"].iter().any(|start| entry.path.starts_with(start));
-        is_plain && starts && matches!(entry.kind, Kind::File(_))
-    };
-    let licenses: Vec<&Entry> = top.iter().filter(is_license).collect();
+    let licenses: Vec<&Entry> = top.iter().filter(|entry| is_license(&entry.path) && matches!(entry.kind, Kind::File(_))).collect();
     if let Some(why) = libraries::wrong_names(licenses.iter().map(|entry| entry.path.clone()).collect()) {
         return is_wrong(why);
     }
