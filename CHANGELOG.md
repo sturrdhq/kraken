@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Changes that break programs
+
+- **`==` of two `Json` ignores the order of the names in an object**: `["ok": true, "id": 1] == ["id": 1, "ok": true]` is true now. Of a name that is there twice, only the last value counts, as in `get`. The order in a list still counts. If your program needs the order, compare the texts: `a.to_text() == b.to_text()`.
+
 ### New
 
 **JSON is written as it looks.** Where a `Json` is needed, `["ok": true]` is an object, `[1, "a"]` an array, and `none` is null. Numbers, texts, lists, maps, optionals and your own structs and enums become the same JSON that `json.stringify` writes for them. The names keep their order, the values can have different types, and the same name twice is an error:

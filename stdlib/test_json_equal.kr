@@ -1,5 +1,5 @@
 // `==` of two `Json`: the order of the names in an object doesn't count, and of a name that is there twice, the last one does.
-import { Json, parse } from "std/json"
+import { Json, Member, parse } from "std/json"
 
 fn read(text: &str) -> Json { return parse(text) else err { Json.Str(f"{err}") } }
 
@@ -17,13 +17,14 @@ fn object(n: int, step: int, last: &str) -> str {
     return text
 }
 
-/// Objects in objects, each with an older value of the same name before.
-fn deep(levels: int, inside: &str) -> str {
-    let mut text = str("")
-    for i in 0..levels { text.push_str(i % 2 == 0 ? "{\"a\":[1],\"b\":0,\"a\":" : "{\"b\":0,\"a\":") }
-    text.push_str(inside)
-    for i in 0..levels { text.push_str("}") }
-    return text
+/// Objects in objects. In each, the name of the next one is there twice, and `older` is the value before it.
+fn deep(levels: int, older: int, inside: int) -> Json {
+    let mut data: Json = inside
+    for i in 0..levels {
+        let older: Json = [older, [i]]
+        data = Json.Object([Member.new("b", 0), Member.new("a", older), Member.new("a", data)])
+    }
+    return data
 }
 
 fn main() {
@@ -46,5 +47,6 @@ fn main() {
         print(n, same(&object(n, 1, "1"), &object(n, n - 1, "1")), same(&object(n, 1, "1"), &object(n, 5, "2")))
         print(same(&object(n, 1, "1"), &object(n + 2, 1, "1")))
     }
-    print(same(&deep(5000, "1"), &deep(5000, "1")), same(&deep(5000, "1"), &deep(5000, "2")))
+    let data = deep(50000, 1, 5)
+    print(data == deep(50000, 1, 5), data == deep(50000, 2, 5), deep(50000, 2, 5) == data, data == deep(50000, 2, 6))
 }
