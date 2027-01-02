@@ -597,7 +597,9 @@ pack() {
     printf '/// The %s of it.\npub fn %s_it(a: int) -> int { return a + 1 }\n' "$1" "$1" >"$from/src/$1.kr"
     git -C "$from" init -q
     git -C "$from" add -A
-    git -C "$from" -c user.name=test -c user.email=test@example.com commit -q -m one
+    # With a fixed date, the bytes are the same each time.
+    GIT_AUTHOR_DATE='2027-01-02T00:00:00Z' GIT_COMMITTER_DATE='2027-01-02T00:00:00Z' \
+        git -C "$from" -c user.name=test -c user.email=test@example.com commit -q -m one
     id=$(git -C "$from" rev-parse HEAD)
     git -C "$from" pack-objects --all --stdout -q </dev/null >"$from.pack"
     echo "github.com/ada/$1 $2 $id $(stat -c %s "$from.pack")"
@@ -617,7 +619,11 @@ for sandbox in sandbox sandbox-old-linux; do
     rm -rf /tmp/packs
 done
 sandbox=sandbox
-read_test reads_no_broken_pack 1 "error: " < <(head -c 300 /tmp/two-packs)
+# The words matter: a git that can't start at all gives an error too. `kraken` itself finds the first one, and git the second.
+size=$(stat -c %s /tmp/two-packs)
+read_test reads_no_short_pack 1 "before a pack is wrong" < <(head -c $((size - 9)) /tmp/two-packs)
+{ head -c $((size - 60)) /tmp/two-packs; printf XXXXXXXX; tail -c 52 /tmp/two-packs; } >/tmp/changed-packs
+read_test reads_no_changed_pack 1 "could not read github.com/ada/colors 1.0.0: .*(pack|inflate)" </tmp/changed-packs
 
 # ---- the compile stage, taken over ----
 # The attack takes the place of the compiler, so these run one at a time.
