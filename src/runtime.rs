@@ -3321,6 +3321,10 @@ pub static KRAKEN_WIDE_H: &str = include_str!("runtime/wide.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_TEXT_H: &str = concat!(include_str!("runtime/text.h"), include_str!("runtime/json.h"));
 
+/// `==` of two `Json`. Needs `KRAKEN_RUNTIME_H` or what the parts of a large program share, and a macro that the compiler writes
+/// before it, see `emit_json_equal`. Only programs that compare them get it.
+pub static KRAKEN_JSON_EQUAL_H: &str = include_str!("runtime/json_equal.h");
+
 /// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
 pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");
 
@@ -3452,6 +3456,7 @@ mod tests {
                 ("wide.h", KRAKEN_WIDE_H),
                 ("text.h", KRAKEN_TEXT_H),
                 ("map.h", KRAKEN_MAP_H),
+                ("json_equal.h", KRAKEN_JSON_EQUAL_H),
                 ("random.h", KRAKEN_RANDOM_H),
                 ("bytes.h", KRAKEN_BYTES_H),
                 ("crypto.h", KRAKEN_CRYPTO_H),
@@ -3747,6 +3752,33 @@ fn main() {
                 "{name}"
             );
         }
+    }
+
+    /// Also with names and texts that aren't in a block of the allocator, and end right before a page that can't be read. The
+    /// small limits are there so that 41 names need the large table, and a few levels the slow way.
+    #[test]
+    fn two_json_values_are_compared_wherever_their_texts_are() {
+        let source = include_str!("../scripts/runtime/json_equal_test.c");
+        let dir = TempDir::new("json_equal");
+        let small = ["-DKR_JSON_SOME=((size_t)40)", "-DKR_JSON_DEPTH=2u"];
+        let builds = [
+            ("json_equal_fast", vec!["-O3"]),
+            ("json_equal_small", [&["-O3"][..], &small].concat()),
+            ("json_equal_checked", SANITIZE.to_vec()),
+            ("json_equal_small_checked", [SANITIZE, &small].concat()),
+        ];
+        std::thread::scope(|s| {
+            for (name, flags) in &builds {
+                let dir = &dir;
+                s.spawn(move || {
+                    let bin = dir.build(name, source, flags);
+                    for seed in ["1", "2"] {
+                        let out = run(&bin, &[seed, "3000"]);
+                        assert!(out.ends_with(" pairs, all right\n"), "{name} {seed}: {out}");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

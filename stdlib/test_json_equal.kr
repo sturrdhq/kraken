@@ -36,6 +36,54 @@ fn turned(levels: int, is_turned: bool, inside: int) -> Json {
     return data
 }
 
+/// An object with `n` names of 0, 1, 2 and more bytes, the longest first if `is_turned`. Names that are longer than 40 bytes are only
+/// different at one place: at the start, in the middle or at the end.
+fn lengths(n: int, is_turned: bool, changed: int) -> Json {
+    let letters = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghij"
+    let lines = "--------------------------------------------------"
+    let mut data: Json = [:]
+    for k in 0..n {
+        let i = is_turned ? n - 1 - k : k
+        let place = [0, 20, 39][i % 3]
+        let name = i > 40 ? f"{lines[..place]}{i}{lines[place..39]}" : letters[..i].copy()
+        data.add(&name, i == changed ? -1 : i)
+    }
+    return data
+}
+
+/// An object with one value of each kind, in this order or the opposite one.
+fn kinds(is_turned: bool, text: &str, number: float) -> Json {
+    let names = [
+        "nothing", "yes", "no", "whole", "large", "point", "short", "long", "list", "object",
+        "empty", "none",
+    ]
+    let mut data: Json = [:]
+    for k in 0..names.len() {
+        let i = is_turned ? names.len() - 1 - k : k
+        let value: Json = when i {
+            0 { none }
+            1 { true }
+            2 { false }
+            3 { -7 }
+            4 { read("123456789012345678901234567890") }
+            5 { number }
+            6 { "abc" }
+            7 { text.copy() }
+            8 { [1, "two", [3.5, none]] }
+            9 { kinds_inside(is_turned) }
+            10 { read("{}") }
+            _ { read("[]") }
+        }
+        data.add(names[i], value)
+    }
+    return data
+}
+
+fn kinds_inside(is_turned: bool) -> Json {
+    if is_turned { return ["b": [true], "a": ["y": 1, "x": "text"]] }
+    return ["a": ["x": "text", "y": 1], "b": [true]]
+}
+
 fn main() {
     print("the order of names", same("{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}"))
     print(
@@ -76,7 +124,7 @@ fn main() {
         "after an older one, but not at the end",
         same("[{\"a\":[1,2,[3]],\"b\":[4],\"a\":1},5]", "[{\"a\":[1,2,[9]],\"b\":[4],\"a\":1},6]"),
     )
-    for n in [7, 9, 101, 20011] {
+    for n in [7, 8, 9, 16, 17, 63, 64, 101, 8189, 8191, 20011] {
         print(
             n,
             same(&object(n, 1, "1"), &object(n, n - 1, "1")),
@@ -84,6 +132,41 @@ fn main() {
         )
         print(same(&object(n, 1, "1"), &object(n + 2, 1, "1")))
     }
+    for n in [2, 8, 16, 17, 18, 34, 41, 66, 81] {
+        let data = lengths(n, false, -1)
+        let mut other = 0
+        for i in 0..n {
+            if data == lengths(n, true, i) { other += 1 }
+        }
+        print("lengths", n, data == lengths(n, true, -1), other)
+    }
+    let all = kinds(false, "a text that is longer than 32 bytes, in an object", 0.1)
+    print(
+        "kinds",
+        all == kinds(true, "a text that is longer than 32 bytes, in an object", 0.1),
+        all == kinds(true, "a text that is longer than 32 bytes, in an Object", 0.1),
+        all == kinds(true, "a text that is longer than 32 bytes, in an object", 0.2),
+    )
+    print(
+        "no number",
+        kinds(false, "", 0.0 / 0.0) == kinds(true, "", 0.0 / 0.0),
+        kinds(false, "", 0.0) == kinds(true, "", -0.0),
+    )
+    // The names and texts of this one are in the program itself.
+    let fixed: Json = [
+        "id": 7,
+        "name": "Ada",
+        "active": true,
+        "city": "London",
+        "a name with 23 bytes..": "a text with 24 bytes....",
+    ]
+    let text = "{\"a name with 23 bytes..\":\"a text with 24 bytes....\",\"city\":\"London\",\"active\":true,\"name\":\"Ada\",\"id\":7}"
+    print(
+        "in the program",
+        fixed == read(text),
+        read(text) == fixed,
+        fixed == read(&text.replace("Ada", "Adb")),
+    )
     print(
         turned(50000, false, 5) == turned(50000, true, 5),
         turned(50000, false, 5) == turned(50000, true, 6),
@@ -114,11 +197,37 @@ fn main() {
 //> after an older one, but not at the end false false true true
 //> 7 true true true false false false true true
 //> false false true true
+//> 8 true true true false false false true true
+//> false false true true
 //> 9 true true true false false false true true
+//> false false true true
+//> 16 true true true false false false true true
+//> false false true true
+//> 17 true true true false false false true true
+//> false false true true
+//> 63 true true true false false false true true
+//> false false true true
+//> 64 true true true false false false true true
 //> false false true true
 //> 101 true true true false false false true true
 //> false false true true
+//> 8189 true true true false false false true true
+//> false false true true
+//> 8191 true true true false false false true true
+//> false false true true
 //> 20011 true true true false false false true true
 //> false false true true
+//> lengths 2 true 0
+//> lengths 8 true 0
+//> lengths 16 true 0
+//> lengths 17 true 0
+//> lengths 18 true 0
+//> lengths 34 true 0
+//> lengths 41 true 0
+//> lengths 66 true 0
+//> lengths 81 true 0
+//> kinds true false false
+//> no number false true
+//> in the program true true false
 //> true false
 //> true true true false

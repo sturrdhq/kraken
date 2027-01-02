@@ -14,6 +14,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Faster
 
+- **`==` of two `Json` takes much less time.** For equal objects with the names in another order, it's 24% to 81% less on a Mac with an M1 Pro, 29% to 86% less on Linux with an AMD processor, and 14% to 79% less with an ARM processor. In the same order, it's 41% to 82% less on all three. Nothing changes in the answers. A small program that compares `Json` gets about 30% larger, all others stay the same.
 - **Requests have their turn sooner beside a large calculation in many tasks.** If a task starts others and waits for them, and each of these does the same, the program began far more of them at the same time than it needs, as soon as each one calculates for a while. Now it only begins as many as with short tasks. On a server with an AMD EPYC and four processors, requests that start two tasks each and come beside such a calculation take 45% to 80% less time in the middle, and the program needs about 30% less memory. The calculation itself takes as long as before.
 
 ### Repaired
