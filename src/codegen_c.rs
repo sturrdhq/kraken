@@ -38,7 +38,7 @@ use crate::objects::{OWN_COPY, make_own_copy};
 use crate::runtime::{
     COMPRESS_NAMES_H, KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WIDE_H, KRAKEN_WRITER_H, SQLITE_NAMES_H, TLS_NAMES_H, awslc, sixteen_h,
+    KRAKEN_JSON_EQUAL_H, KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WIDE_H, KRAKEN_WRITER_H, SQLITE_NAMES_H, TLS_NAMES_H, awslc, sixteen_h,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -2722,6 +2722,46 @@ impl<'a> CGenerator<'a> {
         // In several lines, or the other parts of a large program would get no copy of it.
         let is_text = ty.behind_pointers().is_text();
         writeln!(self.out, "{} {{\n    (void)v{key};\n    return {is_text};\n}}\n", self.fn_sig_string(f)).unwrap();
+    }
+
+    /// Writes `are_equal` in `equal.kr`, with `json_equal.h` before it. In its own body is only the call of the function for what is
+    /// rare, so that one is always in the program too.
+    fn emit_json_equal(&mut self, f: &IrFunction) {
+        let (left, right) = (f.params[0].0, f.params[1].0);
+        let pointer = self.c_type(&f.params[0].2);
+        let value = self.c_type(f.params[0].2.behind_pointers());
+        let calls = f.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+            IrInst::Call { callee: IrCallee::Function(name), .. } => Some(c_fn_name(name)),
+            _ => None,
+        });
+        let slowly = calls.expect("`are_equal` only calls `equal_slowly`");
+        writeln!(self.out, "#define KR_JSON_SLOWLY(a, b) {slowly}(({pointer})(a), ({pointer})(b))").unwrap();
+        self.out.push_str(KRAKEN_JSON_EQUAL_H);
+        // The header has structs of its own for the same memory. The number of a field here is the number of its kind there.
+        let members = "((__typeof__(((KrJsonAs*)0)->u.c7.f0.data))0)";
+        let same = [
+            ("sizeof(KrJsonAs)".to_string(), "sizeof(KrJsonValue)"),
+            ("offsetof(KrJsonAs, tag)".to_string(), "offsetof(KrJsonValue, kind)"),
+            ("offsetof(KrJsonAs, u.c1.f0)".to_string(), "offsetof(KrJsonValue, flag)"),
+            ("offsetof(KrJsonAs, u.c2.f0)".to_string(), "offsetof(KrJsonValue, u)"),
+            ("offsetof(KrJsonAs, u.c4.f0)".to_string(), "offsetof(KrJsonValue, u)"),
+            ("offsetof(KrJsonAs, u.c5.f0.ptr)".to_string(), "offsetof(KrJsonValue, u)"),
+            ("offsetof(KrJsonAs, u.c5.f0.len)".to_string(), "offsetof(KrJsonValue, len)"),
+            ("offsetof(KrJsonAs, u.c6.f0.data)".to_string(), "offsetof(KrJsonValue, u)"),
+            ("offsetof(KrJsonAs, u.c6.f0.len)".to_string(), "offsetof(KrJsonValue, len)"),
+            ("offsetof(KrJsonAs, u.c7.f0.data)".to_string(), "offsetof(KrJsonValue, u)"),
+            ("offsetof(KrJsonAs, u.c7.f0.len)".to_string(), "offsetof(KrJsonValue, len)"),
+            (format!("sizeof(*{members})"), "sizeof(KrJsonMember)"),
+            (format!("offsetof(__typeof__(*{members}), f_value)"), "offsetof(KrJsonMember, value)"),
+            (format!("offsetof(__typeof__(*{members}), f_name.ptr)"), "offsetof(KrJsonMember, name)"),
+            (format!("offsetof(__typeof__(*{members}), f_name.len)"), "offsetof(KrJsonMember, len)"),
+        ];
+        writeln!(self.out, "typedef {value} KrJsonAs;").unwrap();
+        for (ours, there) in same {
+            writeln!(self.out, "_Static_assert({ours} == {there}, \"json_equal.h\");").unwrap();
+        }
+        let call = format!("kr_json_equal((const KrJsonValue*)v{left}, (const KrJsonValue*)v{right})");
+        writeln!(self.out, "{} {{\n    return {call};\n}}\n", self.fn_sig_string(f)).unwrap();
     }
 
     /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
@@ -12628,6 +12668,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         if template == "std/json::nothing" {
             // In several lines, or the other parts of a program would get no copy of it, and every loop over a list would call it.
             writeln!(self.out, "{} {{\n    return ({ret_ct}){{ 0 }};\n}}\n", self.fn_sig_string(f)).unwrap();
+            return true;
+        }
+        if template == "std/json::are_equal" {
+            self.emit_json_equal(f);
             return true;
         }
         if template == "std/json::hash_of" {

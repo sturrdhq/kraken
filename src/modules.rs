@@ -2116,7 +2116,7 @@ pub(crate) mod tests {
             "fn is_in[T: Equatable](all: &[T], one: &T) -> bool { return all.contains(one) }\nfn same(a: &[Json], b: &Json) -> bool { return is_in(a, b) }",
         ] {
             let has = checked(&format!("{compares}\nfn main() {{}}"));
-            assert!(has("Json.equals") && has("are_equal") && !has("Json.set"), "{compares}");
+            assert!(has("Json.equals") && has("are_equal") && has("equal_slowly") && !has("Json.set"), "{compares}");
         }
         // With `none`, nothing is compared.
         let gone = checked("fn is_gone(data: &Json) -> bool { return data.get(\"a\") == none || none != data.at(1) }\nfn main() {}");

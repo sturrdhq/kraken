@@ -521,6 +521,12 @@ def fields_apart(text):
     return re.sub(r'\b(s\d+)\.(views|data)\b', r'\1_\2', text)
 
 
+def polonius(f, text):
+    """What the newer borrow checker of rustc says, which looks at the order of the lines. It isn't finished, so it's only a hint for whoever reads the program."""
+    x = subprocess.run(['rustc', '-Zpolonius=next', '--edition', '2021', '--emit=metadata', '-o', f + '.rmeta', '-'], input=text, capture_output=True, text=True, env=dict(os.environ, RUSTC_BOOTSTRAP='1'))
+    return 'takes it' if x.returncode == 0 else 'refuses it' if re.search(r'^error\[E0', x.stderr, re.M) else 'gave no answer'
+
+
 def parts(output): return {n: rest.strip() for n, _, rest in (p.partition('\n') for p in output.split('@')[1:])}
 
 
@@ -552,11 +558,11 @@ def one(kraken, out, seed, at):
                 if a != b: report('OUTPUT', p, f'is {a[:200]}, and in Rust {b[:200]}')
         else:
             for p in some:
-                text, _ = file_of([p], start[1], 1); is_taken = rustc(write(f'{name}_{p.number}.rs', fields_apart(text))).returncode == 0
+                in_rust, _ = file_of([p], start[1], 1); is_taken = rustc(write(f'{name}_{p.number}.rs', fields_apart(in_rust))).returncode == 0
                 text, _ = file_of([p], start[0], 0); _, problem = build_and_run(kraken, write(f'{name}_{p.number}.kr', text))
                 if is_taken and not problem: n['taken by rustc with the fields apart'] += 1; continue
                 n['memory' if problem else 'suspect'] += 1
-                report('MEMORY' if problem else 'SUSPECT', p, f'{problem[:160]} / {refused[p.number][0]}')
+                report('MEMORY' if problem else 'SUSPECT', p, f'{problem[:160]} / {refused[p.number][0]} / Polonius (unfinished, only a hint) ' + polonius(f'{name}_{p.number}', in_rust))
     return n, bad, why
 
 

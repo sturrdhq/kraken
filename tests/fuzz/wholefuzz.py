@@ -8,6 +8,7 @@ some of the texts, and reads the view. In Rust each function stands where it is 
 and OUTPUT mean, and how the programs are run.
 
 Usage: wholefuzz.py <kraken> <out> <seed> <count> [-v], with 60 programs for each of `count`."""
+import re
 import pairfuzz
 
 INSIDE = {'Two': [], 'B': [('.w', 'Two')], 'C': [('.b', 'B')], 'D': [('.a', 'Two'), ('.b', 'Two')], 'L': [('.l[0]', 'Two')]}
@@ -180,5 +181,20 @@ class Program:
         if gives: known[o] = (gives[1], False)
 
 
-pairfuzz.header, pairfuzz.Program = header, Program
+TWO = r'Two \{ view: "fixed", data: [^{}]+ \}'; WITH_B = rf'B \{{ w: {TWO}, n: 1 \}}'
+FIXED = rf'{TWO}|{WITH_B}|C \{{ b: {WITH_B}, other: [^{{}}]+ \}}|D \{{ a: {TWO}, b: {TWO} \}}|L \{{ l: vec!\[{TWO}\], n: 1 \}}'
+
+
+def in_order(text):
+    """The Rust program for the second question to rustc, with a new variable in two places. rustc doesn't look at the order of the lines there: if a view was
+    ever set from `data`, it counts everything that is in `data` at any time. Kraken sees the order, and so does rustc with a variable of its own.
+    1. A whole struct gets a new value in which each view is a text in quotes: `x5 = B { w: Two { view: "fixed", data: &mut s2 }, n: 1 };`.
+    2. `data` gets a pointer to another text: `let m7 = replace(&mut x5.w.data, &mut s2);` or `x5.w.data = &mut s2;`. The view has had its own before.
+    The program does the same as before, and rustc still checks all of it, so what the view is set to later counts. The variables with an `x` are
+    the ones of the program itself, and both only happen there outside of all blocks."""
+    text = re.sub(rf'^    (x\d+ = (?:{FIXED});)$', r'    let mut \1', text, flags=re.M)
+    return re.sub(r'^    ((?:let m\d+ = replace\(&mut )?(x\d+)[.\w\[\]]*\.data(?:, &mut s\d+\)| = &mut s\d+);)$', r'    let mut \2 = \2; \1', text, flags=re.M)
+
+
+pairfuzz.header, pairfuzz.Program, pairfuzz.fields_apart = header, Program, in_order
 if __name__ == '__main__': pairfuzz.main()
