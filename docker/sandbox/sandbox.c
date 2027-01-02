@@ -140,6 +140,8 @@ static void limit_files(Stage stage, const char* dir) {
         allow(rules, "/usr", READ_TREE | EXECUTE, true);
         allow(rules, "/etc/ld.so.cache", READ_FILE, false);
         allow(rules, "/dev/null", READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE, true);
+        /* git makes the names of its files from it. */
+        if (stage == TO_READ) allow(rules, "/dev/urandom", READ_FILE, true);
         /* The compiler makes folders in there for a program with many functions, and git for a repository. */
         allow(rules, dir,
               READ_TREE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG |

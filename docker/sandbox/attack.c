@@ -242,6 +242,11 @@ int main(void) {
     refused("there is a home", getenv("HOME") != NULL || getenv("XDG_CONFIG_HOME") != NULL);
     refused("there is a program", can_open("main.kr", O_RDONLY));
     refused("have no packs", !can_open("packs", O_RDONLY));
+    refused("have no random numbers", !can_open("/dev/urandom", O_RDONLY));
+    refused("write to /dev/urandom", can_open("/dev/urandom", O_WRONLY));
+    refused("open another device", can_open("/dev/zero", O_RDONLY) || can_open("/dev/full", O_RDONLY));
+#else
+    refused("open /dev/urandom", can_open("/dev/urandom", O_RDONLY));
 #endif
     /* These stages may start processes, but none may outlive them. */
     (void)thread;
