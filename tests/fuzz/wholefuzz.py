@@ -8,6 +8,7 @@ some of the texts, and reads the view. In Rust each function stands where it is 
 and OUTPUT mean, and how the programs are run.
 
 Usage: wholefuzz.py <kraken> <out> <seed> <count> [-v], with 60 programs for each of `count`."""
+import re
 import pairfuzz
 
 INSIDE = {'Two': [], 'B': [('.w', 'Two')], 'C': [('.b', 'B')], 'D': [('.a', 'Two'), ('.b', 'Two')], 'L': [('.l[0]', 'Two')]}
@@ -180,5 +181,17 @@ class Program:
         if gives: known[o] = (gives[1], False)
 
 
-pairfuzz.header, pairfuzz.Program = header, Program
+TWO = r'Two \{ view: "fixed", data: [^{}]+ \}'; WITH_B = rf'B \{{ w: {TWO}, n: 1 \}}'
+FIXED = rf'{TWO}|{WITH_B}|C \{{ b: {WITH_B}, other: [^{{}}]+ \}}|D \{{ a: {TWO}, b: {TWO} \}}|L \{{ l: vec!\[{TWO}\], n: 1 \}}'
+
+
+def new_value_apart(text):
+    """The Rust program with a new variable where a whole struct gets a new value in which each view is a text in quotes:
+    `x5 = B { w: Two { view: "fixed", data: &mut s2 }, n: 1 };`. Such a view leads to none of the texts that change. But if a view was set from `data`
+    before, rustc counts the new `data` too, because it doesn't look at the order of the lines there. Kraken does, and so does rustc with a variable
+    of its own. rustc still checks all the rest, also what the view is set to later. A variable with an `x` never gets its value inside a block."""
+    return re.sub(rf'^    (x\d+ = (?:{FIXED});)$', r'    let mut \1', text, flags=re.M)
+
+
+pairfuzz.header, pairfuzz.Program, pairfuzz.fields_apart = header, Program, new_value_apart
 if __name__ == '__main__': pairfuzz.main()
