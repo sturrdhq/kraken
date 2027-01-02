@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use super::compare::{CConst, CError, CFile, Guesses, Lines, OneStruct, Place, read_errors, read_messages};
 use super::layouts::{RULES, SHOWN, Texts};
 use super::unions::changes_over_pointers;
-use super::{Answered, FilesRead, Object, Problem, Settings, Temporary, flags, in_parallel, settings_of};
+use super::{Answered, FilesRead, Object, Problem, Settings, Temporary, flags, in_parallel, AllSettings};
 use crate::json::Json;
 use crate::modules::Project;
 use crate::names::without_modules;
@@ -69,11 +69,11 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Res
     if registry.c_layouts.is_empty() && registry.consts.values().all(|c| c.value != ConstVal::InC) {
         return Ok(());
     }
-    let settings = settings_of(project)?;
+    let all = AllSettings::of(project)?;
     let found = {
         let files = super::compare::files(project, registry, &Default::default());
         let files: Vec<CFile> = files.into_iter().filter(CFile::has_questions).collect();
-        in_parallel(&files, |file| file.ask(&settings, release, true))
+        in_parallel(&files, |file| file.ask(all.part(file.library), release, true))
     };
     let mut mistakes = Vec::new();
     registry.c_answered = Answered::default();
@@ -267,7 +267,7 @@ impl CFile<'_> {
                 Err(said) => errors_in(&said, &source, &lines)?,
             };
             if let Some(error) = errors.iter().find(|error| matches!(error.place, None | Some(Place::Header))) {
-                return Err(Problem::InProgram(vec![self.wrong_header(error)]));
+                return Err(Problem::InProgram(vec![self.wrong_header(error, settings)]));
             }
             let (found_word, any) = self.improve_words(&mut guesses, &errors);
             if found_word {

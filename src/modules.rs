@@ -110,13 +110,14 @@ impl Project {
     /// it was written, so somebody changed it by hand, or this Kraken finds more. Each comes with its place in `libraries`.
     fn reaches_more(&self, items: &[Named]) -> Vec<(usize, Diagnostic)> {
         let mut errors = Vec::new();
-        // Libraries have no C code.
         for list in reach::lists(self, items, &Settings::default()) {
             let Part::Library(library) = list.part else { continue };
             let Library { name, version, uses: Some(uses), .. } = &self.libraries[library] else { continue };
             for kind in list.kinds().into_iter().filter(|kind| !uses.contains(kind)) {
                 let Some(found) = list.reaches.iter().find(|found| found.kind == kind) else { continue };
-                let place = found.places.first().copied().unwrap_or_default();
+                // What only its `kraken.toml` names has no place in a file of the program.
+                let first = self.files.iter().find(|file| self.modules[file.module].library == Some(library));
+                let place = found.places.first().copied().or_else(|| Some(first?.start)).unwrap_or_default();
                 let place = Span::new(place, place);
                 let message = format!("`kraken.lock` doesn't say that `{name}` {version} can reach {}", kind.shown());
                 let note = "either somebody changed `kraken.lock`, or this Kraken finds more than the one that wrote it";
@@ -416,6 +417,9 @@ struct Loader<'a> {
     looked_for_libraries: bool,
     /// What an example or a test calls the library that it belongs to.
     own_word: Option<String>,
+    /// Why the `kraken.toml` of the project can't be used, if it doesn't name libraries. That only matters for a module that
+    /// isn't there, because it can be the library that an example belongs to.
+    refused: Option<Box<manifest::Problem>>,
     /// The project, if it is known already.
     manifest: Option<&'a Manifest>,
     /// The places of `project.modules`.
@@ -461,6 +465,7 @@ impl<'a> Loader<'a> {
             project: Project::default(),
             looked_for_libraries: false,
             own_word: None,
+            refused: None,
             manifest: None,
             places: Vec::new(),
             by_path: HashMap::new(),
@@ -812,7 +817,11 @@ impl Loader<'_> {
             // Without libraries, one file of a project can still be checked by itself.
             Err(problem) => {
                 let text = fs::read_to_string(folder.join(manifest::FILE)).unwrap_or_default();
-                self.project.library_problem = manifest::has_libraries(&text).then(|| Box::new(problem));
+                let problem = Some(Box::new(problem));
+                match manifest::has_libraries(&text) {
+                    true => self.project.library_problem = problem,
+                    false => self.refused = problem,
+                }
                 return;
             }
         };
@@ -1012,7 +1021,12 @@ impl Loader<'_> {
     }
 
     /// The mistake to show for an import of a module that isn't there.
-    fn explain(&mut self, why: Why, path: &Ident, place: Option<&Place>, own: usize) -> Diagnostic {
+    fn explain(&mut self, mut why: Why, path: &Ident, place: Option<&Place>, own: usize) -> Diagnostic {
+        let is_of_project = place.is_some_and(|place| place.home == Home::Project);
+        if matches!(why, Why::Missing { part: 0, .. }) && is_of_project && self.refused.is_some() {
+            self.project.library_problem = self.refused.take();
+            why = Why::NoLibraries;
+        }
         let error = |message: String| Diagnostic::error(message, path.span);
         let missing = unknown_module(path);
         let written = |loader: &Self, path: &str| place.map_or(path.to_string(), |place| loader.written(place, path, own));

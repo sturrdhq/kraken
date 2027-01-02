@@ -2152,7 +2152,7 @@ fn awslc_folder(name: &str, flags: &[&str]) -> PathBuf {
         if threads {
             flags.push(ignore);
         }
-        awslc::build(platform, &files, &flags, &new.join("libawslc.a")).unwrap();
+        awslc::build(platform, &files, &flags, false, &new.join("libawslc.a")).unwrap();
         for (path, bytes) in awslc::unpack(awslc::SOURCE).unwrap() {
             if path.starts_with("include/") {
                 std::fs::create_dir_all(new.join(&path).parent().unwrap()).unwrap();
@@ -2355,7 +2355,7 @@ fn the_source_of_the_tls_library_is_complete() {
     )));
 
     let dir = TempDir::new("awslc_none");
-    let error = awslc::build("windows-x86_64", &dir.0, &[], &dir.0.join("lib.a"));
+    let error = awslc::build("windows-x86_64", &dir.0, &[], false, &dir.0.join("lib.a"));
     assert_eq!(
         error,
         Err("TLS is not available for windows-x86_64".to_string())
