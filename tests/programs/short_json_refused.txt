@@ -181,6 +181,7 @@ fn main() { let a = read(1) else e { print(e)
         none }
     print(a) }
 //> this `none` could mean two things
+//> For no value, write `if let value = read(1) { value } else _ { none }`
 
 === none_beside_a_json
 import { Json } from "std/json"
@@ -464,3 +465,16 @@ fn main() {
 }
 //> type mismatch: expected `str`, found `float`
 //> let data: Json = [f"{1.5}": "a"]
+
+=== none_after_a_json_that_can_fail
+import { Json } from "std/json"
+
+fn load(n: int) -> Json fails str { if n == 0 { fail "no" }
+    return [n] }
+
+fn main() {
+    let m: Json? = load(0) else _ { none }
+    print(m.is_some())
+}
+//> this `none` could mean two things
+//> for null, put the value into a variable that is a `Json` first. For no value, write `if let value = load(0) { value } else _ { none }`

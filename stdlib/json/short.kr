@@ -42,6 +42,12 @@ fn member_values(all: &mut [Member], values: [Member]) { all.append(values) }
 fn null_of() -> Json { return Json.Null }
 
 // lint: allow(unused-function)
+fn no_json() -> Json? { return none }
+
+// lint: allow(unused-function)
+fn some_json(value: Json) -> Json? { return value }
+
+// lint: allow(unused-function)
 fn bool_of(value: bool) -> Json { return Json.Bool(value) }
 
 // lint: allow(unused-function)
