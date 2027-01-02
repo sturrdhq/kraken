@@ -141,4 +141,13 @@ mod tests {
                     \x20   let d = str(\"x\")\n    let e: str = d.copy()\n    print(a, b, c, e, of(\"a\", &User(name: d)), closure(\"b\"))\n}\n";
         assert_eq!(places(body), [""; 0]);
     }
+
+    #[test]
+    fn a_json_is_compared_with_true() {
+        let src = "import { Json } from \"std/json\"\n\nfn f(data: &Json, own: Json, on: bool) -> bool { return *data == true && own != false && on == true }\n";
+        let project = project_in(&format!("--- main.kr\n{src}"));
+        let analysis = Analysis::of_project(&project, &project.files[0].program, |f| f.module == 0);
+        let found = check_project(&project, &analysis).into_iter().filter(|l| l.rule == "bool-compare");
+        assert_eq!(found.map(|l| &src[l.span.start..l.span.end]).collect::<Vec<_>>(), ["on == true"]);
+    }
 }
