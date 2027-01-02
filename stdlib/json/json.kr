@@ -264,14 +264,21 @@ impl Debug for Json {
 /// What a `Json` is, and what is in it. `Json.kind` gives it. The numbers are copies, and everything else only points into the
 /// `Json`.
 pub enum Kind {
+    /// `null`.
     Null
+    /// `true` or `false`.
     Bool(value: bool)
+    /// A whole number, such as `3`.
     Int(value: int)
     /// A whole number that doesn't fit in an `int`, with a `-` if it is below 0.
     BigInt(digits: &str)
+    /// Any other number, such as `2.5` or `1e3`.
     Num(value: float)
+    /// A text, without its quotes.
     Str(text: &str)
+    /// The values, in their order.
     Array(items: &[Json])
+    /// The names with their values, in the order of the text. A name can be there twice, and then the last one counts.
     Object(members: &[Member])
 }
 

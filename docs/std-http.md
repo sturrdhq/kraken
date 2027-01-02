@@ -694,7 +694,7 @@ Sends a name and a password.
 ### Call.json
 
 ```api
-fn json[T](self, value: &T) -> Call
+fn json[T = json.Json](self, value: &T) -> Call
 ```
 
 Sends a value as JSON.
@@ -1794,10 +1794,24 @@ The caller has to use `escape_html` for all text in it that isn't its own.
 ### Response.json
 
 ```api
-fn json(status: Status, body: &str) -> Response
+fn json(status: Status, body: Json) -> Response
 ```
 
-A response with JSON. Make the text with `std/json`.
+Sends a value as JSON:
+
+```api
+return Response.json(Status.Ok, ["ok": true, "count": users.len()])
+```
+
+A text that is JSON already goes to `json_text`.
+
+### Response.json_text
+
+```api
+fn json_text(status: Status, body: &str) -> Response
+```
+
+Sends a text that is JSON already, such as one from `json.stringify` or from a file.
 
 ### Response.file
 
