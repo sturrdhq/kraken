@@ -4,6 +4,7 @@
  *   launcher-attack requests    sends broken, half, silent and huge requests, and a thousand at once. For the user of
  *                               the website, while the launcher runs
  *   launcher-attack stuck       sends files along that can't be closed in peace, again and again for 20 s
+ *   launcher-attack journal FILE  makes the file and deletes it again all the time, as the SQLite of another version can
  *   launcher-attack ask         connects once. For users that must not be able to. Ends with 0 if it got an answer.
  *
  * Prints "ESCAPED" for everything that should have been refused, and "FAILED" for what should have worked. */
@@ -488,6 +489,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "stuck") == 0) {
         for (double until = now() + 20; now() < until; usleep(500000)) send_stuck(8);
         return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "journal") == 0) {
+        for (;;) {
+            close(open(argv[2], O_WRONLY | O_CREAT | O_CLOEXEC, 0660));
+            unlink(argv[2]);
+        }
     }
     if (argc == 2 && strcmp(argv[1], "rights") == 0) {
         rights();

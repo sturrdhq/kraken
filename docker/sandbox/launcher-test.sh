@@ -291,7 +291,7 @@ check "a job that reads a package can't see it either" "$(reads "$top/packs")" "
 mv /usr/local/bin/kraken-real /usr/local/bin/kraken
 stop
 # SQLite deletes the files beside the database and makes them again, and the other version can do that at any moment.
-setpriv --reuid=10005 --regid=10005 --groups=10000 --no-new-privs --inh-caps=-all sh -c "umask 007; while :; do : >$index/data.db-journal; rm -f $index/data.db-journal; done" & changing=$!
+setpriv --reuid=10005 --regid=10005 --groups=10000 --no-new-privs --inh-caps=-all "$top/attack" journal $index/data.db-journal & changing=$!
 without=0
 for _ in $(seq 60); do DATABASE_PATH=$index/data.db launcher /bin/sh -c '[ -n "${DATABASE_PATH:-}" ]' >>"$top/journal" 2>&1 || without=$((without + 1)); done
 kill "$changing"; wait "$changing" 2>/dev/null; rm -f $index/data.db-journal
