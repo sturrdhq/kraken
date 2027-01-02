@@ -1,17 +1,25 @@
-//! `kraken test`: discovers, compiles, and runs `test "name" { ... }` blocks in isolated subprocesses.
+//! `kraken test`: discovers, compiles, and runs `test "name" { ... }` blocks in isolated subprocesses, and checks the examples in
+//! the comments of a library.
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Output, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ast::Item;
 use crate::cpu::Cpu;
 use crate::diagnostics::{ColorMode, Failure, WHO_KILLS, how_stopped, why};
+use crate::examples::{self, Example, Goal};
+use crate::lint::Style;
+use crate::manifest::{self, Manifest};
+use crate::modules::Project;
+use crate::span::Diagnostic;
 use crate::{c_code, ir, lexer, modules, parallel_build, parser, print_usage, unknown_option, unused};
 
 struct Options {
@@ -30,182 +38,13 @@ pub fn run(args: &[String]) {
     let err_style = ColorMode::Auto.style(io::stderr().is_terminal());
 
     let started = Instant::now();
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut unreadable = 0usize;
-    let mut compile_errors = 0usize;
 
-    'files: for (path, is_explicit) in &candidates {
-        let test_names = match find_test_names(path) {
-            Ok(names) => names,
-            Err(err) => {
-                eprint!("{}", Failure::unreadable(path, &err).render());
-                unreadable += 1;
-                continue;
-            }
-        };
-
-        // When scanning directories, skip files that contain no `test` blocks.
-        if test_names.is_empty() {
-            if *is_explicit {
-                // Still report syntax errors if an explicitly passed file is broken.
-                if let Ok(project) = modules::load(Path::new(path), &modules::Unsaved::new()) {
-                    let errs: Vec<_> = project.errors().collect();
-                    if !errs.is_empty() {
-                        for e in errs {
-                            eprintln!("{}\n", project.render_with(e, &err_style));
-                        }
-                        compile_errors += 1;
-                    }
-                }
-            }
-            continue;
-        }
-
-        let selected: Vec<(usize, String)> = test_names
-            .into_iter()
-            .enumerate()
-            .filter(|(_, name)| {
-                opts.filter
-                    .as_deref()
-                    .is_none_or(|f| if opts.exact { name == f } else { name.contains(f) })
-            })
-            .collect();
-        if selected.is_empty() {
-            continue;
-        }
-
-        let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
-            Ok(p) => p,
-            Err(err) => {
-                eprint!("{}", Failure::unreadable(path, &err).render());
-                unreadable += 1;
-                continue;
-            }
-        };
-        // The mistake itself, in place of one for each import.
-        if let Some(problem) = &project.library_problem {
-            eprintln!("{}\n", problem.render(&err_style).trim_end());
-            compile_errors += 1;
-            continue;
-        }
-        let load_errors: Vec<_> = project.errors().collect();
-        if !load_errors.is_empty() {
-            for error in load_errors {
-                eprintln!("{}\n", project.render_with(error, &err_style));
-            }
-            compile_errors += 1;
-            continue;
-        }
-        let mut needs_all = false;
-        let (mut module, registry) = loop {
-            let (program, mut registry, check_errors) = if needs_all { project.check_all() } else { project.check() };
-            if !check_errors.is_empty() {
-                for error in &check_errors {
-                    eprintln!("{}\n", project.render_with(error, &err_style));
-                }
-                compile_errors += 1;
-                continue 'files;
-            }
-
-            if let Err(problem) = c_code::ask(&project, &mut registry, opts.release) {
-                eprint!("{}", problem.render(&project, &err_style));
-                compile_errors += 1;
-                continue 'files;
-            }
-            let mut module = ir::lower_tests(&program, &registry);
-            module.sources = project.shown_sources();
-            if let Err(errs) = ir::verify(&module) {
-                for e in errs {
-                    eprintln!("error: internal IR error in `{path}`: {e}");
-                }
-                compile_errors += 1;
-                continue 'files;
-            }
-            if unused::remove_unused_std(&mut module, &registry) {
-                break (module, registry);
-            }
-            needs_all = true;
-        };
-        crate::closures_here::keep_here(&mut module, &registry);
-        crate::closure_versions::write_out(&mut module);
-
-        let check_overflow = !opts.release;
-        let c_parts = match c_code::build(&project, &registry, &mut module, opts.release) {
-            Ok(c_parts) => c_parts,
-            Err(problem) => {
-                eprint!("{}", problem.render(&project, &err_style));
-                compile_errors += 1;
-                continue;
-            }
-        };
-        let tmp_bin = temp_binary_path();
-        if let Err(mut err) = parallel_build::build_native(
-            &module,
-            &registry,
-            &tmp_bin,
-            opts.release,
-            check_overflow,
-            true,
-            false,
-            &c_parts,
-            &Cpu::default(),
-        ) {
-            err.message = format!("could not compile tests in `{path}`: {}", err.message);
-            eprint!("{}", err.render());
-            compile_errors += 1;
-            continue;
-        }
-
-        for (idx, name) in &selected {
-            let t0 = Instant::now();
-            let output = Command::new(&tmp_bin).arg(idx.to_string()).output();
-            let elapsed = format_duration(t0.elapsed());
-            match output {
-                Ok(out) if out.status.success() => {
-                    passed += 1;
-                    let label = if color.color {
-                        "\x1b[1;32mPASS\x1b[0m"
-                    } else {
-                        "PASS"
-                    };
-                    println!("  {label}  {path} :: {name} ({elapsed})");
-                }
-                Ok(out) => {
-                    failed += 1;
-                    let label = color.error("FAIL");
-                    println!("  {label}  {path} :: {name} ({elapsed})");
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    if !stdout.trim().is_empty() {
-                        for line in stdout.lines() {
-                            println!("        {line}");
-                        }
-                    }
-                    if !stderr.trim().is_empty() {
-                        for line in stderr.lines() {
-                            println!("        {line}");
-                        }
-                    }
-                    let is_silent = stdout.trim().is_empty() && stderr.trim().is_empty();
-                    match how_stopped(out.status) {
-                        Some(how) if out.status.signal() == Some(9) => println!("        the test was {how}: {WHO_KILLS}"),
-                        // After a panic (6) the test has said why.
-                        Some(how) if is_silent || out.status.signal() != Some(6) => println!("        the test was {how}"),
-                        None if is_silent => println!("        test process exited with {}", out.status),
-                        _ => {}
-                    }
-                }
-                Err(err) => {
-                    failed += 1;
-                    let label = color.error("FAIL");
-                    println!("  {label}  {path} :: {name} ({elapsed})");
-                    println!("        could not run test program: {}", why(&err));
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp_bin);
+    let mut runner = Runner { opts: &opts, color, err_style, passed: 0, failed: 0, unreadable: 0, compile_errors: 0, libraries: HashMap::new(), shown: HashSet::new() };
+    for (path, is_explicit) in &candidates {
+        runner.run_tests(path, *is_explicit);
     }
+    runner.run_examples(&candidates);
+    let Runner { passed, failed, unreadable, compile_errors, .. } = runner;
 
     let total_elapsed = format_duration(started.elapsed());
     if passed + failed + unreadable + compile_errors == 0 {
@@ -226,6 +65,402 @@ pub fn run(args: &[String]) {
     println!("{summary} ({total_elapsed})");
     if failed + unreadable + compile_errors > 0 {
         process::exit(1);
+    }
+}
+
+/// Why there is no program.
+enum Stop {
+    Mistakes(Vec<Diagnostic>),
+    /// The whole message.
+    Other(String),
+}
+
+struct Runner<'a> {
+    opts: &'a Options,
+    color: Style,
+    err_style: Style,
+    passed: usize,
+    failed: usize,
+    unreadable: usize,
+    compile_errors: usize,
+    /// The libraries that files belong to, by their folder, as an example uses them. None for a program, and for a
+    /// `kraken.toml` with a mistake.
+    libraries: HashMap<PathBuf, Option<Rc<Manifest>>>,
+    /// Mistakes in the library itself, and in `kraken.toml`, that were shown before.
+    shown: HashSet<String>,
+}
+
+impl Runner<'_> {
+    fn is_selected(&self, name: &str) -> bool {
+        self.opts.filter.as_deref().is_none_or(|f| if self.opts.exact { name == f } else { name.contains(f) })
+    }
+
+    /// Runs the `test` blocks in a file.
+    fn run_tests(&mut self, path: &str, is_explicit: bool) {
+        let test_names = match find_test_names(path) {
+            Ok(names) => names,
+            Err(err) => {
+                eprint!("{}", Failure::unreadable(path, &err).render());
+                self.unreadable += 1;
+                return;
+            }
+        };
+
+        // When scanning directories, skip files that contain no `test` blocks.
+        if test_names.is_empty() {
+            if is_explicit {
+                // Still report syntax errors if an explicitly passed file is broken.
+                if let Ok(project) = modules::load(Path::new(path), &modules::Unsaved::new()) {
+                    let errs: Vec<_> = project.errors().collect();
+                    if !errs.is_empty() {
+                        for e in errs {
+                            eprintln!("{}\n", project.render_with(e, &self.err_style));
+                        }
+                        self.compile_errors += 1;
+                    }
+                }
+            }
+            return;
+        }
+
+        let selected: Vec<(usize, String)> =
+            test_names.into_iter().enumerate().filter(|(_, name)| self.is_selected(name)).collect();
+        if selected.is_empty() {
+            return;
+        }
+
+        let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
+            Ok(p) => p,
+            Err(err) => {
+                eprint!("{}", Failure::unreadable(path, &err).render());
+                self.unreadable += 1;
+                return;
+            }
+        };
+        // The mistake itself, in place of one for each import.
+        if let Some(problem) = &project.library_problem {
+            self.show_once(&problem.render(&self.err_style));
+            self.compile_errors += 1;
+            return;
+        }
+        let load_errors: Vec<_> = project.errors().collect();
+        if !load_errors.is_empty() {
+            for error in load_errors {
+                eprintln!("{}\n", project.render_with(error, &self.err_style));
+            }
+            self.compile_errors += 1;
+            return;
+        }
+        let tmp_bin = match compile(&project, path, true, self.opts.release, &self.err_style) {
+            Ok(tmp_bin) => tmp_bin,
+            Err(stop) => {
+                match stop {
+                    Stop::Mistakes(errors) => {
+                        errors.iter().for_each(|error| eprintln!("{}\n", project.render_with(error, &self.err_style)));
+                    }
+                    Stop::Other(text) => eprint!("{text}"),
+                }
+                self.compile_errors += 1;
+                return;
+            }
+        };
+
+        for (idx, name) in &selected {
+            let t0 = Instant::now();
+            let output = Command::new(&tmp_bin).arg(idx.to_string()).output();
+            let result = match output {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => Err(what_happened(&out, "test")),
+                Err(err) => Err(format!("could not run test program: {}", why(&err))),
+            };
+            self.report(&format!("{path} :: {name}"), Some(t0), &result);
+        }
+        let _ = fs::remove_file(&tmp_bin);
+    }
+
+    /// Prints the line about a test, and what went wrong below it.
+    fn report(&mut self, name: &str, since: Option<Instant>, result: &Result<(), String>) {
+        let elapsed = since.map_or(String::new(), |since| format!(" ({})", format_duration(since.elapsed())));
+        match result {
+            Ok(()) => {
+                self.passed += 1;
+                let label = if self.color.color { "\x1b[1;32mPASS\x1b[0m" } else { "PASS" };
+                println!("  {label}  {name}{elapsed}");
+            }
+            Err(text) => {
+                self.failed += 1;
+                println!("  {}  {name}{elapsed}", self.color.error("FAIL"));
+                text.lines().for_each(|line| println!("        {line}"));
+            }
+        }
+    }
+
+    /// Checks the examples in the comments of these files, if they belong to a library. Nobody can import a program.
+    fn run_examples(&mut self, files: &[(String, bool)]) {
+        let mut all: Vec<(&str, Rc<str>, Example, Rc<Manifest>)> = Vec::new();
+        for (path, _) in files {
+            let Ok(src) = fs::read_to_string(path) else { continue };
+            let examples: Vec<_> = examples::in_file(&src).into_iter().filter(|example| self.is_selected(&example.name)).collect();
+            if !examples.is_empty()
+                && let Some(library) = self.library_of(path)
+            {
+                let src: Rc<str> = src.into();
+                all.extend(examples.into_iter().map(|example| (path.as_str(), src.clone(), example, library.clone())));
+            }
+        }
+        // Most are right, and one look at all of them together is much faster than one at each.
+        let mut are_right = HashSet::new();
+        let mut done: Vec<&Rc<Manifest>> = Vec::new();
+        for (.., library) in &all {
+            if done.iter().any(|other| Rc::ptr_eq(other, library)) {
+                continue;
+            }
+            done.push(library);
+            let mut together: Vec<usize> = (0..all.len()).collect();
+            together.retain(|&i| Rc::ptr_eq(&all[i].3, library) && all[i].2.goal() == Ok(Goal::Check) && all[i].2.is_written_right());
+            while !together.is_empty() {
+                let texts = together.iter().map(|&i| (all[i].0, all[i].2.text())).collect();
+                let Some(wrong) = wrong_ones(&modules::load_examples(texts, library), together.len()) else { break };
+                if wrong.is_empty() {
+                    are_right.extend(together);
+                    break;
+                }
+                let mut place = 0..;
+                together.retain(|_| !wrong.contains(&place.next().unwrap_or_default()));
+            }
+        }
+        for (i, (path, src, example, library)) in all.iter().enumerate() {
+            let name = format!("{path}:{} :: {}", example.line, example.name);
+            if are_right.contains(&i) {
+                self.report(&name, None, &Ok(()));
+                continue;
+            }
+            let t0 = Instant::now();
+            let result = self.try_example(example, path, src, library);
+            self.report(&name, Some(t0), &result);
+        }
+    }
+
+    /// The library whose users can import this file, as the project for a file that does.
+    fn library_of(&mut self, path: &str) -> Option<Rc<Manifest>> {
+        let root = manifest::root_of(Path::new(path))?;
+        if !self.libraries.contains_key(&root) {
+            let library = match manifest::load(root.clone()) {
+                Ok(library) => library.entry.is_none().then(|| Rc::new(library.for_file(false))),
+                Err(problem) => {
+                    self.compile_errors += usize::from(self.show_once(&problem.render(&self.err_style)));
+                    None
+                }
+            };
+            self.libraries.insert(root.clone(), library);
+        }
+        let library = self.libraries[&root].clone();
+        library.filter(|library| is_in(Path::new(path), &library.top))
+    }
+
+    /// Shows a mistake in a `kraken.toml`. False if that was done before.
+    fn show_once(&mut self, text: &str) -> bool {
+        let is_new = self.shown.insert(text.to_string());
+        if is_new {
+            eprintln!("{}\n", text.trim_end());
+        }
+        is_new
+    }
+
+    fn try_example(&mut self, example: &Example, path: &str, src: &str, library: &Manifest) -> Result<(), String> {
+        let goal = example.goal()?;
+        let plain = ColorMode::Never.style(false);
+        let mut project = modules::load_examples(vec![(path, example.text())], library);
+        if let Some(problem) = &project.library_problem {
+            return Err(problem.render(&self.color).trim_end().to_string());
+        }
+        let show = |project: &Project, errors: &[Diagnostic], style: &Style| -> String {
+            errors.iter().map(|error| format!("{}\n\n", project.render_with(error, style))).collect()
+        };
+        let says_all = |text: &str| match example.says.iter().find(|part| !text.contains(*part)) {
+            Some(part) => Err(format!("this isn't in the message: {part}\n\n{}", text.trim_end())),
+            None => Ok(()),
+        };
+        if goal == Goal::Lint {
+            let errors: Vec<_> = project.errors().cloned().collect();
+            let text = if errors.is_empty() { example.lints(&project).concat() } else { show(&project, &errors, &plain) };
+            return if text.is_empty() { Err("`kraken lint` finds nothing in this example".to_string()) } else { says_all(&text) };
+        }
+
+        let is_run = matches!(goal, Goal::Run | Goal::Panic);
+        let mut errors: Vec<_> = project.errors().cloned().collect();
+        let mut program = None;
+        if errors.is_empty() && (is_run || goal == Goal::Error(true)) {
+            match compile(&project, path, false, self.opts.release, &self.color) {
+                Ok(file) => program = Some(file),
+                Err(Stop::Mistakes(found)) => errors = found,
+                Err(Stop::Other(text)) if is_run => return Err(text.trim_end().to_string()),
+                Err(Stop::Other(text)) => return says_all(&text),
+            }
+        } else if errors.is_empty() {
+            errors = project.check().2;
+        }
+        // A mistake in the library is in the way of every example.
+        let is_elsewhere = errors.iter().all(|error| file_of(&project, error) != Some(0));
+        example.show_in(&mut project, src, &mut errors);
+        match goal {
+            Goal::Old if errors.is_empty() => return Err("this example still compiles, so nothing broke it".to_string()),
+            Goal::Old => return Ok(()),
+            Goal::Error(_) => {
+                if let Some(program) = program {
+                    let _ = fs::remove_file(program);
+                }
+                if errors.is_empty() {
+                    return Err("this example has to be refused, but nothing is wrong with it".to_string());
+                }
+                return says_all(&show(&project, &errors, &plain)).map_err(|text| match example.is_part(library) {
+                    Some(part) => project.render_with(&part, &self.color),
+                    None => text,
+                });
+            }
+            _ => {}
+        }
+        if !errors.is_empty() {
+            if let Some(part) = example.is_part(library) {
+                return Err(project.render_with(&part, &self.color));
+            }
+            if let Some(import) = example.missing_import(library) {
+                errors[0].help.get_or_insert(format!("write `{import}` as the first line, as everybody does who uses this library"));
+            }
+            let text = show(&project, &errors, &self.color).trim_end().to_string();
+            if is_elsewhere && !self.shown.insert(text.clone()) {
+                return Err("the same mistake in the library as above".to_string());
+            }
+            return Err(text);
+        }
+        let Some(program) = program else { return Ok(()) };
+        let result = run_alone(&program);
+        let _ = fs::remove_file(&program);
+        let out = result?;
+        if goal == Goal::Panic {
+            let said = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || !said.contains("kraken panic:") {
+                return Err("this example has to panic, but it doesn't".to_string());
+            }
+            says_all(&said)?;
+        } else if !out.status.success() {
+            return Err(what_happened(&out, "example"));
+        }
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let printed: Vec<&str> = printed.lines().collect();
+        if !example.prints.is_empty() && printed != example.prints {
+            return Err(difference(&example.prints, &printed));
+        }
+        Ok(())
+    }
+}
+
+/// Which of the first `count` files have a mistake. None if one is somewhere else.
+fn wrong_ones(project: &Project, count: usize) -> Option<HashSet<usize>> {
+    if project.library_problem.is_some() {
+        return None;
+    }
+    let mut errors: Vec<_> = project.errors().cloned().collect();
+    if errors.is_empty() {
+        errors = project.check().2;
+    }
+    errors.iter().map(|error| file_of(project, error).filter(|&file| file < count)).collect()
+}
+
+/// The file with this mistake.
+fn file_of(project: &Project, error: &Diagnostic) -> Option<usize> {
+    project.files.partition_point(|file| file.start <= error.span.start).checked_sub(1)
+}
+
+/// True if this file is in that folder.
+fn is_in(file: &Path, folder: &Path) -> bool {
+    match (file.canonicalize(), manifest::here(folder).canonicalize()) {
+        (Ok(file), Ok(folder)) => file.starts_with(folder),
+        _ => false,
+    }
+}
+
+/// Runs a program in a new folder, so it can't leave files in the library.
+fn run_alone(program: &Path) -> Result<Output, String> {
+    let folder = program.with_extension("folder");
+    fs::create_dir(&folder).map_err(|err| format!("could not make a folder for this example: {}", why(&err)))?;
+    let output = Command::new(program).current_dir(&folder).stdin(Stdio::null()).output();
+    let _ = fs::remove_dir_all(&folder);
+    output.map_err(|err| format!("could not run this example: {}", why(&err)))
+}
+
+/// The first line that is different.
+fn difference(wanted: &[String], printed: &[&str]) -> String {
+    let at = (0..wanted.len().max(printed.len())).find(|&i| wanted.get(i).map(String::as_str) != printed.get(i).copied()).unwrap_or(0);
+    let show = |line: Option<&str>| line.map_or("nothing".to_string(), |line| format!("`{line}`"));
+    format!(
+        "line {} of what it prints is different\n  after `//>`: {}\n  printed:     {}",
+        at + 1,
+        show(wanted.get(at).map(String::as_str)),
+        show(printed.get(at).copied())
+    )
+}
+
+/// What a program printed, and how it ended, if that isn't clear from it.
+fn what_happened(out: &Output, what: &str) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut lines: Vec<String> = Vec::new();
+    for text in [&stdout, &stderr] {
+        if !text.trim().is_empty() {
+            lines.extend(text.lines().map(str::to_string));
+        }
+    }
+    let is_silent = lines.is_empty();
+    match how_stopped(out.status) {
+        Some(how) if out.status.signal() == Some(9) => lines.push(format!("the {what} was {how}: {WHO_KILLS}")),
+        // After a panic (6) the test has said why.
+        Some(how) if is_silent || out.status.signal() != Some(6) => lines.push(format!("the {what} was {how}")),
+        None if is_silent || what == "example" && stderr.trim().is_empty() => lines.push(format!("{what} process exited with {}", out.status)),
+        _ => {}
+    }
+    lines.join("\n")
+}
+
+/// Builds a program from the tests in a file or, without `with_tests`, from its `fn main`.
+fn compile(project: &Project, path: &str, with_tests: bool, release: bool, style: &Style) -> Result<PathBuf, Stop> {
+    let mut needs_all = false;
+    let (mut module, registry) = loop {
+        let (program, mut registry, check_errors) = if needs_all { project.check_all() } else { project.check() };
+        if !check_errors.is_empty() {
+            return Err(Stop::Mistakes(check_errors));
+        }
+        if let Err(problem) = c_code::ask(project, &mut registry, release) {
+            return Err(Stop::Other(problem.render(project, style)));
+        }
+        let mut module = if with_tests { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
+        module.sources = project.shown_sources();
+        if !with_tests {
+            // An example has no file of its own.
+            module.sources[0].0.name = path.to_string();
+        }
+        if let Err(errs) = ir::verify(&module) {
+            let text = errs.iter().map(|e| format!("error: internal IR error in `{path}`: {e}\n"));
+            return Err(Stop::Other(text.collect()));
+        }
+        if unused::remove_unused_std(&mut module, &registry) {
+            break (module, registry);
+        }
+        needs_all = true;
+    };
+    crate::closures_here::keep_here(&mut module, &registry);
+    crate::closure_versions::write_out(&mut module);
+
+    let c_parts = c_code::build(project, &registry, &mut module, release).map_err(|problem| Stop::Other(problem.render(project, style)))?;
+    let tmp_bin = temp_binary_path();
+    let (check_overflow, cpu) = (!release, Cpu::default());
+    match parallel_build::build_native(&module, &registry, &tmp_bin, release, check_overflow, with_tests, false, &c_parts, &cpu) {
+        Ok(_) => Ok(tmp_bin),
+        Err(mut err) => {
+            let what = if with_tests { "tests" } else { "an example" };
+            err.message = format!("could not compile {what} in `{path}`: {}", err.message);
+            Err(Stop::Other(err.render()))
+        }
     }
 }
 
