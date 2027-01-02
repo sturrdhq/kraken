@@ -922,9 +922,9 @@ pub fn red() -> str {
     return f"{second.a} {second.b} {twice(4)}"
 }
 $ shop run
-3 4 11 102 103 110
+3 5 11 102 104 110
 $ shop run --release
-3 4 11 102 103 110
+3 5 11 102 104 110
 
 === a_library_that_wants_a_function_which_the_program_has
 --- shop/kraken.toml

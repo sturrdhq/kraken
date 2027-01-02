@@ -86,6 +86,8 @@ fn check(file: &str, least: usize) {
             let (command, want) = command.split_once('\n').unwrap_or((command, ""));
             let (inside, args) = command.split_once(' ').expect("a folder and a command");
             let (code, out, err) = folder.kraken(inside, args);
+            // Only the first program with `https` on this computer says so.
+            let err = err.replace("building the TLS library (cached for later builds; this can take a minute)\n", "");
             let (errors, lines): (Vec<&str>, Vec<&str>) = want.trim_end().lines().partition(|line| line.starts_with("! "));
             let mut rest = err.as_str();
             let how = if cfg!(target_os = "macos") { "`brew install" } else { "`sudo apt install" };
