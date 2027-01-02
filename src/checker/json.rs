@@ -27,7 +27,7 @@ use crate::types::{
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 44] = [
+const OF_LIBRARY: [&str; 52] = [
     "Json",
     "Items",
     "Members",
@@ -59,6 +59,14 @@ const OF_LIBRARY: [&str; 44] = [
     "member_of",
     "array_of",
     "null_of",
+    "no_json",
+    "some_json",
+    "json_list",
+    "json_part",
+    "json_values",
+    "member_list",
+    "member_part",
+    "member_values",
     "bool_of",
     "letter_of",
     "text_of",

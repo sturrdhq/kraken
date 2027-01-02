@@ -1345,3 +1345,49 @@ fn main() {
 //> 319
 //> {"id":30,"name":"Cleo","user":null,"ok":true,"n":[1,2,3]}
 //> {"id":59,"name":"x","user":{"id":7,"name":"Ada"},"ok":true,"n":[1,2,3]}
+
+=== a value that can be missing and can also fail
+import { Json } from "std/json"
+
+struct User { id: int, name: str }
+
+fn load(x: int?, bad: bool) -> int? fails str { if bad { fail "no" }
+    return x }
+
+fn any[T](x: T?, bad: bool) -> T? fails str { if bad { fail "bad" }
+    return x }
+
+fn close_by(x: &[str], bad: bool) -> str? fails int { if bad { fail 7 }
+    return x.is_empty() ? none : x[0].copy() }
+
+fn row(x: int?, bad: bool) -> Json {
+    return ["text": load(x, bad) else _ { "broken" }, "error": load(x, bad) else err { ["error": err.copy()] }, "last": x]
+}
+
+fn leaves(x: int?, bad: bool) -> Json {
+    let data: Json = [load(x, bad) else _ { if x == none { return "left" }; [1, "a"] }]
+    return data
+}
+
+fn main() {
+    for bad in [false, true] { print(row(3, bad), row(none, bad), leaves(3, bad), leaves(none, bad)) }
+    let user: Json = any(User(id: 1, name: "Ada"), false) else _ { "nobody" }
+    let list: Json = ["a": any([1, 2], true) else _ { [:] }, "b": any([1, 2], false) else e { e }, "c": any(1.5f32, true) else e { f"{e}!" }]
+    let inside: Json = [[load(1, true) else _ { load(none, false) else _ { "x" } }, load(1, true) else _ { load(2, true) else _ { "y" } }]]
+    print(user, list, inside)
+    let words = [str("w")]
+    let maybe: Json? = close_by(&words, false) else code { code }
+    let other: Json? = close_by(&words, true) else code { code }
+    print([maybe, other, load(1, true) else _ { "z" }])
+    let plain: Json = load(3, true) else _ { 7 }
+    let nothing: Json = load(3, true) else _ { none }
+    print(plain, nothing)
+    let through: Json = words.map(|w| ["w": any(w.copy(), w.len() == 1) else _ { 5 }, "n": any(w.copy(), false) else _ { 5 }])
+    print(through)
+}
+//> Object([Member(name: "text", value: Int(3)), Member(name: "error", value: Int(3)), Member(name: "last", value: Int(3))]) Object([Member(name: "text", value: Null), Member(name: "error", value: Null), Member(name: "last", value: Null)]) Array([Int(3)]) Array([Null])
+//> Object([Member(name: "text", value: Str("broken")), Member(name: "error", value: Object([Member(name: "error", value: Str("no"))])), Member(name: "last", value: Int(3))]) Object([Member(name: "text", value: Str("broken")), Member(name: "error", value: Object([Member(name: "error", value: Str("no"))])), Member(name: "last", value: Null)]) Array([Array([Int(1), Str("a")])]) Str("left")
+//> Object([Member(name: "id", value: Int(1)), Member(name: "name", value: Str("Ada"))]) Object([Member(name: "a", value: Object([])), Member(name: "b", value: Array([Int(1), Int(2)])), Member(name: "c", value: Str("bad!"))]) Array([Array([Null, Str("y")])])
+//> [Str("w"), Int(7), Str("z")]
+//> Int(7) Null
+//> Array([Object([Member(name: "w", value: Int(5)), Member(name: "n", value: Str("w"))])])

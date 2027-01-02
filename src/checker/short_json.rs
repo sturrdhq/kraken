@@ -26,6 +26,8 @@ use super::*;
 pub(super) const FIRST_PLACE: usize = 1 << 21;
 /// The variable with the value before an `else`. No other name has this sign.
 const FOUND: &str = "#found";
+/// The value after `else` in `load() else err { .. }`, if it was needed.
+const OTHER: &str = "#other";
 
 /// The list with the values of a large `[..]`.
 const ALL: &str = "#all";
@@ -34,10 +36,11 @@ const ALL: &str = "#all";
 const PART: usize = 200;
 
 /// Where a `none` stands beside a `Json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Beside {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Beside<'e> {
     InList,
-    AfterElse,
+    /// In `before else none`. `fails` is true if `before` has an error and not `none`.
+    AfterElse { before: &'e Expr, fails: bool },
 }
 
 /// True for a part of these calls. Nobody has written it, so no message can name it.
@@ -60,8 +63,19 @@ pub(super) enum Part {
     /// The name of a value in an object, which is no text. It has so many pointers to it.
     Name { stars: usize },
     /// Both sides of `a else b` for themselves, because they have different types. This is what `a` gives. `b` is noted at
-    /// its own place. `fails` is true if `a` has an error and not `none`.
-    Else { found: Box<Part>, fails: bool },
+    /// its own place.
+    Else { found: Box<Part>, way: After },
+}
+
+/// Why there is something after the `else` of `a else b`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum After {
+    /// `a` can be `none`.
+    None,
+    /// `a` can fail.
+    Fails,
+    /// `a` can fail, and if it doesn't, it can still be `none`, which is null then.
+    FailsOrNone,
 }
 
 /// How a value is given to one of the functions.
@@ -470,10 +484,14 @@ impl<'a> FnChecker<'a> {
         }
         let is_alone = matches!(value.kind, ExprKind::Literal(Literal::None));
         let what = if is_alone { "this `none`" } else { "a `none` from here" };
+        let for_null = "for null, put the value into a variable that is a `Json` first. For no value,";
         let help = match beside {
-            Beside::InList => "say with a type what these are: with `Json` it is null, and with `Json?` no value",
-            Beside::AfterElse if is_alone => "for null, put the value into a variable that is a `Json` first. For no value, leave out the `else`",
-            Beside::AfterElse => "for null, put the value into a variable that is a `Json` first. For no value, use an `if let`",
+            Beside::InList => "say with a type what these are: with `Json` it is null, and with `Json?` no value".to_string(),
+            Beside::AfterElse { fails: false, .. } if is_alone => format!("{for_null} leave out the `else`"),
+            Beside::AfterElse { before, .. } => match before.text_with(None).filter(|_| is_alone) {
+                Some(before) => format!("{for_null} write `if let value = {before} {{ value }} else _ {{ none }}`"),
+                None => format!("{for_null} use an `if let`"),
+            },
         };
         let found = Diagnostic::error(format!("{what} could mean two things"), value.span)
             .with_code("two-meanings")
@@ -510,7 +528,12 @@ impl<'a> FnChecker<'a> {
             return Some(ExprInfo::error());
         };
         self.check_value_type(wanted, other, fallback);
-        Some(self.is_part(span, Part::Else { found: Box::new(given), fails }))
+        let way = match &found.ty {
+            _ if !fails => After::None,
+            Type::Optional(_) => After::FailsOrNone,
+            _ => After::Fails,
+        };
+        Some(self.is_part(span, Part::Else { found: Box::new(given), way }))
     }
 }
 
@@ -730,8 +753,7 @@ impl ShortJson<'_> {
         let count = Literal::Int { value: values.len() as u128, suffix: None };
         let count = self.expr(ExprKind::Literal(count), span);
         let value = self.call(&format!("{kind}_list"), vec![count], span);
-        let name = Ident::new(ALL.to_string(), self.places.place(span));
-        let mut stmts = vec![self.stmt(StmtKind::Let { mutable: true, name, ty: None, value }, span)];
+        let mut stmts = vec![self.let_(true, ALL, value, span)];
         let mut from = 0;
         for (end, _) in ends {
             let part: Vec<Expr> = values.drain(..end - from).collect();
@@ -800,13 +822,12 @@ impl Rewrite for ShortJson<'_> {
                 let members = self.in_parts(members, "member", span);
                 self.call("object_of", vec![members], span)
             }
-            (Part::Else { found, fails }, ExprKind::ElseValue { expr: before, fallback }) => {
+            (Part::Else { found, way }, ExprKind::ElseValue { expr: before, fallback }) => {
                 let other = self.block(*fallback);
-                self.either(*before, &found, fails.then(|| "_".to_string()).map(|name| Ident::new(name, span)), other, span)
+                self.either(*before, &found, (way, None), other, span)
             }
-            (Part::Else { found, fails }, ExprKind::ElseBlock { expr: before, binding, block }) => {
-                let name = binding.or_else(|| fails.then(|| Ident::new("_".to_string(), span)));
-                self.either(*before, &found, name, block, span)
+            (Part::Else { found, way }, ExprKind::ElseBlock { expr: before, binding, block }) => {
+                self.either(*before, &found, (way, binding), block, span)
             }
             (_, kind) => Expr { kind, span },
         };
@@ -815,22 +836,69 @@ impl Rewrite for ShortJson<'_> {
 
 impl ShortJson<'_> {
     /// `if let found = before { found } else { other }`, where `found` becomes a `Json`.
-    fn either(&mut self, before: Expr, given: &Part, error: Option<Ident>, other: Block, span: Span) -> Expr {
+    fn either(&mut self, before: Expr, given: &Part, (way, error): (After, Option<Ident>), other: Block, span: Span) -> Expr {
         let of = before.span;
-        let name = Ident::new(FOUND.to_string(), self.places.place(of));
         let found = self.expr(ExprKind::Ident(FOUND.to_string()), of);
         let found = match given {
             Part::Copied { stars } => self.read("copy_of", found, *stars, of),
             Part::Value(given) => self.give(found, given),
             _ => found,
         };
-        let then_branch = self.block(found);
-        let cond = ExprKind::Let { mutable: false, name, ty: None, value: Box::new(before) };
-        let cond = Box::new(self.expr(cond, of));
+        let error = error.or_else(|| (way != After::None).then(|| Ident::new("_".to_string(), span)));
         let other = match error {
+            Some(name) if way == After::FailsOrNone => return self.first_the_error(before, found, (name, other), span),
             Some(name) => ElseBranch::Named(name, other),
             None => ElseBranch::Block(other),
         };
+        self.if_let(FOUND, before, found, other, span)
+    }
+
+    /// The same where `before` can still be `none` if it doesn't fail, which an `if let` can't ask at once:
+    /// ```text
+    /// {
+    ///     let mut other = no_json()
+    ///     let found = before else error {
+    ///         other = some_json(..)
+    ///         none
+    ///     }
+    ///     if let found = other { found } else { found }
+    /// }
+    /// ```
+    fn first_the_error(&mut self, before: Expr, found: Expr, (error, mut block): (Ident, Block), span: Span) -> Expr {
+        let of = before.span;
+        if let Some(Stmt { kind: StmtKind::Expr { expr, has_semi }, .. }) = block.stmts.last_mut() {
+            let at = expr.span;
+            let nothing = Expr { kind: ExprKind::Literal(Literal::None), span: at };
+            let value = std::mem::replace(expr, nothing);
+            *has_semi = false;
+            let value = self.call("some_json", vec![value], at);
+            let target = self.expr(ExprKind::Ident(OTHER.to_string()), at);
+            let kept = self.stmt(StmtKind::Assign { target, op: AssignOp::Assign, value }, at);
+            block.stmts.insert(block.stmts.len() - 1, kept);
+        }
+        let none = self.call("no_json", Vec::new(), of);
+        let before = self.expr(ExprKind::ElseBlock { expr: Box::new(before), binding: Some(error), block }, of);
+        let stmts = vec![self.let_(true, OTHER, none, of), self.let_(false, FOUND, before, of)];
+        let other = self.expr(ExprKind::Ident(OTHER.to_string()), of);
+        let inside = self.expr(ExprKind::Ident(OTHER.to_string()), of);
+        let found = ElseBranch::Block(self.block(found));
+        let value = self.if_let(OTHER, other, inside, found, span);
+        let last = self.stmt(StmtKind::Expr { expr: value, has_semi: false }, span);
+        let block = Block { stmts: stmts.into_iter().chain([last]).collect(), span: self.places.place(span) };
+        self.expr(ExprKind::Block(block), span)
+    }
+
+    fn if_let(&mut self, name: &str, value: Expr, then: Expr, other: ElseBranch, span: Span) -> Expr {
+        let of = value.span;
+        let name = Ident::new(name.to_string(), self.places.place(of));
+        let then_branch = self.block(then);
+        let cond = ExprKind::Let { mutable: false, name, ty: None, value: Box::new(value) };
+        let cond = Box::new(self.expr(cond, of));
         self.expr(ExprKind::If { cond, then_branch, else_branch: Some(Box::new(other)) }, span)
+    }
+
+    fn let_(&mut self, mutable: bool, name: &str, value: Expr, of: Span) -> Stmt {
+        let name = Ident::new(name.to_string(), self.places.place(of));
+        self.stmt(StmtKind::Let { mutable, name, ty: None, value }, of)
     }
 }

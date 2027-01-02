@@ -32,7 +32,7 @@ fn a_mistake_is_marked_at_its_value() {
         let found = text(&out.stderr);
         let is_once = found.lines().filter(|line| line.starts_with("error")).count() == 1;
         let has_all = want.iter().all(|line| found.contains(line));
-        let hidden = ["json/short.kr", "_of(", "_of`", "_part", "_values", "_list", "#found", "#all"].iter().any(|part| found.contains(part));
+        let hidden = ["json/short.kr", "_of(", "_of`", "_part", "_values", "_list", "#"].iter().any(|part| found.contains(part));
         (out.status.success() || !is_once || !has_all || hidden).then_some(found)
     });
     assert!(wrong.is_empty(), "{wrong}");

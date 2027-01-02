@@ -2937,7 +2937,7 @@ impl<'a> FnChecker<'a> {
             if both.is_some() {
                 return fb;
             }
-            if expected != Some(&unwrapped.ty) && me.none_beside_json(&unwrapped.ty, &mut fb, fallback, Beside::AfterElse) {
+            if expected != Some(&unwrapped.ty) && me.none_beside_json(&unwrapped.ty, &mut fb, fallback, Beside::AfterElse { before: inner, fails: error.is_some() }) {
                 return fb;
             }
             let wanted = if is_one_with_dot(inner) { Wanted::Else(inner.span.end) } else { Wanted::Here };
@@ -3056,7 +3056,7 @@ impl<'a> FnChecker<'a> {
         if let Some(both) = self.sides_become_json(expected, (inner, &unwrapped, fails), (last, &mut other), span) {
             return both;
         }
-        if expected == Some(&unwrapped.ty) || !self.none_beside_json(&unwrapped.ty, &mut other, last, Beside::AfterElse) {
+        if expected == Some(&unwrapped.ty) || !self.none_beside_json(&unwrapped.ty, &mut other, last, Beside::AfterElse { before: inner, fails }) {
             self.arm_becomes_json(Some(&unwrapped.ty), &mut other, Some(last));
             self.check_assignable_type(&unwrapped.ty, &mut other, last.span);
         }

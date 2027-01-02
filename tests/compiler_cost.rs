@@ -122,7 +122,7 @@ fn json_in_json(depth: usize) -> String {
 
 /// A few hundred objects in one value. All of it was one function in C, and clang needed 30 s for that.
 fn large_json(count: usize) -> String {
-    let one = |i: usize| format!("        [\"id\": {i}, \"name\": \"name {i}\", \"ok\": {}, \"tags\": [\"a{i}\", \"b\"]],\n", i % 2 == 0);
+    let one = |i: usize| format!("        [\"id\": {i}, \"name\": \"name {i}\", \"ok\": {}, \"tags\": [\"a{i}\", \"b\"]],\n", i.is_multiple_of(2));
     let all: String = (0..count).map(one).collect();
     format!("import {{ Json }} from \"std/json\"\n\nfn main() {{\n    let all: Json = [\n{all}    ]\n    print(all.to_text().len())\n}}\n")
 }
