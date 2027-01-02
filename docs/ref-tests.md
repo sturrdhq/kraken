@@ -87,12 +87,13 @@ In a [library](libraries.md#examples-in-comments), `kraken test` also checks the
 | `run` | Runs, also without `//>` |
 | `check` | Compiles, and never runs |
 | `error` | Is refused by the compiler |
+| `build error` | The same, for a mistake that is only found when the program is built, such as a C function that doesn't exist |
 | `panic` | Stops with a panic |
 | `lint` | Compiles, but [`kraken lint`](tool-lint.md) finds something |
 | `old` | Shows code from before a change, which doesn't compile any more |
 | `mac` | Runs only on a Mac. Other systems only compile it |
 
-With `error` and `lint`, a line `// expect-error:` has to say a part of the message. With `panic` it can:
+With `error`, `build error` and `lint`, a line `// expect-error:` has to say a part of the message. With `panic` it can:
 
 ```kraken
 /// A half of an even number.
