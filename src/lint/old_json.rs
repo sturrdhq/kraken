@@ -478,8 +478,9 @@ mod tests {
             format!("fn f(n: int) -> int {{ return n }}\n\nfn main() {{\n    let a: Json = {second}\n    print(a, f({given}))\n}}")
         };
         let stays = |body: String| {
-            let src = format!("{HEAD}{body}\n");
-            assert_eq!(fix_all(&src, |text| Ok(lints(text))).expect("parses"), (src, 0));
+            // The names that nobody uses go away from the import.
+            let fixed = fix_all(&format!("{HEAD}{body}\n"), |text| Ok(lints(text))).expect("parses").0;
+            assert_eq!(fixed.split_once("\"std/json\"\n\n").expect("the import stays").1.trim_end(), body);
         };
         // `Json.Num(1)` needs a `1.0`, and `1` would be another value.
         stays(program("1", "Json.Num(1)"));
