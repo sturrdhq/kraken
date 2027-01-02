@@ -1,6 +1,6 @@
 use super::generics::is_known;
 use super::numbers::{as_number, is_changing_number, is_lent};
-use super::short_json::{larger_int, wants_json};
+use super::short_json::{Beside, larger_int, wants_json};
 use super::wording::same_place_instead;
 use super::written::{is_one_with_dot, name_of, with_sign};
 use super::*;
@@ -571,7 +571,9 @@ impl<'a> FnChecker<'a> {
                 borrows.clear();
             }
             if let Some(et) = &inferred_elem {
-                self.check_value_type(et, &mut info, el);
+                if exp_elem.is_some() || !self.none_beside_json(et, &mut info, el, Beside::InList) {
+                    self.check_value_type(et, &mut info, el);
+                }
             } else if info.ty.is_error() {
                 wrong = true;
             } else if !open && (is_known(&info.ty) || !wrong) {
@@ -758,7 +760,9 @@ impl<'a> FnChecker<'a> {
                 self.follow_next(vt, &vi.ty, || Values::of(entries[..i].iter().map(|(_, v)| v)));
             }
             if let Some(vt) = &v_ty {
-                self.check_value_type(vt, &mut vi, v);
+                if exp_v.is_some() || !self.none_beside_json(vt, &mut vi, v, Beside::InList) {
+                    self.check_value_type(vt, &mut vi, v);
+                }
             } else if vi.ty.is_error() {
                 wrong = true;
             } else if !open && (is_known(&vi.ty) || !wrong) {
@@ -932,6 +936,17 @@ impl<'a> FnChecker<'a> {
                 if inner.is_part() && (is_view(&info.ty) || mutable && info.ty == Type::StrView) {
                     self.report(extra_ref(&info.ty, mutable, span));
                     return ExprInfo::error();
+                }
+
+                // In `show(&3)` for a `&Json`, nobody else has the 3. A variable needs a copy, which the program writes.
+                if !mutable
+                    && info.place.is_none()
+                    && let Some(wanted) = pointee_expected(inner, expected).filter(|ty| wants_json(ty))
+                {
+                    self.check_value_type(&wanted, &mut info, inner);
+                    if info.ty.is_error() {
+                        return ExprInfo::error();
+                    }
                 }
 
                 // `&mut "abc"` for a `&mut str`. The help makes a `str` of it, so its type is no second mistake.
@@ -2915,6 +2930,9 @@ impl<'a> FnChecker<'a> {
             if both.is_some() {
                 return fb;
             }
+            if expected != Some(&unwrapped.ty) && me.none_beside_json(&unwrapped.ty, &mut fb, fallback, Beside::AfterElse) {
+                return fb;
+            }
             let wanted = if is_one_with_dot(inner) { Wanted::Else(inner.span.end) } else { Wanted::Here };
             me.check_type_for(&unwrapped.ty, &mut fb, fallback, wanted);
             me.consume_value(&fb, fallback.span);
@@ -3031,8 +3049,10 @@ impl<'a> FnChecker<'a> {
         if let Some(both) = self.sides_become_json(expected, (inner, &unwrapped, fails), (last, &mut other), span) {
             return both;
         }
-        self.arm_becomes_json(Some(&unwrapped.ty), &mut other, Some(last));
-        self.check_assignable_type(&unwrapped.ty, &mut other, last.span);
+        if expected == Some(&unwrapped.ty) || !self.none_beside_json(&unwrapped.ty, &mut other, last, Beside::AfterElse) {
+            self.arm_becomes_json(Some(&unwrapped.ty), &mut other, Some(last));
+            self.check_assignable_type(&unwrapped.ty, &mut other, last.span);
+        }
         let info = self.merge_branch_expr_infos(unwrapped, other, expected, span);
         self.findings.expr_types.insert(span, info.ty.clone());
         info

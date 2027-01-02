@@ -80,10 +80,11 @@ impl Code<'_> {
                 return self.value_own(&own, &shape);
             }
         }
-        // All of it has to be there when it closes.
-        if let Type::Struct(name) = ty
-            && is_own
-            && self.registry.closes_itself(name)
+        // All of a value has to be there when it closes. And in a debug build, taking a large enum apart needs so much of the
+        // stack that there is no room for thousands of them inside each other.
+        if is_own
+            && let Type::Struct(name) | Type::Enum(name) = ty
+            && (self.registry.closes_itself(name) || is_split(&variants(self.registry, name)) && contains_itself(self.registry, name))
         {
             let of = self.ty(ty);
             return self.line(&format!("return copy_value[{of}](&value, level)"));
@@ -148,13 +149,15 @@ impl Code<'_> {
                 let item = self.value(ty, "item", true, 1);
                 self.line(&format!("all.push({item})\n}}\nreturn array_of(all)"));
             }
-            Shape::Members { key, value, is_map } => {
+            Shape::Members { key, value, each } => {
                 self.line(&format!("let given = value.{own}()"));
                 self.list_of(&a_member(), "0");
-                self.line(if *is_map { "for key, item in given.values {" } else { "for item in given.values {" });
-                let (name, place) = if *is_map { ("key", "item") } else { ("item.key", "item.value") };
-                let name = self.name(key, name, true);
-                let value = self.value(value, place, true, 1);
+                let is_map = *each == EachMember::Two;
+                self.line(if is_map { "for key, item in given.values {" } else { "for item in given.values {" });
+                let (name, place) = if is_map { ("key", "item") } else { ("item.key", "item.value") };
+                let is_own = *each != EachMember::Struct { is_pointer: true };
+                let name = self.name(key, name, is_own);
+                let value = self.value(value, place, is_own, 1);
                 self.line(&format!("all.push(member_of({name}, {value}))\n}}\nreturn object_of(all)"));
             }
         }

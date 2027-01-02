@@ -2068,8 +2068,17 @@ pub enum OwnForm {
     Value(TypeExpr),
     /// A list whose items come one after the other.
     Items(TypeExpr),
-    /// An object whose members do. A loop over a map gives the key and the value, any other loop a struct with both.
-    Members { key: TypeExpr, value: TypeExpr, is_map: bool },
+    /// An object whose members do.
+    Members { key: TypeExpr, value: TypeExpr, each: EachMember },
+}
+
+/// What a loop over the members of an object gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EachMember {
+    /// The key and the value, each by itself. That is a loop over a map.
+    Two,
+    /// A struct with both, or a pointer to one.
+    Struct { is_pointer: bool },
 }
 
 impl OwnForm {

@@ -9,7 +9,7 @@ use super::json::{self, JSON, Way};
 use super::*;
 use crate::ast::fmt_type;
 use crate::names::module_of;
-use crate::types::{CODABLE, DECODABLE, ENCODABLE, OwnForm, OwnHalf};
+use crate::types::{CODABLE, DECODABLE, ENCODABLE, EachMember, OwnForm, OwnHalf};
 
 const ENCODE: &str = "encode";
 const DECODE: &str = "decode";
@@ -197,7 +197,7 @@ impl<'p> ProgramChecker<'p> {
         match (way, name.name.as_str(), args.as_slice()) {
             (Way::Read, ITEMS, [item]) => Some(OwnForm::Items(item.clone())),
             (Way::Read, MEMBERS, [key, value]) => {
-                Some(OwnForm::Members { key: key.clone(), value: value.clone(), is_map: false })
+                Some(OwnForm::Members { key: key.clone(), value: value.clone(), each: EachMember::Struct { is_pointer: false } })
             }
             (Way::Write, LIST_OF | OBJECT_OF, [values]) => {
                 let form = looped(types, values, name.name == OBJECT_OF);
@@ -457,7 +457,7 @@ fn whole(form: &OwnForm) -> OwnForm {
     match &behind_pointers(ty).kind {
         TypeKind::List(item) => OwnForm::Items((**item).clone()),
         TypeKind::Map(key, value) => {
-            OwnForm::Members { key: (**key).clone(), value: (**value).clone(), is_map: true }
+            OwnForm::Members { key: (**key).clone(), value: (**value).clone(), each: EachMember::Two }
         }
         _ => form.clone(),
     }
@@ -621,7 +621,7 @@ fn looped(types: &Types, values: &TypeExpr, is_object: bool) -> Option<OwnForm> 
     match &of.kind {
         TypeKind::List(item) | TypeKind::Array { elem: item, .. } if !is_object => Some(OwnForm::Items(pointer(item))),
         TypeKind::Map(key, _) if !is_object => Some(OwnForm::Items(pointer(key))),
-        TypeKind::Map(key, value) => Some(OwnForm::Members { key: pointer(key), value: pointer(value), is_map: true }),
+        TypeKind::Map(key, value) => Some(OwnForm::Members { key: pointer(key), value: pointer(value), each: EachMember::Two }),
         _ => {
             let own = types.get(of.item_name()?)?;
             let next = own.function("next").filter(|f| f.has_self && f.params.len() == 1)?;
@@ -636,7 +636,8 @@ fn looped(types: &Types, values: &TypeExpr, is_object: bool) -> Option<OwnForm> 
                 let field = entry.fields.iter().find(|field| field.name.name == name)?;
                 Some(entry.for_types_of(of, &field.ty))
             };
-            Some(OwnForm::Members { key: field("key")?, value: field("value")?, is_map: false })
+            let each = EachMember::Struct { is_pointer: matches!(item.kind, TypeKind::Ref { .. }) };
+            Some(OwnForm::Members { key: field("key")?, value: field("value")?, each })
         }
     }
 }

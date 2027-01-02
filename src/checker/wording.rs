@@ -4,6 +4,7 @@
 use super::fitting::{Fit, plain_text};
 use super::json::{self, Way, is_json};
 use super::lending::pointed_at;
+use super::short_json::pointer_to_copy;
 use super::numbers::{becomes_number, is_lent, number_behind, without_signs};
 use super::stmts::is_assignable;
 use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
@@ -1322,6 +1323,9 @@ impl<'a> FnChecker<'a> {
         };
         if place != Span::default() {
             found = found.with_label(place, label).with_primary_label(types);
+        }
+        if let Some(change) = value.and_then(|value| pointer_to_copy(expected, &actual.ty, value)) {
+            return Diagnostic { change, ..found.with_help("make the JSON of a copy") };
         }
         let behind = value.and_then(Expr::behind_ref);
         let behind = behind.filter(|_| actual.ty == Type::make_ref(false, expected.clone()));

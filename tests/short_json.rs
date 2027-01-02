@@ -8,7 +8,7 @@ const RUN: &str = include_str!("programs/short_json_run.txt");
 
 #[test]
 fn a_value_becomes_the_same_json_that_stringify_writes() {
-    must_run(RUN, 15);
+    must_run(RUN, 20);
 }
 
 /// A text, a list or an object that is given to a `Json` closes with it, and only once.
@@ -26,7 +26,7 @@ fn nothing_is_left_and_nothing_closes_twice() {
 #[test]
 fn a_mistake_is_marked_at_its_value() {
     let all = programs(include_str!("programs/short_json_refused.txt"));
-    assert!(all.len() > 13);
+    assert!(all.len() > 30);
     let wrong = wrong_ones(&all, |name, code, want| {
         let out = Source::new(name, code).kraken(&["check"]);
         let found = text(&out.stderr);

@@ -1288,6 +1288,7 @@ KR_CALM extern KrStr kr_rt_text_to_lower(KrStrView s);
 KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
 KR_CALM extern KrParse kr_rt_parse_float(KrStrView s, double* out);
 KR_CALM extern double kr_rt_float_of_digits(uint64_t digits, size_t behind);
+KR_CALM extern double kr_rt_float_of_f32(float v);
 KR_CALM extern KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out);
 
 KR_CALM extern void kr_rt_stack_guard_start(void);
@@ -1421,6 +1422,7 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #define kr_text_to_upper kr_rt_text_to_upper
 #define kr_parse_float kr_rt_parse_float
 #define kr_float_of_digits kr_rt_float_of_digits
+#define kr_float_of_f32 kr_rt_float_of_f32
 #define kr_parse_digits kr_rt_parse_digits
 #define kr_stack_guard_start kr_rt_stack_guard_start
 #define kr_stack_guard_end kr_rt_stack_guard_end
@@ -2121,6 +2123,7 @@ KrStr kr_rt_text_to_lower(KrStrView s) { return kr_text_to_lower(s); }
 KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
 KrParse kr_rt_parse_float(KrStrView s, double* out) { return kr_parse_float(s, out); }
 double kr_rt_float_of_digits(uint64_t digits, size_t behind) { return kr_float_of_digits(digits, behind); }
+double kr_rt_float_of_f32(float v) { return kr_float_of_f32(v); }
 KrParse kr_rt_parse_digits(const uint8_t* at, size_t n, bool negative, int64_t* out) { return kr_parse_digits(at, n, negative, out); }
 
 void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }

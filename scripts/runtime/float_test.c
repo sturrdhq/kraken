@@ -1,5 +1,5 @@
 /* Writes many floats as text, one in each line. The Rust test makes the same floats and knows the right text.
- * Every f64 is also read again, and has to be the same one.
+ * Every f64 is also read again, and has to be the same one. Every f32 also becomes the f64 with the same digits.
  *
  *   float_test f32 FROM STEP COUNT    the floats with the bits FROM, FROM + STEP and so on
  *   float_test f64 SEED COUNT         random bits, and random numbers with a few digits
@@ -29,7 +29,16 @@ int main(int argc, char** argv) {
         for (uint64_t left = strtoull(argv[4], NULL, 10); left > 0; left--, bits += step) {
             float v;
             memcpy(&v, &bits, sizeof(v));
-            put(text, kr_fmt_f32(v, text));
+            size_t n = kr_fmt_f32(v, text);
+            put(text, n);
+            /* The same number as by way of the text. */
+            double same = kr_float_of_f32(v), read = 0;
+            if (isfinite(v) ? kr_parse_float((KrStrView){text, n}, &read) != KR_PARSE_OK || memcmp(&same, &read, sizeof(read)) != 0
+                            : isfinite(same)) {
+                text[n] = 0;
+                fprintf(stderr, "%s becomes %.17g\n", (const char*)text, same);
+                return 1;
+            }
         }
         return 0;
     }

@@ -267,6 +267,9 @@ fn plain_end(_text: &str, start: usize) -> usize { return start }
 /// The nearest float to the number that `digits` make, with the last `behind` of them behind the point.
 fn nearest_float(_digits: u64, _behind: usize) -> float { return 0.0 }
 
+/// The float that is written with the same digits: 0.1 stays 0.1. By itself, it would be 0.10000000149011612.
+fn same_digits(value: f32) -> float { return value as float }
+
 /// A copy that only has as much memory as it needs. Then `out` is empty, but keeps its own memory.
 fn take_copy(out: &mut str) -> str { return (*out).copy() }
 

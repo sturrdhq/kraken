@@ -15,6 +15,7 @@ use super::generics::Rewrite;
 use super::json::JSON;
 use super::numbers::{count_pointers, number_behind, with_stars};
 use super::stmts::is_assignable;
+use super::written::{Edits, around, copied, with_sign};
 use super::quoted::{copied_by, gives_only_quoted, needs_copy, points_to_text};
 use super::*;
 
@@ -22,6 +23,13 @@ use super::*;
 pub(super) const FIRST_PLACE: usize = 1 << 21;
 /// The variable with the value before an `else`. No other name has this sign.
 const FOUND: &str = "#found";
+
+/// Where a `none` stands beside a `Json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Beside {
+    InList,
+    AfterElse,
+}
 
 /// True for a part of these calls. Nobody has written it, so no message can name it.
 pub(super) fn is_written(span: Span) -> bool {
@@ -42,7 +50,7 @@ pub(super) enum Part {
     Name { stars: usize },
     /// Both sides of `a else b` for themselves, because they have different types. This is what `a` gives. `b` is noted at
     /// its own place. `fails` is true if `a` has an error and not `none`.
-    Else { found: Given, fails: bool },
+    Else { found: Box<Part>, fails: bool },
 }
 
 /// How a value is given to one of the functions.
@@ -247,11 +255,39 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// The type to expect of the `fallback` in `a else fallback`, if that is a `Json` although `a` gives a `found`.
+    /// The type to expect of the `fallback` in `a else fallback`, if it can be a `Json`. `a` gives a `found`.
     pub(super) fn json_after_else(&self, expected: Option<&Type>, found: &Type, fallback: Option<&Expr>) -> Option<Type> {
-        let is_other = expected.is_some_and(wants_json) && !found.is_error() && !wants_json(found);
-        let only_json = |value: &Expr| matches!(value.kind, ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Literal(Literal::None));
-        (is_other && fallback.is_some_and(only_json)).then(json)
+        if *found == json() {
+            // Without a type that says `Json`, a `none` in the fallback stays one, so that `none_beside_json` finds it.
+            let wanted = if expected == Some(found) { json() } else { Type::Optional(Box::new(json())) };
+            return Some(wanted);
+        }
+        // Two texts stay one value. Anything else is a `Json` for itself, as in an `if`.
+        let is_text = |value: &Expr| matches!(value.kind, ExprKind::Literal(Literal::Str(_)) | ExprKind::Format(_));
+        let are_texts = found.is_text() && fallback.is_some_and(is_text);
+        expected.filter(|ty| wants_json(ty) && !found.is_error() && !are_texts && fallback.is_some()).cloned()
+    }
+
+    /// Refuses a `value` that can be `none` beside a `Json`, where no type says what is needed: `[data, none]`. It can be null
+    /// or no value. `so_far` is the type of the values before it.
+    pub(super) fn none_beside_json(&mut self, so_far: &Type, info: &mut ExprInfo, value: &Expr, beside: Beside) -> bool {
+        if *so_far != json() || !matches!(info.ty, Type::Optional(_)) {
+            return false;
+        }
+        let is_alone = matches!(value.kind, ExprKind::Literal(Literal::None));
+        let what = if is_alone { "this `none`" } else { "a `none` from here" };
+        let help = match beside {
+            Beside::InList => "say with a type what these are: with `Json` it is null, and with `Json?` no value",
+            Beside::AfterElse if is_alone => "for null, put the value into a variable that is a `Json` first. For no value, leave out the `else`",
+            Beside::AfterElse => "for null, put the value into a variable that is a `Json` first. For no value, use an `if let`",
+        };
+        let found = Diagnostic::error(format!("{what} could mean two things"), value.span)
+            .with_code("two-meanings")
+            .with_note("no value at all, or a null in the JSON")
+            .with_help(help);
+        self.report(found);
+        *info = ExprInfo { diverges: info.diverges, ..ExprInfo::error() };
+        true
     }
 
     /// Makes both sides of `a else b` a `Json`, if one is needed and they have different types. `found` is the value that
@@ -264,19 +300,23 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> Option<ExprInfo> {
         let wanted = expected.filter(|ty| wants_json(ty) && !found.ty.is_error() && !wants_json(&found.ty))?;
-        if is_assignable(self.registry, &found.ty, &other.ty) {
+        // `.copy()` of what is a pointer itself still gives a pointer, but the program says that it wants a copy.
+        let is_copied = only_points(&found.ty) && copied_by(before).is_some();
+        if !is_copied && is_assignable(self.registry, &found.ty, &other.ty) {
             return None;
         }
-        let Some(given) = Given::any(&found.ty).filter(|_| !only_points(&found.ty)) else {
+        let given = Given::any(&found.ty).filter(|_| !only_points(&found.ty)).map(Part::Value);
+        let given = given.or_else(|| is_copied.then(|| Part::Copied { stars: count_pointers(&found.ty) }));
+        let Some(given) = given else {
             let wrong = match only_points(&found.ty) {
                 true => needs_copy(&json(), &found.ty, before),
-                false => self.wrong_type(&json(), found, None, before.span, Wanted::Here),
+                false => self.wrong_type(&json(), found, Some(before), before.span, Wanted::Here),
             };
             self.report(wrong);
             return Some(ExprInfo::error());
         };
         self.check_value_type(wanted, other, fallback);
-        Some(self.is_part(span, Part::Else { found: given, fails }))
+        Some(self.is_part(span, Part::Else { found: Box::new(given), fails }))
     }
 }
 
@@ -294,6 +334,23 @@ fn copied_from(kind: ExprKind) -> Result<Expr, ExprKind> {
 /// Whether `expr` is a text in quotes or formatted text. Both become a `str` where one is needed.
 fn gives_text(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Format(_)) || gives_only_quoted(expr)
+}
+
+/// How a copy of `value`, which is an `actual`, becomes a `Json` that an `expected` can point to. None if it is something else.
+pub(super) fn pointer_to_copy(expected: &Type, actual: &Type, value: &Expr) -> Option<Edits> {
+    let Type::Ref { mutable: false, inner } = expected else { return None };
+    let can_be_one = wants_json(inner) && !wants_json(actual.behind_pointers()) && Given::any(actual.behind_pointers()).is_some();
+    can_be_one.then(|| match &value.kind {
+        ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr: inner } => with_sign_and_copy(value.span, inner),
+        _ => around(value, "&", ".copy()"),
+    })
+}
+
+/// `&x.copy()` for the `&x` or `&mut x` at `span`.
+fn with_sign_and_copy(span: Span, inner: &Expr) -> Edits {
+    let mut change = with_sign(span, inner, "&");
+    change.extend(copied(inner));
+    change
 }
 
 /// The mistake of an optional where a `wanted` is needed, which is a `Json?`.
@@ -386,11 +443,15 @@ impl Rewrite for ShortJson<'_> {
 
 impl ShortJson<'_> {
     /// `if let found = before { found } else { other }`, where `found` becomes a `Json`.
-    fn either(&mut self, before: Expr, given: &Given, error: Option<Ident>, other: Block, span: Span) -> Expr {
+    fn either(&mut self, before: Expr, given: &Part, error: Option<Ident>, other: Block, span: Span) -> Expr {
         let of = before.span;
         let name = Ident::new(FOUND.to_string(), self.places.place(of));
         let found = self.expr(ExprKind::Ident(FOUND.to_string()), of);
-        let found = self.give(found, given);
+        let found = match given {
+            Part::Copied { stars } => self.read("copy_of", found, *stars, of),
+            Part::Value(given) => self.give(found, given),
+            _ => found,
+        };
         let then_branch = self.block(found);
         let cond = ExprKind::Let { mutable: false, name, ty: None, value: Box::new(before) };
         let cond = Box::new(self.expr(cond, of));

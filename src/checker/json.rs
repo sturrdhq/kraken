@@ -21,7 +21,7 @@ use crate::parser;
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
 use crate::types::{
-    CODABLE, DECODABLE, ENCODABLE, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, OwnJson, Type, TypeRegistry,
+    CODABLE, DECODABLE, ENCODABLE, EachMember, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, OwnJson, Type, TypeRegistry,
     VariantDef,
 };
 
@@ -308,7 +308,7 @@ fn can_be_none(ty: &Type) -> bool {
 enum Shape {
     Value(Type),
     Items(Type),
-    Members { key: Type, value: Type, is_map: bool },
+    Members { key: Type, value: Type, each: EachMember },
 }
 
 impl Shape {
@@ -338,8 +338,8 @@ fn own<'r>(registry: &'r TypeRegistry, name: &str, way: Way) -> Option<Own<'r>> 
     let shape = match form {
         OwnForm::Value(ty) => Shape::Value(known(ty)),
         OwnForm::Items(item) => Shape::Items(known(item)),
-        OwnForm::Members { key, value, is_map } => {
-            Shape::Members { key: known(key), value: known(value), is_map: *is_map }
+        OwnForm::Members { key, value, each } => {
+            Shape::Members { key: known(key), value: known(value), each: *each }
         }
     };
     Some(Own::By(half, shape))
@@ -1744,7 +1744,7 @@ impl<'r> Code<'r> {
         self.flush();
         let own = self.own(half);
         self.line(&format!("let given = value.{own}()\nlet mut is_first = true"));
-        let is_map = matches!(shape, Shape::Members { is_map: true, .. });
+        let is_map = matches!(shape, Shape::Members { each: EachMember::Two, .. });
         self.line(if is_map { "for key, item in given.values {" } else { "for item in given.values {" });
         self.next_one();
         match shape {

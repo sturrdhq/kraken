@@ -97,7 +97,7 @@ fn main() {
     let data: Json = ["a": [1, twice]]
     print(data.to_text())
 }
-//> type mismatch: expected `std/json.Json`, found `fn(int) -> int`
+//> JSON has nothing for a `fn(int) -> int`, so it can't be written as JSON
 
 === a_variable_behind_a_pointer_to_a_json
 import { Json } from "std/json"
@@ -138,3 +138,172 @@ fn main() {
     print(data.to_text())
 }
 //> type mismatch: expected `std/json.Json`
+
+=== a_json_before_else_needs_a_copy
+import { Json } from "std/json"
+
+fn answer(body: &Json) -> Json { return ["name": body.get("name") else none] }
+
+fn main() { print(answer(&["name": "a"]).to_text()) }
+//> type mismatch: expected `std/json.Json`, found `&std/json.Json`
+//> a `Json` has values of its own, and a `&std/json.Json` only points to one
+//> fn answer(body: &Json) -> Json { return ["name": body.get("name").copy() else none] }
+
+=== none_after_a_json_that_can_be_missing
+import { Json } from "std/json"
+
+fn find(n: int) -> Json? { return n > 0 ? n : none }
+
+fn answer(n: int, yes: bool) -> Json? { return find(n) else (yes ? "a" : none) }
+
+fn main() { print(answer(0, true)) }
+//> a `none` from here could mean two things
+//> no value at all, or a null in the JSON
+//> for null, put the value into a variable that is a `Json` first. For no value, use an `if let`
+
+=== none_after_a_json_and_no_type
+import { Json } from "std/json"
+
+fn find(n: int) -> Json? { return n > 0 ? n : none }
+
+fn main() { let a = find(1) else none
+    print(a) }
+//> this `none` could mean two things
+//> for null, put the value into a variable that is a `Json` first. For no value, leave out the `else`
+
+=== none_at_the_end_of_an_else_block
+import { Json } from "std/json"
+
+fn read(n: int) -> Json fails str { if n < 1 { fail "low" }
+    return n }
+
+fn main() { let a = read(1) else e { print(e)
+        none }
+    print(a) }
+//> this `none` could mean two things
+
+=== none_beside_a_json
+import { Json } from "std/json"
+
+fn main() { let data: Json = 1
+    print([data, none]) }
+//> this `none` could mean two things
+//> say with a type what these are: with `Json` it is null, and with `Json?` no value
+
+=== none_beside_a_json_in_a_map
+import { Json } from "std/json"
+
+fn main() { let data: Json = 1
+    print(["a": data, "b": none]) }
+//> this `none` could mean two things
+//> say with a type what these are: with `Json` it is null, and with `Json?` no value
+
+=== an_optional_where_an_optional_json_is_needed
+import { Json } from "std/json"
+
+fn answer(name: str?) -> Json? { return name }
+
+fn main() { print(answer("a")) }
+//> type mismatch: expected `std/json.Json?`, found `str?`
+//> an empty one could mean two things here: no value at all, or a null in the JSON
+
+=== an_own_struct_behind_a_pointer
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn answer(user: &User) -> Json { return ["user": user] }
+
+fn main() { print(answer(&User(name: "a"))) }
+//> type mismatch: expected `std/json.Json`, found `&User`
+//> a `Json` has values of its own, and a `&User` only points to one
+//> fn answer(user: &User) -> Json { return ["user": user.copy()] }
+
+=== a_list_behind_a_pointer
+import { Json } from "std/json"
+
+struct User { tags: [str] }
+
+fn answer(user: &User) -> Json { return ["tags": &user.tags] }
+
+fn main() { print(answer(&User(tags: []))) }
+//> type mismatch: expected `std/json.Json`, found `&[str]`
+//> fn answer(user: &User) -> Json { return ["tags": user.tags.copy()] }
+
+=== what_a_map_has_can_be_copied_if_it_is_there
+import { Json } from "std/json"
+
+fn answer(names: &[str: str]) -> Json { return ["a": names.get("a")] }
+
+fn main() { print(answer(&["a": "b"])) }
+//> type mismatch: expected `std/json.Json`, found `&str?`
+//> copy the text, if there is one:
+//> fn answer(names: &[str: str]) -> Json { return ["a": names.get("a").copy()] }
+
+=== an_own_value_that_is_used_later
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn main() { let user = User(name: "a")
+    let data: Json = ["user": user]
+    print(user.name, data) }
+//> `user` was already moved
+
+=== a_function_has_no_json
+import { Json } from "std/json"
+
+fn number() -> int { return 3 }
+
+fn main() { let data: Json = ["run": number]
+    print(data) }
+//> JSON has nothing for a `fn() -> int`, so it can't be written as JSON
+
+=== a_field_without_json
+import { Json } from "std/json"
+
+struct Work { name: str, run: fn() -> int }
+
+fn answer(work: Work) -> Json { return ["work": work] }
+
+fn main() { print(answer(Work(name: "a", run: || 1))) }
+//> `Work` can't be written as JSON because of its field `run`
+//> JSON has nothing for a `fn() -> int`
+
+=== a_variable_where_a_pointer_to_a_json_is_needed
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() { let user = User(name: "a")
+    show(&user) }
+//> type mismatch: expected `&std/json.Json`, found `&User`
+//> make the JSON of a copy:
+//>     show(&user.copy()) }
+
+=== a_name_that_is_no_text
+import { Json } from "std/json"
+
+fn main() { let data: Json = [1.5: 1]
+    print(data) }
+//> type mismatch: expected `str`, found `float`
+//> fn main() { let data: Json = [f"{1.5}": 1]
+
+=== two_kinds_of_none
+import { Json } from "std/json"
+
+fn answer(n: int??) -> Json { return n }
+
+fn main() { print(answer(none)) }
+//> a `int??` has two kinds of `none`, and JSON only has `null`, so it can't be written as JSON
+
+=== a_type_without_a_limit
+import { Json } from "std/json"
+import "std/json"
+
+fn answer[T: Equatable, U](a: T, b: U) -> Json { return ["same": a == a, "b": a] }
+
+fn main() { print(answer(1, 2)) }
+//> no limit says that a `T` has JSON

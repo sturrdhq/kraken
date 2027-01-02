@@ -487,3 +487,226 @@ fn main() {
 //> {"first":"<a>","second":"ok 0","third":["<b>"]}
 //> close a
 //> {"error":"stop"}
+
+=== each side of an else is a json for itself
+import { Json } from "std/json"
+
+enum Wrong { Low, High }
+
+fn number(n: int) -> int? { return n > 0 ? n : none }
+
+fn word(n: int) -> str? { return n > 0 ? "w" : none }
+
+fn load(n: int) -> int fails Wrong {
+    if n < 1 { fail Wrong.Low }
+    if n > 9 { fail Wrong.High }
+    return n
+}
+
+fn answer(n: int) -> Json { return load(n) else e { when e { Wrong.Low { 0 } Wrong.High { "too high" } } } }
+
+fn of(n: int, yes: bool) -> Json { return number(n) else (yes ? 5 : "a") }
+
+fn maybe(n: int, yes: bool) -> Json? { return number(n) else (yes ? "a" : none) }
+
+fn say(x: Json?) { if let x = x { print(x.to_text()) } else { print("no value") } }
+
+fn main() {
+    print(answer(0).to_text(), answer(5).to_text(), answer(10).to_text())
+    print(of(0, true).to_text(), of(0, false).to_text(), of(1, true).to_text())
+    let a: Json = [number(0) else word(0) else none, number(0) else word(1) else none, number(2) else word(1) else "c"]
+    let b: Json = [word(0) else 18446744073709551615, number(0) else { if word(0) != none { [1] } else { ["x": none] } }]
+    print(a.to_text(), b.to_text())
+    say(maybe(0, true))
+    say(maybe(0, false))
+    say(maybe(1, false))
+    say(number(0) else none)
+}
+//> 0 5 "too high"
+//> 5 "a" 1
+//> [null,"w",2] [18446744073709551615,{"x":null}]
+//> "a"
+//> no value
+//> 1
+//> no value
+
+=== own structs, enums, lists and maps
+import { Json } from "std/json"
+import "std/json"
+
+enum Level { Low, High }
+
+enum Shape { Circle(r: float, name: str), Dot, Box(int, str) }
+
+struct Day { year: int, month: int }
+
+impl json.Encodable for Day {
+    fn encode(&self) -> str { return f"{self.year}-{self.month:02}" }
+}
+
+struct Pair[A, B] { a: A, b: B }
+
+struct User {
+    name: str
+    age: int?
+    tags: [str]
+    more: str?
+    level: Level
+    day: Day
+    shapes: [Shape]
+    points: [str: float]
+    days: [Day: f32]
+    pair: Pair[u64, [bool]]
+}
+
+fn user() -> User {
+    return User(
+        name: "Kai", age: none, tags: ["x", "y"], more: "m", level: Level.High, day: Day(year: 2027, month: 1),
+        shapes: [Shape.Circle(1.5, "c"), Shape.Dot, Shape.Box(3, "b")], points: ["a": 0.5], days: [Day(year: 1, month: 2): 0.1],
+        pair: Pair(a: 18446744073709551615, b: [true, false]),
+    )
+}
+
+fn answer(user: &User, tags: &[str]) -> Json { return ["user": user.copy(), "tags": tags.copy(), "size": tags.len()] }
+
+fn main() {
+    let one = user()
+    let text = json.stringify(&one)
+    let read: Json = one.copy()
+    print(read.to_text())
+    let taken: Json = one
+    print(read.to_text() == text, taken.to_text() == text, read == taken)
+    let more = answer(&user(), &["p"])
+    print((more.get("user") else &none) == &read, (more.get("tags") else &none) == &["p"])
+    let names: [str: str] = ["a": "b"]
+    let id = 7
+    let day = Day(year: 2, month: 3)
+    let all: Json = ["a": names.get("a").copy(), "b": names.get("b").copy(), id: [[1, 2], [3]], day: &id, Level.Low: Level.High]
+    print(all.to_text())
+    let n: int? = none
+    let other: Json = ["n": n, "x": [0; 3], "shape": Shape.Box(1, "q"), "data": all.get("a").copy(), "q": Pair(a: [1], b: true)]
+    print(other.to_text())
+    let found: [int]? = none
+    let last: [Json] = [found else ["none": true], [str("x")], n == none]
+    print(json.stringify(&last))
+}
+//> {"name":"Kai","age":null,"tags":["x","y"],"more":"m","level":"High","day":"2027-01","shapes":[{"type":"Circle","r":1.5,"name":"c"},{"type":"Dot"},{"type":"Box","value":[3,"b"]}],"points":{"a":0.5},"days":{"1-02":0.1},"pair":{"a":18446744073709551615,"b":[true,false]}}
+//> true true true
+//> true true
+//> {"a":"b","b":null,"7":[[1,2],[3]],"2-03":7,"Low":"High"}
+//> {"n":null,"x":[0,0,0],"shape":{"type":"Box","value":[1,"q"]},"data":"b","q":{"a":[1],"b":true}}
+//> [{"none":true},["x"],true]
+
+=== own values that close, and pointers in them
+import { Json } from "std/json"
+import "std/json"
+
+struct Door {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum Way { In(door: Door), Out }
+
+struct House { doors: [Door], main: Door?, way: Way, name: str }
+
+struct Point { x: int, y: str }
+
+struct View { name: &str, all: [&str], point: &Point }
+
+struct Queue { all: [Point] }
+
+impl json.Encodable for Queue {
+    fn encode(&self) -> json.ObjectOf[QueueIter] { return json.ObjectOf(QueueIter(all: &self.all, at: 0)) }
+}
+
+struct Entry { key: str, value: Point }
+
+struct QueueIter {
+    all: &[Point]
+    at: usize
+
+    fn next(&mut self) -> Entry? {
+        if self.at == self.all.len() { return none }
+        self.at += 1
+        let point = self.all[self.at - 1].copy()
+        return Entry(key: f"p{self.at}", value: point)
+    }
+}
+
+fn both[T: json.Encodable](x: T, y: &T) -> Json { return ["x": x, "y": y.copy()] }
+
+fn door(name: str) -> Door { return Door(name: name) }
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() {
+    let a: Json = door("a")
+    print(a.to_text())
+    let house = House(doors: [door("b"), door("c")], main: door("d"), way: Way.In(door: door("e")), name: "h")
+    let b: Json = house
+    print(b.to_text())
+    let p = Point(x: 1, y: "y")
+    let view = View(name: "v", all: ["a", "b"], point: &p)
+    show(&view.copy())
+    let c: Json = [view, [str("x"), str("y")]]
+    show(&c)
+    show(&both(str("a"), &str("b")))
+    show(&3)
+    show(&Queue(all: [p.copy(), p]))
+}
+//> close a
+//> {"name":"a"}
+//> close b
+//> close c
+//> close d
+//> close e
+//> {"doors":[{"name":"b"},{"name":"c"}],"main":{"name":"d"},"way":{"type":"In","door":{"name":"e"}},"name":"h"}
+//> {"name":"v","all":["a","b"],"point":{"x":1,"y":"y"}}
+//> [{"name":"v","all":["a","b"],"point":{"x":1,"y":"y"}},["x","y"]]
+//> {"x":"a","y":"b"}
+//> 3
+//> {"p1":{"x":1,"y":"y"},"p2":{"x":1,"y":"y"}}
+
+=== copies of what only points to something
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn main() {
+    let words = ["a": "x"]
+    let user = User(name: "u")
+    let users: [str: &User] = ["u": &user]
+    let a: Json = [words.get("a").copy() else none, words.get("b").copy() else none, words.get("b").copy() else "no", words.get("a").copy()]
+    print(a.to_text())
+    let b: Json = [users.get("u").copy() else none, users.get("x").copy() else [1], users.get("u").copy(), users["u"].copy()]
+    print(b.to_text())
+}
+//> ["x",null,"no","x"]
+//> [{"name":"u"},[1],{"name":"u"},{"name":"u"}]
+
+=== values far inside each other
+import { Json } from "std/json"
+
+struct Tree { n: int, kids: [Tree] }
+
+enum Big {
+    A(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int, k: int, l: str)
+    B(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int, k: int, l: str)
+    C(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int, k: int, l: [Big])
+}
+
+fn main() {
+    let mut one = Tree(n: 0, kids: [])
+    for i in 1..2400 { one = Tree(n: i, kids: [one]) }
+    let tree: Json = one
+    print(tree.to_text().len())
+    let mut big = Big.A(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, "l")
+    for i in 0..200 { big = Big.C(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, [big]) }
+    let copied: Json = big.copy()
+    let moved: Json = big
+    print(copied == moved, moved.to_text().len())
+}
+//> 46890
+//> true 17488

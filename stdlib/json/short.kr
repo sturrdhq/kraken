@@ -48,12 +48,8 @@ fn u128_of(value: u128) -> Json {
 // lint: allow(unused-function)
 fn num_of(value: float) -> Json { return Json.Num(value) }
 
-/// 0.1 stays 0.1. As a `float`, it would be 0.10000000149011612.
 // lint: allow(unused-function)
-fn num32_of(value: f32) -> Json {
-    if !value.is_finite() { return Json.Num(value as float) }
-    return Json.Num(f"{value}".parse_float() else value as float)
-}
+fn num32_of(value: f32) -> Json { return Json.Num(same_digits(value)) }
 
 /// Makes a `Json` of any value, and takes it apart for that. So its texts move. The JSON is the same as from `stringify`.
 // lint: allow(unused-function)
