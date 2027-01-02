@@ -41,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fsuid.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
@@ -797,12 +798,34 @@ static void give_data(void) {
     close(in);
 }
 
-/* Lets the group of the package index use one file of its database. Says no if there is something else in its place. */
-static bool give_to_group(int in, const char* name, bool make) {
+/* Root, or a user of the system that Pier runs on. The users of the website and of the jobs have larger numbers. */
+static bool is_of_system(uid_t uid) { return uid < PACKAGES_GROUP; }
+
+/* Changes who can open something, as its owner: others need a right of root that the launcher doesn't keep. So it never
+ * has to belong to root, and its owner can't lose it, even if the launcher is killed in here. */
+static bool chmod_as(uid_t owner, int fd, mode_t mode) {
+    int dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+    setfsuid(owner);
+    bool good = fchmod(fd, mode) == 0;
+    int why = errno;
+    setfsuid(0);
+    /* It has no other way to say that it failed: a user that can't exist changes nothing, and it returns the one before. */
+    if (setfsuid((uid_t)-1) != 0) give_up("setfsuid");
+    /* Linux takes this from a process that changes its user. */
+    if (prctl(PR_SET_DUMPABLE, dumpable == 1, 0, 0, 0) != 0) give_up("PR_SET_DUMPABLE");
+    errno = why;
+    return good;
+}
+
+/* Lets everybody who can enter the folder of the package index use one file of its database: the website, and Pier, which
+ * saves it. Says no if there is something else in its place. A new file belongs to `owner`. */
+static bool share_file(int in, const char* name, bool make, uid_t owner) {
     if (make) {
         int new = openat(in, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (new < 0 && errno != EEXIST) return false;
+        bool given = new < 0 || fchown(new, owner, (gid_t)-1) == 0;
         if (new >= 0) close(new);
-        else if (errno != EEXIST) return false;
+        if (!given) return false;
     }
     /* Everything goes through the open file and not its name, because another version of the website can be running. */
     int fd = openat(in, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -814,12 +837,12 @@ static bool give_to_group(int in, const char* name, bool make) {
         close(fd);
         return true;
     }
-    if (good && (!S_ISREG(st.st_mode) || st.st_nlink != 1 || !was_of_site(st.st_uid))) {
+    if (good && (!S_ISREG(st.st_mode) || st.st_nlink != 1 || !(is_of_system(st.st_uid) || was_of_site(st.st_uid)))) {
         errno = EPERM;
         good = false;
     }
-    /* First the owner: only the owner of a file may change who can open it. */
-    good = good && fchown(fd, 0, PACKAGES_GROUP) == 0 && fchmod(fd, 0660) == 0;
+    /* SQLite gives the files that it makes beside the database the same rights. */
+    good = good && chmod_as(st.st_uid, fd, 0666);
     int why = errno;
     close(fd);
     errno = why;
@@ -853,19 +876,21 @@ static void give_packages(void) {
     struct stat st;
     good = in >= 0 && fstat(in, &st) == 0;
     /* A folder such as /tmp is for everybody, and has to stay that way. */
-    if (good && (st.st_uid != 0 || (st.st_mode & S_ISVTX) != 0)) {
+    if (good && (!is_of_system(st.st_uid) || (st.st_mode & S_ISVTX) != 0)) {
         errno = EPERM;
         good = false;
     }
-    /* New files in the folder get its group. Linux only lets a member of the group say so. */
+    /* Pier makes the folder for a user of its own, and open to everybody. Its owner stays, because Pier also saves the
+     * database. Everybody else is locked out, except for the group of the website. This happens at each start, because
+     * Pier could open the folder again. New files get the group of the folder: only a member can say so. */
     gid_t group = PACKAGES_GROUP;
-    good = good && setgroups(1, &group) == 0 && fchown(in, 0, group) == 0 && fchmod(in, 02770) == 0;
+    good = good && setgroups(1, &group) == 0 && fchown(in, (uid_t)-1, group) == 0 && chmod_as(st.st_uid, in, 02770);
     static const char* const MORE[] = {"", "-wal", "-shm", "-journal"};
     const char *what = good ? "" : "the folder of ", *more = "";
     for (size_t i = 0; good && i < COUNT(MORE); i++) {
         more = MORE[i];
         snprintf(file, sizeof(file), "%s%s", name, more);
-        good = give_to_group(in, file, i == 0);
+        good = share_file(in, file, i == 0, st.st_uid);
     }
     int why = errno;
     if (in >= 0) close(in);
