@@ -167,6 +167,13 @@ pub struct Call {
         return call.header("content-type", content_type)
     }
 
+    /// Returns the list with the bytes that `body` took, or an empty one without a body. A program that sends many large
+    /// pieces can fill the same list again, and doesn't need new memory for each of them.
+    pub fn take_body(self) -> [u8] {
+        let mut call = self
+        return replace(&mut call.body, [])
+    }
+
     /// How long all of it can take, with redirects. It is 60 seconds if you say nothing, and a negative number means no
     /// limit.
     pub fn timeout_ms(self, ms: int) -> Call {
