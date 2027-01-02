@@ -223,10 +223,10 @@ pub enum Json {
         when self {
             Object(members) {
                 let last = place_of(members, name) else { return none }
-                let found = members.remove(last).value
+                let found = members.remove(last) else { return none }
                 // Most objects have each name once.
                 if let _ = place_of(members, name) { members.retain(|member| &member.name != name) }
-                return found
+                return found.value
             }
             _ { return none }
         }
@@ -278,7 +278,7 @@ fn place_of(members: &[Member], name: &str) -> usize? {
     return none
 }
 
-/// An empty list that nobody has to keep. The compiler writes this function, see `write_std_function`.
+/// An empty list that nobody has to keep. The compiler writes this function, see `try_emit_std_runtime_fn`.
 fn nothing[T]() -> &[T] { return nothing() }
 
 fn wrong_kind(data: &Json, method: &str, wanted: &str) {
