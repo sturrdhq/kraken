@@ -383,6 +383,13 @@ impl Mine for Plain {
     fn equals(&self, other: &Plain) -> bool { return false }
 }
 
+struct Here { x: int }
+
+impl Mine for Here {
+    fn string(&self) -> str { return "mine" }
+    fn equals(&self, other: &Here) -> bool { return false }
+}
+
 impl Mine for int {
     fn string(&self) -> str { return "mine" }
     fn equals(&self, other: &int) -> bool { return false }
@@ -406,6 +413,7 @@ fn main() {
     print(text(&a), same(&a, &b), same_by_value(&a, &b))
     print(mine(&a))
     print(text(&Plain(x: 1)), same(&Plain(x: 1), &Plain(x: 1)), mine(&Plain(x: 1)))
+    print(text(&Here(x: 1)), same(&Here(x: 1), &Here(x: 1)), mine(&Here(x: 1)), Here(x: 1).string())
     print(text(&5), same(&5, &5), mine(&5))
 }
 --- shapes/shapes.kr
@@ -422,4 +430,5 @@ pub fn spot(x: int, note: int) -> Spot { return Spot(x: x, note: note) }
 //> Spot(x: 1, note: 2) true true
 //> mine false
 //> Plain(x: 1) true mine false
+//> Here(x: 1) true mine false mine
 //> 5 true mine false
