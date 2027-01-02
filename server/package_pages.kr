@@ -8,7 +8,7 @@ import { Package, PackageLinks, PackagePage, PagePlace, harmless } from "std/doc
 import escape_html from "std/markdown"
 import "std/os"
 import "std/sync"
-import { Mutex } from "std/sync"
+import { Channel, Mutex } from "std/sync"
 import { Values, fill } from "std/template"
 import { api_answer, api_error, error_page, html_answer, redirect } from "website"
 
@@ -17,6 +17,9 @@ const MOST_SHOWN: int = 50
 const MOST_FOUND: int = 20
 
 const MOST_WORDS_BYTES: usize = 200
+
+/// How long a visitor waits while the pages of others are made.
+const MOST_WAIT_MS: int = 10000
 
 /// How many versions stand on the first page of a package.
 const MOST_OLD: usize = 30
@@ -39,6 +42,9 @@ pub struct PackagePages {
     router: Router[Goal]
     // Somebody who sends an address counts the free places first, so only one at a time can do that.
     sending: Mutex[int]
+    // Has a value while the page of a package is made. So only one is made at a time: a large one needs up to 30 MB for
+    // that, and the container has 1 GB for everything.
+    making: Channel[bool]
     page_template: str
     list_template: str
     github: str
@@ -65,6 +71,7 @@ pub struct PackagePages {
             packages: packages,
             router: router,
             sending: sync.mutex(0),
+            making: sync.channel(1),
             page_template: page_template,
             list_template: list_template,
             github: str(github),
@@ -215,8 +222,35 @@ pub struct PackagePages {
         let release = releases.find(|one| one.version == version) else {
             return error_page(request, Status.NotFound)
         }
-        let content = (try self.packages.content(&key, &version)) else {
-            return self.broken(&up, &known, release)
+        self.making.sender.send_timeout(true, MOST_WAIT_MS) else {
+            return error_page(request, Status.ServiceUnavailable)
+        }
+        // The next one gets its turn in any case, also after an error or a panic.
+        let done = sync.catch_panic(
+            || self.made(request, &wanted, &up, &known, &releases, release, &state, now) else err {
+                os.eprint(&f"packages: {err}")
+                error_page(request, Status.InternalServerError)
+            },
+        )
+        let _ = self.making.receiver.recv()
+        return done else { error_page(request, Status.InternalServerError) }
+    }
+
+    // The page itself, from the JSON of the version.
+    fn made(
+        &self,
+        request: &Request,
+        wanted: &Wanted,
+        up: &str,
+        known: &Known,
+        releases: &[Release],
+        release: &Release,
+        state: &State,
+        now: int,
+    ) -> Response fails str {
+        let version = &release.version
+        let content = (try self.packages.content(&wanted.address.key(), version)) else {
+            return self.broken(up, known, release)
         }
         let package = try Package.read(&content)
         let own = f"{up}packages/{known.address}/{version}/"
@@ -228,20 +262,16 @@ pub struct PackagePages {
         )
         let shown = Shown(
             package: &package,
-            known: &known,
-            releases: &releases,
+            known: known,
+            releases: releases,
             links: &links,
-            up: &up,
+            up: up,
             now: now,
         )
         if wanted.module.is_empty() {
-            let mut page = package.overview(
-                &links,
-                &shown.notes(release, &state),
-                &shown.versions(),
-            )
+            let mut page = package.overview(&links, &shown.notes(release, state), &shown.versions())
             page.places.push(PagePlace(id: str("-versions"), title: str("Versions")))
-            return try self.package_page(&shown, &page, "", is_busy(&state))
+            return try self.package_page(&shown, &page, "", is_busy(state))
         }
         let page = package.module(&wanted.module, &links) else {
             return error_page(request, Status.NotFound)
@@ -846,4 +876,31 @@ fn check_versions() fails str {
 
 test "a package has a page for each version and module" {
     check_versions() else err { assert(false, &err) }
+}
+
+// Only one page is made at a time, so one that fails mustn't keep its place.
+fn check_turns() fails str {
+    let pages = try test_pages()
+    let facts = Facts(
+        name: str("x"),
+        description: str(""),
+        is_listed: true,
+        names: str(""),
+        readme: str(""),
+    )
+    let bad = try Address.read("github.com/ada/bad")
+    try pages.packages.add(&bad, &(try test_tag()), &facts, "this isn't JSON", 1000)
+    let good = try Address.read("github.com/ada/good")
+    let content = "{\"name\": \"good\", \"version\": \"1.0.0\", \"modules\": []}"
+    try pages.packages.add(&good, &(try test_tag()), &facts, content, 1000)
+    for _ in 0..3 {
+        let answer = try ask(&pages, Method.Get, "/packages/github.com/ada/bad", "", "")
+        assert(answer.status == Status.InternalServerError)
+    }
+    let answer = try ask(&pages, Method.Get, "/packages/github.com/ada/good", "", "")
+    assert(answer.status == Status.Ok)
+}
+
+test "a page that can't be made lets the next one go" {
+    check_turns() else err { assert(false, &err) }
 }
