@@ -351,17 +351,11 @@ impl Runner<'_> {
                 if errors.is_empty() {
                     return Err("this example has to be refused, but nothing is wrong with it".to_string());
                 }
-                return example.says_all(&show(&project, &errors, &plain)).map_err(|text| match example.is_part(library) {
-                    Some(part) => project.render_with(&part, &self.color),
-                    None => text,
-                });
+                return example.says_all(&show(&project, &errors, &plain));
             }
             _ => {}
         }
         if !errors.is_empty() {
-            if let Some(part) = example.is_part(library) {
-                return Err(project.render_with(&part, &self.color));
-            }
             if let Some(import) = example.missing_import(library) {
                 errors[0].help.get_or_insert(format!("write `{import}` as the first line, as everybody does who uses this library"));
             }

@@ -48,16 +48,9 @@ let red = colors.paint("red")
 print(red)
 ```
 $ kraken test
-  FAIL  src/colors.kr:1 :: example of paint
-        error: this example is only a part of a file
-         --> src/colors.kr:4:5
-          |
-        4 | /// let red = colors.paint("red")
-          |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-          = note: an example is a file of its own, with its imports
-          = help: write `kraken body` in place of `kraken`, and these lines are the content of `fn main`
+  PASS  src/colors.kr:1 :: example of paint
 
-0 passed, 1 failed
+1 passed, 0 failed
 
 === a_part_without_imports
 ```kraken
@@ -65,16 +58,9 @@ let red = "red"
 print(red)
 ```
 $ kraken test
-  FAIL  src/colors.kr:1 :: example of paint
-        error: this example is only a part of a file
-         --> src/colors.kr:2:5
-          |
-        2 | /// let red = "red"
-          |     ^^^^^^^^^^^^^^^
-          = note: an example is a file of its own, with its imports
-          = help: write `kraken body` in place of `kraken`, and these lines are the content of `fn main`
+  PASS  src/colors.kr:1 :: example of paint
 
-0 passed, 1 failed
+1 passed, 0 failed
 
 === a_part_that_forgets_the_library
 ```kraken
@@ -82,13 +68,12 @@ let red = colors.paint("red")
 ```
 $ kraken test
   FAIL  src/colors.kr:1 :: example of paint
-        error: this example is only a part of a file
-         --> src/colors.kr:2:5
+        error: cannot find variable `colors`
+         --> src/colors.kr:2:15
           |
         2 | /// let red = colors.paint("red")
-          |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-          = note: an example is a file of its own, with its imports
-          = help: write `kraken body` in place of `kraken`, and `import "colors"` as the first line
+          |               ^^^^^^
+          = help: write `import "colors"` as the first line, as everybody does who uses this library
 
 0 passed, 1 failed
 
@@ -116,18 +101,12 @@ fn show() -> str { return colors.paint("a") }
 print(show())
 ```
 $ kraken test
-  FAIL  src/colors.kr:1 :: example of paint
-        error: `print` can't stand outside of a function
-         --> src/colors.kr:6:5
-          |
-        6 | /// print(show())
-          |     ^^^^^
-          = help: a program starts in `fn main() { ... }`. Write it between those brackets
+  PASS  src/colors.kr:1 :: example of paint
 
-0 passed, 1 failed
+1 passed, 0 failed
 
 === body
-```kraken body
+```kraken
 let red = "red"
 print(red)
 //> red
@@ -138,7 +117,7 @@ $ kraken test
 1 passed, 0 failed
 
 === body_below_imports
-```kraken body
+```kraken
 import "colors"
 import "std/os"
 
@@ -152,7 +131,7 @@ $ kraken test
 1 passed, 0 failed
 
 === body_with_try
-```kraken body
+```kraken
 import "std/fs"
 
 print(try fs.read_file("not-there.txt"))
@@ -163,7 +142,7 @@ $ kraken test
 1 passed, 0 failed
 
 === body_with_mistakes
-```kraken body
+```kraken
 import "colors"
 let red: int = colors.paint("ä")
 let blue: int = "blue"
@@ -187,7 +166,7 @@ $ kraken test
 0 passed, 1 failed
 
 === body_with_a_panic
-```kraken body run
+```kraken run
 import "colors"
 
 let red = colors.paint("ä")
@@ -209,19 +188,12 @@ import "colors"
 let red: int = colors.paint("ä")
 ```
 $ kraken test
-  FAIL  src/colors.kr:1 :: example of paint
-        error: this example is only a part of a file
-         --> src/colors.kr:5:5
-          |
-        5 | /// let red: int = colors.paint("ä")
-          |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-          = note: an example is a file of its own, with its imports
-          = help: write `kraken error body` in place of `kraken error`, and these lines are the content of `fn main`
+  PASS  src/colors.kr:1 :: example of paint
 
-0 passed, 1 failed
+1 passed, 0 failed
 
 === body_with_an_error
-```kraken error body
+```kraken error
 import "colors"
 
 // expect-error: type mismatch
@@ -281,18 +253,11 @@ $ kraken test
            = help: this can be a text without a number in it, so say what to use then:
                        fn show() -> int { return colors.paint("a").parse_int() else 0 }
   PASS  src/colors.kr:13 :: example of paint
-  FAIL  src/colors.kr:19 :: example of paint
-        error: this example is only a part of a file
-          --> src/colors.kr:20:5
-           |
-        20 | /// let a = 1
-           |     ^^^^^^^^^
-           = note: an example is a file of its own, with its imports
-           = help: write `kraken body` in place of `kraken`, and these lines are the content of `fn main`
+  PASS  src/colors.kr:19 :: example of paint
   PASS  src/colors.kr:23 :: example of paint
   PASS  src/colors.kr:29 :: example of paint
 
-4 passed, 2 failed
+5 passed, 1 failed
 
 === brackets_without_an_end
 ```kraken
@@ -317,7 +282,7 @@ $ kraken test
           |               - opened here
         ...
         5 | /// }
-          |      ^ expected `}` before end of file
+          |      ^
   FAIL  src/colors.kr:8 :: example of paint
         error: unclosed `{`
           --> src/colors.kr:12:6
@@ -326,12 +291,12 @@ $ kraken test
            |               - opened here
         ...
         12 | /// }
-           |      ^ expected `}` before end of file
+           |      ^
 
 0 passed, 2 failed
 
 === body_with_an_open_bracket
-```kraken body
+```kraken
 import "colors"
 
 let a = 1
@@ -348,12 +313,12 @@ $ kraken test
         5 | /// if a == 1 {
           |               - opened here
         6 | ///     print("a")
-          |                   ^ expected `}` before end of file
+          |                   ^
 
 0 passed, 1 failed
 
 === body_with_a_bracket_too_many
-```kraken body
+```kraken
 if 1 == 1 {
     print("a")
 }}
@@ -363,16 +328,16 @@ More text.
 $ kraken test
   FAIL  src/colors.kr:1 :: example of paint
         error: this `}` closes nothing
-         --> src/colors.kr:4:7
+         --> src/colors.kr:4:6
           |
         4 | /// }}
-          |       ^
+          |      ^
           = help: there is one `}` too many, or a `{` is missing before it
 
 0 passed, 1 failed
 
 === body_with_mistakes_and_no_import
-```kraken body
+```kraken
 let red: int = "red"
 
     let blue: int = "blue"
@@ -501,7 +466,7 @@ fn show() { print("a") }
 ```
 $ kraken test
   FAIL  src/colors.kr:1 :: example of paint
-        this example can't run, because it has no `fn main()`
+        this example can't run, because it has no `fn main()`, and no lines outside of functions
 
 0 passed, 1 failed
 
@@ -623,13 +588,24 @@ $ kraken test
 
 === error_of_how_it_is_written
 ```kraken error
-// expect-error: outside of a function
-let a = 1
+// expect-error: unclosed `(`
+let a = (1
 ```
 $ kraken test
   PASS  src/colors.kr:1 :: example of paint
 
 1 passed, 0 failed
+
+=== lines_outside_of_functions_are_right
+```kraken error
+// expect-error: outside of a function
+let a = 1
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        this example has to be refused, but nothing is wrong with it
+
+0 passed, 1 failed
 
 === no_error
 ```kraken error
@@ -694,15 +670,255 @@ $ kraken test
 
 0 passed, 1 failed
 
+=== declarations_and_lines
+```kraken
+import "colors"
+
+struct User { name: str }
+
+let user = User(name: str("Ada"))
+print(shown(&user))
+//> <Ada>
+
+fn shown(user: &User) -> str {
+    return colors.paint(&user.name)
+}
+
+const COUNT: int = 2
+
+for i in 0..COUNT {
+    print(i)
+}
+//> 0
+//> 1
+```
+$ kraken test
+  PASS  src/colors.kr:1 :: example of paint
+
+1 passed, 0 failed
+
+=== try_with_an_error_without_a_text
+```kraken
+enum E { A(int), B }
+
+fn load(a: int) -> int fails E {
+    if a > 1 { fail E.A(a) }
+    return a
+}
+
+print(try load(1))
+//> 1
+```
+
+```kraken run
+fn load(a: int) -> int fails int {
+    if a > 1 { fail a }
+    return a
+}
+
+print(try load(2))
+```
+
+```kraken
+enum E { A }
+
+fn load() fails E { fail E.A }
+
+fn main() fails str { try load() }
+```
+
+```kraken run
+struct Place { line: int }
+
+impl Debug for Place {
+    fn string(&self) -> str { return f"line {self.line}" }
+}
+
+enum E { At(Place) }
+
+fn load() fails E { fail E.At(Place(line: 3)) }
+
+try load()
+```
+$ kraken test
+  PASS  src/colors.kr:1 :: example of paint
+  FAIL  src/colors.kr:13 :: example of paint
+        error: 2
+  FAIL  src/colors.kr:22 :: example of paint
+        error: `try` error type `E` does not match `main`'s `fails str`
+          --> src/colors.kr:27:27
+           |
+        27 | /// fn main() fails str { try load() }
+           |                     ---   ^^^^^^^^^^
+           |                     |
+           |                     declared `fails str` here
+           = help: write `impl Debug for E { fn string(&self) -> str { ... } }`, which says its text
+  FAIL  src/colors.kr:30 :: example of paint
+        error: At(line 3)
+
+1 passed, 3 failed
+
+=== mistakes_in_lines
+```kraken
+let a = 1
+let b: str = a
+return 5
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        error: type mismatch: expected `str`, found `int`
+         --> src/colors.kr:3:18
+          |
+        3 | /// let b: str = a
+          |                  ^
+          = help: make a text of it:
+                      let b: str = f"{a}"
+
+        error: `main` returns nothing, so `return` cannot take a value
+         --> src/colors.kr:4:12
+          |
+        4 | /// return 5
+          |            ^
+
+0 passed, 1 failed
+
+=== it_looks_like_a_declaration
+```kraken
+class Color {}
+```
+
+```kraken
+func show() { print(1) }
+```
+
+```kraken
+var a = 5
+```
+
+```kraken
+use std::fs
+```
+
+```kraken
+pub func show() {}
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        error: there is no `class` in Kraken
+         --> src/colors.kr:2:5
+          |
+        2 | /// class Color {}
+          |     ^^^^^
+          = help: a `struct` has fields and methods:
+                      struct Color {}
+  FAIL  src/colors.kr:5 :: example of paint
+        error: there is no `func` in Kraken
+         --> src/colors.kr:6:5
+          |
+        6 | /// func show() { print(1) }
+          |     ^^^^
+          = help: a function starts with `fn`:
+                      fn show() { print(1) }
+  FAIL  src/colors.kr:9 :: example of paint
+        error: there is no `var` in Kraken
+          --> src/colors.kr:10:5
+           |
+        10 | /// var a = 5
+           |     ^^^
+           = help: a variable is made with `let`, or with `let mut` if it changes later:
+                       let a = 5
+  FAIL  src/colors.kr:13 :: example of paint
+        error: there is no `use` in Kraken
+          --> src/colors.kr:14:5
+           |
+        14 | /// use std::fs
+           |     ^^^
+           = help: a library comes in with `import`, such as `import "std/math"`
+  FAIL  src/colors.kr:17 :: example of paint
+        error: `pub` goes before a `struct`, `enum`, `fn`, `const`, field, or method, found `func`
+          --> src/colors.kr:18:9
+           |
+        18 | /// pub func show() {}
+           |         ^^^^
+
+0 passed, 5 failed
+
+=== an_import_too_late
+```kraken
+let a = 1
+import "std/fs"
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        error: `import` must come before all other lines
+         --> src/colors.kr:3:5
+          |
+        3 | /// import "std/fs"
+          |     ^^^^^^
+
+0 passed, 1 failed
+
+=== a_method_with_the_name_main
+```kraken
+struct App {
+    name: str
+
+    fn main(&self) { print(self.name) }
+}
+
+let app = App(name: str("a"))
+app.main()
+//> a
+```
+$ kraken test
+  PASS  src/colors.kr:1 :: example of paint
+
+1 passed, 0 failed
+
+=== lines_beside_a_main
+```kraken
+fn main() {}
+
+print(1)
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        error: `print` can't stand outside of a function
+         --> src/colors.kr:4:5
+          |
+        4 | /// print(1)
+          |     ^^^^^
+          = help: a program starts in `fn main() { ... }`. Write it between those brackets
+
+0 passed, 1 failed
+
+=== only_declarations_cannot_run
+```kraken run
+const A: int = 1
+
+pub fn show() { print(A) }
+```
+$ kraken test
+  FAIL  src/colors.kr:1 :: example of paint
+        this example can't run, because it has no `fn main()`, and no lines outside of functions
+
+0 passed, 1 failed
+
 === a_wrong_word
 ```kraken erorr
 fn show() {}
 ```
+
+```kraken body
+print(1)
+```
 $ kraken test
   FAIL  src/colors.kr:1 :: example of paint
-        after ```kraken there can't be `erorr`. The possible words are `body`, `build`, `check`, `error`, `lint`, `mac`, `old`, `panic`, `run`
+        after ```kraken there can't be `erorr`. The possible words are `build`, `check`, `error`, `lint`, `mac`, `old`, `panic`, `run`
+  FAIL  src/colors.kr:5 :: example of paint
+        after ```kraken there can't be `body`. The possible words are `build`, `check`, `error`, `lint`, `mac`, `old`, `panic`, `run`
 
-0 passed, 1 failed
+0 passed, 2 failed
 
 === a_word_of_other_pages
 ```kraken project
@@ -861,7 +1077,7 @@ fn main() fails str {
 }
 ```
 
-```kraken body
+```kraken
 import "std/fs"
 
 print(fs.exists("a.txt"))
@@ -869,7 +1085,7 @@ print(fs.exists("a.txt"))
 try fs.write_file("a.txt", "a")
 ```
 
-```kraken body
+```kraken
 import "std/fs"
 
 print(fs.exists("a.txt"))

@@ -1,10 +1,12 @@
 //! The examples in the comments of a library, which `kraken test` checks.
 //!
-//! An example starts with ` ```kraken ` in a `///` comment. It is a whole file that imports the library by its name, as
-//! every program does. The words after `kraken` are the ones of the pages in `docs/`, see `scripts/check-docs.py`.
+//! An example starts with ` ```kraken ` in a `///` comment. It is a file of its own that imports the library by its name, as
+//! every program does. Without a `fn main`, the lines that stand outside of functions are the content of one. The words after
+//! `kraken` are the ones of the pages in `docs/`, see `scripts/check-docs.py`.
 
 use std::process::Output;
 
+use crate::ast::Program;
 use crate::manifest::Manifest;
 use crate::modules::Project;
 use crate::span::{Diagnostic, SourceFile, Span};
@@ -44,6 +46,8 @@ pub struct Example {
     text: String,
     /// The lines of the code, each with its place in the file.
     lines: Vec<(usize, String)>,
+    /// True if there is something to run: a `fn main`, or lines outside of functions.
+    has_main: bool,
     /// True if there is no ` ``` ` at its end.
     is_open: bool,
 }
@@ -98,13 +102,15 @@ pub fn in_file(src: &str) -> Vec<Example> {
             examples.extend(before.take());
             between = 0;
             if language == "kraken" {
+                let text = only(src, &code);
                 before = Some(Example {
                     line: line.number,
                     name: name.clone(),
                     prints: code.iter().filter_map(|(_, line)| after_mark(line, "//>")).collect(),
                     says: code.iter().filter_map(|(_, line)| after_mark(line, "// expect-error:")).map(|text| text.trim().to_string()).collect(),
                     words: words.collect(),
-                    text: only(src, &code),
+                    has_main: has_main(&lexer::lex_with_recovery(&text).0),
+                    text,
                     lines: code,
                     is_open,
                 });
@@ -180,7 +186,7 @@ fn name_after(tokens: &[Token], src: &str, end: usize) -> String {
 impl Example {
     /// What its words ask for, or why they can't be right.
     pub fn goal(&self) -> Result<Goal, String> {
-        const WORDS: [&str; 9] = ["body", "build", "check", "error", "lint", "mac", "old", "panic", "run"];
+        const WORDS: [&str; 8] = ["build", "check", "error", "lint", "mac", "old", "panic", "run"];
         if self.is_open {
             return Err("this example has no end: write ``` in a line of its own below it".to_string());
         }
@@ -197,57 +203,27 @@ impl Example {
             () if has("error") => Goal::Error(has("build")),
             () if has("check") || has("mac") && !cfg!(target_os = "macos") => Goal::Check,
             () if has("panic") => Goal::Panic,
-            () if has("run") || self.has_main() && !self.prints.is_empty() => Goal::Run,
+            () if has("run") || self.has_main && !self.prints.is_empty() => Goal::Run,
             () => Goal::Check,
         };
         if matches!(goal, Goal::Error(_) | Goal::Lint) && self.says.is_empty() {
             return Err("this example doesn't say which mistake it shows: write `// expect-error: ` and a part of the message in it".to_string());
         }
-        if matches!(goal, Goal::Run | Goal::Panic) && !self.has_main() {
-            return Err("this example can't run, because it has no `fn main()`".to_string());
+        if matches!(goal, Goal::Run | Goal::Panic) && !self.has_main {
+            return Err("this example can't run, because it has no `fn main()`, and no lines outside of functions".to_string());
         }
         Ok(goal)
     }
 
-    fn is_body(&self) -> bool {
-        self.words.iter().any(|word| word == "body")
-    }
-
-    fn has_main(&self) -> bool {
-        self.is_body() || self.lines.iter().any(|(_, line)| line.contains("fn main("))
-    }
-
-    /// The imports at its start, and the other lines.
-    fn parts(&self) -> (&Lines, &Lines) {
-        let is_import = |line: &str| line.is_empty() || line.starts_with("//") || line.starts_with("import ");
-        self.lines.split_at(self.lines.iter().take_while(|(_, line)| is_import(line.trim())).count())
-    }
-
-    /// For one with the word `body`: what to put in front of the lines that aren't imports, and the place for it. That is in the
-    /// line before if nothing is in it, so a suggestion doesn't show it.
-    fn start_of_main(&self) -> Option<(usize, &'static str)> {
-        let rest = self.parts().1;
-        let (at, _) = rest.first().filter(|_| self.is_body())?;
-        let has_try = lexer::lex_with_recovery(&join(rest)).0.iter().any(|token| token.kind == TokenKind::Try);
-        let before = self.text[..*at].trim_end_matches(' ');
-        let before = before.strip_suffix('\n').map_or(before, |text| text.strip_suffix('\r').unwrap_or(text));
-        let is_free = before.is_empty() || before.ends_with([' ', '\n']);
-        let at = if is_free { before.len() } else { *at };
-        Some((at, if has_try { "fn main() fails str { " } else { "fn main() { " }))
-    }
-
     /// True if nothing is wrong with how it is written.
     pub fn is_written_right(&self) -> bool {
-        let (tokens, errors) = lexer::lex_with_recovery(&self.text());
-        errors.is_empty() && parser::parse_with_recovery(&tokens).1.is_empty()
+        let (tokens, errors) = lexer::lex_with_recovery(&self.text);
+        errors.is_empty() && parse(&tokens).1.is_empty()
     }
 
     /// The file that the compiler reads.
     pub fn text(&self) -> String {
-        match self.start_of_main() {
-            Some((at, main)) => format!("{}{main}{}\n}}\n", &self.text[..at], &self.text[at..]),
-            None => self.text.clone(),
-        }
+        self.text.clone()
     }
 
     /// What `kraken lint` finds, as text.
@@ -255,44 +231,14 @@ impl Example {
         lint::in_first_file(project)
     }
 
-    /// Shows the lines as they are in the library, and no longer as the compiler has read them.
+    /// Shows the lines as they are in the library, with everything around them.
     pub fn show_in(&self, project: &mut Project, src: &str, errors: &mut [Diagnostic]) {
+        // "no file `target/example/name.kr`"
+        errors.iter_mut().for_each(|error| error.notes.retain(|note| !note.contains(modules::EXAMPLES)));
+        // Nobody has written the `fn main` around the lines of an example.
+        errors.iter_mut().for_each(|error| error.labels.retain(|label| label.span.start < label.span.end));
         let source = &mut project.files[0].source;
-        let length = source.src.len();
-        let last = self.lines.last().map_or(0, |(at, line)| at + line.trim_end().len());
-        let (at, main) = self.start_of_main().unwrap_or_default();
-        let back = |place: usize| {
-            let place = if place < at { place } else { at.max(place.saturating_sub(main.len())) };
-            place.min(last)
-        };
-        for error in errors {
-            // "no file `target/example/name.kr`"
-            error.notes.retain(|note| !note.contains(modules::EXAMPLES));
-            error.help.iter_mut().filter(|_| !main.is_empty()).for_each(|help| *help = help.replace(main, ""));
-            error.each_place(|span| {
-                if span.start >= at && span.end <= at + main.len() && !main.is_empty() {
-                    // The `}` of `fn main` has closed another bracket.
-                    *span = self.closed_by_main().unwrap_or(*span);
-                }
-                if span.start <= length {
-                    *span = Span::new(back(span.start), back(span.end));
-                }
-            });
-        }
         *source = SourceFile::new(source.name.clone(), src);
-    }
-
-    /// The bracket that the last `}` in `text()` closes.
-    fn closed_by_main(&self) -> Option<Span> {
-        let (mut open, mut last) = (Vec::new(), None);
-        for token in lexer::lex_with_recovery(&self.text()).0 {
-            match token.kind {
-                TokenKind::LBrace => open.push(token.span),
-                TokenKind::RBrace => last = open.pop(),
-                _ => {}
-            }
-        }
-        last
     }
 
     /// Whether everything that it says about a message is in this one.
@@ -322,28 +268,6 @@ impl Example {
         }
     }
 
-    /// If its lines aren't in a function, this says it once, and what to write.
-    pub fn is_part(&self, library: &Manifest) -> Option<Diagnostic> {
-        if self.has_main() {
-            return None;
-        }
-        let (imports, rest) = self.parts();
-        let (at, first) = rest.first()?;
-        let (tokens, errors) = lexer::lex_with_recovery(&format!("{}fn main() {{\n{}}}\n", join(imports), join(rest)));
-        if !errors.is_empty() || !parser::parse_with_recovery(&tokens).1.is_empty() {
-            return None;
-        }
-        let place = Span::new(at + first.len() - first.trim_start().len(), at + first.trim_end().len());
-        let words: String = self.words.iter().map(|word| format!(" {word}")).collect();
-        let body = format!("write `kraken{words} body` in place of `kraken{words}`");
-        let help = match self.missing_import(library) {
-            Some(import) => format!("{body}, and `{import}` as the first line"),
-            None => format!("{body}, and these lines are the content of `fn main`"),
-        };
-        let error = Diagnostic::error("this example is only a part of a file", place);
-        Some(error.with_code("part-of-a-file").with_note("an example is a file of its own, with its imports").with_help(help))
-    }
-
     /// The line that is missing if it uses the library without an import.
     pub fn missing_import(&self, library: &Manifest) -> Option<String> {
         let word = library.word();
@@ -355,8 +279,145 @@ impl Example {
     }
 }
 
-fn join(lines: &Lines) -> String {
-    lines.iter().map(|(_, line)| format!("{line}\n")).collect()
+/// Reads an example. If it has no `fn main`, the lines outside of functions are the content of one, as if somebody had written
+/// it around them.
+pub fn parse(tokens: &[Token]) -> (Program, Vec<Diagnostic>) {
+    // The file goes on behind the example, but the example doesn't.
+    let mut tokens = tokens.to_vec();
+    let last = tokens.iter().rfind(|token| !matches!(token.kind, TokenKind::Newline | TokenKind::Eof)).map(|token| token.span.end);
+    if let (Some(last), Some(end)) = (last, tokens.last_mut()) {
+        end.span = Span::new(last, last);
+    }
+    let Some(with_main) = with_main(&tokens) else { return parser::parse_with_recovery(&tokens) };
+    let (program, mut errors) = parser::parse_with_recovery(&with_main);
+    for error in errors.iter_mut().filter(|error| error.message == "expected expression, found `import`") {
+        error.message = "`import` must come before all other lines".to_string();
+    }
+    // Two words at the start of a line, such as `class Color`, were meant to be a declaration, and there is more to say about it
+    // outside of a function. `int a = 5` was meant to be a variable.
+    let is_after_word = |error: &Diagnostic| {
+        let at = tokens.partition_point(|token| token.span.start < error.span.start);
+        let is_first = at < 2 || matches!(tokens[at - 2].kind, TokenKind::Newline);
+        let is_word = |at: usize| tokens.get(at).is_some_and(|token| matches!(token.kind, TokenKind::Ident(_) | TokenKind::Str(_)));
+        let kind = |at: usize| tokens.get(at).map(|token| &token.kind);
+        // `use std::fs` is none.
+        let is_variable = match kind(at + 1) {
+            Some(TokenKind::Eq) => true,
+            Some(TokenKind::Colon) => kind(at + 2) != Some(&TokenKind::Colon),
+            _ => false,
+        };
+        at > 0 && is_first && is_word(at - 1) && is_word(at) && !is_variable && error.message.starts_with("expected newline")
+    };
+    match errors.iter().any(is_after_word) {
+        true => parser::parse_with_recovery(&tokens),
+        false => (program, errors),
+    }
+}
+
+/// Whether there is a `fn main` in these, or what stands outside of functions makes one.
+fn has_main(tokens: &[Token]) -> bool {
+    is_main_there(tokens) || with_main(tokens).is_some()
+}
+
+/// A method can have the name `main` too, so this only looks outside of brackets.
+fn is_main_there(tokens: &[Token]) -> bool {
+    let mut depth = 0usize;
+    tokens.iter().enumerate().any(|(i, token)| {
+        match token.kind {
+            TokenKind::LBrace => depth += 1,
+            TokenKind::RBrace => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && token.kind == TokenKind::Fn && is_word(tokens, i + 1, "main")
+    })
+}
+
+fn is_word(tokens: &[Token], at: usize, word: &str) -> bool {
+    matches!(tokens.get(at), Some(Token { kind: TokenKind::Ident(name), .. }) if name == word)
+}
+
+/// The declarations, and behind them a `fn main` with everything else. None if there is nothing else, or a `fn main` already.
+fn with_main(tokens: &[Token]) -> Option<Vec<Token>> {
+    let (end, tokens) = tokens.split_last()?;
+    if is_main_there(tokens) {
+        return None;
+    }
+    let (mut declared, mut lines) = (Vec::new(), Vec::new());
+    let mut rest = tokens;
+    while !rest.is_empty() {
+        let (part, after) = rest.split_at(length_of_part(rest));
+        // An import belongs to the top, and `parse` says so.
+        let is_late = part[0].kind == TokenKind::Import && !lines.is_empty();
+        if is_declaration(part) && !is_late { declared.extend_from_slice(part) } else { lines.extend_from_slice(part) }
+        rest = after;
+    }
+    let is_empty = |token: &Token| matches!(token.kind, TokenKind::Newline | TokenKind::Semicolon);
+    let first = lines.iter().find(|token| !is_empty(token))?.span.start;
+    let last = lines.iter().rfind(|token| !is_empty(token))?.span.end;
+
+    // If a `{` is never closed, the parser has to find that one, and not the one that is added here. And if there is a `}` too
+    // many, it is the one that closes nothing.
+    let (mut open, mut extra) = (0, None);
+    for token in &lines {
+        match token.kind {
+            TokenKind::LBrace => open += 1,
+            TokenKind::RBrace if open == 0 => extra = extra.or(Some(token.span)),
+            TokenKind::RBrace => open -= 1,
+            _ => {}
+        }
+    }
+    let fails = lines.iter().any(|token| matches!(token.kind, TokenKind::Try | TokenKind::Fail));
+    let fails: &[TokenKind] = if fails { &[TokenKind::Fails, TokenKind::Ident("str".to_string())] } else { &[] };
+    let name = TokenKind::Ident("main".to_string());
+    let start = [TokenKind::Newline, TokenKind::Fn, name, TokenKind::LParen, TokenKind::RParen];
+    let start = start.iter().chain(fails).chain(&[TokenKind::LBrace]).map(|kind| Token::new(kind.clone(), Span::new(first, first)));
+    declared.extend(start);
+    declared.append(&mut lines);
+    if open == 0 {
+        declared.push(Token::new(TokenKind::RBrace, extra.unwrap_or(Span::new(last, last))));
+    }
+    declared.push(end.clone());
+    Some(declared)
+}
+
+/// Whether these start something that stands outside of functions.
+fn is_declaration(tokens: &[Token]) -> bool {
+    let is_next = |fits: fn(&TokenKind) -> bool| tokens.get(1).is_some_and(|token| fits(&token.kind));
+    let is_name = || is_next(|kind| matches!(kind, TokenKind::Ident(_)));
+    match &tokens[0].kind {
+        TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Pub | TokenKind::Import => true,
+        TokenKind::Ident(word) => match word.as_str() {
+            "const" | "trait" | "impl" => is_name(),
+            "test" => is_next(|kind| matches!(kind, TokenKind::Str(_))),
+            "extern" => is_next(|kind| matches!(kind, TokenKind::Str(_) | TokenKind::LBrace | TokenKind::Fn)),
+            "auto" => is_next(|kind| *kind == TokenKind::Fn),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// How many tokens belong to the first declaration, or to the first line that is none.
+fn length_of_part(tokens: &[Token]) -> usize {
+    let is_declared = is_declaration(tokens);
+    // These end with their line, and the others with the `}` of their block.
+    let ends_with_line = !is_declared || tokens[0].kind == TokenKind::Import || tokens.iter().take(2).any(|token| is_word(std::slice::from_ref(token), 0, "const"));
+    let mut depth = 0usize;
+    for (i, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket => depth = depth.saturating_sub(1),
+            TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && !ends_with_line {
+                    return i + 1;
+                }
+            }
+            TokenKind::Newline if depth == 0 && ends_with_line => return i + 1,
+            _ => {}
+        }
+    }
+    tokens.len()
 }
 
 /// The first line that is different.

@@ -16,9 +16,9 @@ use crate::names::{EXAMPLE, Named};
 use crate::libraries::{self, Library, Words};
 use crate::manifest::Manifest;
 use crate::reach::{self, Part};
-use crate::{checker, lexer, manifest, names, parser, slips, stdlib};
+use crate::{checker, examples, lexer, manifest, names, parser, slips, stdlib};
 use crate::span::{Diagnostic, LabelStyle, SourceFile, Span};
-use crate::token::TokenKind;
+use crate::token::{Token, TokenKind};
 use crate::types::TypeRegistry;
 
 /// Text that is used in place of what is on disk, such as a file that isn't saved yet in the editor.
@@ -352,7 +352,7 @@ pub fn load_examples(examples: Vec<(&str, String)>, library: &Manifest) -> Proje
     for (i, (shown, text)) in examples.into_iter().enumerate() {
         let name = format!("{EXAMPLE}{i}");
         let module = loader.start_module(Place::of_project(name.clone()));
-        let mut file = loader.parse(folder.join(name + ".kr"), text, module);
+        let mut file = loader.parse_as(folder.join(name + ".kr"), text, module, examples::parse);
         file.source.name = shown.to_string();
         loader.project.modules[module].files = vec![loader.project.files.len()];
         loader.project.files.push(file);
@@ -665,6 +665,10 @@ impl Loader<'_> {
     }
 
     fn parse(&mut self, path: PathBuf, text: String, module: usize) -> LoadedFile {
+        self.parse_as(path, text, module, parser::parse_with_recovery)
+    }
+
+    fn parse_as(&mut self, path: PathBuf, text: String, module: usize, read: fn(&[Token]) -> (Program, Vec<Diagnostic>)) -> LoadedFile {
         let start = self.next_start;
         self.next_start += text.len() + 1;
         let (mut tokens, mut errors) = lexer::lex_with_recovery(&text);
@@ -679,7 +683,7 @@ impl Loader<'_> {
         for error in errors.iter_mut().chain(of_new_text) {
             error.each_place(|span| *span = span.moved(start));
         }
-        let (program, mut wrong) = parser::parse_with_recovery(&tokens);
+        let (program, mut wrong) = read(&tokens);
         slips::explain(&tokens, &mut wrong);
         let errors = lexer::to_show(errors, &wrong, &repair);
         LoadedFile {
