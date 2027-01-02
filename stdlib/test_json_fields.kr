@@ -54,7 +54,7 @@ fn each_flag() {
         password: str("secret"),
         nick: str("Al"),
         tags: [str("x")],
-        extra: Json.Int(4),
+        extra: 4,
         notes: str("n"),
         odd: true,
     )
@@ -65,7 +65,7 @@ fn each_flag() {
         password: str(""),
         nick: none,
         tags: [],
-        extra: Json.Null,
+        extra: none,
         notes: str(""),
         odd: false,
     )
@@ -221,8 +221,8 @@ fn empty_values() {
         let a: Json = json.parse(text) else { return }
         show(&Empties(a: a.copy(), b: [], c: none, d: none, e: a, f: none, g: none))
     }
-    show(&Empties(a: Json.Null, b: [[]], c: str(""), d: [], e: none, f: 0, g: false))
-    show(&Empties(a: Json.Null, b: [], c: str("c"), d: [0], e: none, f: 1, g: true))
+    show(&Empties(a: none, b: [[]], c: str(""), d: [], e: none, f: 0, g: false))
+    show(&Empties(a: none, b: [], c: str("c"), d: [0], e: none, f: 1, g: true))
 
     let no_items: [int] = []
     let items = [7]

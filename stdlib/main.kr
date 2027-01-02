@@ -56,8 +56,8 @@ fn main() {
     let page = path.join_inside("site", "docs/../index.html") else str("refused")
     print("path:", page, path.extension(&page) else "none")
 
-    let user = parse("{\"name\": \"Ada\", \"langs\": [1, 2]}") else Json.Null
-    print("json:", (user.get("name") else &Json.Null).as_str() else "no name", user.to_text())
+    let user: Json = parse("{\"name\": \"Ada\", \"langs\": [1, 2]}") else none
+    print("json:", (user.get("name") else &user).as_str() else "no name", user.to_text())
     let config = parse_toml("[package]\nname = 'squid' # the name\n") else _ { return }
     print("toml:", config.get("package").is_some(), config.to_text().lines().len(), "lines")
 

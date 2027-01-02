@@ -1,6 +1,6 @@
 // Texts with escapes in any value: at each distance from the start of the text and from the end of the whole JSON, because the
 // last bytes are read in another way. And the reader for any value inside of a struct.
-import { Json, Member, parse, stringify } from "std/json"
+import { Json, parse, stringify } from "std/json"
 
 struct Reply {
     id: int
@@ -55,10 +55,10 @@ fn names(letter: &str, wanted: &str) {
         for after in 0..40usize {
             let start = times("a", before)
             let end = times("z", after)
-            let made = Json.Object([
-                Member(name: f"{start}{letter}{end}", value: Json.Null),
-                Member(name: f"{start}{end}", value: Json.Array([Json.Str(f"{end}{letter}")])),
-            ])
+            let made: Json = [
+                f"{start}{letter}{end}": none,
+                f"{start}{end}": [f"{end}{letter}"],
+            ]
             if stringify(&made) !=
                 f"{{\"{start}{wanted}{end}\":null,\"{start}{end}\":[\"{end}{wanted}\"]}}"
             {
@@ -130,9 +130,9 @@ fn main() {
     for text in &texts {
         for before in 0..12usize {
             let alone = parse(&f"{times(" ", before)}{text}{times("\n", before % 3)}") else err {
-                Json.Str(err.to_text())
+                err.to_text()
             }
-            let list = parse(&f"[{text}]") else err { Json.Str(err.to_text()) }
+            let list = parse(&f"[{text}]") else err { err.to_text() }
             if f"[{stringify(&alone)}]" != stringify(&list) { wrong += 1 }
         }
     }

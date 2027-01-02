@@ -142,7 +142,7 @@ pub struct Website[S] {
     fn save(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
         let json = read_json(request) else answer { return answer }
         let program = read_program(&json) else answer { return answer }
-        let default = Json.Int(10800)
+        let default: Json = 10800
         let ttl = (json.get("ttl") else &default).as_int() else 0
         if ttl < 1 || ttl > 86400 {
             return api_error(

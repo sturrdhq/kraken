@@ -148,7 +148,7 @@ impl Codable for Wrap[T] {
 struct Log { text: str }
 
 impl Encodable for Log {
-    fn encode(&self) -> Json { return Json.Array([Json.Str(self.text.copy()), Json.Null]) }
+    fn encode(&self) -> Json { return [self.text.copy(), none] }
 }
 
 struct Port { number: int }

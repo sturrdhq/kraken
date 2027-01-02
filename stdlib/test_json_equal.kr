@@ -1,7 +1,7 @@
 // `==` of two `Json`: the order of the names in an object doesn't count, and of a name that is there twice, the last one does.
 import { Json, Member, parse } from "std/json"
 
-fn read(text: &str) -> Json { return parse(text) else err { Json.Str(f"{err}") } }
+fn read(text: &str) -> Json { return parse(text) else err { f"{err}" } }
 
 fn same(a: &str, b: &str) -> str {
     let left = read(a)
@@ -22,7 +22,9 @@ fn deep(levels: int, older: int, inside: int) -> Json {
     let mut data: Json = inside
     for i in 0..levels {
         let older: Json = [older, [i]]
-        data = Json.Object([Member.new("b", 0), Member.new("a", older), Member.new("a", data)])
+        let mut around: Json = ["b": 0, "a": older]
+        around.add("a", data)
+        data = around
     }
     return data
 }

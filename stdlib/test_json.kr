@@ -1,5 +1,5 @@
 // Reads, uses, builds and writes JSON, and shows the message for each kind of mistake.
-import { Json, Member, parse } from "std/json"
+import { Json, parse } from "std/json"
 
 fn show(text: &str) {
     let value = parse(text) else err {
@@ -14,6 +14,8 @@ fn nested(levels: int) -> str {
     for _ in 0..levels { text = f"[{text}]" }
     return text
 }
+
+fn is_same(a: Json, b: Json) -> bool { return a == b }
 
 fn main() {
     print("- values")
@@ -68,11 +70,12 @@ fn main() {
     show("\u{feff}1")
 
     print("- levels")
-    let deepest = parse(&nested(128)) else Json.Null
+    let deepest: Json = parse(&nested(128)) else none
     print(deepest.to_text() == nested(128))
     show(&nested(129))
     let side_by_side = f"[{nested(127)}, {nested(127)}, {nested(127)}]"
-    print((parse(&side_by_side) else Json.Null).to_text().len())
+    let beside: Json = parse(&side_by_side) else none
+    print(beside.to_text().len())
 
     print("- reading values")
     let user = parse(
@@ -82,7 +85,7 @@ fn main() {
     print(name.as_str() else "no text", name.as_num() else -1.0, name.is_null())
     let age = user.get("age") else { return }
     print(age.as_int() else -1, age.as_num() else -1.0, age.as_str() else "no text")
-    print((user.get("admin") else &Json.Null).as_bool() else false)
+    print((user.get("admin") else &user).as_bool() else false)
     print(user.get("missing").is_none(), user.at(0).is_none(), name.get("x").is_none())
     let tags = user.get("tags") else { return }
     print((tags.at(1) else tags).as_int() else -1, tags.at(2).is_none(), tags.get("x").is_none())
@@ -117,45 +120,38 @@ fn main() {
         "42", "-42", "-0", "18446744073709551615", "", "-", "+1", "01", "1.0", "1e3", " 1", "1 ",
         "\"1\"", "[]",
     ] {
-        print(text, "->", (Json.from_digits(text) else Json.Null).to_text())
+        let made: Json = Json.from_digits(text) else none
+        print(text, "->", made.to_text())
     }
 
     print("- building values")
-    let mut items = [Json.Num(1.0), Json.Bool(false), Json.Null]
-    items.push(Json.Str(str("two \"words\"")))
-    items.push(Json.Array([]))
-    items.push(Json.Object([]))
-    let page = Json.Object([
-        Member.new("title", Json.Str(str("Año"))),
-        Member.new("items", Json.Array(items)),
-        Member.new("not numbers", Json.Array([Json.Num(float.nan), Json.Num(-float.inf)])),
-    ])
+    let mut items: [Json] = [1.0, false, none]
+    items.push("two \"words\"")
+    items.push([])
+    items.push([:])
+    let page: Json = [
+        "title": "Año",
+        "items": items,
+        "not numbers": [float.nan, -float.inf],
+    ]
     print(page.to_text())
     print(page.to_pretty())
-    print(Json.Str(str("x")).to_pretty(), Json.Array([]).to_pretty())
+    let word: Json = "x"
+    let empty: Json = []
+    print(word.to_pretty(), empty.to_pretty())
 
     print("- equal values")
     let a = parse("{\"a\": 1, \"b\": [2]}") else { return }
     let b = parse(&a.to_pretty()) else { return }
     let c = parse("{\"b\": [2], \"a\": 1}") else { return }
     print(a == b, a == a.copy(), a == c)
-    print(Json.Int(5) == Json.Num(5.0), Json.Num(-0.0) == Json.Int(0), Json.Int(5) == Json.Num(5.5))
+    print(is_same(5, 5.0), is_same(-0.0, 0), is_same(5, 5.5))
     // Next to each other, and the float is the nearest one to both.
     let exact = 9007199254740993
-    print(
-        Json.Int(exact) == Json.Num(exact as float),
-        Json.Int(exact - 1) == Json.Num(exact as float),
-    )
-    print(
-        Json.Int(int.max) == Json.Num(int.max as float),
-        Json.Int(int.min) == Json.Num(int.min as float),
-    )
-    print(small == Json.Num(small.as_num() else 0.0), small == Json.Int(-1), small == small.copy())
-    print(
-        Json.Num(float.nan) == Json.Num(float.nan),
-        Json.Int(1) == Json.Bool(true),
-        Json.Null == Json.Int(0),
-    )
+    print(is_same(exact, exact as float), is_same(exact - 1, exact as float))
+    print(is_same(int.max, int.max as float), is_same(int.min, int.min as float))
+    print(is_same(small.copy(), small.as_num() else 0.0), small == -1, small == small.copy())
+    print(is_same(float.nan, float.nan), is_same(1, true), is_same(none, 0))
 
     print("- text outlives the value and the parser")
     let mut kept = str("")
@@ -167,15 +163,15 @@ fn main() {
     print(kept)
 
     print("- far more levels than parse allows")
-    let deep = many_levels(Json.Int(1))
+    let deep = many_levels(1)
     print(deep.to_text().len())
-    print(deep == many_levels(Json.Num(1.0)), deep == many_levels(Json.Int(2)))
+    print(deep == many_levels(1.0), deep == many_levels(2))
 }
 
 fn many_levels(inside: Json) -> Json {
     let mut deep = inside
     for i in 0..100000 {
-        deep = i % 2 == 0 ? Json.Array([deep]) : Json.Object([Member.new("a", deep)])
+        deep = i % 2 == 0 ? [deep] : ["a": deep]
     }
     return deep
 }

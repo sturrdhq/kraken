@@ -101,7 +101,7 @@ fn every_type() {
         mo: [str("n"): none],
         j: json.parse("[1,{\"a\":null}]") else { return },
         oj: none,
-        lj: [Json.Null, Json.Int(4)],
+        lj: [none, 4],
         p: Pair(a: 1, b: str("b")),
         pp: Pair(a: Inner(x: 3, y: str("w")), b: [Pair(a: 4, b: true)]),
         n: Node(
