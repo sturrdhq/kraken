@@ -32,7 +32,7 @@ fn main() {
 }
 ```
 
-Each value moves into the JSON, as into a list. So a text or a list from a variable that you still need gets a `.copy()`. Without a type that says `Json`, `["a": 1]` stays a map. The old form with `Json.Object([Member(..)])` still works.
+Each value moves into the JSON, as into a list. So a text or a list from a variable that you still need gets a `.copy()`. Without a type that says `Json`, `["a": 1]` stays a map. The long form with `Json.Object([Member(..)])` still works in this version, and goes away in the one after it. `kraken lint` says so at each place (`old-json`), and `kraken lint --fix` writes the short form wherever the program does exactly the same with it.
 
 It works in closures, in comparisons and in `json.stringify` too:
 
@@ -68,7 +68,7 @@ fn main() {
 }
 ```
 
-`kind()` is for a `when` over everything that a value can be, such as `when data.kind() { Int(n) { .. } Str(text) { .. } _ { .. } }`. `set`, `add` and `push` stop the program if the value is of another kind, as an index that is too large does. So ask `kind()` first if the JSON comes from somewhere else. `when data { Object(members) { .. } }` still works.
+`kind()` is for a `when` over everything that a value can be, such as `when data.kind() { Int(n) { .. } Str(text) { .. } _ { .. } }`. `set`, `add` and `push` stop the program if the value is of another kind, as an index that is too large does. So ask `kind()` first if the JSON comes from somewhere else. `when data { Object(members) { .. } }` still works in this version, and `kraken lint --fix` writes the `kind()` into a `when` that only reads.
 
 ### Repaired
 
