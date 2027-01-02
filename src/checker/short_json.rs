@@ -25,6 +25,12 @@ pub(super) const FIRST_PLACE: usize = 1 << 21;
 /// The variable with the value before an `else`. No other name has this sign.
 const FOUND: &str = "#found";
 
+/// The list with the values of a large `[..]`.
+const ALL: &str = "#all";
+/// How many names and values one C function makes. The time that clang needs for a function grows much faster than its
+/// length: 800 objects in one function took 174 s, and in parts of 25 only 4 s. The program is as fast either way.
+const PART: usize = 200;
+
 /// Where a `none` stands beside a `Json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Beside {
@@ -115,13 +121,25 @@ impl Given {
 
     /// For a value of the type `ty`, which only points to something if it is a number. None if it can't be a `Json`.
     fn any(ty: &Type) -> Option<Self> {
+        // The items are there already.
+        if matches!(ty, Type::List(item) if **item == json()) {
+            return Some(Self::to("array_of"));
+        }
         let is_value = !matches!(ty, Type::Void | Type::Never | Type::Fallible { .. } | Type::Unknown | Type::Error);
         Self::of(ty).or_else(|| is_value.then(|| Self::to("value_of")))
     }
 
     /// True for a number, a `bool` and a `char`, which are copied by themselves.
     fn is_single(&self) -> bool {
-        !matches!(self.function, "text_of" | "value_of")
+        Self::takes_number(self.function)
+    }
+
+    /// Whether the argument of this function is a number, a `bool` or a `char`.
+    fn takes_number(function: &str) -> bool {
+        matches!(
+            function,
+            "bool_of" | "letter_of" | "int_of" | "u64_of" | "i128_of" | "u128_of" | "num_of" | "num32_of"
+        )
     }
 
     /// The expression that makes a `Json` of the number, `char` or `bool` at `place`, as text.
@@ -510,6 +528,62 @@ fn copied_from(kind: ExprKind) -> Result<Expr, ExprKind> {
     }
 }
 
+/// About how many names and values the code of `value` makes. The calls are there already.
+fn count_values(value: &Expr) -> usize {
+    match &value.kind {
+        ExprKind::Call { args, .. } => args.iter().map(|arg| count_values(&arg.value)).sum::<usize>().max(1),
+        ExprKind::List(items) => items.iter().map(count_values).sum(),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => count_values(expr),
+        ExprKind::Literal(_) | ExprKind::Ident(_) => 1,
+        // Each statement is one call for a part.
+        ExprKind::Block(block) => block.stmts.len(),
+        _ => 4,
+    }
+}
+
+/// Whether `value` can stand in a closure as it is: nothing in it takes a variable away, leaves the function, or calls
+/// something whose way with a variable isn't known here. A variable that is only a number is copied.
+fn only_reads(value: &Expr, is_number: bool) -> bool {
+    match &value.kind {
+        ExprKind::Literal(_) | ExprKind::Closure(_) => true,
+        ExprKind::Format(parts) => parts.iter().all(|part| match part {
+            FormatPart::Text(_) => true,
+            FormatPart::Value { expr, .. } => only_reads(expr, true),
+        }),
+        ExprKind::List(items) => items.iter().all(|item| only_reads(item, false)),
+        ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr } => is_read_in_place(expr) || only_reads(expr, false),
+        ExprKind::Unary { expr, .. } => only_reads(expr, is_number),
+        ExprKind::Cast { expr, .. } => only_reads(expr, true),
+        ExprKind::Binary { left, right, .. } => only_reads(left, true) && only_reads(right, true),
+        ExprKind::Ident(name) => is_number || name == ALL,
+        ExprKind::Field { .. } | ExprKind::Index { .. } => is_number && is_read_in_place(value),
+        ExprKind::Block(block) => block.stmts.iter().all(|stmt| match &stmt.kind {
+            StmtKind::Let { value, .. } | StmtKind::Expr { expr: value, .. } => only_reads(value, false),
+            _ => false,
+        }),
+        ExprKind::Call { callee, args } => match &callee.kind {
+            ExprKind::Ident(name) => {
+                let Some(function) = name.strip_prefix("std/json::") else { return false };
+                let of_number = Given::takes_number(function);
+                args.iter().all(|arg| only_reads(&arg.value, of_number))
+            }
+            ExprKind::Field { object, field } => field.name == "copy" && args.is_empty() && is_read_in_place(object),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// True for `user.name`, `rows[2]` and `*user`, which stay where they are if something only reads them.
+fn is_read_in_place(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Ident(_) => true,
+        ExprKind::Field { object, .. } | ExprKind::Unary { op: UnaryOp::Deref, expr: object } => is_read_in_place(object),
+        ExprKind::Index { object, index } => is_read_in_place(object) && only_reads(index, true),
+        _ => false,
+    }
+}
+
 /// Whether `expr` is a text in quotes or formatted text. Both become a `str` where one is needed.
 fn gives_text(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Format(_)) || gives_only_quoted(expr)
@@ -592,6 +666,62 @@ impl ShortJson<'_> {
         self.call(function, vec![pointer], of)
     }
 
+    /// The list of these values. A long one is filled in parts, each in a closure and so in a C function of its own. The
+    /// functions for that start with `kind`.
+    fn in_parts(&mut self, mut values: Vec<Expr>, kind: &str, span: Span) -> Expr {
+        let mut ends = Vec::new();
+        let mut size = 0;
+        for (i, value) in values.iter().enumerate() {
+            size += count_values(value);
+            if size >= PART || i + 1 == values.len() {
+                ends.push((i + 1, size));
+                size = 0;
+            }
+        }
+        // The last one can be small, and then the one before takes it.
+        if let [.., before, (end, last)] = &mut ends[..]
+            && *last < PART / 2
+        {
+            before.0 = *end;
+            ends.pop();
+        }
+        if ends.len() < 2 {
+            return self.expr(ExprKind::List(values), span);
+        }
+        let count = Literal::Int { value: values.len() as u128, suffix: None };
+        let count = self.expr(ExprKind::Literal(count), span);
+        let value = self.call(&format!("{kind}_list"), vec![count], span);
+        let name = Ident::new(ALL.to_string(), self.places.place(span));
+        let mut stmts = vec![self.stmt(StmtKind::Let { mutable: true, name, ty: None, value }, span)];
+        let mut from = 0;
+        for (end, _) in ends {
+            let part: Vec<Expr> = values.drain(..end - from).collect();
+            from = end;
+            let of = part[0].span;
+            let is_closed = part.iter().all(|value| only_reads(value, false));
+            let list = self.expr(ExprKind::List(part), of);
+            let (end, part) = match is_closed {
+                true => {
+                    let closure = Closure { params: Vec::new(), body: self.block(list), is_block: false, taken: Vec::new() };
+                    ("part", self.expr(ExprKind::Closure(Box::new(closure)), of))
+                }
+                false => ("values", list),
+            };
+            let all = self.expr(ExprKind::Ident(ALL.to_string()), of);
+            let all = self.expr(ExprKind::Unary { op: UnaryOp::RefMut, expr: Box::new(all) }, of);
+            let call = self.call(&format!("{kind}_{end}"), vec![all, part], of);
+            stmts.push(self.stmt(StmtKind::Expr { expr: call, has_semi: true }, of));
+        }
+        let all = self.expr(ExprKind::Ident(ALL.to_string()), span);
+        stmts.push(self.stmt(StmtKind::Expr { expr: all, has_semi: false }, span));
+        let block = Block { stmts, span: self.places.place(span) };
+        self.expr(ExprKind::Block(block), span)
+    }
+
+    fn stmt(&mut self, kind: StmtKind, of: Span) -> Stmt {
+        Stmt { kind, span: self.places.place(of) }
+    }
+
     /// A block that only has this value.
     fn block(&mut self, value: Expr) -> Block {
         let span = self.places.place(value.span);
@@ -618,14 +748,17 @@ impl Rewrite for ShortJson<'_> {
                 with_stars(&mut value, stars, span);
                 value
             }
-            (Part::Array, kind) => self.call("array_of", vec![Expr { kind, span }], span),
+            (Part::Array, ExprKind::List(items)) => {
+                let items = self.in_parts(items, "json", span);
+                self.call("array_of", vec![items], span)
+            }
             (Part::Object, ExprKind::Map(members)) => {
                 let members = members.into_iter().map(|(name, value)| {
                     let of = name.span;
                     self.call("member_of", vec![name, value], of)
                 });
-                let members = ExprKind::List(members.collect());
-                let members = self.expr(members, span);
+                let members = members.collect();
+                let members = self.in_parts(members, "member", span);
                 self.call("object_of", vec![members], span)
             }
             (Part::Else { found, fails }, ExprKind::ElseValue { expr: before, fallback }) => {

@@ -307,3 +307,160 @@ fn answer[T: Equatable, U](a: T, b: U) -> Json { return ["same": a == a, "b": a]
 
 fn main() { print(answer(1, 2)) }
 //> no limit says that a `T` has JSON
+
+=== a variable of another type is not compared
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = 1
+    let n = 1
+    print(data == n)
+}
+//> cannot compare `std/json.Json` and `int` with `==`
+//> a `Json` is only compared with another one, so make one of `n` first: `let wanted: Json = n`
+
+=== a text in a variable is not compared
+import { Json } from "std/json"
+
+fn same(data: &Json, name: &str) -> bool { return data == name }
+
+fn main() { print(same(&1, "a")) }
+//> cannot compare `&std/json.Json` and `&str` with `==`
+//> `let wanted: Json = name.copy()`
+
+=== a json that can be missing is not compared with a value
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = ["a": 1]
+    print(data.get("a") == 1)
+}
+//> cannot compare `&std/json.Json?` and `std/json.Json` with `==`
+//> `data.get("a")` can be `none`. To compare its value, write `if let value = data.get("a") { ... }`
+
+=== a mistake in what is compared
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = ["a": 1]
+    let name = str("Ada")
+    print(data == ["a": &name])
+}
+//> a `Json` has a text of its own, and a `&str` only points to one
+//> print(data == ["a": name.copy()])
+
+=== a json has no order
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = 1
+    print(data < 1)
+}
+//> cannot compare `std/json.Json` and `int` with `<`
+
+=== a new list needs a sign for a pointer
+import { Json } from "std/json"
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() { show([1]) }
+//> type mismatch: expected `&std/json.Json`, found `[int]`
+//> the function only reads this value, so write a `&` in front
+//> fn main() { show(&[1]) }
+
+=== a new struct needs a sign for a pointer
+import { Json } from "std/json"
+
+struct User { id: int }
+
+fn make() -> User { return User(id: 1) }
+
+fn show(data: &Json) { print(data.to_text()) }
+
+fn main() { show(make()) }
+//> type mismatch: expected `&std/json.Json`, found `User`
+//> fn main() { show(&make()) }
+
+=== a map with different values could be a json
+import { Json } from "std/json"
+
+fn main() {
+    let data = ["a": 1, "b": "c"]
+    print(data)
+}
+//> type mismatch: expected `int`, found `&str`
+//> the values of a map all have one type. In JSON they don't have to, so say that this is a `Json`:
+//> let data: Json = ["a": 1, "b": "c"]
+
+=== the same without the import
+fn main() {
+    let mut data = [["a": 1, "b": none]]
+    print(data)
+}
+//> type mismatch: expected `int`, found `_?`
+//> which comes from `import { Json } from "std/json"`
+//> let mut data: Json = [["a": 1, "b": none]]
+
+=== a map that is no json either
+import { Json } from "std/json"
+
+struct Job { run: fn() -> int }
+
+fn one() -> int { return 1 }
+
+fn main() {
+    let data = ["a": 1, "b": Job(run: one)]
+    print(data.len())
+}
+//> type mismatch: expected `int`, found `Job`
+
+=== a text in a closure needs a copy
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn main() {
+    let users = [User(name: "Ada")]
+    let data: Json = ["names": users.map(|u| &u.name)]
+    print(data)
+}
+//> a `Json` has a text of its own, and a `&str` only points to one
+//> let data: Json = ["names": users.map(|u| u.name.copy())]
+
+=== a closure that is no json stays a map
+import { Json } from "std/json"
+
+fn main() {
+    let data: [str] = [1, 2].map(|n| ["id": n])
+    print(data)
+}
+//> type mismatch: expected `str`, found `[&str: int]`
+
+=== a pointer beside other values in stringify
+import "std/json"
+
+struct User { id: int }
+
+fn main() {
+    let user = User(id: 1)
+    print(json.stringify(&["user": &user, "ok": true]))
+}
+//> a `Json` has values of its own, and a `&User` only points to one
+//> print(json.stringify(&["user": user.copy(), "ok": true]))
+
+=== stringify only reads
+import "std/json"
+
+fn main() { print(json.stringify(["a": 1, "b": "c"])) }
+//> the function only reads this value, so write a `&` in front
+//> fn main() { print(json.stringify(&["a": 1, "b": "c"])) }
+
+=== a number is no name
+import { Json } from "std/json"
+
+fn main() {
+    let data: Json = [1.5: "a"]
+    print(data)
+}
+//> type mismatch: expected `str`, found `float`
+//> let data: Json = [f"{1.5}": "a"]

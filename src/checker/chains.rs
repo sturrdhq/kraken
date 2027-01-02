@@ -20,6 +20,7 @@
 
 use super::borrows::STILL_USED;
 use super::generics::{Rewrite, is_known, type_to_expr, walk_block, walk_expr};
+use super::short_json::wants_json;
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +184,8 @@ impl<'a> FnChecker<'a> {
         let wanted = match call.op {
             ListFn::Map => match expected.map(Type::in_sum) {
                 Some(Type::List(item)) if is_known(item) => (**item).clone(),
+                // Where a `Json` is needed, each `|u| ["id": u.id]` makes one too.
+                Some(ty) if wants_json(ty) && matches!(f.kind, ExprKind::Closure(_)) => ty.clone(),
                 _ => Type::Unknown,
             },
             _ => Type::Bool,

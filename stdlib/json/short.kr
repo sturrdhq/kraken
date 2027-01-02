@@ -10,6 +10,34 @@ fn member_of(name: str, value: Json) -> Member { return Member(name: name, value
 // lint: allow(unused-function)
 fn array_of(items: [Json]) -> Json { return Json.Array(items) }
 
+// A large value is made in parts, so that no function of the C code gets too long for clang.
+
+// lint: allow(unused-function)
+fn json_list(count: usize) -> [Json] {
+    let mut all: [Json] = []
+    all.reserve(count)
+    return all
+}
+
+// lint: allow(unused-function)
+fn member_list(count: usize) -> [Member] {
+    let mut all: [Member] = []
+    all.reserve(count)
+    return all
+}
+
+// lint: allow(unused-function)
+fn json_part(all: &mut [Json], make: &fn() -> [Json]) { all.append(make()) }
+
+// lint: allow(unused-function)
+fn member_part(all: &mut [Member], make: &fn() -> [Member]) { all.append(make()) }
+
+// lint: allow(unused-function)
+fn json_values(all: &mut [Json], values: [Json]) { all.append(values) }
+
+// lint: allow(unused-function)
+fn member_values(all: &mut [Member], values: [Member]) { all.append(values) }
+
 // lint: allow(unused-function)
 fn null_of() -> Json { return Json.Null }
 

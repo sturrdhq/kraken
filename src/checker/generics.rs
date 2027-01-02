@@ -18,7 +18,7 @@ use super::limits::EarlyDefault;
 use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
 use super::quoted::Late;
-use super::short_json::{self, Part, ShortJson};
+use super::short_json::{self, Part, ShortJson, calculates_with_number};
 use super::stmts::is_assignable;
 use super::numbers::{becomes_number, number_behind, with_stars};
 use super::taken::TakenAlong;
@@ -3200,11 +3200,47 @@ impl<'a> FnChecker<'a> {
             self.check_args(args);
             return None;
         }
-        let sig = self.version_sig(template, owner, types, name, Origin::call(name.span));
-        if sig.is_none() {
+        let needed = self.needs.len();
+        let sig = self.version_sig(template, owner, types.clone(), name, Origin::call(name.span));
+        if sig.is_none() && self.needs.len() > needed {
+            self.check_args_early(t, owner, &types, has_receiver, args);
+        } else if sig.is_none() {
             self.check_args(args);
         }
         sig
+    }
+
+    /// Checks the arguments of a call whose version isn't written out yet. What they have to be is known already, and a
+    /// `xs.map(|x| 3)` in there has to know it: the loop for it is written after this round.
+    fn check_args_early(
+        &mut self,
+        of: Template,
+        owner: Option<&str>,
+        types: &[Type],
+        has_receiver: bool,
+        args: &'a [CallArg],
+    ) {
+        let owner_args = owner.and_then(|owner| self.registry.instances.get(owner));
+        let owner_args = owner_args.map(|(_, args)| args.clone()).unwrap_or_default();
+        let all = of.owner_params.iter().zip(owner_args).chain(of.decl.type_params.iter().zip(types.iter().cloned()));
+        let found: HashMap<String, Type> = all.map(|(param, ty)| (param.name.clone(), ty)).collect();
+        let names: Vec<String> = found.keys().cloned().collect();
+        let params = &of.decl.params[usize::from(has_receiver)..];
+        for (i, arg) in args.iter().enumerate() {
+            let param = match &arg.name {
+                Some(name) => params.iter().find(|param| param.name.name == name.name),
+                None => params.get(i),
+            };
+            let is_closure = matches!(arg.value.kind, ExprKind::Closure(_));
+            match param.filter(|_| !is_closure).and_then(|param| self.filled_in_call(&param.ty, &names, &found)) {
+                Some(ty) => {
+                    self.check_expr(&arg.value, Some(&ty));
+                }
+                None => {
+                    self.check_alone(&arg.value);
+                }
+            }
+        }
     }
 
     /// Fills in the types that nothing else decides: the `Json` in `fn parse[T = Json](...)`. False if a default that

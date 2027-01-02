@@ -1325,7 +1325,11 @@ impl<'a> FnChecker<'a> {
             found = found.with_label(place, label).with_primary_label(types);
         }
         if let Some(change) = value.and_then(|value| pointer_to_copy(expected, &actual.ty, value)) {
-            return Diagnostic { change, ..found.with_help("make the JSON of a copy") };
+            let help = match value.is_some_and(is_new) {
+                true => "the function only reads this value, so write a `&` in front",
+                false => "make the JSON of a copy",
+            };
+            return Diagnostic { change, ..found.with_help(help) };
         }
         let behind = value.and_then(Expr::behind_ref);
         let behind = behind.filter(|_| actual.ty == Type::make_ref(false, expected.clone()));

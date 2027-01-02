@@ -2688,6 +2688,10 @@ impl<'a> CGenerator<'a> {
         if self.sharded && stays_a_call {
             return "KR_NOINLINE ";
         }
+        // There is one version for each part of a large JSON value. Together in one function, clang would need minutes.
+        if name.starts_with("std/json::json_part") || name.starts_with("std/json::member_part") {
+            return "KR_NOINLINE ";
+        }
         match self.registry.written_from.get(name).map(String::as_str) {
             Some("std/collections::double" | "std/collections::next_above") => "KR_NOINLINE KR_COLD ",
             Some(TEXT_OF) => "KR_NOINLINE ",
