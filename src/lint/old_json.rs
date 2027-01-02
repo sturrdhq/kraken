@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::json_texts::Names;
-use super::{Fix, Lint, Severity};
+use super::{Fix, Lint, Severity, apply};
 use crate::analysis::Analysis;
 use crate::ast::{BinaryOp, Block, CallArg, Expr, ExprKind, Item, Literal, Node, Pattern, Program, Stmt, StmtKind, UnaryOp, WhenArm, in_block};
 use crate::span::Span;
@@ -123,8 +123,13 @@ impl<'a> OldJson<'a> {
     /// changes around it.
     fn found(&mut self, value: &Expr, more: Option<Edits>) {
         self.end = value.span.end;
+        let mut inside = Edits::new();
+        let is_same = self.shorten(value, &mut inside).is_some();
+        // The brackets of both forms don't match, so the whole value is one change.
+        let start = value.span.start;
+        let inside = inside.into_iter().map(|(at, text)| (Span::new(at.start - start, at.end - start), text)).collect();
         let mut edits = more.clone().unwrap_or_default();
-        let is_same = self.shorten(value, &mut edits).is_some();
+        edits.push((value.span, apply(self.text(value.span), inside)));
         let fix = Fix { title: "Write the JSON as it looks".to_string(), safe: true, edits };
         let is_from_list = matches!(self.old(value), Some(Old::Of("Object", members)) if !matches!(members.kind, ExprKind::List(_)));
         let help = match more {
@@ -410,6 +415,7 @@ mod tests {
             ("let a = Json.Str(f\"{n}!\")\n    print(a)", "let a: Json = f\"{n}!\"\n    print(a)"),
             ("let a = Json.Num(2)\n    print(a)", "let a: Json = 2.0\n    print(a)"),
             ("let a = Json.Num(-2)\n    print(a)", "let a: Json = -2.0\n    print(a)"),
+            ("let a = Json.Num(x * 2.0)\n    print(a)", "let a: Json = x * 2.0\n    print(a)"),
             ("let a = Json.Int(n * 2)\n    print(a)", "let a: Json = n * 2\n    print(a)"),
             ("let a = Json.Null\n    print(a)", "let a: Json = none\n    print(a)"),
             (
@@ -428,8 +434,6 @@ mod tests {
             ("let a = Json.Object([Member.new(\"a\", Json.Null), Member.new(\"a\", Json.Null)])\n    print(a)", 1),
             // Here `none` is no value at all.
             ("let a: Json? = Json.Null\n    print(a == none)", 1),
-            // The `2` would be a whole number.
-            ("let a = Json.Num(2 * x)\n    print(a)", 1),
             // Nothing says that a `Json` is needed.
             ("print(Json.Int(1))", 1),
             // The comment would be gone.
