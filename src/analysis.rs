@@ -10534,7 +10534,7 @@ fn up() -> Up { return Up(n: 1) }
 
     /// These write JSON as it looks. The compiler knows `Json` by its full name, so that needs the real library and can't be put in
     /// one text. `types_beside_json_match_the_compiler` looks at them.
-    const WITH_SHORT_JSON: [&str; 1] = ["test_json_changes.kr"];
+    const WITH_SHORT_JSON: [&str; 2] = ["test_json_changes.kr", "test_http.kr"];
 
     /// Every program in `stdlib`, each in one text with the modules that it needs.
     pub fn library() -> Vec<(String, String)> {
