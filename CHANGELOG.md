@@ -12,6 +12,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **`kraken test` checks the examples in the comments of a library.** An example is a block that begins with ` ```kraken ` in a `///` comment in `src`. It is a file of its own, with its imports, and its mistakes are shown with their line in the comment. It can be a whole program, or only some lines without `fn main`. If it has lines with `//>`, it also runs and has to print exactly these lines. `error`, `panic`, `lint`, `old`, `check`, `run` and `mac` behind `kraken` mean the same as in the pages of Kraken. ` ```text ` isn't checked. Programs have no such examples, because nobody can import them. `kraken publish` runs the tests, so it stops if an example is wrong.
 
+### Faster
+
+- **`==` of two `Json` takes much less time.** For equal objects with the names in another order, it's 24% to 81% less on a Mac with an M1 Pro, 29% to 86% less on Linux with an AMD processor, and 14% to 79% less with an ARM processor. In the same order, it's 41% to 82% less on all three. Nothing changes in the answers. A small program that compares `Json` gets about 30% larger, all others stay the same.
+
 ### Repaired
 
 - **On a Mac, `kraken test` no longer leaves a folder behind for each file with tests.** They were in the folder for temporary files, with names such as `kraken_test_2592_1798879654211554000_0.dSYM`.
