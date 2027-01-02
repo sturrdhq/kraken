@@ -157,13 +157,8 @@ impl Given {
 
     /// True for a number, a `bool` and a `char`, which are copied by themselves.
     fn is_single(&self) -> bool {
-        Self::takes_number(self.function)
-    }
-
-    /// Whether the argument of this function is a number, a `bool` or a `char`.
-    fn takes_number(function: &str) -> bool {
         matches!(
-            function,
+            self.function,
             "bool_of" | "letter_of" | "int_of" | "u64_of" | "i128_of" | "u128_of" | "num_of" | "num32_of"
         )
     }
@@ -410,6 +405,9 @@ impl<'a> FnChecker<'a> {
             },
         };
         let diverges = info.diverges;
+        if matches!(part, Part::Value(_)) && info.place.is_some() && !self.registry.is_auto_copy(&info.ty) {
+            self.findings.gone.push(expr.span);
+        }
         *info = ExprInfo { diverges, ..self.is_part(expr.span, part) };
         true
     }
@@ -603,48 +601,11 @@ fn count_values(value: &Expr) -> usize {
     }
 }
 
-/// Whether `value` can stand in a closure as it is: nothing in it takes a variable away, leaves the function, or calls
-/// something whose way with a variable isn't known here. A variable that is only a number is copied.
-fn only_reads(value: &Expr, is_number: bool) -> bool {
-    match &value.kind {
-        ExprKind::Literal(_) | ExprKind::Closure(_) => true,
-        ExprKind::Format(parts) => parts.iter().all(|part| match part {
-            FormatPart::Text(_) => true,
-            FormatPart::Value { expr, .. } => only_reads(expr, true),
-        }),
-        ExprKind::List(items) => items.iter().all(|item| only_reads(item, false)),
-        ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr } => is_read_in_place(expr) || only_reads(expr, false),
-        ExprKind::Unary { expr, .. } => only_reads(expr, is_number),
-        ExprKind::Cast { expr, .. } => only_reads(expr, true),
-        ExprKind::Binary { left, right, .. } => only_reads(left, true) && only_reads(right, true),
-        ExprKind::Ident(name) => is_number || name == ALL,
-        ExprKind::Field { .. } | ExprKind::Index { .. } => is_number && is_read_in_place(value),
-        ExprKind::Block(block) => block.stmts.iter().all(|stmt| match &stmt.kind {
-            StmtKind::Let { value, .. } | StmtKind::Expr { expr: value, .. } => only_reads(value, false),
-            _ => false,
-        }),
-        ExprKind::Call { callee, args } => match &callee.kind {
-            ExprKind::Ident(name) => {
-                let Some(function) = name.strip_prefix("std/json::") else { return false };
-                let of_number = Given::takes_number(function);
-                args.iter().all(|arg| only_reads(&arg.value, of_number))
-            }
-            ExprKind::Field { object, field } => field.name == "copy" && args.is_empty() && is_read_in_place(object),
-            _ => false,
-        },
-        _ => false,
-    }
+/// Whether one of these `places` is in `span`. In something that nobody has written there, it isn't known.
+fn is_around(span: Span, places: &[Span]) -> bool {
+    span.hidden_number().is_some() || places.iter().any(|place| place.start < span.end && span.start < place.end)
 }
 
-/// True for `user.name`, `rows[2]` and `*user`, which stay where they are if something only reads them.
-fn is_read_in_place(value: &Expr) -> bool {
-    match &value.kind {
-        ExprKind::Ident(_) => true,
-        ExprKind::Field { object, .. } | ExprKind::Unary { op: UnaryOp::Deref, expr: object } => is_read_in_place(object),
-        ExprKind::Index { object, index } => is_read_in_place(object) && only_reads(index, true),
-        _ => false,
-    }
-}
 
 /// Whether `expr` is a text in quotes or formatted text. Both become a `str` where one is needed.
 fn gives_text(expr: &Expr) -> bool {
@@ -662,7 +623,7 @@ pub(super) fn compared_with_json(l: (&Type, &Expr), r: (&Type, &Expr)) -> Option
         return None;
     }
     let text = value.text_before_dot().filter(|text| text.len() < 30)?;
-    let copy = if Given::any(ty.behind_pointers())?.is_single() { "" } else { ".copy()" };
+    let copy = if Given::any(ty.behind_pointers())?.is_single() || is_new(value) { "" } else { ".copy()" };
     Some(format!("a `Json` is only compared with another one, so make one of `{text}` first: `let wanted: Json = {text}{copy}`"))
 }
 
@@ -696,9 +657,58 @@ fn two_meanings(wanted: &Type, actual: &Type, expr: &Expr) -> Diagnostic {
 pub(super) struct ShortJson<'n> {
     pub(super) parts: HashMap<Span, Part>,
     pub(super) places: Copies<'n>,
+    /// See `Findings`.
+    pub(super) gone: &'n [Span],
+    pub(super) closing: &'n [Span],
+    /// The type of every function value that is called, among others.
+    pub(super) values: &'n HashMap<Span, Type>,
 }
 
 impl ShortJson<'_> {
+    /// Whether `value` can stand in a closure: nothing in it takes a variable away or leaves the function.
+    fn is_closed(&self, value: &Expr) -> bool {
+        let is_closed = |value: &Expr| self.is_closed(value);
+        // What the compiler has written around a value has no place in the program.
+        if !is_written(value.span) {
+            return !is_around(value.span, self.gone) && self.stays_inside(value);
+        }
+        match &value.kind {
+            ExprKind::Call { args, .. } => args.iter().all(|arg| is_closed(&arg.value)),
+            ExprKind::List(items) => items.iter().all(is_closed),
+            ExprKind::Block(block) => block.stmts.iter().all(|stmt| match &stmt.kind {
+                StmtKind::Let { value, .. } | StmtKind::Expr { expr: value, .. } => is_closed(value),
+                _ => false,
+            }),
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => is_closed(expr),
+            ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Closure(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether nothing in `value` can leave the function.
+    fn stays_inside(&self, value: &Expr) -> bool {
+        let inside = |value: &Expr| self.stays_inside(value);
+        match &value.kind {
+            ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Closure(_) => true,
+            ExprKind::Format(parts) => parts.iter().all(|part| match part {
+                FormatPart::Text(_) => true,
+                FormatPart::Value { expr, .. } => inside(expr),
+            }),
+            ExprKind::List(items) => items.iter().all(inside),
+            ExprKind::Map(entries) => entries.iter().all(|(name, value)| inside(name) && inside(value)),
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => inside(expr),
+            ExprKind::Binary { left, right, .. } => inside(left) && inside(right),
+            ExprKind::Ternary { cond, then_expr, else_expr } => inside(cond) && inside(then_expr) && inside(else_expr),
+            ExprKind::Field { object, .. } | ExprKind::TypeArgs { object, .. } => inside(object),
+            ExprKind::Index { object, index } => inside(object) && inside(index),
+            // A function value in a variable can be one that no closure may keep.
+            ExprKind::Call { callee, args } => {
+                !self.values.contains_key(&callee.span) && inside(callee) && args.iter().all(|arg| inside(&arg.value))
+            }
+            _ => false,
+        }
+    }
+
     fn expr(&mut self, kind: ExprKind, of: Span) -> Expr {
         Expr { kind, span: self.places.place(of) }
     }
@@ -747,7 +757,8 @@ impl ShortJson<'_> {
             before.0 = *end;
             ends.pop();
         }
-        if ends.len() < 2 {
+        // Each part is a statement, and what closes itself would close at the end of it, and not after the whole value.
+        if ends.len() < 2 || is_around(span, self.closing) {
             return self.expr(ExprKind::List(values), span);
         }
         let count = Literal::Int { value: values.len() as u128, suffix: None };
@@ -759,7 +770,7 @@ impl ShortJson<'_> {
             let part: Vec<Expr> = values.drain(..end - from).collect();
             from = end;
             let of = part[0].span;
-            let is_closed = part.iter().all(|value| only_reads(value, false));
+            let is_closed = part.iter().all(|value| self.is_closed(value));
             let list = self.expr(ExprKind::List(part), of);
             let (end, part) = match is_closed {
                 true => {

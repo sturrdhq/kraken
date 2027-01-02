@@ -27,10 +27,10 @@ fn member_list(count: usize) -> [Member] {
 }
 
 // lint: allow(unused-function)
-fn json_part(all: &mut [Json], make: &fn() -> [Json]) { all.append(make()) }
+fn json_part(all: &mut [Json], make: &mut fn() -> [Json]) { all.append(make()) }
 
 // lint: allow(unused-function)
-fn member_part(all: &mut [Member], make: &fn() -> [Member]) { all.append(make()) }
+fn member_part(all: &mut [Member], make: &mut fn() -> [Member]) { all.append(make()) }
 
 // lint: allow(unused-function)
 fn json_values(all: &mut [Json], values: [Json]) { all.append(values) }
