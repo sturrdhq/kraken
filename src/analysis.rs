@@ -9327,11 +9327,21 @@ pub(crate) mod tests {
         functions.extend(&in_traits);
         // A closure is a function of its own in the compiler.
         let mut closures: Vec<Span> = Vec::new();
+        // The two parts of each `if let`. The variables of the `else` come first in the compiler.
+        let mut parts: Vec<(Span, Span)> = Vec::new();
         for f in &functions {
-            in_block(&f.body, &mut |node| {
-                if let Node::Expr(Expr { kind: ExprKind::Closure(_), span }) = node {
-                    closures.push(*span);
+            in_block(&f.body, &mut |node| match node {
+                Node::Expr(Expr { kind: ExprKind::Closure(_), span }) => closures.push(*span),
+                Node::Expr(Expr { kind: ExprKind::If { cond, then_branch, else_branch: Some(other) }, .. })
+                    if matches!(cond.kind, ExprKind::Let { .. }) =>
+                {
+                    let other = match &**other {
+                        ElseBranch::Block(block) | ElseBranch::Named(_, block) => block.span,
+                        ElseBranch::If(nested) => nested.span,
+                    };
+                    parts.push((Span::new(cond.span.start, then_branch.span.end), other));
                 }
+                _ => {}
             });
         }
         // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
@@ -9431,7 +9441,15 @@ pub(crate) mod tests {
                 }
                 let is_own =
                     |s: &&Symbol| is_in(s.span, span) && !inside.iter().any(|c| is_in(s.span, *c));
-                let own: Vec<&Symbol> = analysis.symbols.iter().filter(is_own).collect();
+                let mut own: Vec<(usize, &Symbol)> = analysis.symbols.iter().filter(is_own).enumerate().collect();
+                let parts: Vec<_> = parts.iter().filter(|(then, _)| is_in(*then, span)).collect();
+                own.sort_by(|(i, a), (j, b)| {
+                    let is_later = |a: &Symbol, b: &Symbol| {
+                        parts.iter().any(|(then, other)| is_in(a.span, *then) && is_in(b.span, *other))
+                    };
+                    is_later(a, b).cmp(&is_later(b, a)).then(i.cmp(j))
+                });
+                let own: Vec<&Symbol> = own.into_iter().map(|(_, symbol)| symbol).collect();
                 let mut seen: HashMap<&str, usize> = HashMap::new();
                 for s in &own {
                     if !s.kind.is_local() || s.name.starts_with('_') {

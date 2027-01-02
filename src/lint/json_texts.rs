@@ -164,8 +164,19 @@ mod tests {
         assert_eq!(fixed("Response.json(Status.Ok, text)"), "Response.json_text(Status.Ok, text)");
         assert_eq!(fixed("Response.json(Status.Ok, &own)"), "Response.json_text(Status.Ok, &own)");
         assert_eq!(fixed("Response.json(Status.Ok, \"[1]\")"), "Response.json_text(Status.Ok, \"[1]\")");
-        // That was no program of an older version, so nobody knows what it should do.
-        assert_eq!(fixed("Response.json(Status.Ok, own)"), "Response.json(Status.Ok, own)");
+        // Each branch would become a `Json` for itself, without any error.
+        for text in [
+            "own == text ? \"[1]\" : \"[]\"", "own == text ? text : \"[]\"", "own == text ? &own : \"[]\"",
+            "if own == text { \"[1]\" } else if text == \"\" { text } else { \"[]\" }",
+            "when own.len() { 1 { \"[1]\" } 2 { text } _ { \"[]\" } }",
+            "own.strip_prefix(\"a\") else own == text ? \"[1]\" : \"[]\"",
+        ] {
+            assert_eq!(fixed(&format!("Response.json(Status.Ok, {text})")), format!("Response.json_text(Status.Ok, {text})"));
+        }
+        // These were no programs of an older version, so nobody knows what they should do.
+        for text in ["own", "own == text ? text.copy() : str(\"[]\")", "own == text ? [1] : none", "own == text ? [text.copy()] : \"a\""] {
+            assert_eq!(fixed(&format!("Response.json(Status.Ok, {text})")), format!("Response.json(Status.Ok, {text})"));
+        }
     }
 
     #[test]
