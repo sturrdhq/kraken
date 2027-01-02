@@ -11,6 +11,9 @@
 
 static bool equal_slowly(const void* left, const void* right);
 static size_t slow_calls;
+/* The arrays and objects that were compared, in both ways. */
+static size_t looked_at;
+#define KR_JSON_COUNT (looked_at++)
 #define KR_JSON_SLOWLY(a, b) (slow_calls++, equal_slowly((a), (b)))
 #include "json_equal.h"
 
@@ -51,6 +54,7 @@ static bool equal_slowly(const void* left, const void* right) {
     const KrJsonValue* a = left;
     const KrJsonValue* b = right;
     if (a->kind != b->kind) return false;
+    looked_at += a->kind >= KR_JSON_ARRAY;
     switch (a->kind) {
         case KR_JSON_NULL: return true;
         case KR_JSON_BOOL: return a->flag == b->flag;
@@ -69,7 +73,8 @@ static bool equal_slowly(const void* left, const void* right) {
         const KrJsonValue* other = k == 0 ? b : a;
         for (size_t i = 0; i < one->len; i++) {
             const KrJsonMember* there = last_of(other, &one->u.members[i]);
-            if (there == NULL || !equal_slowly(&last_of(one, &one->u.members[i])->value, &there->value)) return false;
+            if (there == NULL) return false;
+            if (k == 0 && !equal_slowly(&last_of(one, &one->u.members[i])->value, &there->value)) return false;
         }
     }
     return true;
@@ -272,6 +277,41 @@ static KrJsonValue opposite(const KrJsonValue* from) {
     return made;
 }
 
+/* `levels` objects in each other, each with `n` names, and the next one is the value at `place`. In `other`, the names from `from`
+ * on have the opposite order. With `twice`, each object has a name twice, and another one of the two comes first in the other object.
+ * The innermost value is `last` and `other_last`. */
+static void deep_objects(KrJsonValue* one, KrJsonValue* other, size_t levels, size_t n, Names names, size_t place, size_t from, bool twice,
+                         uint64_t last, uint64_t other_last) {
+    *one = (KrJsonValue){.kind = KR_JSON_INT, .u.bits = last};
+    *other = (KrJsonValue){.kind = KR_JSON_INT, .u.bits = other_last};
+    for (size_t level = 0; level < levels; level++) {
+        KrJsonMember* a = kept(n * sizeof(KrJsonMember));
+        KrJsonMember* b = kept(n * sizeof(KrJsonMember));
+        for (size_t i = 0; i < n; i++) {
+            a[i] = named(names, i);
+            a[i].value = i == place ? *one : (KrJsonValue){.kind = KR_JSON_INT, .u.bits = i};
+        }
+        if (twice) {
+            /* The last name is there twice, and the first one of the two doesn't count. */
+            a[n - 2] = a[n - 1];
+            a[n - 2].value.u.bits++;
+        }
+        for (size_t i = 0; i < n; i++) {
+            KrJsonMember* there = &b[i < from ? i : n - 1 - (i - from)];
+            *there = a[i];
+            if (i == place) there->value = *other;
+        }
+        if (twice && from < n - 1) {
+            /* Here the other one is the last, so it has to have the value that counts. */
+            uint64_t bits = b[from].value.u.bits;
+            b[from].value.u.bits = b[from + 1].value.u.bits;
+            b[from + 1].value.u.bits = bits;
+        }
+        *one = (KrJsonValue){.kind = KR_JSON_OBJECT, .u.members = a, .len = n, .cap = n};
+        *other = (KrJsonValue){.kind = KR_JSON_OBJECT, .u.members = b, .len = n, .cap = n};
+    }
+}
+
 static size_t compared, equal_ones;
 
 static bool check(const KrJsonValue* a, const KrJsonValue* b) {
@@ -311,6 +351,92 @@ int main(int count, char** args) {
         other[0].value.len = n - 1;
         if (check(&a, &b)) fail("different at the end of a page");
         next_round();
+    }
+
+    /* One byte is different, at each place of a name or of a text, in so many names that each way has it. */
+    static const size_t counts[] = {1, 2, 9, 17, 41};
+    for (size_t k = 0; k < sizeof(counts) / sizeof(counts[0]) * 2; k++) {
+        size_t many = counts[k / 2];
+        for (size_t n = 1; n <= 80; n++) {
+            /* With a table, only the lengths around each step of 16. */
+            if (many > 9 && n % 16 > 1 && n % 16 < 15) continue;
+            for (size_t at = 0; at < n; at++) {
+                KrJsonMember* a = kept(many * sizeof(KrJsonMember));
+                KrJsonMember* b = kept(many * sizeof(KrJsonMember));
+                uint8_t* x = (uint8_t*)kept(n + 7) + below(2) * 7;
+                uint8_t* y = (uint8_t*)kept(n + 7) + below(2) * 7;
+                memset(x, 'a', n);
+                memset(y, 'a', n);
+                for (size_t i = 0; i < many; i++) {
+                    a[i] = named(SHORT, i + 1000);
+                    a[i].value = (KrJsonValue){.kind = KR_JSON_INT, .u.bits = i};
+                    if (i == many / 3 && k % 2 == 0) {
+                        a[i].name = x;
+                        a[i].len = a[i].cap = n;
+                    } else if (i == many / 3) {
+                        a[i].value = (KrJsonValue){.kind = KR_JSON_STR, .u.text = x, .len = n, .cap = n};
+                    }
+                    KrJsonMember* other = &b[many - 1 - i];
+                    *other = a[i];
+                    if (i == many / 3 && k % 2 == 0) other->name = y; else if (i == many / 3) other->value.u.text = y;
+                }
+                KrJsonValue left = {.kind = KR_JSON_OBJECT, .u.members = a, .len = many, .cap = many};
+                KrJsonValue right = {.kind = KR_JSON_OBJECT, .u.members = b, .len = many, .cap = many};
+                if (!kr_json_equal(&left, &right) || !kr_json_equal(&right, &left)) fail("equal long texts");
+                y[at] = 'b';
+                if (kr_json_equal(&left, &right) || kr_json_equal(&right, &left)) fail("one byte is different");
+                next_round();
+            }
+        }
+    }
+
+    /* Two kinds of values with the same bits, in the same order and in another one. */
+    for (size_t k = 0; k < 20 * 8 * 8 * 2; k++) {
+        size_t n = k / 128 + 1;
+        uint8_t kind = k / 16 % 8, other_kind = k / 2 % 8;
+        uint64_t bits = k % 2;
+        /* A text and a list need a real pointer, so they only come with 0. */
+        bool has_text = kind == KR_JSON_BIG || kind >= KR_JSON_STR || other_kind == KR_JSON_BIG || other_kind >= KR_JSON_STR;
+        if (bits == 1 && has_text) continue;
+        KrJsonMember* a = kept(n * sizeof(KrJsonMember));
+        KrJsonMember* same = kept(n * sizeof(KrJsonMember));
+        KrJsonMember* turned = kept(n * sizeof(KrJsonMember));
+        for (size_t i = 0; i < n; i++) {
+            a[i] = named(SHORT, i);
+            a[i].value = (KrJsonValue){.kind = kind, .flag = (uint8_t)bits, .u.bits = bits};
+            same[i] = a[i];
+            same[i].value.kind = other_kind;
+            turned[(i + n / 2) % n] = same[i];
+        }
+        KrJsonValue left = {.kind = KR_JSON_OBJECT, .u.members = a, .len = n, .cap = n};
+        KrJsonValue right = {.kind = KR_JSON_OBJECT, .u.members = same, .len = n, .cap = n};
+        check(&left, &right);
+        right.u.members = turned;
+        check(&left, &right);
+        next_round();
+    }
+
+    /* A name without a letter, at each place. Its pointer is NULL, or what is there can't be read. */
+    for (size_t n = 1; n <= 60; n++) {
+        for (size_t k = 0; k < n * 4; k++) {
+            size_t at = k / 4;
+            KrJsonMember* a = kept(n * sizeof(KrJsonMember));
+            KrJsonMember* b = kept(n * sizeof(KrJsonMember));
+            for (size_t i = 0; i < n; i++) {
+                a[i] = named(k % 2 == 0 ? SHORT : ANY, i);
+                a[i].value = (KrJsonValue){.kind = KR_JSON_INT, .u.bits = i};
+                if (i == at) a[i].len = a[i].cap = 0;
+                if (i == at) a[i].name = k % 4 < 2 ? NULL : ends + page;
+                b[n - 1 - i] = a[i];
+                if (i == at) b[n - 1 - i].name = k % 4 < 2 ? ends + page : NULL;
+            }
+            KrJsonValue left = {.kind = KR_JSON_OBJECT, .u.members = a, .len = n, .cap = n};
+            KrJsonValue right = {.kind = KR_JSON_OBJECT, .u.members = b, .len = n, .cap = n};
+            if (!check(&left, &right)) fail("a name without a letter");
+            b[n - 1 - at].value.u.bits = n;
+            if (check(&left, &right)) fail("the value of a name without a letter");
+            next_round();
+        }
     }
 
     /* All sizes around a limit, without a name that is there twice. The other way has nothing to do there. */
@@ -373,6 +499,41 @@ int main(int count, char** args) {
             size_t before = slow_calls;
             if (!kr_json_equal(&deep, &same)) fail("equal and deep");
             if ((slow_calls != before) != (levels > KR_JSON_DEPTH)) fail("the limit for values in values");
+        }
+    }
+
+    /* The work only grows with the size, however deep the objects are. Comparing one again at each level would be 2, 4, 8 .. times the
+     * work. So this counts the objects that are compared: each one once, if no name is there twice. */
+    static const size_t wide[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 41, 70};
+    for (size_t k = 0; k < sizeof(wide) / sizeof(wide[0]) * 64; k++) {
+        size_t n = wide[k / 64];
+        size_t levels = k % 64 + 1;
+        /* With many names, only the levels around the limit. */
+        if (n > 8 && levels != KR_JSON_DEPTH && levels != KR_JSON_DEPTH + 1 && levels != 20) continue;
+        for (size_t way = 0; way < 3 * 2 * 2 * 2; way++) {
+            /* The same order, all in the opposite one, and all but the first name. */
+            size_t from = way % 3 == 0 ? n : way % 3 - 1;
+            bool is_equal = way / 3 % 2 == 0;
+            Names names = way / 6 % 2 == 0 ? SHORT : LONG;
+            size_t place = way / 12 == 0 ? 0 : n / 2;
+            KrJsonValue a, b;
+            deep_objects(&a, &b, levels, n, names, place, from, false, 1, is_equal ? 1 : 2);
+            looked_at = 0;
+            if (kr_json_equal(&a, &b) != is_equal) fail("deep objects");
+            if (looked_at > levels || (is_equal && looked_at < levels)) {
+                fprintf(stderr, "%zu levels, %zu names, the next object at %zu, another order from %zu on: %zu objects\n", levels, n, place, from, looked_at);
+                fail("an object was compared more than once");
+            }
+            check(&a, &b);
+            next_round();
+            /* With a name that is there twice, each of the first levels can be compared the slow way once. */
+            if (n < 3 || place >= n - 2) continue;
+            deep_objects(&a, &b, levels, n, names, place, from, true, 1, is_equal ? 1 : 2);
+            looked_at = 0;
+            if (kr_json_equal(&a, &b) != is_equal) fail("deep objects with a name twice");
+            if (looked_at > levels * (KR_JSON_DEPTH + 1)) fail("an object was compared too often");
+            check(&a, &b);
+            next_round();
         }
     }
 

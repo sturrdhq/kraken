@@ -52,6 +52,11 @@ enum { KR_JSON_NULL, KR_JSON_BOOL, KR_JSON_INT, KR_JSON_BIG, KR_JSON_NUM, KR_JSO
 /* The large table has 32 bits for each place, and the number of a name needs one less. */
 #define KR_JSON_MANY ((size_t)1 << 30)
 
+/* The test counts the arrays and objects that are compared. */
+#ifndef KR_JSON_COUNT
+#define KR_JSON_COUNT ((void)0)
+#endif
+
 /* Keeps all registers of the caller, so a loop is as fast as without the call. */
 #define KR_JSON_RARE KR_UNUSED KR_NOINLINE __attribute__((preserve_most)) static
 /* For what isn't in a loop over names. */
@@ -362,8 +367,8 @@ static bool kr_json_few_long(const KrJsonValue* left, const KrJsonValue* right, 
     return kr_json_few_in(left, right, depth, from, to, false, true);
 }
 
-KR_UNUSED KR_NOINLINE static bool kr_json_few_8(const KrJsonValue* left, const KrJsonValue* right, unsigned depth) {
-    return kr_json_few_in(left, right, depth, 0, left->len, true, false);
+KR_UNUSED KR_NOINLINE static bool kr_json_few_8(const KrJsonValue* left, const KrJsonValue* right, unsigned depth, size_t from) {
+    return kr_json_few_in(left, right, depth, from, left->len, true, false);
 }
 
 KR_UNUSED KR_NOINLINE static bool kr_json_few_16(const KrJsonValue* left, const KrJsonValue* right, unsigned depth, size_t from, size_t to) {
@@ -683,7 +688,7 @@ KR_JSON_SMALL bool kr_json_another_order(const KrJsonValue* left, const KrJsonVa
     size_t to = n;
     /* Often, this name isn't there at all. Then a table would be too much work. */
     if (!kr_json_same_name(&a[i], &b[n - 1u]) && kr_json_place_of(b, i + 1u, n, &a[i]) == n) {
-        return kr_json_place_of(b, 0, i, &a[i]) == i ? false : KR_JSON_SLOWLY(left, right);
+        return i == 0 || kr_json_place_of(b, 0, i, &a[i]) == i ? false : KR_JSON_SLOWLY(left, right);
     }
     /* The same names at the end need no table. */
     KR_JSON_ONE_BY_ONE
@@ -693,10 +698,21 @@ KR_JSON_SMALL bool kr_json_another_order(const KrJsonValue* left, const KrJsonVa
     if (KR_JSON_SHORT(a[i].len)) return kr_json_few_16(left, right, depth, i, to);
     return kr_json_few_long(left, right, depth, i, to);
 }
-/* For up to 8 names, all that is more work than starting again. */
-#define KR_JSON_ANOTHER_ORDER(i)                                                                                                    \
-    ((n) > 8u ? kr_json_another_order(left, right, depth, i)                                                                        \
-              : KR_JSON_SHORT(left->u.members[i].len) ? kr_json_few_8(left, right, depth) : kr_json_few_long(left, right, depth, 0, n))
+#define KR_JSON_ANOTHER_ORDER(i) \
+    ((n) > 8u ? kr_json_another_order(left, right, depth, i) : kr_json_few_names(left, right, depth, i))
+
+/* Up to 8 names. If the first one that is different has a length that no other one has, it isn't there, and nothing else has to be read.
+ * That needs no jump for each name, because the processor would often guess it wrong. Never again from the first name on: with
+ * objects in objects, that would be twice the work at each level. */
+KR_UNUSED KR_NOINLINE static bool kr_json_few_names(const KrJsonValue* left, const KrJsonValue* right, unsigned depth, size_t from) {
+    const KrJsonMember *b = right->u.members, *one = &left->u.members[from];
+    size_t n = left->len, len = one->len;
+    unsigned is_there = 0;
+    KR_JSON_ONE_BY_ONE
+    for (size_t i = from; i < n; i++) is_there |= b[i].len == len;
+    if (KR_UNLIKELY(is_there == 0)) return from == 0 ? false : kr_json_unlike(left, right, one, NULL);
+    return KR_JSON_SHORT(len) ? kr_json_few_8(left, right, depth, from) : kr_json_few_long(left, right, depth, from, n);
+}
 
 /* From `i` on, with all kinds of values and long names. */
 static bool kr_json_walk(const KrJsonValue* left, const KrJsonValue* right, unsigned depth, size_t i) {
@@ -744,6 +760,7 @@ KR_UNUSED KR_NOINLINE static bool kr_json_objects(const KrJsonValue* left, const
 /* Two arrays or two objects. */
 static bool kr_json_inside(const KrJsonValue* left, const KrJsonValue* right, unsigned depth) {
     if (KR_UNLIKELY(depth == 0)) return KR_JSON_SLOWLY(left, right);
+    KR_JSON_COUNT;
     if (left->kind == KR_JSON_OBJECT) return kr_json_objects(left, right, depth - 1u);
     size_t n = left->len;
     if (n != right->len) return false;
