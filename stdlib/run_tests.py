@@ -5716,8 +5716,19 @@ def crashing_pages(program):
         if f"GET {name}  127.0.0.1 0".encode() not in got or not got.endswith(b"finished\n"):
             bad.append(f"somebody else got {got}")
 
+    def send_json(body, want):
+        """`data.set("seen", ..)` works for an object, and stops the function for everything else that a visitor sends."""
+        got = server.ask(f"POST /crash/json HTTP/1.0\r\ncontent-length: {len(body)}\r\n\r\n{body}".encode())
+        status, text = got.partition(b"\r\n")[0], got.partition(b"\r\n\r\n")[2]
+        if want is None and b" 500 " not in status or want is not None and (b" 200 " not in status or text != want.encode()):
+            bad.append(f"{body} got {got}")
+
+    wrong_kinds = ["[1, 2]", "[]", "5", '"text"', "true"]
     with concurrent.futures.ThreadPoolExecutor(20) as pool:
         jobs = [pool.submit(ask, way, method) for way in ways for method in ("GET", "HEAD", "POST") for _ in range(5)]
+        jobs += [pool.submit(send_json, body, None) for body in wrong_kinds for _ in range(3)]
+        jobs += [pool.submit(send_json, '{"a": [1]}', '{"a":[1],"seen":10}') for _ in range(15)]
+        jobs += [pool.submit(send_json, "null", '{"seen":4}') for _ in range(5)]
         jobs += [pool.submit(others, f"a{i}") for i in range(60)]
         for job in jobs:
             job.result()
@@ -5734,10 +5745,11 @@ def crashing_pages(program):
     # The memory checkers also end the program with 1.
     if "Sanitizer" in err or "runtime error" in err:
         bad.append(f"a memory checker found something: {err[-2500:]}")
-    # 15 visitors for each way, and the one that was caught.
-    if (count := len(re.findall(r"^ +--> .*fuzz_server\.kr:\d+:\d+$", err, re.M))) != 15 * len(ways) + 1:
+    # 15 visitors for each way, those with the wrong JSON, and the one that was caught.
+    if (count := len(re.findall(r"^ +--> .*fuzz_server\.kr:\d+:\d+$", err, re.M))) != 15 * len(ways) + 3 * len(wrong_kinds) + 1:
         bad.append(f"{count} messages say where it was: {err[-1500:]}")
-    bad += [f"no message has {text!r}: {err[-1500:]}" for text in ways.values() if text not in err]
+    of_json = [f"`set` needs an object, but this JSON is {kind}" for kind in ("an array", "a number", "a text", "true or false")]
+    bad += [f"no message has {text!r}: {err[-1500:]}" for text in [*ways.values(), *of_json] if text not in err]
     # While a `Mutex` is locked, what is in it can be half changed. So this ends the program.
     server = RunningServer(program)
     got = server.ask(b"GET /crash/locked HTTP/1.0\r\n\r\n")

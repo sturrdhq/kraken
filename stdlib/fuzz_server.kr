@@ -1,6 +1,7 @@
 // A server that `run_tests.py` visits. It gets the times for its configuration, prints its port, and ends when it is
 // asked to stop.
 import { Body, Method, Request, Response, ServerConfig, ServerWith, Status, to_bytes } from "http"
+import { Json } from "std/json"
 import "std/net"
 import "std/os"
 import "std/sync"
@@ -95,6 +96,12 @@ fn crash(app: &App, request: &Request) -> Response {
             response = Response.text(Status.Ok, &f"{result.is_none()}")
         }
         "locked" { visits.update(crash_inside) }
+        "json" {
+            // The visitor decides what this is.
+            let mut data: Json = request.json() else _ { return Response.error(Status.BadRequest) }
+            data.set("seen", count)
+            response = Response.text(Status.Ok, &data.to_text())
+        }
         _ {}
     }
     return response
