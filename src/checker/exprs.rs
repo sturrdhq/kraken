@@ -2940,7 +2940,7 @@ impl<'a> FnChecker<'a> {
             let mut fb = me.check_expr(fallback, fb_expected.as_ref());
             me.reject_unhandled_fallible(&fb.ty, fallback);
             me.follow_fallback(&mut unwrapped, &fb.ty, span);
-            both = me.sides_become_json(expected, (inner, &unwrapped, error.is_some()), (fallback, &mut fb), span);
+            both = me.sides_become_json(expected, (inner, &unwrapped, error.is_some()), (fallback, &mut fb, false), span);
             if both.is_some() {
                 return fb;
             }
@@ -3054,13 +3054,15 @@ impl<'a> FnChecker<'a> {
             return ExprInfo { ty: Type::Void, ..ExprInfo::error() };
         }
         let Some(last) = last else {
+            let json = expected.filter(|ty| wants_json(ty));
             if !unwrapped.ty.is_error() {
-                self.report(self.else_gives_nothing(&unwrapped.ty, binding, block));
+                self.report(self.else_gives_nothing(json.unwrap_or(&unwrapped.ty), binding, block));
             }
-            return unwrapped;
+            // As a value it would become a part of the `Json`, and the next round wouldn't know any more that one is needed.
+            return if json.is_some() { ExprInfo::error() } else { unwrapped };
         };
         self.follow_fallback(&mut unwrapped, &other.ty, span);
-        if let Some(both) = self.sides_become_json(expected, (inner, &unwrapped, fails), (last, &mut other), span) {
+        if let Some(both) = self.sides_become_json(expected, (inner, &unwrapped, fails), (last, &mut other, true), span) {
             return both;
         }
         if expected == Some(&unwrapped.ty) || !self.none_beside_json(&unwrapped.ty, &mut other, last, Beside::AfterElse { before: inner, fails }) {
@@ -3120,6 +3122,7 @@ impl<'a> FnChecker<'a> {
             Type::Bool => Some("false"),
             Type::Str | Type::StrView => Some("\"\""),
             Type::Optional(_) => Some("none"),
+            _ if wants_json(ty) => Some("none"),
             _ => None,
         };
         let help = match simple {

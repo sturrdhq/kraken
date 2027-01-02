@@ -478,3 +478,57 @@ fn main() {
 }
 //> this `none` could mean two things
 //> for null, put the value into a variable that is a `Json` first. For no value, write `if let value = load(0) { value } else _ { none }`
+=== a pointer that can fail, with another value after the else
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn find(all: &[User], n: int) -> &User fails str { if n < 0 { fail "low" }
+    return &all[n] }
+
+fn show(all: &[User], n: int) -> Json {
+    return ["user": find(all, n) else why { ["why": why] }]
+}
+
+fn main() { print(show(&[User(name: "a")], 0).to_text()) }
+//> expected `std/json.Json`, found `&User`
+//> return ["user": if let value = find(all, n) { value.copy() } else why { ["why": why] }]
+=== the same without a block
+import { Json } from "std/json"
+
+fn name(word: &str) -> &str fails str { if word == "" { fail "empty" }
+    return word }
+
+fn show(word: &str) -> Json {
+    return ["name": name(word) else none]
+}
+
+fn main() { print(show("a").to_text()) }
+//> expected `std/json.Json`, found `&str`
+//> return ["name": if let value = name(word) { value.copy() } else _ { none }]
+=== a pointer that can fail and be missing
+import { Json } from "std/json"
+
+struct User { name: str }
+
+fn find(all: &[User], n: int) -> &User? fails str { if n < 0 { fail "low" }
+    return all.get(n as usize) }
+
+fn show(all: &[User], n: int) -> Json {
+    return ["user": find(all, n) else why { ["why": why] }]
+}
+
+fn main() { print(show(&[User(name: "a")], 0).to_text()) }
+//> handle the error first, with `let found = ... else err { ... }`. Then copy what was found: `found.copy()`
+=== a block without the json that is needed
+import { Json } from "std/json"
+
+fn load(n: int) -> int? fails str { if n < 0 { fail "low" }
+    return n }
+
+fn main() {
+    let data: Json = load(1) else why { print(why) }
+    print(data.to_text())
+}
+//> this block has to give a value of type `std/json.Json`, or leave
+//> such as `else why { ...; none }`
