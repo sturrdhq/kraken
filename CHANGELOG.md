@@ -25,7 +25,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **A trait with the name of a struct or an enum, or a built-in name such as `int`, no longer stops the compiler itself** if the program has another trait with a body. The message is that there are two types with this name.
 - **A mistake in the `kraken.toml` of a library is shown in its tests and examples.** Until now, they only said that the module with the name of the library can't be found.
-- **A `Call` with a condition isn't sent a second time by itself.** If a server closes a connection that was used before, `PUT` and `DELETE` go out again over a new one. With `if-none-match`, `if-match` or `if-unmodified-since`, the second one could fail because the first one had worked, and a program took its own file for one of somebody else. Now the call fails with `CallError.Broken`, as a `POST` does.
+- **A `Call` with a condition isn't sent a second time by itself.** If a server closes a connection that was used before, `PUT` and `DELETE` go out again over a new one. With a header such as `if-none-match` or `if-match`, the second one could fail because the first one had worked, and a program took its own file for one of somebody else. Now the call fails with `CallError.Broken`, as a `POST` does.
 
 ## 0.8.0
 

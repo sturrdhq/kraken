@@ -362,15 +362,16 @@ pub struct Call {
     }
 
     /// Whether doing it twice makes no difference. HTTP says so for everything except `POST` and `PATCH`. But with a condition
-    /// such as `if-none-match: *`, the second one would fail because the first one has worked.
+    /// such as `if-none-match: *`, the second one would fail because the first one has worked. Some servers have names of
+    /// their own for that, such as `x-goog-if-generation-match`.
     fn can_go_twice(&self) -> bool {
         when &self.method {
             Get | Head { return true }
             Post | Patch { return false }
             _ {}
         }
-        for name in ["if-match", "if-none-match", "if-unmodified-since"] {
-            if self.headers.get(name).is_some() { return false }
+        for item in self.headers.list() {
+            if item.name.starts_with("if-") || item.name.contains("-if-") { return false }
         }
         return true
     }
