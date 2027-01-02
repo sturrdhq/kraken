@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **`kraken test` checks the examples in the comments of a library.** An example is a block that begins with ` ```kraken ` in a `///` comment in `src`. It is a file of its own, with its imports, and its mistakes are shown with their line in the comment. If it has a `fn main` and lines with `//>`, it also runs and has to print exactly these lines. With ` ```kraken body ` the lines below its imports are the content of `fn main`. `error`, `panic`, `lint`, `old`, `check`, `run` and `mac` mean the same as in the pages of Kraken. ` ```text ` isn't checked. Programs have no such examples, because nobody can import them. `kraken publish` runs the tests, so it stops if an example is wrong. Your library can have such examples already. Most often, they are only a part of a file, and need ` ```kraken body `.
+
 ## 0.9.0
 
 JSON is written as it looks, libraries can have C code, and there is a list of libraries that everybody can search. `kraken check` needs much less work for most programs. Three changes break programs, and all of them are about JSON.
@@ -17,7 +21,6 @@ JSON is written as it looks, libraries can have C code, and there is a list of l
 - **`==` of two `Json` ignores the order of the names in an object**: `["ok": true, "id": 1] == ["id": 1, "ok": true]` is true now. Of a name that is there twice, only the last value counts, as in `get`. The order in a list still counts. If your program needs the order, compare the texts: `a.to_text() == b.to_text()`.
 - **`print` shows a `Json` as JSON**: `print(data)` and `f"{data}"` give `{"ok":true}`, and no longer `Json.Object([Member(..)])`. A struct with a `Json` in it shows JSON there too: `Page(id: 1, more: {"ok":true})`.
 - **`Response.json` takes a `Json`**, and a text that is JSON already goes to `Response.json_text`. Before: `Response.json(Status.Ok, &text)`. Now: `Response.json_text(Status.Ok, &text)`, or with the values themselves: `Response.json(Status.Ok, ["ok": true])`. A text in `Response.json` is an error that shows the new line, because it would be sent in quotes.
-- **`kraken test` and `kraken publish` fail if an example in a comment of your library is wrong** (see below). Most often, an example is only a part of a file. Then write ` ```kraken body ` in place of ` ```kraken `.
 
 ### New
 
@@ -82,7 +85,6 @@ fn main() {
 - **`kraken docs --json`** writes everything about a library that a page about it needs: its public names with their exact code and comments, its README and license, and what it can reach. Nothing of the library runs for that.
 - **`kraken docs --html`** makes the pages about your library from its code and its README, in `target/docs`. So you can read them before you publish it. What needs the address of the library is only on the website: links to the source, the line for `kraken add`, and relative links and pictures of the README.
 - **`kraken search postgres`** finds libraries in the list at kraken.thesunset.live/packages, and **`kraken publish`** puts your own one there. You need no account. `kraken publish` checks that everything is there, runs the tests, and compares your files with the version that `kraken add` downloads. Then it sends the address of your repository, and nothing else. Kraken works without the list, too.
-- **`kraken test` checks the examples in the comments of a library.** An example is a block that begins with ` ```kraken ` in a `///` comment in `src`. It is a file of its own, with its imports, and its mistakes are shown with their line in the comment. If it has a `fn main` and lines with `//>`, it also runs and has to print exactly these lines. With ` ```kraken body ` the lines below its imports are the content of `fn main`. `error`, `panic`, `lint`, `old`, `check`, `run` and `mac` mean the same as in the pages of Kraken. ` ```text ` isn't checked. Programs have no such examples, because nobody can import them.
 - **`take_body` of a `Call`** in `std/http` gives back the list that `body` took. So a program that sends many large pieces can fill the same list again, and needs much less memory.
 - **A list of libraries at kraken.thesunset.live/packages**, with a page for each version. The pages are made from the code: everything public with its comments, the README, the license, and what the library can reach. Nothing of a library runs for that.
 - **`std/docs` makes the same pages on your computer.** `package_pages` turns the output of `kraken docs --json` into HTML files that need nothing else.
