@@ -82,7 +82,7 @@ fn main() {
 
 ### Faster
 
-- **Checking and building a program only looks at the functions of the library that it can call.** On a Mac with an M1 Pro, `kraken check` needs about 60% fewer instructions for a program with one HTTP call, 65% fewer for one that only sorts, 30% fewer for the server of our website, and 15% fewer for a small one that reads JSON. `kraken build` saves the same work before it starts `clang`. A program that uses nearly all of `std/json` needs up to 2% more, because that module has more functions now. The number of functions in `ok:` is smaller, because it only counts these.
+- **Checking and building a program only looks at the functions of the library that it can call.** On a Mac with an M1 Pro, `kraken check` needs about 60% fewer instructions for a program with one HTTP call, 65% fewer for one that only sorts, 30% fewer for the server of our website, and 15% fewer for a small one that reads JSON. `kraken build` saves the same work before it starts `clang`. A program that uses nearly all of `std/json` needs up to 3% more, because that module has more functions now. The number of functions in `ok:` is smaller, because it only counts these.
 
 ### Repaired
 
