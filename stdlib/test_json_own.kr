@@ -156,7 +156,7 @@ struct Port { number: int }
 impl Decodable for Port {
     // A number, or a text with a number.
     fn decode(value: Json) -> Port fails str {
-        when value {
+        when value.kind() {
             Int(n) { return Port(number: n) }
             Str(text) { return Port(number: text.parse_int() else { fail f"`{text}` is no port" }) }
             _ { fail str("a port is a number") }

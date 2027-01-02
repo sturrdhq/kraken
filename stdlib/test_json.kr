@@ -110,8 +110,8 @@ fn main() {
     }
     let small = parse("18446744073709551615") else { return }
     print(small.as_int().is_none(), small.as_num() else 0.0)
-    when &small {
-        BigInt(value) { print(value.digits()) }
+    when small.kind() {
+        BigInt(digits) { print(digits) }
         _ { print("not a BigInt") }
     }
     let large = parse(&f"1{zeros(400)}") else { return }

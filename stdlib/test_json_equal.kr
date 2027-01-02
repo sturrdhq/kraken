@@ -1,5 +1,5 @@
 // `==` of two `Json`: the order of the names in an object doesn't count, and of a name that is there twice, the last one does.
-import { Json, Member, parse } from "std/json"
+import { Json, parse } from "std/json"
 
 fn read(text: &str) -> Json { return parse(text) else err { f"{err}" } }
 
