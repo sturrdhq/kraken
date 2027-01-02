@@ -143,8 +143,12 @@ pub enum Json {
     /// through the members one by one.
     pub fn get(&self, name: &str) -> &Json? from self {
         let members = self.as_object() else { return none }
-        let i = place_of(members, name) else { return none }
-        return &members[i].value
+        let mut i = members.len()
+        while i > 0 {
+            i -= 1
+            if &members[i].name == name { return &members[i].value }
+        }
+        return none
     }
 
     /// Returns the value with this name to change it, or `none` if this isn't an object or it has no such name. If the
