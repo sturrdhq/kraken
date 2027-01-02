@@ -835,7 +835,8 @@ mod tests {
     #[test]
     fn the_list_is_what_the_c_code_does() {
         let project = all_of_std();
-        let (program, registry, errors) = project.check();
+        // The C code of functions that nobody uses as well.
+        let (program, registry, errors) = project.check_all();
         assert!(errors.is_empty(), "{errors:?}");
         let mut module = ir::lower(&program, &registry);
         // Otherwise the C code for TLS is left out, because this `main` doesn't call it.

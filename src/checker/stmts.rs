@@ -237,9 +237,11 @@ impl<'a> FnChecker<'a> {
 
                 self.consume_value(&val_info, value.span);
 
-                // `let d = &mut dice()` has an error already.
+                // `let d = &mut dice()` has an error already, and so has `let d = if .. { &dice() } else { .. }`.
                 let is_reported = |d: &Diagnostic| {
-                    d.code == Some(CHANGED_TEMPORARY) && value.span.start <= d.span.start && d.span.end <= value.span.end
+                    matches!(d.code, Some(CHANGED_TEMPORARY | "block-borrows-local"))
+                        && value.span.start <= d.span.start
+                        && d.span.end <= value.span.end
                 };
                 if val_info.value_depth > self.block_depth && !self.diagnostics.iter().any(is_reported) {
                     let found = if matches!(value.kind, ExprKind::Format(_)) {

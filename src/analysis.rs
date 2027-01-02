@@ -9280,7 +9280,7 @@ pub(crate) mod tests {
     /// The same for the first file of a project.
     fn compare_project(project: &Project) -> Option<Vec<(String, Ty, String)>> {
         let src = &project.files[0].source.src;
-        let (program, registry, errors) = project.check();
+        let (program, registry, errors) = project.check_all();
         if project.errors().next().is_some() || !errors.is_empty() {
             return None;
         }

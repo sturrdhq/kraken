@@ -20,6 +20,8 @@ pub struct Program {
     /// Functions of the library that take a `Json` now, and took its text before. For the place of the name of each one,
     /// this is the function that takes the text. See `names::goes_to`.
     pub text_goes_to: HashMap<usize, String>,
+    /// The functions of the standard library that nothing in the program leads to (see `names::left_out`).
+    pub left_out: HashSet<Span>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or

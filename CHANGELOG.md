@@ -80,11 +80,17 @@ fn main() {
 - **`kraken add example.com/ada/colors@2.0.0` changes the version** if your program has this library already. Before, it said that another library has that name.
 - **`brew` and `apt` in `[c]`** name the packages with a C library, as in `brew = ["raylib"]` and `apt = ["libraylib-dev"]`. If it is missing, the message shows the command that installs it. On a Mac, Kraken also finds the headers and libraries of these Homebrew packages by itself, so nobody has to set `CPATH` and `LIBRARY_PATH`.
 
+### Faster
+
+- **Checking and building a program only looks at the functions of the library that it can call.** On a Mac with an M1 Pro, `kraken check` needs about 55% fewer instructions for a program with one HTTP call, 65% fewer for one that only sorts, and 25% fewer for the server of our website. `kraken build` saves the same work before it starts `clang`. A program that uses nearly all of a module, such as `std/json`, needs up to 1% more. The number of functions in `ok:` is smaller, because it only counts these.
+
 ### Repaired
 
 - `xs.map(..)` in a call of a generic function gives what the parameter needs: `take(1, &[1, 2].map(|x| 3))` works if `take[T](v: T, xs: &[u8])` needs a `&[u8]`. Until now, this was an error about `&[int]`.
 - **A trait with the name of a struct or an enum, or a built-in name such as `int`, no longer stops the compiler itself** if the program has another trait with a body. The message is that there are two types with this name.
 - **A mistake in the `kraken.toml` of a library is shown in its tests and examples.** Until now, they only said that the module with the name of the library can't be found.
+- The help for a function with default values that is used as a value shows a closure that works: with the name as the program writes it, and with a method called on its value.
+- "Gone too early" marks the value that something still points into, also if the same value is copied next to it, and one mistake gives one message.
 
 ## 0.8.0
 

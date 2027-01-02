@@ -5875,6 +5875,8 @@ def main():
         modes["leaks"] = PLAIN
     failed = 0
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        # The compiler adds the name of a library function that it left out, but needed after all (names::note_missed).
+        missed = os.environ["KRAKEN_MISSED"] = os.path.join(folder, "missed.txt")
         jobs = {
             "format": pool.submit(tidy, kraken, ["fmt", "--check"]),
             "lint": pool.submit(tidy, kraken, ["lint"]),
@@ -6021,8 +6023,12 @@ def main():
             if problem:
                 failed += 1
                 print(f"FAILED  {name}: {problem}")
+        if os.path.exists(missed):
+            failed += 1
+            names = sorted(set(open(missed).read().split("\n")) - {""})
+            print(f"FAILED  the compiler left out {', '.join(names)}, but needed it")
     took = time.monotonic() - started
-    print(f"{len(jobs) - failed} of {len(jobs)} passed in {took:.0f} seconds")
+    print(f"{len(jobs) + 1 - failed} of {len(jobs) + 1} passed in {took:.0f} seconds")
     sys.exit(1 if failed else 0)
 
 

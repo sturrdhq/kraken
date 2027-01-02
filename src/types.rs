@@ -1660,6 +1660,10 @@ pub struct TypeRegistry {
     pub renamed: HashSet<usize>,
     /// See `Program::text_goes_to`.
     pub text_goes_to: HashMap<usize, String>,
+    /// The functions of `Program::left_out` by their names, for the later stages.
+    pub left_out: HashSet<String>,
+    /// One of those that is used after all. Then the program has to be checked with all functions.
+    pub missed: Option<String>,
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
     pub c_arms: Vec<Vec<ConstArm>>,

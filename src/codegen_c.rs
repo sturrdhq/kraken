@@ -19407,7 +19407,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             let library = if needs_library { LIBRARY } else { "" };
             let src = format!("--- main.kr\n{library}{START}fn main() {{\n {before}\n {ways}\n}}\n");
             let made = std::panic::catch_unwind(|| {
-                let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+                let (program, registry, errors) = crate::modules::tests::project_in(&src).check_all();
                 if errors.is_empty() {
                     let module = ir::lower(&program, &registry);
                     ir::verify(&module).unwrap_or_else(|e| panic!("{e:?}"));
@@ -19444,7 +19444,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             assert!(errors.is_empty(), "{errors:?}");
             let mut module = if in_test { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
             // As in a real build. Before this, the module has all functions of `std/net`.
-            crate::unused::remove_unused_std(&mut module, &registry);
+            assert!(crate::unused::remove_unused_std(&mut module, &registry));
             let parts = emit_c_sharded(&module, &registry, false, in_test, true, "", "");
             [emit_c(&module, &registry), parts.std_main_shard.expect("has std/net")]
         };
@@ -19503,7 +19503,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
     #[test]
     fn a_large_program_has_the_fast_base64_too() {
         let src = "--- main.kr\nimport \"std/encoding\"\nfn main() {\n print(encoding.encode_base64(\"abc\".bytes()))\n}\n";
-        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check_all();
         assert!(errors.is_empty(), "{errors:?}");
         let module = ir::lower(&program, &registry);
         let parts = emit_c_sharded(&module, &registry, false, false, true, "", "");
@@ -19518,7 +19518,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
     fn clang_knows_that_a_checked_result_is_nearly_always_there() {
         let has_hint = |body: &str| {
             let src = format!("--- main.kr\nfn some(a: int) -> int? {{ return if a > 3 {{ a }} else {{ none }} }}\nfn main() {{\n let mut a = 5\n for i in 0..9 {{ {body} }}\n print(a)\n}}\n");
-            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check_all();
             assert!(errors.is_empty(), "{errors:?}");
             emit_c(&ir::lower(&program, &registry), &registry).contains("(bool)(KR_LIKELY(")
         };
@@ -19535,7 +19535,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         let c_of = |modules: &[&str], body: &str| {
             let imports: String = modules.iter().map(|module| format!("import \"std/{module}\"\n")).collect();
             let src = format!("--- main.kr\n{imports}fn main() {{\n {body}\n}}\n");
-            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check_all();
             assert!(errors.is_empty(), "{errors:?}");
             emit_c(&ir::lower(&program, &registry), &registry)
         };
@@ -19556,7 +19556,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         let mut all = checker::tests::programs(include_str!("../tests/programs/debug_run.txt"));
         all.extend(checker::tests::programs(include_str!("../tests/programs/try_run.txt")));
         let run = |(name, src, want): &(&str, String, String)| {
-            let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+            let (program, registry, errors) = crate::modules::tests::project_in(src).check_all();
             assert!(errors.is_empty(), "{name}: {errors:?}");
             run_in_all_modes(&program, &registry, &format!("{want}\n"), true, name.contains("crashes"));
         };
@@ -19590,7 +19590,7 @@ fn main() {
 }
 "#;
         let project = crate::modules::tests::project_in(src);
-        let (program, registry, errors) = project.check();
+        let (program, registry, errors) = project.check_all();
         assert!(errors.is_empty(), "{errors:?}");
         let out = build_and_run_checked(&program, &registry, None);
         let out = String::from_utf8(out.stdout).expect("text");
@@ -19613,7 +19613,7 @@ fn main() {
             let project = crate::modules::tests::project_in(src);
             let mistakes: Vec<_> = project.errors().collect();
             assert!(mistakes.is_empty(), "{name}: {mistakes:?}");
-            let (program, registry, errors) = project.check();
+            let (program, registry, errors) = project.check_all();
             assert!(errors.is_empty(), "{name}: {errors:?}");
             let out = build_and_run_checked(&program, &registry, None);
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), want, "{name}");
@@ -22308,7 +22308,7 @@ fn main() {
         );
         let errs: Vec<_> = project.errors().collect();
         assert!(errs.is_empty(), "project errors: {errs:?}");
-        let (prog, reg, check_errs) = project.check();
+        let (prog, reg, check_errs) = project.check_all();
         assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
         let module = ir::lower(&prog, &reg);
         ir::verify(&module).expect("ir verify failed");
@@ -22438,7 +22438,7 @@ fn main() {
         );
         let errs: Vec<_> = project.errors().collect();
         assert!(errs.is_empty(), "project errors: {errs:?}");
-        let (prog, reg, check_errs) = project.check();
+        let (prog, reg, check_errs) = project.check_all();
         assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
         let module = ir::lower(&prog, &reg);
         ir::verify(&module).expect("ir verify failed");
@@ -22645,7 +22645,7 @@ fn main() {
         );
         let errs: Vec<_> = project.errors().collect();
         assert!(errs.is_empty(), "project errors: {errs:?}");
-        let (prog, reg, check_errs) = project.check();
+        let (prog, reg, check_errs) = project.check_all();
         assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
         let module = ir::lower(&prog, &reg);
         ir::verify(&module).expect("ir verify failed");

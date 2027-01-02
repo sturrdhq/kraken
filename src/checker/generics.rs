@@ -480,6 +480,17 @@ impl Rewrite for ReplaceSelf<'_> {
     }
 }
 
+/// The functions of the library that the compiler can call for `function`, or in place of it, without a word about them in
+/// the program.
+pub(crate) fn also_calls(function: &str) -> Vec<String> {
+    let forms: &[&str] = match function {
+        "std/sync::catch_panic" | "std/sync::spawn" | "std/sync::spawn_os" => &["_only"],
+        WAIT_EACH => &["_only", "_or_fail", "_only_or_fail"],
+        _ => &[],
+    };
+    forms.iter().map(|form| format!("{function}{form}")).chain(json::calls_in_made(function)).collect()
+}
+
 /// Gives the functions of the library their full names in the code that the compiler makes.
 struct OfLibrary;
 
@@ -1853,6 +1864,9 @@ impl<'p> ProgramChecker<'p> {
                 }
                 self.in_versions.append(&mut v.found);
                 let key = v.decl.key();
+                if self.is_left_out(&v.decl) {
+                    self.registry.missed.get_or_insert(key.clone());
+                }
                 if self.two_names {
                     let env = v.env.clone();
                     let version = KnownVersion { declared: v.decl.name.span, env, origin: v.origin };
@@ -1865,6 +1879,9 @@ impl<'p> ProgramChecker<'p> {
             let closing = used_types.iter().filter(|name| self.registry.closes_itself(name));
             let closes: Vec<Version> =
                 closing.filter_map(|name| self.waiting.remove(&format!("{name}.close"))).collect();
+            // One that is left out belongs to a type that only stands in a type that nobody uses, as its field.
+            let (unused, closes): (Vec<_>, Vec<_>) = closes.into_iter().partition(|v| self.is_left_out(&v.decl));
+            self.registry.left_out.extend(unused.iter().map(|version| version.decl.key()));
             if closes.is_empty() {
                 break used_types;
             }
@@ -1934,6 +1951,7 @@ impl<'p> ProgramChecker<'p> {
             file_starts: Vec::new(),
             renamed: HashSet::new(),
             text_goes_to: Default::default(),
+            left_out: HashSet::new(),
         });
     }
 
@@ -2022,6 +2040,7 @@ impl<'p> ProgramChecker<'p> {
             templates: self.templates.clone(),
             traits: self.traits.clone(),
             written: self.written,
+            left_out: self.left_out,
             alone: true,
             impls_known: true,
             two_names: self.two_names,
@@ -2112,6 +2131,9 @@ impl<'p> ProgramChecker<'p> {
         let mut checked = Vec::new();
         for mut v in own {
             alone.in_versions.append(&mut v.found);
+            if alone.is_left_out(&v.decl) {
+                continue;
+            }
             let before = alone.diagnostics.len();
             let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
             alone.limit_as_in(&template);
@@ -3644,12 +3666,13 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks a function that is used as a value: `double`, `first[int]` or `first`, with the types
-    /// written after it, if any. None if no function has this name.
+    /// written after it, if any. None if no function has this name. `whole` is the place of all of it.
     pub(super) fn check_function_value(
         &mut self,
         name: &Ident,
         written: Option<&[TypeExpr]>,
         expected: Option<&Type>,
+        whole: Span,
     ) -> Option<ExprInfo> {
         if self.templates.functions.contains_key(&name.name) {
             if starts_task(&name.name) && written.is_none() {
@@ -3659,10 +3682,10 @@ impl<'a> FnChecker<'a> {
                     // Nobody expects a task from it, so it starts a function without a result.
                     None => Some(self.hidden_form(&format!("{}_only", name.name), name.span)),
                 };
-                return Some(self.function_value(sig.as_ref(), expected, (name.span, true)));
+                return Some(self.function_value(sig.as_ref(), expected, (name.span, whole)));
             }
             let sig = self.version_as_value(&name.name, None, written, expected, name);
-            return Some(self.function_value(sig.as_ref(), expected, (name.span, written.is_none())));
+            return Some(self.function_value(sig.as_ref(), expected, (name.span, whole)));
         }
         let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
         let is_built_in = is_builtin_function(&name.name) || [BUILTIN_ASSERT, REPLACE, SAME_PLACE].contains(&&*name.name);
@@ -3674,7 +3697,7 @@ impl<'a> FnChecker<'a> {
             } else if written.is_some() {
                 (not_generic(&name.name), "not-generic")
             } else {
-                return Some(self.function_value(Some(&sig), expected, (name.span, true)));
+                return Some(self.function_value(Some(&sig), expected, (name.span, whole)));
             }
         } else if matches!(name.name.as_str(), "assert" | "replace" | "same_place") {
             (built_in(&name.name), "not-a-value")
@@ -3686,13 +3709,14 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks `User.new` or `User.is_empty` as a value, where `owner` is a struct or enum. None if it
-    /// has no function called `member`.
+    /// has no function called `member`. `whole` is the place of all of it.
     pub(super) fn check_member_value(
         &mut self,
         owner: &str,
         member: &Ident,
         written: Option<&[TypeExpr]>,
         expected: Option<&Type>,
+        whole: Span,
     ) -> Option<ExprInfo> {
         let by_trait = match self.by_trait(owner, member) {
             Ok(found) => found,
@@ -3725,12 +3749,12 @@ impl<'a> FnChecker<'a> {
             }
             None => sig,
         };
-        Some(self.function_value(sig.as_ref(), expected, (member.span, false)))
+        Some(self.function_value(sig.as_ref(), expected, (member.span, whole)))
     }
 
     /// A function as a value. It gets the type that is expected of it, if it fits that one.
-    /// `is_all` is true if `span` is all of the expression, see `takes_fewer`.
-    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, (span, is_all): (Span, bool)) -> ExprInfo {
+    /// `span` is the place of its name, and `whole` all of the expression.
+    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, (span, whole): (Span, Span)) -> ExprInfo {
         let Some(sig) = sig else {
             return ExprInfo::error();
         };
@@ -3757,7 +3781,7 @@ impl<'a> FnChecker<'a> {
         while let Some(Type::Optional(inner)) = wanted {
             wanted = Some(inner);
         }
-        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, (span, is_all))) {
+        if let Some(found) = wanted.and_then(|wanted| self.takes_fewer(sig, wanted, &own, (span, whole))) {
             self.report(found);
             return ExprInfo::error();
         }

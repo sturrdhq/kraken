@@ -163,6 +163,11 @@ impl Made {
     }
 }
 
+/// What `function` can call without a word about it in the library, because its body is made here.
+pub(super) fn calls_in_made(function: &str) -> impl Iterator<Item = String> {
+    Made::of(function).into_iter().flat_map(|_| OF_LIBRARY).filter_map(of_library)
+}
+
 /// Whether a value is read or written. Some types can only be written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Way {

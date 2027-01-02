@@ -642,6 +642,7 @@ impl<'a> Parser<'a> {
             file_starts: vec![0],
             renamed: Default::default(),
             text_goes_to: Default::default(),
+            left_out: Default::default(),
         }
     }
 

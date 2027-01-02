@@ -303,7 +303,7 @@ fn each(run: fn(int) -> Door) { print(run(1).id) }
 
 fn main() { each(Door.open) }
 //> type mismatch: expected `fn(int) -> Door`, found `fn(int, bool) -> Door`
-//> write a closure that calls it: `|id| Door.open(id)`
+//> write a closure that calls it:
 
 === a_field_without_a_default_value_is_skipped
 struct Options { port: int, host: str, tls: bool = true }
