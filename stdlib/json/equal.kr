@@ -21,9 +21,15 @@ enum Found {
 /// Compares two values. The order of the names in an object doesn't count, and of a name that is there twice, only the last
 /// one does, as in `get`.
 ///
+/// The body is C code of the compiler, `json_equal.h`. It gives the same answer as `equal_slowly` and is much faster, most of all
+/// if the names have another order. It calls `equal_slowly` for what is rare.
+fn are_equal(left: &Json, right: &Json) -> bool { return equal_slowly(left, right) }
+
+/// The same for all values: also with names that are there twice, and for a whole number beside one with a point.
+///
 /// It keeps a list of the arrays and objects it is in, so it can't run out of stack, however deep the values are. Each value
 /// is compared with one other at most, so the time only grows with the size.
-fn are_equal(left: &Json, right: &Json) -> bool {
+fn equal_slowly(left: &Json, right: &Json) -> bool {
     when look(left, right) {
         Same { return true }
         Different { return false }
