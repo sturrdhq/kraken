@@ -1134,8 +1134,9 @@ impl<'a> FnChecker<'a> {
             return recv;
         }
 
-        // A `&T` can be passed along as it is.
-        if !mutable && matches!(recv.ty, Type::Ref { mutable: false, .. }) {
+        // A `&T` can be passed along as it is. For a `&&T`, the method gets the pointer behind it, as with `(*x).len()`.
+        let is_one_pointer = |ty: &Type| matches!(ty, Type::Ref { mutable: false, inner } if !matches!(**inner, Type::Ref { .. } | Type::StrView));
+        if !mutable && is_one_pointer(&recv.ty) {
             if let Some(p) = &recv.place {
                 self.check_place_not_locked(p, false, "use", span);
             }
@@ -1490,7 +1491,9 @@ impl<'a> FnChecker<'a> {
         let mut found_at: Vec<Rc<DataAt>> = Vec::new();
         // Whether a `&` leads to the data. An entry that is mutable can stand for a `&` too: a call that
         // returns `Reader(text: &h.text, words: &mut h.words)` only says that it can change `h`.
-        debug_assert!(self.has_data_behind_locks(param, start), "a lock without its data: {start:?}");
+        if cfg!(debug_assertions) && !self.has_data_behind_locks(param, start) {
+            self.without_data.borrow_mut().get_or_insert_with(|| format!("{start:?}"));
+        }
         let own_leaves = self.leaves_of(param);
         let is_lent = |b: &BorrowEntry| {
             let data = self.data_at(b);
@@ -2021,8 +2024,12 @@ impl<'a> FnChecker<'a> {
         let by_field = self.targets_by_field(param_ty, info, &direct);
         // Many targets have the same types, for example the fields of a large struct.
         let mut known: Vec<Storable> = Vec::new();
-        // Nothing is stored at a lock itself. The data behind it is in `targets` too.
+        // Nothing is stored at a lock itself. The data behind it is in `targets` too. And with `b: &mut [int]` from a
+        // `&mut &mut [int]`, the function gets to the numbers, but not to the pointer on the way there.
         for to in targets.iter().filter(|to| !to.through) {
+            if !self.can_store_at(param_ty, to) {
+                continue;
+            }
             // The same goes for a pointer in a field of a struct, if the function can only change `to` through that field:
             // storing `&items.parser.text` in `items.parser` is refused. Two fields can lead to each other's data.
             let is_part = |t: &BorrowEntry| t.target == to.target && paths_overlap(&t.fields, &to.fields);

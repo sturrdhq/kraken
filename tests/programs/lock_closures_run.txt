@@ -1059,3 +1059,34 @@ fn main() {
 //> [7, 8, 9]
 //> -3
 //> -3
+
+=== two_errors_out_of_a_lock
+import "std/sync"
+
+struct Account { name: str, money: int }
+
+fn take(accounts: &sync.Mutex[[Account]], name: &str, money: int) -> int fails str {
+    return try accounts.with_lock(|all| {
+        for i in 0..all.len() {
+            if all[i].name != name { continue }
+            if all[i].money < money { fail f"{name} only has {all[i].money}" }
+            all[i].money -= money
+            return all[i].money
+        }
+        fail "no such account"
+    })
+}
+
+fn main() {
+    let accounts = sync.mutex([Account(name: "Ada", money: 10)])
+    for name in ["Ada", "Ben", "Ada"] {
+        let left = take(&accounts, name, 6) else why {
+            print(why)
+            continue
+        }
+        print(f"{name} has {left} left")
+    }
+}
+//> Ada has 4 left
+//> no such account
+//> Ada only has 4

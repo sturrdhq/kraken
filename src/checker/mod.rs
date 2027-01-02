@@ -106,6 +106,8 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
     checker.drop_lost_calls();
     checker.diagnostics.iter_mut().for_each(traits::show_names);
     drop_consequences(&mut checker.diagnostics);
+    let lost = checker.without_data.filter(|_| checker.diagnostics.is_empty());
+    debug_assert!(lost.is_none(), "a lock without its data: {lost:?}");
     (checker.registry, checker.diagnostics)
 }
 
@@ -1013,6 +1015,8 @@ struct FnChecker<'a> {
     /// variable holds a pointer.
     body: Option<&'a Block>,
     uses: OnceCell<Uses<'a>>,
+    /// See `ProgramChecker::without_data`.
+    without_data: RefCell<Option<String>>,
     /// Spans of already-finished conditions and inactive sibling branches skipped during NLL liveness scans.
     skip_spans: Vec<Span>,
     /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
@@ -1157,6 +1161,7 @@ impl<'a> FnChecker<'a> {
             remaining_scopes: Vec::new(),
             body: None,
             uses: OnceCell::new(),
+            without_data: RefCell::default(),
             skip_spans: Vec::new(),
             settled_loops: HashMap::new(),
             templates,

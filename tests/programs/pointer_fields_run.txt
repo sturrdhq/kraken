@@ -1239,3 +1239,110 @@ fn main() {
 }
 //> 1
 //> [1, 2, 3]
+
+=== a function gets to a list through a pointer to a pointer, and the list changes after it
+struct FM { a: &mut [&str], b: &mut [int] }
+
+struct H { a: [&str], b: &mut &mut [int] }
+
+fn take(x: FM) { x.a.push("word"); x.b.push(4) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far0 = &mut far
+    let mut hs = H(a: [], b: &mut far0)
+    take(make(&mut hs))
+    **hs.b = [7, 8, 9]
+    print(hs.a[0], **hs.b)
+}
+//> word [7, 8, 9]
+
+=== the same, and the pointer on the way there changes
+struct FM { a: &mut [&str], b: &mut [int] }
+
+struct H { a: [&str], b: &mut &mut [int] }
+
+fn take(x: FM) { x.a.push("word"); x.b.push(4) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut far0 = &mut far
+    let mut hs = H(a: [], b: &mut far0)
+    take(make(&mut hs))
+    let mut other = [5]
+    *hs.b = &mut other
+    print(hs.a[0], **hs.b)
+}
+//> word [5]
+
+=== the same with a text
+struct FM { a: &mut [&[int]], b: &mut str }
+
+struct H { a: [&[int]], b: &mut &mut str }
+
+fn take(x: FM) { x.b.push_str("d") }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut **h.b) }
+
+fn main() {
+    let mut far = str("abc")
+    let mut far0 = &mut far
+    let mut hs = H(a: [], b: &mut far0)
+    take(make(&mut hs))
+    **hs.b = str("new")
+    print(hs.a.len(), **hs.b)
+}
+//> 0 new
+
+=== a list of pointers next to a pointer of the same type as its items
+struct Both { lists: &mut [&[int]], one: &[int] }
+
+fn keep(both: Both) { both.lists.push(both.one) }
+
+fn call(f: &mut fn()) { f() }
+
+fn main() {
+    let numbers = [11, 12]
+    let mut all = [&numbers]
+    let view = &all
+    let other = [13]
+    let mut kept: [&[int]] = []
+    call(|| {
+        let mut one: &[int] = &other
+        call(|| one = &*view[0])
+        keep(Both(lists: &mut kept, one: one))
+    })
+    print(kept[0])
+}
+//> [11, 12]
+
+=== a method through a pointer to a pointer
+struct Page {
+    lines: [str]
+
+    fn all(&self) -> &[str] { return &self.lines }
+
+    fn first(&self) -> &str { return &self.lines[0] }
+}
+
+fn main() {
+    let text = str("a b")
+    let page = Page(lines: ["c", "d"])
+    let mut texts = [&text, &text]
+    let pages = [&page]
+    let x = &texts[0]
+    let p = &pages[0]
+    let words = x.split(" ")
+    let lines = p.all()
+    let first = p.first()
+    texts.clear()
+    print(words, lines, first)
+    for y in [&text][0].split(" ") { print(y) }
+}
+//> ["a", "b"] ["c", "d"] c
+//> a
+//> b

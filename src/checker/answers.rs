@@ -171,6 +171,14 @@ impl FnChecker<'_> {
         once(&self.answers.can_store_from, (self.number_of(param), self.number_of(data)), work_out)
     }
 
+    /// True if a function that gets a `param` could store a pointer in the data at `to`, going by the types. An entry can also
+    /// stand for the data that a pointer there leads to, so that counts too.
+    pub(super) fn can_store_at(&self, param: &Type, to: &BorrowEntry) -> bool {
+        let at = self.data_at(to);
+        at.types.iter().any(|ty| self.can_store_from(param, ty))
+            || at.data.iter().any(|ty| self.can_store_from(param, &self.type_numbered(*ty)))
+    }
+
     /// True if two pointers kept in a value of type `holder` can go to separate parts of `whole`, and one
     /// could be stored behind the other. See `TypeRegistry::can_split`.
     pub(super) fn can_split(&self, whole: &Type, holder: &Type) -> bool {

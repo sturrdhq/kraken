@@ -70,6 +70,10 @@ pub(super) struct ProgramChecker<'p> {
     /// The error for the version that went over a limit, after every mistake that was found before it. No
     /// other version is written out after that, so later mistakes can be consequences.
     pub(super) over_limit: Option<Vec<Diagnostic>>,
+    /// Borrows with a lock, and without the data behind it (see `FnChecker::has_data_behind_locks`). Only a debug build looks for
+    /// them, and it stops there if nothing is wrong in the whole program. A mistake in another function can be the reason too:
+    /// when it keeps a pointer that its first line doesn't mention, nobody knows of it here.
+    pub(super) without_data: Option<String>,
     pub(super) traits: Traits<'p>,
     /// Functions of an `impl` for a generic type that don't fit their trait.
     pub(super) in_impls: Vec<Diagnostic>,

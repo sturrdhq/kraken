@@ -1280,3 +1280,114 @@ fn main() {
     print(kept[0])
 }
 //> cannot mutate `items` while it is borrowed
+
+=== a_wrong_function_keeps_a_pointer_and_another_one_uses_it
+struct Taken { list: &mut [&&mut [int]], new: [&mut [int]] }
+
+struct Whole { p: &&mut [int] }
+
+struct View { p: &[int], text: (&mut str)? }
+
+fn take(t: Taken) {
+    let mut t = t
+    t.list.push(&mut t.new[0])
+}
+
+fn view(x: Whole) -> View { return View(p: &*(*x.p), text: none) }
+
+fn same(x: &[int]) -> &[int] { return x }
+
+fn main() {
+    let mut xs = [1, 2]
+    let mut list: [&&mut [int]] = []
+    let mut p = &mut xs
+    take(Taken(list: &mut list, new: [&mut *p]))
+    let v = view(Whole(p: list[0]))
+    print(same(v.p))
+}
+//> cannot push a shorter-lived borrow into `t`
+
+=== a list of pointers next to a pointer of the same type as its items, and the data changes
+struct Both { lists: &mut [&[int]], one: &[int] }
+
+fn keep(both: Both) { both.lists.push(both.one) }
+
+fn call(f: &mut fn()) { f() }
+
+fn main() {
+    let mut numbers = [11, 12]
+    let mut all = [&numbers]
+    let view = &all
+    let other = [13]
+    let mut kept: [&[int]] = []
+    call(|| {
+        let mut one: &[int] = &other
+        call(|| one = &*view[0])
+        keep(Both(lists: &mut kept, one: one))
+    })
+    numbers.push(13)
+    print(kept[0])
+}
+//> cannot push into `numbers` while it is borrowed
+
+=== a method through a pointer to a pointer, and the text changes
+fn main() {
+    let mut text = str("a long text that goes to the heap")
+    let texts = [&text]
+    let x = &texts[0]
+    let words = x.split(" ")
+    text = str("another text that goes to the heap")
+    print(words)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== a method through a pointer to a pointer, and the text ends
+fn words() -> [&str] {
+    let text = str("a long text that goes to the heap")
+    let texts = [&text]
+    let x = &texts[0]
+    return x.split(" ")
+}
+
+fn main() { print(words()) }
+//> cannot return a borrow of local variable `text`
+
+=== a method through a pointer to a pointer, and its list changes while the pointer is needed
+fn main() {
+    let text = str("a b")
+    let mut texts = [&text]
+    let x = &texts[0]
+    let words = x.split(" ")
+    texts.clear()
+    print(words, x)
+}
+//> cannot clear `texts` while it is borrowed
+
+=== a method through a pointer to a `&mut`, and the text grows through that `&mut`
+fn main() {
+    let mut text = str("a long text that goes to the heap")
+    let mut texts = [&mut text]
+    let x = &texts[0]
+    let words = x.split(" ")
+    texts[0].push_str(" and more, so that it moves to another place")
+    print(words)
+}
+//> cannot mutably borrow `texts` while it is borrowed
+
+=== a method in a function that gets a pointer to a `&mut`, and the data behind it changes
+struct Box {
+    of: [str]
+
+    fn first(&self) -> &str { return &self.of[0] }
+}
+
+fn first(x: &&mut Box) -> &str { return x.first() }
+
+fn main() {
+    let mut box = Box(of: [f"a{1}"])
+    let mut one = &mut box
+    let text = first(&one)
+    one.of.clear()
+    print(text)
+}
+//> cannot clear `one.of` while it is borrowed
