@@ -32,8 +32,17 @@ fn a_mistake_is_marked_at_its_value() {
         let found = text(&out.stderr);
         let is_once = found.lines().filter(|line| line.starts_with("error")).count() == 1;
         let has_all = want.iter().all(|line| found.contains(line));
-        let hidden = ["<std>", "_of(", "_of`", "#found"].iter().any(|part| found.contains(part));
+        let hidden = ["json/short.kr", "_of(", "_of`", "_part", "_values", "_list", "#found", "#all"].iter().any(|part| found.contains(part));
         (out.status.success() || !is_once || !has_all || hidden).then_some(found)
     });
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A function is nothing in JSON, so a `: Json` is no help for a map with one in it.
+#[test]
+fn a_map_that_is_no_json_gets_no_help_for_it() {
+    let code = "import { Json } from \"std/json\"\n\nstruct Job { run: fn() -> int }\n\nfn one() -> int { return 1 }\n\n\
+                fn main() {\n    let data = [\"a\": 1, \"b\": Job(run: one)]\n    print(data.len())\n}\n";
+    let found = text(&Source::new("no_json", code).kraken(&["check"]).stderr);
+    assert!(found.contains("expected `int`, found `Job`") && !found.contains("`Json`"), "{found}");
 }

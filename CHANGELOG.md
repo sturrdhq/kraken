@@ -28,6 +28,28 @@ fn main() {
 
 Each value moves into the JSON, as into a list. So a text or a list from a variable that you still need gets a `.copy()`. Without a type that says `Json`, `["a": 1]` stays a map. The old form with `Json.Object([Member(..)])` still works.
 
+It works in closures, in comparisons and in `json.stringify` too:
+
+```kraken
+import { Json } from "std/json"
+import "std/json"
+
+struct User { id: int, name: str }
+
+fn main() {
+    let users = [User(id: 1, name: "Ada")]
+    let page: Json = ["users": users.map(|u| ["id": u.id, "name": u.name.copy()])]
+    print(page == ["users": [["id": 1, "name": "Ada"]]])
+    print(json.stringify(&["ok": true, "count": users.len()]))
+}
+```
+
+If a map has values of different types and nothing says `Json`, the message shows where to write it. `kraken lint` has a new hint, `json-of-text`, for a text in a variable that becomes a whole `Json`: it is one JSON text, and isn't read as JSON.
+
+### Repaired
+
+- `xs.map(..)` in a call of a generic function gives what the parameter needs: `take(1, &[1, 2].map(|x| 3))` works if `take[T](v: T, xs: &[u8])` needs a `&[u8]`. Until now, this was an error about `&[int]`.
+
 ## 0.8.0
 
 Parameters and fields can have default values, `if let` works with functions that can fail, lists have `sum()`, `min()` and `max()`, and JSON and fixed lists are faster. One change breaks programs: a closure with a body in `{ }` needs `return` for its value.

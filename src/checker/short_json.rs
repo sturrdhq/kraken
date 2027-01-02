@@ -12,7 +12,7 @@
 
 use super::defaults::Copies;
 use super::generics::{Rewrite, Template, is_known, mentions};
-use super::json::JSON;
+use super::json::{JSON, Way, problem, unknown_types};
 use super::limits::EarlyDefault;
 use super::numbers::{count_pointers, is_lent, number_behind, with_stars, without_signs};
 use super::stmts::is_assignable;
@@ -100,7 +100,7 @@ pub(super) fn larger_int(value: u128, negated: bool) -> IntType {
     [IntType::I64, IntType::U64, IntType::I128].into_iter().find(fits).unwrap_or(if negated { IntType::I128 } else { IntType::U128 })
 }
 
-fn json() -> Type {
+pub(super) fn json() -> Type {
     Type::Enum(JSON.to_string())
 }
 
@@ -391,7 +391,21 @@ impl<'a> FnChecker<'a> {
         if only_points(&info.ty) {
             return Some(Err(Box::new(needs_copy(&json(), &info.ty, expr))));
         }
+        if unknown_types(self.registry, &info.ty, Way::Write).is_empty()
+            && let Some(problem) = problem(self.registry, &info.ty, Way::Write, self.limits)
+        {
+            return Some(Err(Box::new(problem.error(expr.span))));
+        }
         Some(Ok(Part::Value(given)))
+    }
+
+    /// Whether only the `&` is missing in `show(["a": 1, "b": "c"])`, for a parameter that is a `&Json`. So nothing has to be said
+    /// about the values, which would be wrong in a map.
+    pub(super) fn json_without_sign(&mut self, param: &Type, value: &'a Expr) -> bool {
+        matches!(param, Type::Ref { mutable: false, inner } if **inner == json())
+            && is_list_or_map(value)
+            && !self.is_right_as(value, None, false)
+            && self.is_right_as(value, Some(&json()), true)
     }
 
     /// True for a struct with a field `copy`, which could be a function of the program.

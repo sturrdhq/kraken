@@ -725,8 +725,8 @@ fn main() {
 === a map in a call of a generic function gives what the parameter needs
 fn take[T](v: T, xs: &[u8]) -> usize { return xs.len() }
 
-fn sum[T](xs: [float], v: T) -> float {
-    let mut all = 0.0
+fn sum[T](xs: [f32], v: T) -> f32 {
+    let mut all: f32 = 0.0
     for x in xs { all += x }
     return all
 }
@@ -739,7 +739,7 @@ struct Row[T] {
 
 fn main() {
     print(take(1, &[1, 2].map(|x| 3)))
-    print(sum([1, 2].map(|x| x > 1 ? 1 : 0.5), "a"))
+    print(sum([1, 2].map(|x| x > 1 ? 1.0 : 0.5), "a"))
     print(Row(first: 1).with([1, 2, 3].map(|x| 4)))
 }
 //> 2

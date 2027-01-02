@@ -933,7 +933,10 @@ impl<'a> FnChecker<'a> {
                 );
             }
             let errors = self.diagnostics.len();
-            let mut info = self.check_expr(&arg.value, Some(pty));
+            let mut info = match self.json_without_sign(pty, &arg.value) {
+                true => ExprInfo::primitive(short_json::json()),
+                false => self.check_expr(&arg.value, Some(pty)),
+            };
             if can_edit && self.diagnostics.len() > errors {
                 self.or_take_the_value(sig, arg_infos.len(), &arg.value);
             }
