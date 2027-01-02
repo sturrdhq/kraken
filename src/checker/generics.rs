@@ -170,6 +170,8 @@ pub(super) struct Findings {
     pub(super) calls: HashMap<Span, String>,
     /// The versions of a generic `equals` that an `==` uses.
     pub(super) by_itself: BTreeSet<String>,
+    /// Where the name of each function is that this one can call, for `ProgramChecker::waiting_for_a_call`.
+    pub(super) reached: Vec<Span>,
     /// The loops over a type with its own `next`, by where the iterator is written. Nothing inside
     /// them has been checked: see `OwnLoops`.
     pub(super) own_loops: HashMap<Span, Hold>,
@@ -1827,6 +1829,7 @@ impl<'p> ProgramChecker<'p> {
             self.registry.by_limit.extend(traits);
             return;
         }
+        self.reached.extend(findings.reached);
         self.registry.pointer_sites.extend(findings.open_sites);
         self.private_in_json.extend(findings.private_in_json.into_iter().map(|p| (caller.to_string(), p)));
         self.types_in_brackets.extend(findings.types_in_brackets);
@@ -1857,9 +1860,12 @@ impl<'p> ProgramChecker<'p> {
     /// together with full names, for the later stages.
     pub(super) fn finish_generics(&mut self, program: &Program, checked: Vec<FnDecl>) {
         let mut functions = checked;
-        let ordinary = functions.len();
+        let mut ordinary = functions.len();
         let used_types = loop {
-            while let Some(mut v) = self.used.pop_front() {
+            let mut called = Vec::new();
+            loop {
+                self.check_reached(&mut called);
+                let Some(mut v) = self.used.pop_front() else { break };
                 if self.over_limit.is_some() {
                     self.used.clear();
                     break;
@@ -1877,6 +1883,9 @@ impl<'p> ProgramChecker<'p> {
                 let decl = self.as_version(&v.env, &key, v.origin, |me| me.check_function(&v.decl, &v.env));
                 functions.extend(decl);
             }
+            let before = ordinary;
+            ordinary += called.len();
+            functions.splice(before..before, called);
             let used_types = self.used_types(program, &mut functions);
             let closing = used_types.iter().filter(|name| self.registry.closes_itself(name));
             let closes: Vec<Version> =
@@ -1889,6 +1898,7 @@ impl<'p> ProgramChecker<'p> {
             }
             self.used.extend(closes);
         };
+        self.leave_out_the_rest();
         for name in &used_types {
             self.in_versions
                 .extend(self.in_types.remove(name).unwrap_or_default());
@@ -1953,7 +1963,7 @@ impl<'p> ProgramChecker<'p> {
             file_starts: Vec::new(),
             renamed: HashSet::new(),
             text_goes_to: Default::default(),
-            left_out: HashSet::new(),
+            left_out: None,
         });
     }
 
@@ -3760,6 +3770,7 @@ impl<'a> FnChecker<'a> {
         let Some(sig) = sig else {
             return ExprInfo::error();
         };
+        self.findings.reached.push(sig.places.name);
         if self.registry.c_functions.contains(&sig.name) {
             let found = Diagnostic::error(format!("the C function `{}` can only be called", sig.name), span)
                 .with_code("not-a-value")

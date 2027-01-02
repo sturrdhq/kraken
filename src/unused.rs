@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::ast::BinaryOp;
 use crate::ir::{IrConst, IrFormatPart, IrFunction, IrInst, IrModule, SHOW};
 use crate::names::{is_std, note_missed, outermost};
 use crate::types::{Type, TypeRegistry};
@@ -57,7 +58,11 @@ impl<'a> Search<'a> {
         // The C code calls these without a call in the program: at the end of a value, to compare two of them, and to
         // look for a key.
         self.function(&format!("{name}.close"));
-        self.function(&format!("{name}.equals"));
+        // See `compared` for one that wasn't checked because nothing seems to compare two of them.
+        let equals = format!("{name}.equals");
+        if !self.registry.left_out.contains(&equals) {
+            self.function(&equals);
+        }
         if let Some((key, _)) = self.registry.own_key(name, &[]) {
             self.function(&key);
         }
@@ -95,6 +100,13 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Two values of this type are compared.
+    fn compared(&mut self, ty: &Type) {
+        for owner in self.registry.compared(ty).by_equals {
+            self.function(&format!("{owner}.equals"));
+        }
+    }
+
     fn body(&mut self, function: &IrFunction) {
         function.params.iter().for_each(|(_, _, ty)| self.ty(ty));
         self.ty(&function.return_type);
@@ -112,6 +124,16 @@ impl<'a> Search<'a> {
                 }
                 IrInst::AddFormat { parts, .. } => {
                     parts.iter().filter_map(IrFormatPart::value).for_each(|(_, ty)| self.shown(ty));
+                    continue;
+                }
+                IrInst::Binary { op: BinaryOp::Eq | BinaryOp::NotEq, left, .. } => {
+                    self.compared(&function.locals[*left].ty);
+                    continue;
+                }
+                IrInst::EqBehind { ty, .. }
+                | IrInst::ListContains { elem_ty: ty, .. }
+                | IrInst::ArrayContains { elem_ty: ty, .. } => {
+                    self.compared(ty);
                     continue;
                 }
                 IrInst::Const { value, .. } => std::slice::from_ref(value),

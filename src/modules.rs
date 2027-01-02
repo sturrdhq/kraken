@@ -113,7 +113,7 @@ impl Project {
         }
         let (mut program, items, errors) = names::join_with_names(self, false);
         if only_used {
-            program.left_out = names::left_out(self, &items);
+            program.left_out = Some(names::left_out(self, &items));
         }
         // Most programs don't need the names after this, so their memory is free for the check.
         let items = has_list.then_some(items);
@@ -166,7 +166,7 @@ impl Project {
         let (mut registry, mut found) = checker::check_with_recovery(&program);
         if let Some(missed) = &registry.missed {
             names::note_missed(missed);
-            program.left_out.clear();
+            program.left_out = None;
             (registry, found) = checker::check_with_recovery(&program);
         }
         errors.extend(found);

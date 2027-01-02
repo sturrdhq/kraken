@@ -119,7 +119,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
         file_starts: project.files.iter().map(|file| file.start).collect(),
         renamed: HashSet::new(),
         text_goes_to: HashMap::new(),
-        left_out: HashSet::new(),
+        left_out: None,
     };
     let mut errors = Vec::new();
     let mut opened = BTreeMap::new();

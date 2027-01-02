@@ -876,6 +876,7 @@ impl<'a> FnChecker<'a> {
         args: &'a [CallArg],
         span: Span,
     ) -> ExprInfo {
+        self.findings.reached.push(sig.places.name);
         let self_count = usize::from(receiver.is_some());
         if self.has_default(&sig.params[self_count..]) {
             let params: Vec<(&str, Span)> = sig.params[self_count..].iter().map(|(name, _, place)| (name.as_str(), *place)).collect();
