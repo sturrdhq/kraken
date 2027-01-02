@@ -31,9 +31,6 @@ KR_UNUSED static int kr_fs_open(KrStrView path, int flags, int* fd) {
 
 /* ---- Whole files ---- */
 
-/* What does not say its size, such as a pipe or a device, may never end. */
-#define KR_FS_UNKNOWN_MOST ((size_t)64 << 20)
-
 /* Reads a file as bytes. A file of more than `max` bytes is an error, so a server
  * can protect its memory. SIZE_MAX means no limit of your own. Then the most is half of the
  * memory that the computer or the container has, because the program needs some for itself.
@@ -48,7 +45,7 @@ KR_UNUSED static int kr_fs_read(KrStrView path, size_t max, KrStr* out) {
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) size = (size_t)st.st_size;
     if (max == SIZE_MAX) {
         /* The file can grow while this reads it. */
-        max = size > KR_FS_UNKNOWN_MOST && size > kr_sys_memory() / 2u ? 0 : size + KR_FS_UNKNOWN_MOST;
+        max = size > KR_READ_UNKNOWN_MOST && size > kr_sys_memory() / 2u ? 0 : size + KR_READ_UNKNOWN_MOST;
     }
     err = size > max ? KR_ERR_TOO_LARGE : kr_sys_read_all(fd, size, max, out);
     close(fd);
