@@ -189,7 +189,8 @@ def one(args):
     c = run([kraken, 'emit-c', path])
     if c.returncode != 0: return seed, 'refused', c.stderr[:600]
     open(base + '/main.c', 'w').write(c.stdout)
-    built = run(['clang', '-std=c11', '-fwrapv', '-w', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-DKR_PLAIN_MALLOC', '-o', base + '/safe', base + '/main.c', '-lm', '-pthread'])
+    # With `-g`, clang 18 took more than 14 GB for one of these programs (seed 777690748), and Linux killed it. The lines are enough.
+    built = run(['clang', '-std=c11', '-fwrapv', '-w', '-O1', '-gline-tables-only', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-DKR_PLAIN_MALLOC', '-o', base + '/safe', base + '/main.c', '-lm', '-pthread'])
     if built.returncode != 0: return seed, 'C ERROR', built.stderr[:900]
     for name, cmd in [('safe', [base + '/safe']), ('release', [kraken, 'run', '--release', path])]:
         env = dict(os.environ, ASAN_OPTIONS='detect_leaks=' + ('1' if sys.platform == 'linux' else '0')); ran = run(cmd, env=env); got = ran.stdout.split('\n')[:-1]
