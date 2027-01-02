@@ -53,6 +53,8 @@ pub struct Entry {
     pub kind: Kind,
     /// The name that git has for the content.
     id: String,
+    /// Its content is not in this pack, because it is too large for that. See `unpack`.
+    pub is_left_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,7 +72,7 @@ pub enum Kind {
 impl Entry {
     /// One that doesn't come from git.
     pub fn new(path: String, kind: Kind) -> Entry {
-        Entry { path, kind, id: String::new() }
+        Entry { path, kind, id: String::new(), is_left_out: false }
     }
 }
 
@@ -87,6 +89,8 @@ const MAX_NAMES: usize = 10_000_000;
 pub struct Fetched<'a> {
     folder: &'a Path,
     pub commit: String,
+    /// Large files can be missing.
+    is_partial: bool,
 }
 
 /// Git finds nothing in a web page either, and that is no error.
@@ -111,10 +115,7 @@ pub fn versions(address: &Address, folder: &Path) -> Result<Vec<Version>, Proble
 pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Result<Fetched<'a>, Problem> {
     let failed = |failed: Failed| cannot(address, Some(version), &failed.why);
     let wrong = |why: &str| cannot(address, Some(version), why);
-    // This format is the only one that the big servers have.
-    let mut init = command(folder);
-    init.args(["init", "--quiet", "--bare", "--template=", "--object-format=sha1", "--"]).arg(folder);
-    run(init, folder, &[], 1000).map_err(failed)?;
+    empty_repository(folder).map_err(failed)?;
     // With `refs/tags/`, a branch with this name doesn't count.
     let tag = format!("refs/tags/v{version}");
     let mut fetch = command(folder);
@@ -134,15 +135,34 @@ pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Resu
             _ => failed(why),
         });
     }
-    // A tag can lead to another tag, and that one to the commit.
+    let commit = commit_of(folder, "FETCH_HEAD").ok_or_else(|| wrong("its tag doesn't lead to a commit"))?;
+    Ok(Fetched { folder, commit, is_partial: false })
+}
+
+fn empty_repository(folder: &Path) -> Result<(), Failed> {
+    // This format is the only one that the big servers have.
+    let mut init = command(folder);
+    init.args(["init", "--quiet", "--bare", "--template=", "--object-format=sha1", "--"]).arg(folder);
+    run(init, folder, &[], 1000).map(|_| ())
+}
+
+/// The commit that a tag leads to. That can be another tag, which leads to the commit.
+fn commit_of(folder: &Path, tag: &str) -> Option<String> {
     let mut parse = command(folder);
-    parse.args(["rev-parse", "--quiet", "--verify", "--end-of-options", "FETCH_HEAD^{commit}"]);
-    let commit = run(parse, folder, &[], 1000).map_err(|_| wrong("its tag doesn't lead to a commit"))?;
-    let commit = String::from_utf8_lossy(&commit).trim().to_string();
-    if !is_commit(&commit) {
-        return Err(wrong("its tag doesn't lead to a commit"));
-    }
-    Ok(Fetched { folder, commit })
+    parse.args(["rev-parse", "--quiet", "--verify", "--end-of-options", &format!("{tag}^{{commit}}")]);
+    let commit = String::from_utf8_lossy(&run(parse, folder, &[], 1000).ok()?).trim().to_string();
+    is_commit(&commit).then_some(commit)
+}
+
+/// The same for a commit that somebody else has downloaded: `tag` is what the tag leads to, and `pack` has everything, maybe
+/// without the content of large files. Nothing uses the network.
+pub fn unpack<'a>(pack: &[u8], tag: &str, folder: &'a Path) -> Result<Fetched<'a>, String> {
+    empty_repository(folder)?;
+    let mut index = command(folder);
+    index.args(["index-pack", "--stdin"]);
+    run(index, folder, pack, 1000)?;
+    let commit = commit_of(folder, tag).ok_or("its tag doesn't lead to a commit")?;
+    Ok(Fetched { folder, commit, is_partial: true })
 }
 
 /// Forty digits, as in `kraken.lock`.
@@ -153,12 +173,21 @@ pub fn is_commit(text: &str) -> bool {
 impl Fetched<'_> {
     /// The files and folders at the top of the commit, or everything below one of its folders.
     pub fn entries(&self, below: Option<&str>) -> Result<Vec<Entry>, String> {
+        self.list(below.is_some(), below.map(|below| format!("{below}/")))
+    }
+
+    /// All files of the commit whose content is not in the pack.
+    pub fn left_out(&self) -> Result<Vec<String>, String> {
+        let all = self.list(true, None)?;
+        Ok(all.into_iter().filter(|entry| entry.is_left_out).map(|entry| entry.path).collect())
+    }
+
+    fn list(&self, with_folders: bool, below: Option<String>) -> Result<Vec<Entry>, String> {
         let mut git = command(self.folder);
         git.args(["ls-tree", "-z", "-l", "--full-tree"]);
-        if below.is_some() {
+        if with_folders {
             git.args(["-r", "-t"]);
         }
-        let below = below.map(|below| format!("{below}/"));
         git.arg(&self.commit).args(below.as_ref().map(|below| ["--", below]).into_iter().flatten());
         let said = run(git, self.folder, &[], MAX_NAMES)?;
         let mut found = Vec::new();
@@ -169,15 +198,17 @@ impl Fetched<'_> {
             let &[mode, kind, id, length] = &about[..] else {
                 return Err("git gave a list that can't be read".to_string());
             };
+            let is_left_out = self.is_partial && kind == "blob" && length == "BAD";
             let kind = match (mode, kind) {
                 (_, "tree") => Kind::Folder,
                 ("120000", _) => Kind::Link,
                 (_, "commit") => Kind::Submodule,
+                _ if is_left_out => Kind::File(0),
                 _ => Kind::File(length.parse().map_err(|_| "git gave a list that can't be read")?),
             };
             // `src/` itself is in the list too.
             if below.as_ref().is_none_or(|below| path.starts_with(&below[..])) {
-                found.push(Entry { path: path.to_string(), kind, id: id.to_string() });
+                found.push(Entry { path: path.to_string(), kind, id: id.to_string(), is_left_out });
             }
         }
         if found.len() > MAX_ENTRIES {
@@ -191,17 +222,22 @@ impl Fetched<'_> {
         Ok(found)
     }
 
-    /// The contents of these files, in the same order. The caller has added up their lengths before.
+    /// The contents of these files, in the same order. The caller has added up their lengths before. Nothing for one that is
+    /// left out.
     pub fn read(&self, files: &[&Entry]) -> Result<Vec<Vec<u8>>, String> {
         let length = |entry: &&Entry| if let Kind::File(length) = entry.kind { length as usize } else { 0 };
         let all: usize = files.iter().map(length).sum();
         let mut git = command(self.folder);
         git.args(["cat-file", "--batch"]);
-        let asked: String = files.iter().map(|entry| format!("{}\n", entry.id)).collect();
+        let asked: String = files.iter().filter(|entry| !entry.is_left_out).map(|entry| format!("{}\n", entry.id)).collect();
         let said = run(git, self.folder, asked.as_bytes(), all + files.len() * 100)?;
         let mut rest = &said[..];
         let mut found = Vec::new();
         for entry in files {
+            if entry.is_left_out {
+                found.push(Vec::new());
+                continue;
+            }
             let start = format!("{} blob {}\n", entry.id, length(entry));
             let content = rest.strip_prefix(start.as_bytes()).filter(|rest| rest.get(length(entry)) == Some(&b'\n'));
             let content = content.ok_or_else(|| format!("git gave something else for `{}`", entry.path))?;
@@ -222,8 +258,24 @@ fn cannot(address: &Address, version: Option<&Version>, why: &str) -> Problem {
     Problem::Other(format!("could not get {library}: {why}"))
 }
 
-/// `git` for a folder of its own. It never asks anything, and only uses https and ssh.
+/// What git says about the repository of the user that this folder is in. None after an error, or if it says nothing.
+pub fn own(folder: &Path, args: &[&str]) -> Option<String> {
+    let said = quiet().args(args).current_dir(folder).stdin(Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&said.stdout).trim().to_string()).filter(|text| said.status.success() && !text.is_empty())
+}
+
+/// `git` for a folder of its own.
 fn command(folder: &Path) -> Command {
+    let mut git = quiet();
+    for setting in ["core.hooksPath=/dev/null", "gc.auto=0", "maintenance.auto=false", "fetch.unpackLimit=1", "fetch.writeCommitGraph=false"] {
+        git.args(["-c", setting]);
+    }
+    git.arg(concat_path("--git-dir=", folder)).current_dir(folder);
+    git
+}
+
+/// `git` that never asks anything, and only uses https and ssh.
+fn quiet() -> Command {
     let mut git = Command::new("git");
     // Inside of a hook, these lead to the repository of the user. From `git rev-parse --local-env-vars`, with the ones
     // that change what a path means.
@@ -256,10 +308,6 @@ fn command(folder: &Path) -> Command {
     git.env("GIT_ALLOW_PROTOCOL", "https:ssh").env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     // `said_by_git` looks for English words.
     git.env("LC_ALL", "C");
-    for setting in ["core.hooksPath=/dev/null", "gc.auto=0", "maintenance.auto=false", "fetch.unpackLimit=1", "fetch.writeCommitGraph=false"] {
-        git.args(["-c", setting]);
-    }
-    git.arg(concat_path("--git-dir=", folder)).current_dir(folder);
     git
 }
 

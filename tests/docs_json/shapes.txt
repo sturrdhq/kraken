@@ -1,0 +1,107 @@
+--- kraken.toml
+[package]
+name = "shapes"
+version = "1.2.3"
+kraken = "$THIS"
+description = "Shapes and their sizes"
+license = "MIT OR Apache-2.0"
+listed = false
+
+[dependencies]
+log = { git = "example.com/ada/log", version = "0.2.0" }
+
+[c]
+include = ["c"]
+--- README.md
+# shapes
+
+Shapes – with "quotes".
+--- LICENSE-APACHE
+Apache
+--- LICENSE-MIT
+MIT
+
+--- c/shapes.h
+typedef struct { double x; double y; } Point;
+static inline double length_of(Point p) { return p.x + p.y; }
+#define MOST 7
+--- src/c.kr
+extern "C" from "shapes.h" {
+    /// A place.
+    pub struct Point {
+        x: float
+        y: float
+    }
+    pub const MOST: i32
+    fn length_of(p: Point) -> float
+}
+
+/// How far it is.
+pub fn distance(p: Point) -> float {
+    return length_of(p)
+}
+--- src/inside/helper.kr
+/// Only for the other files here.
+fn nothing() {}
+--- src/shapes.kr
+import { Level } from "log"
+import "log" as lines
+import { Table as Rows } from "table"
+import "table"
+
+/// The color of most shapes.
+pub const COLOR: &str = "red"
+const SIDES: int = 4
+
+/// Something with an area.
+pub trait Shape {
+    /// In square meters.
+    fn area(&self) -> float
+    fn name() -> str { return "shape" }
+}
+
+/// A shape with corners.
+///
+/// # Example
+/// ```kraken
+/// shapes.Corners.new()
+/// ```
+pub struct Corners[T: Debug] {
+    /// How many there are.
+    pub count: int = SIDES,
+    pub color: &str = COLOR
+    secret: int
+    pub values: [T]
+
+    /// Makes one.
+    pub fn new(values: [T], level: Level = Level.Info) -> Corners[T] {
+        return Corners(secret: 1, values: values)
+    }
+
+    pub fn first(&self, other: &str) -> &T? fails lines.Level {
+        return self.values.get(0)
+    }
+
+    fn hidden(&self) {}
+}
+
+pub struct Circle {
+    pub radius: float
+}
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.radius }
+}
+
+pub fn rows(
+    first: &Rows,
+    second: &table.Table, // the other one
+) -> &Rows from first, second {
+    return first
+}
+
+fn private() {}
+--- src/table/table.kr
+pub struct Table {
+    pub width: int
+}

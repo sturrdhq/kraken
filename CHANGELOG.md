@@ -8,6 +8,23 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **A library can have C code.** `[c]` in its `kraken.toml` and `extern "C"` work as in a program, so a library can bring C files, or use a C library of the system. Each one is built with its own headers. Everything in the folders of `sources` and `include` belongs to it, and these have to be inside of its own folder. `folders` is only for its own tests and examples: a program that uses the library says itself where a C library is.
+  - C code can do everything, and Kraken can't check it. So `kraken add` and `kraken update` ask before they bring it into your program for the first time, also if another library needs it. Without a terminal, they need `--allow c`. `kraken.lock` and `kraken reach` show which library has C code. No part of a library runs while you build.
+  - The C functions of each library are only for the library itself. So two libraries can have functions with the same names, or both bring the same C files, such as `stb_image.h`.
+- **C code of a program can use the same C libraries as Kraken.** Kraken has copies of AWS-LC for `https`, of SQLite and of libdeflate. If a C file of your program had a function with the same name, such as `SHA256_Init`, or if you used the OpenSSL of the system, the program could call the wrong one and stop without a message. The functions in Kraken's copies now have names of their own.
+- **`kraken docs --json`** writes everything about a library that a page about it needs: its public names with their exact code and comments, its README and license, and what it can reach. Nothing of the library runs for that.
+- **`kraken search postgres`** finds libraries in the list at kraken.thesunset.live/packages, and **`kraken publish`** puts your own one there. You need no account. `kraken publish` checks that everything is there, runs the tests, and compares your files with the version that `kraken add` downloads. Then it sends the address of your repository, and nothing else. Kraken works without the list, too.
+- **`description`, `license` and `listed` in `[package]`** are for people who look for a library.
+- **`kraken add example.com/ada/colors@2.0.0` changes the version** if your program has this library already. Before, it said that another library has that name.
+- **`brew` and `apt` in `[c]`** name the packages with a C library, as in `brew = ["raylib"]` and `apt = ["libraylib-dev"]`. If it is missing, the message shows the command that installs it. On a Mac, Kraken also finds the headers and libraries of these Homebrew packages by itself, so nobody has to set `CPATH` and `LIBRARY_PATH`.
+
+### Repaired
+
+- **A trait with the name of a struct or an enum, or a built-in name such as `int`, no longer stops the compiler itself** if the program has another trait with a body. The message is that there are two types with this name.
+- **A mistake in the `kraken.toml` of a library is shown in its tests and examples.** Until now, they only said that the module with the name of the library can't be found.
+
 ## 0.8.0
 
 Parameters and fields can have default values, `if let` works with functions that can fail, lists have `sum()`, `min()` and `max()`, and JSON and fixed lists are faster. One change breaks programs: a closure with a body in `{ }` needs `return` for its value.

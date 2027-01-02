@@ -90,7 +90,9 @@ impl<'p> ProgramChecker<'p> {
     /// Notes the limits of all type parameters. All traits are known by now.
     pub(super) fn collect_limits(&mut self, program: &'p Program) {
         for item in &program.items {
-            if let Item::Trait(t) = item {
+            if let Item::Trait(t) = item
+                && self.is_known_trait(t)
+            {
                 self.collect_limits_of_trait(t);
             }
         }

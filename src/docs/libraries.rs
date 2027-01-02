@@ -43,20 +43,7 @@ fn page(name: &str, files: &[&LoadedFile]) -> String {
     let about = abouts.into_iter().find(|text| !text.is_empty()).unwrap_or_default();
     // A type has its methods below it, so everything without any comes first.
     let (mut plain, mut types) = (String::new(), String::new());
-    // Nobody else can look up a private constant, so a default value shows what it is.
-    let mut private = HashMap::new();
-    for file in files {
-        for item in &file.program.items {
-            if let Item::Const(c) = item
-                && let (false, Some(value)) = (c.is_pub, &c.value)
-            {
-                let shown = Text(file, &HashMap::new()).code(value.span);
-                // `= PART * 2` stays right if `PART` is a sum.
-                let is_sum = matches!(value.kind, ExprKind::Binary { .. });
-                private.insert(c.name.name.as_str(), if is_sum { format!("({shown})") } else { shown });
-            }
-        }
-    }
+    let private = private_values(files);
     for file in files {
         let text = Text(file, &private);
         for item in &file.program.items {
@@ -88,28 +75,55 @@ fn page(name: &str, files: &[&LoadedFile]) -> String {
     page.chars().map(|c| if matches!(c, '\n' | '\t') { c.to_string() } else { shown(c) }).collect()
 }
 
+/// The values of the private constants in a module. Nobody else can look one up, so a default value shows what it is.
+pub(super) fn private_values<'p>(files: &[&'p LoadedFile]) -> HashMap<&'p str, String> {
+    let mut private = HashMap::new();
+    for file in files {
+        for item in &file.program.items {
+            if let Item::Const(c) = item
+                && let (false, Some(value)) = (c.is_pub, &c.value)
+            {
+                let shown = Text(file, &HashMap::new()).code(value.span);
+                // `= PART * 2` stays right if `PART` is a sum.
+                let is_sum = matches!(value.kind, ExprKind::Binary { .. });
+                private.insert(c.name.name.as_str(), if is_sum { format!("({shown})") } else { shown });
+            }
+        }
+    }
+    private
+}
+
 fn entry(level: &str, name: &str, code: &str, about: &str) -> String {
     let gap = if about.is_empty() { "" } else { "\n\n" };
     format!("{level} {name}\n\n```api\n{code}\n```\n\n{about}{gap}")
 }
 
 /// The place of a field with its default value.
-fn whole(field: &Field) -> Span {
+pub(super) fn whole(field: &Field) -> Span {
     field.default.as_ref().map_or(field.span, |value| field.span.merge(value.span))
 }
 
 /// The text of a file, for what stands at a place in the program, and the values of the private constants of its module.
-struct Text<'p>(&'p LoadedFile, &'p HashMap<&'p str, String>);
+pub(super) struct Text<'p>(pub &'p LoadedFile, pub &'p HashMap<&'p str, String>);
 
 impl Text<'_> {
     fn function(&self, f: &FnDecl, owner: Option<&str>) -> String {
         let name = owner.map_or_else(|| f.name.name.clone(), |owner| format!("{owner}.{}", f.name.name));
-        let end = if f.has_body() { f.body.span.start } else { f.span.end };
-        entry("###", &name, &self.code(Span { start: f.span.start, end }), &self.comment(f.span))
+        entry("###", &name, &self.head_of(f), &self.comment(f.span))
+    }
+
+    /// `fn paint(&self, text: &str) -> str`.
+    pub fn head_of(&self, f: &FnDecl) -> String {
+        self.code(Span::new(f.span.start, Text::end_of_head(f)))
+    }
+
+    /// Where the body of a function starts, or its end if it has none.
+    pub fn end_of_head(f: &FnDecl) -> usize {
+        if f.has_body() { f.body.span.start } else { f.span.end }
     }
 
     /// The code at a place in one line, without its `pub` and without comments. What is in quotes stays as it is.
-    fn code(&self, span: Span) -> String {
+    pub fn code(&self, span: Span) -> String {
         let code = &self.0.source.src[span.start - self.0.start..span.end - self.0.start];
         let (mut out, mut end, mut is_default) = (String::new(), 0, false);
         for Token { kind, span } in lex_with_recovery(code).0 {
@@ -142,7 +156,7 @@ impl Text<'_> {
     }
 
     /// `struct Stack[T]`, without what is in it.
-    fn head(&self, span: Span) -> String {
+    pub fn head(&self, span: Span) -> String {
         let code = self.code(span);
         code.split('{').next().unwrap_or(&code).trim_end().to_string()
     }
@@ -153,9 +167,8 @@ impl Text<'_> {
         if rows.is_empty() { rows } else { format!("| {title} | Meaning |\n| :--- | :--- |\n{rows}\n") }
     }
 
-    /// The lines with `///` right above what starts at this place. A heading in them would look like another entry, so it
-    /// becomes bold.
-    fn comment(&self, span: Span) -> String {
+    /// The lines with `///` right above what starts at this place.
+    pub fn comment_as_written(&self, span: Span) -> String {
         let above = &self.0.source.src[..span.start - self.0.start];
         let (above, same_line) = above.rsplit_once('\n').unwrap_or(("", above));
         // In `struct Point { x: int }`, the comment above belongs to the type and not to `x`.
@@ -164,10 +177,18 @@ impl Text<'_> {
         }
         let mut lines: Vec<&str> = above.lines().rev().map(str::trim).collect();
         lines.truncate(lines.iter().take_while(|line| line.starts_with("///")).count());
-        let mut is_code = false;
-        let lines = lines.into_iter().rev().map(|line| {
+        let text = |line: &&str| {
             let line = line.trim_start_matches('/');
-            let line = line.strip_prefix(' ').unwrap_or(line);
+            line.strip_prefix(' ').unwrap_or(line).to_string()
+        };
+        lines.iter().rev().map(text).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The same for a page with other entries. A heading in it would look like one of them, so it becomes bold.
+    fn comment(&self, span: Span) -> String {
+        let text = self.comment_as_written(span);
+        let mut is_code = false;
+        let lines = text.lines().map(|line| {
             is_code ^= line.starts_with("```");
             match line.trim_start_matches('#').strip_prefix(' ') {
                 Some(title) if !is_code && line.starts_with('#') => format!("**{title}**"),

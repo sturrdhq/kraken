@@ -1,6 +1,6 @@
 //! Libraries from git: compares them with `kraken.lock`, and downloads what isn't on this computer yet.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,14 @@ use std::thread;
 
 use crate::diagnostics::why_unreadable;
 use crate::git::{self, Entry, Fetched, Kind, Problem as Refused};
-use crate::libraries::{self, MAX_BYTES, SHOWN, Texts, problem};
+use crate::libraries::{self, Library, MAX_BYTES, SHOWN, Texts, Which, problem};
 use crate::lock::{self, Content, Locked};
 use crate::manifest::{self, Dependency, From, Manifest, Problem, SOURCES, in_file};
 use crate::modules;
+use crate::names;
 use crate::reach::{self, Part};
-use crate::store::{Files, Store};
+use crate::span::Span;
+use crate::store::{self, Files, Store};
 use crate::versions::{self, Address, Chosen, Release, Version};
 
 /// A library from git that the project or one of its folders asks for.
@@ -162,6 +164,48 @@ pub struct Allowed {
     pub kinds: Vec<reach::Kind>,
     /// What was typed, such as `kraken update colors`.
     pub command: String,
+    /// Asks whoever sits at the terminal. None if nobody does.
+    pub ask: Option<fn(&str) -> bool>,
+}
+
+/// A library with C code that wasn't in the program yet.
+pub struct WithC {
+    /// The word for it.
+    pub name: String,
+    /// The library that needs it, if the project doesn't name it itself.
+    pub by: Option<String>,
+    /// Its version, if an older one without C code was there before.
+    pub update: Option<Version>,
+}
+
+impl WithC {
+    /// `colors contains C code`.
+    fn shown(&self) -> String {
+        match self {
+            WithC { name, update: Some(version), .. } => format!("{name} {version} now contains C code"),
+            WithC { name, by: Some(by), .. } => format!("{by} needs {name}, which contains C code"),
+            WithC { name, .. } => format!("{name} contains C code"),
+        }
+    }
+}
+
+impl Allowed {
+    /// C code can do everything, and Kraken can't see what. So somebody has to say yes before it gets into a program.
+    pub fn accept_c(&self, libraries: &[WithC], file: &Path) -> Result<(), Problem> {
+        let (what, it) = match libraries {
+            [] => return Ok(()),
+            _ if self.kinds.contains(&reach::Kind::C) => return Ok(()),
+            [one] => (one.shown(), "it"),
+            _ => (libraries.iter().map(WithC::shown).collect::<Vec<_>>().join(".\n"), "them"),
+        };
+        let verb = if libraries.iter().all(|one| one.update.is_some()) { "Update" } else { "Add" };
+        let refused = |message: String, help: String| Problem::Other { code: "library-with-c", file: file.display().to_string(), message, help: Some(help) };
+        match self.ask {
+            Some(ask) if ask(&format!("{what}. Kraken can't check it. {verb} {it} anyway?")) => Ok(()),
+            Some(_) => Err(refused("nothing was changed".to_string(), format!("to do it without the question: `{} --allow c`", self.command))),
+            None => Err(refused(format!("{what}, and Kraken can't check it"), format!("nothing was changed. To accept it: `{} --allow c`", self.command))),
+        }
+    }
 }
 
 /// A `kraken.lock` that isn't written yet.
@@ -479,6 +523,101 @@ pub fn download(store: &Store, address: &Address, version: &Version) -> Result<(
     Ok((content, files))
 }
 
+/// A version of a library that somebody else has downloaded.
+pub struct Pack<'a> {
+    pub address: Address,
+    pub version: Version,
+    /// What its tag leads to: the commit, or an object with the tag itself.
+    pub tag: &'a str,
+    pub pack: &'a [u8],
+}
+
+/// A library from packs, with all others that it needs.
+pub struct Unpacked {
+    pub manifest: Manifest,
+    pub commit: String,
+    /// None if the content of a file that counts is missing.
+    pub checksum: Option<String>,
+    pub readme: String,
+    pub files: Files,
+    /// All files of the repository that have no content in the pack.
+    pub left_out: Vec<String>,
+    /// Every library, and the package itself as the first one.
+    pub libraries: Vec<Library>,
+    /// The address of each library from git, as somebody wrote it.
+    pub addresses: HashMap<String, Address>,
+    /// What is missing for the whole program.
+    pub needs: Vec<(Address, Version)>,
+}
+
+/// Reads a library and everything that it needs from packs, the first of which is the library itself. `folder` has to be
+/// new. Nothing uses the network, and nothing stays on this computer.
+pub fn from_packs(packs: &[Pack], folder: &Path) -> Result<Unpacked, Problem> {
+    let first = &packs[0];
+    let wrong = |why: String| problem("library-files", Path::new(&format!("{} {}", first.address, first.version)), why);
+    let release = (first.address.key(), first.version.clone());
+    let mut addresses = HashMap::from([(release.0.clone(), first.address.clone())]);
+    let mut needs = Vec::new();
+    let mut known: HashMap<Release, Files> = HashMap::new();
+    let mut about = None;
+    let chosen = versions::choose(std::slice::from_ref(&release), |new| {
+        let mut all_needs = Vec::new();
+        for (library, version) in new {
+            let Some(at) = packs.iter().position(|pack| pack.address.key() == *library && pack.version == *version) else {
+                needs.push((addresses[library].clone(), version.clone()));
+                all_needs.push(Vec::new());
+                continue;
+            };
+            let (Pack { tag, pack, .. }, name) = (&packs[at], format!("{library} {version}"));
+            let inside = folder.join(at.to_string());
+            let fetched = fs::create_dir(&inside).map_err(|err| err.to_string()).and_then(|()| git::unpack(pack, tag, &inside));
+            let fetched = fetched.map_err(|why| wrong(format!("could not read {name}: {why}")))?;
+            let files = files_of(&fetched, &name).map_err(wrong)?;
+            let left_out = fetched.left_out().map_err(|why| wrong(format!("{name} can't be used: {why}")))?;
+            if let Some(path) = left_out.iter().find(|path| files.contains_key(*path) && (path.ends_with(".kr") || *path == manifest::FILE)) {
+                return Err(wrong(format!("`{path}` of {name} is larger than 1 MB")));
+            }
+            let root = if at == 0 { PathBuf::new() } else { PathBuf::from(&name) };
+            let (says, needs) = needs_of(root, &files, library)?;
+            if says.as_ref() != Some(version) {
+                let says = says.map_or("no version".to_string(), |says| says.to_string());
+                return Err(wrong(format!("the tag is `v{version}`, but `{}` says {says}", manifest::FILE)));
+            }
+            let needs = needs.into_iter().filter_map(|need| if let From::Git(address, version) = need.from { Some((address, version)) } else { None });
+            all_needs.push(needs.map(|(address, version)| {
+                let key = address.key();
+                addresses.entry(key.clone()).or_insert(address);
+                (key, version)
+            }).collect());
+            if at == 0 {
+                let top = fetched.entries(None).map_err(wrong)?;
+                let readme = top.iter().find(|entry| entry.path.eq_ignore_ascii_case("README.md") && matches!(entry.kind, Kind::File(length) if length < MAX_BYTES));
+                let readme = fetched.read(&Vec::from_iter(readme)).map_err(wrong)?.pop().unwrap_or_default();
+                about = Some((fetched.commit.clone(), String::from_utf8_lossy(&readme).into_owned(), left_out));
+            }
+            known.insert((library.clone(), version.clone()), files);
+        }
+        Ok(all_needs)
+    })?;
+    let mut built = Vec::new();
+    for release in chosen.built.iter().filter(|release| known.contains_key(release)) {
+        let (files, name) = (&known[release], format!("{} {}", release.0, release.1));
+        let root = if release.0 == first.address.key() { PathBuf::new() } else { PathBuf::from(&name) };
+        let (manifest, texts) = open(root, files, &release.0, &name)?;
+        built.push(Built { release: release.clone(), manifest, texts, uses: None });
+    }
+    let files = known.remove(&release).unwrap_or_default();
+    let text = text_of(&files, manifest::FILE).map_err(wrong)?;
+    let manifest = manifest::read_from_git(PathBuf::new(), &files, text, &release.0)?;
+    // A program that needs nothing else than this one.
+    let need = Dependency { name: manifest.word(), from: From::Git(first.address.clone(), first.version.clone()), span: Span::new(0, 0) };
+    let program = Manifest { dependencies: vec![need], entry: Some(PathBuf::new()), ..manifest::read_from_git(PathBuf::new(), &files, text, &release.0)? };
+    let (_, libraries) = libraries::with(&program, Found { chosen, built }).map_err(|(_, problem)| problem)?;
+    let (commit, readme, left_out) = about.unwrap_or_default();
+    let checksum = (!left_out.iter().any(|path| files.contains_key(path))).then(|| store::checksum(&files));
+    Ok(Unpacked { manifest, commit, checksum, readme, files, left_out, libraries, addresses, needs })
+}
+
 /// Takes the files that count from a commit. All names and lengths are checked before a file is read.
 fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     let unusable = |why: String| format!("{library} can't be used: {why}");
@@ -502,10 +641,13 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     }
     let start = format!("{SOURCES}/");
     let inside: Vec<Entry> = below.iter().map(|entry| Entry::new(entry.path[start.len()..].to_string(), entry.kind)).collect();
-    let code = libraries::check_names(library, &inside).map_err(|(path, why)| {
+    let code = libraries::check_names(library, SOURCES, &inside, Which::Kraken).map_err(|(path, why)| {
         let path = if path.is_empty() { SOURCES.to_string() } else { format!("{start}{path}") };
         unusable(why.replace(SHOWN, &path.escape_debug().to_string()))
     })?;
+    // Which folders have C code is in the `kraken.toml` of this version.
+    let text = fetched.read(&[toml]).map_err(unusable)?.remove(0);
+    let with_c = c_files_of(fetched, &String::from_utf8_lossy(&text), library).map_err(unusable)?;
     // The license has to stay with the code. Everything else is left out.
     let is_license = |entry: &&Entry| {
         let is_plain = entry.path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
@@ -518,6 +660,10 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     }
     let mut wanted: Vec<&Entry> = std::iter::once(toml).chain(licenses).collect();
     wanted.extend(code.iter().filter_map(|path| below.iter().find(|entry| entry.path[start.len()..] == **path)));
+    wanted.extend(with_c.iter().filter(|entry| !code.iter().any(|path| entry.path.strip_prefix(&start) == Some(*path))));
+    if let Some(why) = libraries::same_on_a_mac(wanted.iter().map(|entry| &entry.path[..])) {
+        return is_wrong(why);
+    }
     let length = |entry: &&Entry| if let Kind::File(length) = entry.kind { length } else { 0 };
     if wanted.iter().map(length).sum::<u64>() > MAX_BYTES {
         return is_wrong(format!("it is larger than {} MB", MAX_BYTES / 1_000_000));
@@ -528,6 +674,28 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
         return is_wrong(format!("`{path}` is kept in another place (with git-lfs), so it isn't in the repository"));
     }
     Ok(files)
+}
+
+/// All files in the folders with the C code of a library.
+fn c_files_of(fetched: &Fetched, toml: &str, library: &str) -> Result<Vec<Entry>, String> {
+    let mut found = Vec::new();
+    for folder in libraries::outermost(manifest::c_folders(toml)) {
+        // Git shows nothing below a link, and then `read_from_git` doesn't find the folder. So this is only for the message.
+        let first = folder.split('/').next().unwrap_or(&folder);
+        if fetched.entries(None)?.iter().any(|entry| entry.path == first && entry.kind == Kind::Link) {
+            return Err(format!("`{first}` is a link, and a library can't have links"));
+        }
+        let below = fetched.entries(Some(&folder))?;
+        let start = format!("{folder}/");
+        let inside: Vec<Entry> = below.iter().map(|entry| Entry::new(entry.path[start.len()..].to_string(), entry.kind)).collect();
+        let files = libraries::check_names(library, &folder, &inside, Which::All).map_err(|(path, why)| {
+            let path = if path.is_empty() { folder.clone() } else { format!("{start}{path}") };
+            why.replace(SHOWN, &path.escape_debug().to_string())
+        })?;
+        let files: HashSet<&str> = files.into_iter().collect();
+        found.extend(below.iter().filter(|entry| files.contains(&entry.path[start.len()..])).cloned());
+    }
+    Ok(found)
 }
 
 /// What the `kraken.toml` of a version says about itself: its version, and what it needs.
@@ -557,16 +725,31 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
     let mut wants = Vec::new();
     let mut first_time = String::new();
     let mut words = allowed.kinds.clone();
+    // What the lock says about the same version, or about another one in its place. Without any, somebody asked for a new
+    // library.
+    let before_of = |release: &Release| {
+        let same = old.iter().filter(|old| old.address.key() == release.0 && old.is_built());
+        let is_near = |old: &&Locked| (old.version == release.1, old.version.line() == release.1.line());
+        same.max_by_key(is_near).and_then(|old| old.uses.as_ref())
+    };
+    let new_with_c = all.libraries.iter().filter_map(|library| {
+        let release = library.release.as_ref().filter(|_| library.has_c())?;
+        let before = before_of(release);
+        let update = before.map(|_| release.1.clone());
+        let is_known = before.is_some_and(|before| before.contains(&reach::Kind::C));
+        (!is_known).then(|| WithC { name: library.name.clone(), by: names::way_to(&library.path).map(str::to_string), update })
+    });
+    let with_c: Vec<WithC> = new_with_c.collect();
+    // Somebody at the terminal is asked about it below.
+    let mut accepted = allowed.kinds.clone();
+    accepted.extend(allowed.ask.filter(|_| !with_c.is_empty()).map(|_| reach::Kind::C));
     for list in &lists {
         let Part::Library(library) = list.part else { continue };
         let Some(release) = &all.libraries[library].release else { continue };
-        // The same version, or another one in its place. Without any, somebody asked for a new library.
-        let same = old.iter().filter(|old| old.address.key() == release.0 && old.is_built());
-        let is_near = |old: &&Locked| (old.version == release.1, old.version.line() == release.1.line());
-        let before = same.max_by_key(is_near).and_then(|old| old.uses.as_ref());
+        let before = before_of(release);
         let new = list.more_than(before.unwrap_or(&Vec::new()), &all).map(|(text, _)| text);
         if let Some(before) = before
-            && let Some((text, _)) = list.more_than(&[&before[..], &allowed.kinds].concat(), &all)
+            && let Some((text, _)) = list.more_than(&[&before[..], &accepted].concat(), &all)
         {
             wants.push((format!("{} {}", release.0, release.1), text));
             words.extend(list.kinds().into_iter().filter(|kind| !before.contains(kind)));
@@ -576,8 +759,9 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
         }
         uses.insert(release.clone(), Uses { kinds: list.kinds(), new });
     }
+    words.extend((!with_c.is_empty()).then_some(reach::Kind::C));
     let message = match &wants[..] {
-        [] => return Ok(uses),
+        [] => return allowed.accept_c(&with_c, &path).map(|()| uses),
         [(library, text)] => format!("{library} wants something new: {text}"),
         _ => {
             let lines = wants.iter().map(|(library, text)| format!("\n  {library}: {text}"));
@@ -593,7 +777,7 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
 /// What a library is called if nobody gives it another name.
 pub fn name_of(folder: PathBuf, files: &Files, word: &str) -> Result<String, Problem> {
     let text = text_of(files, manifest::FILE).map_err(|why| problem("library-files", &folder, why))?;
-    manifest::read_from_git(folder, text, word).map(|manifest| manifest.word())
+    manifest::read_from_git(folder, files, text, word).map(|manifest| manifest.word())
 }
 
 fn text_of<'a>(files: &'a Files, path: &str) -> Result<&'a str, String> {
@@ -605,17 +789,21 @@ fn text_of<'a>(files: &'a Files, path: &str) -> Result<&'a str, String> {
 fn open(folder: PathBuf, files: &Files, word: &str, name: &str) -> Result<(Manifest, Texts), Problem> {
     let toml = folder.join(manifest::FILE);
     let wrong = |why: String| problem("library-files", &toml, format!("{name} can't be used: {why}"));
-    let manifest = manifest::read_from_git(folder.clone(), text_of(files, manifest::FILE).map_err(wrong)?, word)?;
+    let text = text_of(files, manifest::FILE).map_err(wrong)?;
+    let mut manifest = manifest::read_from_git(folder.clone(), files, text, word)?;
     let start = format!("{SOURCES}/");
     let mut texts = Texts::new();
-    for path in files.keys().filter(|path| path.starts_with(&start)) {
+    for path in files.keys().filter(|path| path.starts_with(&start) && path.ends_with(".kr")) {
         let text = text_of(files, path).map_err(wrong)?;
-        libraries::refuse_c(&folder, folder.join(path), text)?;
+        libraries::check_headers(&folder, folder.join(path), text)?;
         texts.insert(PathBuf::from(&path[start.len()..]), text.to_string());
     }
     // An older Kraken can have checked less when it put them there.
     let entry = |(path, text): (&PathBuf, &String)| Entry::new(path.to_string_lossy().into_owned(), Kind::File(text.len() as u64));
     let entries: Vec<Entry> = texts.iter().map(entry).collect();
-    libraries::check_names(name, &entries).map_err(|(path, why)| wrong(why.replace(SHOWN, &format!("{start}{path}"))))?;
+    libraries::check_names(name, SOURCES, &entries, Which::Kraken).map_err(|(path, why)| wrong(why.replace(SHOWN, &format!("{start}{path}"))))?;
+    let c_folders = manifest::c_folders(text);
+    let is_c = |path: &&String| c_folders.iter().any(|c| path.strip_prefix(&c[..]).is_some_and(|rest| rest.starts_with('/')));
+    manifest.c.files = Some(files.keys().filter(is_c).map(|path| folder.join(path)).collect());
     Ok((manifest, texts))
 }
