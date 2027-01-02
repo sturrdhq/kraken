@@ -624,6 +624,10 @@ test "redirects, 405, and 415" {
     let docs_redir = get(&srv, "/docs/tour")
     assert(docs_redir.status == Status.Found)
     assert(header_of(&docs_redir, "location") == "tour.html")
+    let changes = get(&srv, "/changelog")
+    assert(changes.status == Status.Found)
+    assert(header_of(&changes, "location") == "docs/changelog.html")
+    assert(get(&srv, "/docs/changelog.html").status == Status.Ok)
 
     // Method not allowed returns 405 with Allow header, and the headers that every answer has
     let wrong_method = get(&srv, "/api/run")

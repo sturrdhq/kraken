@@ -63,7 +63,7 @@ pub struct Website[S] {
             pages[f"docs/{page.address}"] = Stored.new(&page.address, to_bytes(&made))
         }
         let first = docs.list().get(0) else { fail str("docs/SUMMARY.md has no pages") }
-        let router = try make_router(&first.address)
+        let router = try make_router(&first.address, docs.find("changelog.html").is_some())
         return Website(hooks: hooks, router: router, docs: docs, pages: pages)
     }
 
@@ -216,7 +216,7 @@ fn read_text[S](hooks: &Hooks[S], state: &S, name: &str) -> str fails str {
     return to_text(&bytes) else { fail f"{name} isn't valid UTF-8" }
 }
 
-fn make_router(first_page: &str) -> Router[Place] fails str {
+fn make_router(first_page: &str, has_changelog: bool) -> Router[Place] fails str {
     let mut router = Router[Place].new()
     try router.add(Method.Get, "/", Place.Page(str("index.html")))
     try router.add(Method.Get, "/index.html", Place.Page(str("index.html")))
@@ -226,6 +226,10 @@ fn make_router(first_page: &str) -> Router[Place] fails str {
     try router.add(Method.Get, "/docs", Place.Redirect(f"docs/{first_page}"))
     try router.add(Method.Get, "/docs/", Place.Redirect(str(first_page)))
     try router.add(Method.Get, "/docs/:page", Place.Doc)
+    // People type this one by hand.
+    if has_changelog {
+        try router.add(Method.Get, "/changelog", Place.Redirect(str("docs/changelog.html")))
+    }
     try router.add(Method.Get, "/health", Place.Health)
     for folder in ["css", "js", "fonts", "img", "examples"] {
         try router.add(Method.Get, &f"/{folder}/*path", Place.Folder(str(folder)))
