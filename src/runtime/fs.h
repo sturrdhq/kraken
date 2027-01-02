@@ -34,8 +34,8 @@ KR_UNUSED static int kr_fs_open(KrStrView path, int flags, int* fd) {
 /* Reads a file as bytes. A file of more than `max` bytes is an error, so a server
  * can protect its memory. SIZE_MAX means no limit of your own. Then the most is half of the
  * memory that the computer or the container has, because the program needs some for itself.
- * For what does not say its size, it is 64 MB. */
-KR_UNUSED static int kr_fs_read(KrStrView path, size_t max, KrStr* out) {
+ * For what does not say its size, it is 64 MB. Not inline, because of its `struct stat`, see `kr_read_to_end`. */
+KR_UNUSED KR_NOINLINE static int kr_fs_read(KrStrView path, size_t max, KrStr* out) {
     *out = (KrStr){NULL, 0, 0};
     int fd;
     int err = kr_fs_open(path, O_RDONLY, &fd);

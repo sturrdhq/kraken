@@ -1155,11 +1155,12 @@ fn main() {
     );
 }
 
-/// The reader has 4,096 bytes on the stack. They don't belong into the functions of the program: clang doesn't put them into one
-/// that calls itself, but it did if two functions call each other, as in a parser with files that name others.
+/// The reader has 4,096 bytes on the stack, and on Linux, what finds out how much memory there is has 12 KB. They don't belong
+/// into the functions of the program: clang doesn't put them into one that calls itself, but it did if two functions call each
+/// other, as in a parser with files that name others. With `fs.read_file` they got 900 levels deep on Linux in Kraken 0.9.
 #[test]
 fn functions_that_read_files_can_call_each_other_very_deep() {
-    for (import, read, levels) in [("", "read_file", "60000"), ("import \"std/fs\"\n", "fs.read_file", "20000")] {
+    for (import, read, levels) in [("", "read_file", "60000"), ("import \"std/fs\"\n", "fs.read_file", "40000")] {
         let dir = temp_dir("deep");
         fs::write(dir.join("small.txt"), "x").unwrap();
         let code = format!(

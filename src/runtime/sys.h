@@ -393,8 +393,11 @@ typedef int64_t (*KrSysGroupLimit)(const char* group, bool old);
 /* A container or a service can have less than the computer has. Each group is a folder in
  * `root`, and all groups around ours count too. `mine` is a file that says which one is ours,
  * with lines like "4:cpu,cpuacct:/a/b" (v1) and "0::/a/b" (v2). `kind` is "cpu" or "memory".
- * This only looks in the usual place for the groups. */
-KR_UNUSED static int64_t kr_sys_group_limit(const char* root, const char* mine, const char* kind,
+ * This only looks in the usual place for the groups.
+ *
+ * Not inline: it has 12 KB on the stack, and they would be in the function of the program that reads a file. Functions that
+ * call each other then only get 900 levels deep. */
+KR_UNUSED KR_NOINLINE static int64_t kr_sys_group_limit(const char* root, const char* mine, const char* kind,
                                             KrSysGroupLimit limit_of) {
     char text[8192];
     char group[PATH_MAX];
